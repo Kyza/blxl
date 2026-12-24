@@ -1,0 +1,312 @@
+namespace jxl
+
+// VarDCT group decoding: AC coefficients, dequantization and IDCT into pixel planes.
+// Port of jxl-rs jxl/src/frame/group.rs
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+// Simplified: i32 coefficient storage, single-bit-depth path.
+
+/// Per-pass state while decoding one HF group.
+pub struct PassInfo {
+    pub histogram_index: u64,
+    pub reader: SymbolReader,
+    pub shift: u32,
+    pub pass: u64,
+}
+
+/// Per-pass data decoded from HfGlobal.
+pub struct PassDecodeData {
+    pub histograms: Histograms,
+    pub coeff_orders: Vec<Permutation>,
+}
+
+// ── Small helpers ─────────────────────────────────────────────────────────────────────────────
+
+pub fn shrc(x: u64, s: u64) -> u64 {
+    if x == 0 { 0 } else { ((x - 1) >> s) + 1 }
+}
+
+pub fn predict_num_nonzeros(nzeros_row: [u8; 32], bx: u64, by: u64) -> u64 {
+    if bx == 0 {
+        if by == 0 { 32 } else { nzeros_row[0].to_u64() }
+    } else if by == 0 {
+        nzeros_row[bx - 1].to_u64()
+    } else {
+        (nzeros_row[bx].to_u64() + nzeros_row[bx - 1].to_u64() + 1) / 2
+    }
+}
+
+pub fn adjust_quant_bias(quant_i: i32, bias_c: f32, bias_num: f32) -> f32 {
+    let quant: f32 = quant_i.to_f32()
+    let adjusted: f32 = quant - bias_num / quant
+    if abs_i32(quant_i) < 2 {
+        quant * bias_c
+    } else {
+        adjusted
+    }
+}
+
+// ── Coefficient decoding ──────────────────────────────────────────────────────────────────────
+
+/// Decodes the nonzero coefficients of one channel of one block.
+pub fn decode_channel_coeffs(mut current_coeffs: Vec<i32>, permutation: Vec<u32>, num_blocks: u64, num_coeffs: u64, log_num_blocks: u64, histo_offset: u64, shift: u32, nonzeros_in: u64, mut reader: SymbolReader, histograms: Histograms, mut br: BitReader) -> () fails { Error } {
+    if nonzeros_in == 0 { return }
+    let nonzeros: u64 = nonzeros_in
+    let prev: u64 = if nonzeros > num_coeffs / 16 { 0 } else { 1 }
+    let nz_ctx: u64 = histo_offset + COEFF_NUM_NONZERO_CONTEXT[shrc(nonzeros, log_num_blocks) & 63]
+    let prev_var: u64 = prev
+    let nz_ctx_var: u64 = nz_ctx
+    let nz_left: u64 = nonzeros
+    for k in num_blocks..num_coeffs {
+        let ctx: u64 = nz_ctx_var + COEFF_FREQ_CONTEXT[(k >> log_num_blocks) & 63] + prev_var
+        let coeff_raw: i32 = reader.read_signed_inline(histograms, mut br, ctx)?
+        let coeff: i32 = coeff_raw << shift.to_i32()
+        if coeff == 0 {
+            prev_var = 0
+            continue
+        }
+        let coeff_index: u64 = permutation[k].to_u64()
+        current_coeffs[coeff_index] = current_coeffs[coeff_index].wrapping_add(coeff)
+        nz_left -= 1
+        if nz_left == 0 { break }
+        prev_var = 1
+        nz_ctx_var = histo_offset + COEFF_NUM_NONZERO_CONTEXT[shrc(nz_left, log_num_blocks) & 63]
+    }
+    if nz_left != 0 { fail Error.Other }
+}
+
+// ── Dequantization ────────────────────────────────────────────────────────────────────────────
+
+/// Dequantizes one channel of a block into `block_c`.
+pub fn dequant_channel(scaled_dequant: f32, dequant_matrix: [f32], bias_c: f32, bias_num: f32, qblock_c: [i32], has_cfl: bool, cfl_mul: f32, block_y: [f32], mut block_c: [f32]) {
+    for k in 0..dequant_matrix.len() {
+        let mul: f32 = dequant_matrix[k] * scaled_dequant
+        let dequant: f32 = adjust_quant_bias(qblock_c[k], bias_c, bias_num) * mul
+        if has_cfl {
+            block_c[k] = std.f32.fma(cfl_mul, block_y[k], dequant)
+        } else {
+            block_c[k] = dequant
+        }
+    }
+}
+
+/// Dequantizes all three channels of a block.
+/// `coeffs[c]` holds the quantized coefficients; `block[c]` receives the dequantized ones.
+pub fn dequant_block(transform_type: HfTransformType, inv_global_scale: f32, quant: u32, x_dm_multiplier: f32, b_dm_multiplier: f32, x_cc_mul: f32, b_cc_mul: f32, size: u64, dequant_matrices: DequantMatrices, biases: [f32; 4], coeffs: Vec<Vec<i32>>, mut block: Vec<Vec<f32>>, active: [bool; 3], nz: [u64; 3], dc_only: [bool; 3]) {
+    let scaled_dequant_y: f32 = inv_global_scale / quant.to_f32()
+
+    // Channel 1 (Y)
+    if nz[1] > 0 {
+        let m1: [f32] = dequant_matrices.matrix(transform_type, 1)
+        let by_copy: Vec<f32> = block[1].clone()
+        dequant_channel(scaled_dequant_y, m1, biases[1], biases[3], coeffs[1], false, 0.0, by_copy.view_of(), mut block[1])
+    }
+
+    // Channels 0 (X) and 2 (B)
+    for ci in 0..2u64 {
+        let c: u64 = if ci == 0 { 0 } else { 2 }
+        if !active[c] || dc_only[c] { continue }
+        let dm_mul: f32 = if c == 0 { x_dm_multiplier } else { b_dm_multiplier }
+        let cc_mul: f32 = if c == 0 { x_cc_mul } else { b_cc_mul }
+        let has_cfl: bool = nz[1] > 0 && cc_mul != 0.0
+        if nz[c] == 0 {
+            if has_cfl {
+                for k in 0..size {
+                    block[c][k] = block[1][k] * cc_mul
+                }
+            }
+        } else {
+            let mc: [f32] = dequant_matrices.matrix(transform_type, c)
+            let by_copy: Vec<f32> = block[1].clone()
+            dequant_channel(scaled_dequant_y * dm_mul, mc, biases[c], biases[3], coeffs[c], has_cfl, cc_mul, by_copy.view_of(), mut block[c])
+        }
+    }
+}
+
+// ── Dequant + IDCT into pixels ───────────────────────────────────────────────────────────────
+
+/// Copies a `width`-wide row from `src` into `pixels[c]` at `(ox, oy)`.
+priv fn copy_pixels_row(mut pixels: Vec<ImageF32>, c: u64, src: [f32], width: u64, height: u64, ox: u64, oy: u64) {
+    let pw: u64 = pixels[c].width
+    let ph: u64 = pixels[c].height
+    for iy in 0..height {
+        if oy + iy >= ph { break }
+        for ix in 0..width {
+            if ox + ix >= pw { break }
+            pixels[c].data[(oy + iy) * pw + (ox + ix)] = src[iy * width + ix]
+        }
+    }
+}
+
+/// Dequantizes a block, transforms it to pixels and writes them into `pixels`.
+/// `lf_image` is at block resolution; `lf_origin[c]` is the block coordinate of the LF group's
+/// origin for channel c.
+pub fn dequant_and_transform_to_pixels(quant_biases: [f32; 4], x_dm_multiplier: f32, b_dm_multiplier: f32, mut pixels: Vec<ImageF32>, inv_global_scale: f32, mut transform_buffer: Vec<Vec<f32>>, hshift: [u64; 3], vshift: [u64; 3], bx: u64, by: u64, sbx: [u64; 3], sby: [u64; 3], lf_image: Vec<ImageF32>, lf_origin_x: [u64; 3], lf_origin_y: [u64; 3], x_cc_mul: f32, b_cc_mul: f32, raw_quant: u32, transform_type: HfTransformType, num_blocks: u64, num_coeffs: u64, coeffs: Vec<Vec<i32>>, dequant_matrices: DequantMatrices, nz: [u64; 3]) {
+    let active: [bool; 3] = [
+        (sbx[0] << hshift[0].to_u32()) == bx && (sby[0] << vshift[0].to_u32()) == by,
+        (sbx[1] << hshift[1].to_u32()) == bx && (sby[1] << vshift[1].to_u32()) == by,
+        (sbx[2] << hshift[2].to_u32()) == bx && (sby[2] << vshift[2].to_u32()) == by,
+    ]
+    let dc_only: [bool; 3] = [
+        num_blocks == 1 && nz[0] == 0 && (nz[1] == 0 || x_cc_mul == 0.0),
+        num_blocks == 1 && nz[1] == 0,
+        num_blocks == 1 && nz[2] == 0 && (nz[1] == 0 || b_cc_mul == 0.0),
+    ]
+    if !dc_only[0] || !dc_only[1] || !dc_only[2] {
+        dequant_block(transform_type, inv_global_scale, raw_quant, x_dm_multiplier, b_dm_multiplier, x_cc_mul, b_cc_mul, num_coeffs, dequant_matrices, quant_biases, coeffs, mut transform_buffer, active, nz, dc_only)
+    }
+
+    let xs: u64 = covered_blocks_x(transform_type).to_u64()
+    let ys: u64 = covered_blocks_y(transform_type).to_u64()
+    let order: [u64; 3] = [1, 0, 2]
+    for oi in 0..3 {
+        let c: u64 = order[oi]
+        if !active[c] { continue }
+        let ox: u64 = ((bx * 8) >> (hshift[c] + 0).to_u32())
+        let oy: u64 = ((by * 8) >> vshift[c].to_u32())
+        if dc_only[c] {
+            let lx: u64 = lf_origin_x[c] + sbx[c]
+            let ly: u64 = lf_origin_y[c] + sby[c]
+            let lw: u64 = lf_image[c].width
+            let dc: f32 = lf_image[c].data[ly * lw + lx]
+            let pw: u64 = pixels[c].width
+            let ph: u64 = pixels[c].height
+            for iy in 0..8u64 {
+                if oy + iy >= ph { break }
+                for ix in 0..8u64 {
+                    if ox + ix >= pw { break }
+                    pixels[c].data[(oy + iy) * pw + (ox + ix)] = dc
+                }
+            }
+            continue
+        }
+        // Gather the LF coefficients of this transform (xs x ys).
+        let lf: Vec<f32> = Vec.with_capacity(xs * ys)
+        let lw: u64 = lf_image[c].width
+        for iy in 0..ys {
+            for ix in 0..xs {
+                lf.push(lf_image[c].data[(lf_origin_y[c] + sby[c] + iy) * lw + (lf_origin_x[c] + sbx[c] + ix)])
+            }
+        }
+        let tb: Vec<f32> = transform_buffer[c].clone()
+        transform_to_pixels(transform_type, mut lf.view_of_mut(), mut tb.view_of_mut())
+        let bw: u64 = xs * 8
+        let bh: u64 = ys * 8
+        copy_pixels_row(mut pixels, c, tb.view_of(), bw, bh, ox, oy)
+    }
+}
+
+// ── Group decode ─────────────────────────────────────────────────────────────────────────────
+
+/// Decodes one VarDCT HF group into `pixels` (3 full-frame f32 planes).
+pub fn decode_vardct_group(group: u64, mut pass_bits: Vec<BitReader>, fh: FrameHeader, quant_params: QuantizerParams, color_correlation: ColorCorrelationParams, bctx: BlockContextMap, hf_meta: HfMetadata, lf_image: Vec<ImageF32>, dequant_matrices: DequantMatrices, pass_data: Vec<PassDecodeData>, num_histograms: u64, quant_biases: [f32; 4], mut pixels: Vec<ImageF32>) -> () fails { Error } {
+    let x_dm_multiplier: f32 = std.f32.pow(1.0 / 1.25, fh.x_qm_scale.to_f32() - 2.0)
+    let b_dm_multiplier: f32 = std.f32.pow(1.0 / 1.25, fh.b_qm_scale.to_f32() - 2.0)
+
+    let block_group_rect: Rect = fh.block_group_rect(group)
+    let num_passes: u64 = pass_data.len()
+    let num_histo_bits: u32 = ceil_log2_u64(num_histograms).to_u32()
+
+    let pass_info: Vec<PassInfo> = Vec.with_capacity(num_passes)
+    for p in 0..num_passes {
+        let histogram_index: u64 = pass_bits[p].read(num_histo_bits)?
+        if histogram_index >= num_histograms { fail Error.InvalidContextMap }
+        let lz77: Vec<u32> = Vec.new()
+        let reader: SymbolReader = SymbolReader.new(pass_data[p].histograms, mut pass_bits[p], .None, mut lz77)?
+        let shift: u32 = if p < fh.passes.shift.len() { fh.passes.shift[p] } else { 0 }
+        pass_info.push(PassInfo { histogram_index, reader, shift, pass: p })
+    }
+
+    let inv_global_scale: f32 = quant_params.inv_global_scale()
+    let (bw, _bh) = fh.size_blocks()
+
+    let hshift: [u64; 3] = [fh.hshift(0), fh.hshift(1), fh.hshift(2)]
+    let vshift: [u64; 3] = [fh.vshift(0), fh.vshift(1), fh.vshift(2)]
+    let log_group_dim: u64 = fh.log_group_dim()
+
+    // LF area origins (block coordinates) per channel.
+    let lf_origin_x: [u64; 3] = [0, 0, 0]
+    let lf_origin_y: [u64; 3] = [0, 0, 0]
+    let lfgx: u64 = block_group_rect.origin_x >> log_group_dim
+    let lfgy: u64 = block_group_rect.origin_y >> log_group_dim
+    let lfbx: u64 = lfgx << log_group_dim
+    let lfby: u64 = lfgy << log_group_dim
+    for c in 0..3 {
+        lf_origin_x[c] = lfbx + ((block_group_rect.origin_x - lfbx) >> hshift[c].to_u32())
+        lf_origin_y[c] = lfby + ((block_group_rect.origin_y - lfby) >> vshift[c].to_u32())
+    }
+
+    let num_nzeros: Vec<[u8; 32]> = Vec.with_capacity(num_passes * 3)
+    for _ in 0..(num_passes * 3) { num_nzeros.push([0u8; 32]) }
+
+    let transform_buffer: Vec<Vec<f32>> = Vec.new()
+    for _ in 0..3 {
+        let v: Vec<f32> = Vec.with_capacity(64 * 64)
+        for _ in 0u64..4096 { v.push(0.0f32) }
+        transform_buffer.push(v)
+    }
+
+    for by_local in 0..block_group_rect.height {
+        let by: u64 = by_local
+        let gy: u64 = block_group_rect.origin_y + by
+        let ty: u64 = gy / COLOR_TILE_DIM_IN_BLOCKS
+        for bx_local in 0..block_group_rect.width {
+            let bx: u64 = bx_local
+            let gx: u64 = block_group_rect.origin_x + bx
+            let raw_transform_id: i32 = hf_meta.transform_map.data[gy * bw + gx]
+            let transform_id: u32 = (raw_transform_id & 127).to_u32()
+            let is_first_block: bool = raw_transform_id >= 128
+            if !is_first_block { continue }
+            let tx: u64 = gx / COLOR_TILE_DIM_IN_BLOCKS
+            let x_cc_mul: f32 = color_correlation.y_to_x(hf_meta.ytox_map.data[ty * hf_meta.ytox_map.width + tx])
+            let b_cc_mul: f32 = color_correlation.y_to_b(hf_meta.ytob_map.data[ty * hf_meta.ytob_map.width + tx])
+            let raw_quant: u32 = hf_meta.raw_quant_map.data[gy * bw + gx].to_u32()
+            let quant_lf: u64 = hf_meta.quant_lf.data[gy * bw + gx].to_u64()
+            let transform_type: HfTransformType = hf_transform_from_u32(transform_id)?
+            let cx: u64 = covered_blocks_x(transform_type).to_u64()
+            let cy: u64 = covered_blocks_y(transform_type).to_u64()
+            let shape_id: u64 = block_shape_id(transform_type).to_u64()
+            let num_blocks: u64 = cx * cy
+            let num_coeffs: u64 = num_blocks * 64
+            let log_num_blocks: u64 = floor_log2_u64(num_blocks)
+
+            let sbx: [u64; 3] = [bx >> hshift[0].to_u32(), bx >> hshift[1].to_u32(), bx >> hshift[2].to_u32()]
+            let sby: [u64; 3] = [by >> vshift[0].to_u32(), by >> vshift[1].to_u32(), by >> vshift[2].to_u32()]
+
+            let coeffs: Vec<Vec<i32>> = Vec.new()
+            for _ in 0..3 {
+                let v: Vec<i32> = Vec.with_capacity(num_coeffs)
+                for _ in 0..num_coeffs { v.push(0) }
+                coeffs.push(v)
+            }
+            let block_nonzeros: [u64; 3] = [0, 0, 0]
+
+            for p in 0..num_passes {
+                let context_offset: u64 = pass_info[p].histogram_index * bctx.num_ac_contexts()
+                let order_c: [u64; 3] = [1, 0, 2]
+                for oi in 0..3 {
+                    let c: u64 = order_c[oi]
+                    let predicted_nzeros: u64 = predict_num_nonzeros(num_nzeros[p * 3 + c], sbx[c], sby[c])
+                    let block_context: u64 = bctx.block_context(quant_lf, raw_quant, shape_id, c)
+                    let nonzero_context: u64 = bctx.nonzero_context(predicted_nzeros, block_context) + context_offset
+                    let nonzeros: u64 = pass_info[p].reader.read_unsigned_inline(pass_data[p].histograms, mut pass_bits[p], nonzero_context)?.to_u64()
+                    if nonzeros + num_blocks > num_coeffs { fail Error.Other }
+                    let val: u8 = shrc(nonzeros, log_num_blocks).to_u8()
+                    for k in 0..cx { num_nzeros[p * 3 + c][sbx[c] + k] = val }
+                    if nonzeros == 0 { continue }
+                    block_nonzeros[c] += nonzeros
+                    let histo_offset: u64 = bctx.zero_density_context_offset(block_context) + context_offset
+                    let permutation: Vec<u32> = coeff_order_for(pass_data[p].coeff_orders, shape_id, c)
+                    decode_channel_coeffs(mut coeffs[c], permutation, num_blocks, num_coeffs, log_num_blocks, histo_offset, pass_info[p].shift, nonzeros, mut pass_info[p].reader, pass_data[p].histograms, mut pass_bits[p])?
+                }
+            }
+
+            dequant_and_transform_to_pixels(quant_biases, x_dm_multiplier, b_dm_multiplier, mut pixels, inv_global_scale, mut transform_buffer, hshift, vshift, bx, by, sbx, sby, lf_image, lf_origin_x, lf_origin_y, x_cc_mul, b_cc_mul, raw_quant, transform_type, num_blocks, num_coeffs, coeffs, dequant_matrices, block_nonzeros)
+        }
+    }
+
+    for p in 0..num_passes {
+        let lz77: Vec<u32> = Vec.new()
+        pass_info[p].reader.reclaim_lz77_scratch(mut lz77)
+        pass_info[p].reader.check_final_state(pass_data[p].histograms, mut pass_bits[p])?
+    }
+}

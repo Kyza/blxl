@@ -105,7 +105,9 @@ pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 fails { Error } {
 
 /// Decodes a single-section frame (num_groups == 1 and num_passes == 1) to float samples.
 pub fn decode_single_section_f32(mut br: BitReader, file: FileHeader, fh: FrameHeader) -> DecodedImageF32 fails { Error } {
-    if !(fh.encoding is .Modular) { fail Error.Unsupported }
+    if !(fh.encoding is .Modular) {
+        return decode_single_section_vardct_f32(mut br, file, fh)?
+    }
     if fh.has_patches() || fh.has_splines() || fh.has_noise() { fail Error.Unsupported }
     if fh.upsampling != 1 { fail Error.Unsupported }
     if !fh.is444() { fail Error.Unsupported }
@@ -194,4 +196,101 @@ pub fn describe_modular_header(codestream: [u8]) -> str fails { Error } {
     }
     let gh: GroupHeader = read_group_header(mut sbr)?
     describe_group_header(gh)
+}
+
+
+/// Decodes a single-section VarDCT frame to float samples.
+pub fn decode_single_section_vardct_f32(mut br: BitReader, file: FileHeader, fh: FrameHeader) -> DecodedImageF32 fails { Error } {
+    if fh.has_patches() || fh.has_splines() || fh.has_noise() { fail Error.Unsupported }
+    if fh.upsampling != 1 { fail Error.Unsupported }
+    if !fh.is444() { fail Error.Unsupported }
+    if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
+    if fh.do_ycbcr { fail Error.Unsupported }
+    if fh.needs_blending() { fail Error.Unsupported }
+    if !(file.image_metadata.orientation is .Identity) { fail Error.Unsupported }
+    if fh.passes.num_passes != 1 { fail Error.Unsupported }
+    if fh.num_groups() != 1 { fail Error.Unsupported }
+    if file.image_metadata.extra_channel_info.len() != 0 { fail Error.Unsupported }
+    if !(file.image_metadata.color_encoding.color_space is .RGB) { fail Error.Unsupported }
+
+    let metadata: ImageMetadata = file.image_metadata
+
+    // ── LfGlobal ──────────────────────────────────────────────────────────────────────────────
+    let lf_quant: LfQuantFactors = read_lf_quant_factors(mut br)?
+    let quant_params: QuantizerParams = read_quantizer_params(mut br)?
+    let lz77: Vec<u32> = Vec.new()
+    let bctx: BlockContextMap = read_block_context_map(mut br, mut lz77)?
+    let color_correlation: ColorCorrelationParams = read_color_correlation_params(mut br)?
+
+    let global_tree: Option<Tree> = if br.read(1)? == 1 {
+        let area: u64 = fh.width.to_u64() * fh.height.to_u64()
+        let lim: u64 = 1024 + area * 3 / 16
+        let size_limit: u64 = if lim < (1u64 << 22) { lim } else { 1u64 << 22 }
+        .Some(read_tree(mut br, size_limit, true, mut lz77)?)
+    } else {
+        .None
+    }
+
+    let modular_img: ModularImage = read_modular_image(mut br, fh, metadata, 0)?
+    build_modular_image(mut modular_img)?
+    decode_modular_section0(mut modular_img, global_tree, mut br)?
+    if !modular_img.section0_only { fail Error.Unsupported }
+    // Modular channels not in section 0 are not supported yet.
+    let has_coded_modular: bool = false
+    for i in 0..modular_img.slots.len() { has_coded_modular = true }
+    if has_coded_modular && modular_img.section0.len() < modular_img.slots.len() { fail Error.Unsupported }
+
+    // ── LF group 0 ────────────────────────────────────────────────────────────────────────────
+    let (bw, bh) = fh.size_blocks()
+    let lf_image: Vec<ImageF32> = Vec.new()
+    for _ in 0..3 { lf_image.push(ImageF32.new(bw, bh)) }
+    let quant_lf: ImageI32 = ImageI32.new(bw, bh)
+    decode_vardct_lf_group(0, fh, metadata, global_tree, color_correlation, quant_params, lf_quant, bctx, mut lf_image, mut quant_lf, mut br)?
+
+    let hf_meta: HfMetadata = HfMetadata.new(fh)
+    decode_hf_metadata_group(0, fh, metadata, global_tree, mut hf_meta, mut br)?
+
+    // ── HfGlobal ──────────────────────────────────────────────────────────────────────────────
+    let dequant_matrices: DequantMatrices = DequantMatrices.decode(fh, quant_params, lf_quant, global_tree, mut br)?
+    let num_histo_bits: u32 = ceil_log2_u64(fh.num_groups()).to_u32()
+    let num_histograms: u64 = br.read(num_histo_bits)? + 1
+    let pass_data: Vec<PassDecodeData> = Vec.new()
+    for _ in 0..fh.passes.num_passes.to_u64() {
+        let sel: u64 = br.read(2)?
+        let used_orders: u64 = if sel == 0 {
+            0x5f
+        } else if sel == 1 {
+            0x13
+        } else if sel == 2 {
+            0
+        } else {
+            br.read(NUM_ORDERS.to_u32())?
+        }
+        let coeff_orders: Vec<Permutation> = decode_coeff_orders(used_orders.to_u32(), mut br, mut lz77)?
+        let num_contexts: u64 = num_histograms * bctx.num_ac_contexts()
+        let histograms: Histograms = Histograms.decode(num_contexts, mut br, true, mut lz77)?
+        histograms.resize(num_contexts + (ZERO_DENSITY_CONTEXT_LIMIT - ZERO_DENSITY_CONTEXT_COUNT))
+        pass_data.push(PassDecodeData { histograms, coeff_orders })
+    }
+
+    // ── HF group 0 ────────────────────────────────────────────────────────────────────────────
+    let (suw, suh) = fh.size_upsampled()
+    let pixels: Vec<ImageF32> = Vec.new()
+    for c in 0..3u64 {
+        pixels.push(ImageF32.new(suw >> fh.hshift(c).to_u32(), suh >> fh.vshift(c).to_u32()))
+    }
+    let pass_bits: Vec<BitReader> = Vec.new()
+    let last_br: BitReader = br.clone()
+    pass_bits.push(move last_br)
+    let quant_biases: [f32; 4] = file.transform_data.opsin_inverse_matrix.quant_biases
+    decode_vardct_group(0, mut pass_bits, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, pass_data, num_histograms, quant_biases, mut pixels)?
+
+    // Extra channels (modular HF stream) are not supported yet.
+    let extra: Vec<ImageF32> = Vec.new()
+    // Modular HF stream for channels at shift < 3 (none without extra channels).
+
+    // ── Render ────────────────────────────────────────────────────────────────────────────────
+    let sigma: SigmaSource = sigma_source_for_vardct(fh, quant_params, hf_meta.raw_quant_map, hf_meta.transform_map, hf_meta.epf_map)?
+    run_frame_pipeline(mut pixels, mut extra, file, fh, sigma)?
+    interleave_frame(pixels, extra, metadata)?
 }
