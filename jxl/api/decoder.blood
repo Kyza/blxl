@@ -17,10 +17,12 @@ pub struct DecodedImage {
 }
 
 /// A decoded image: interleaved float samples (1 = grayscale, 3 = RGB, 4 = RGBA).
+/// Multi-frame images are frame-major: frame * height * width * channels.
 pub struct DecodedImageF32 {
     pub width: u64,
     pub height: u64,
     pub channels: u64,
+    pub num_frames: u64,
     pub bit_depth: u32,
     pub data: Vec<f32>,
     /// Embedded ICC profile, if the codestream carried one.
@@ -48,14 +50,16 @@ pub fn frame_header_context(file: FileHeader, is_preview: bool) -> FrameHeaderCo
     } else {
         false
     }
+    let img_width: u32 = if is_preview { file.image_metadata.preview.xsize } else { file.size.xsize }
+    let img_height: u32 = if is_preview { file.image_metadata.preview.ysize } else { file.size.ysize }
     FrameHeaderContext {
         xyb_encoded: file.image_metadata.xyb_encoded,
         num_extra_channels: file.image_metadata.extra_channel_info.len().to_u32(),
         extra_channel_info: file.image_metadata.extra_channel_info.clone(),
         have_animation: file.image_metadata.have_animation,
         have_timecode,
-        img_width: file.size.xsize,
-        img_height: file.size.ysize,
+        img_width,
+        img_height,
         is_preview,
     }
 }
@@ -91,34 +95,108 @@ pub fn read_frame_sections(data: [u8], mut br: BitReader, fh: FrameHeader) -> Ve
     out
 }
 
+/// Total byte size of the sections in `spans`.
+pub fn total_section_bytes(spans: Vec<SectionSpan>) -> u64 {
+    let total: u64 = 0
+    for s in spans { total += s.len }
+    total
+}
+
 /// Per-frame features read at the start of the LfGlobal section.
 pub struct FrameFeatures {
     pub noise: Noise,
     pub has_noise: bool,
     pub splines: Splines,
     pub has_splines: bool,
+    pub patches: PatchesDictionary,
+    pub has_patches: bool,
 }
 
 /// Reads the frame features at the start of LfGlobal (patches, splines, noise).
-pub fn read_frame_features(mut br: BitReader, fh: FrameHeader) -> FrameFeatures fails { Error } {
-    if fh.has_patches() { fail Error.Unsupported }
-    let splines: Splines = if fh.has_splines() {
+pub fn read_frame_features(mut br: BitReader, fh: FrameHeader, reference_frames: Vec<ReferenceFrameInfo>) -> FrameFeatures fails { Error } {
+    let patches: PatchesDictionary = if fh.has_patches() {
+        let (pw, ph) = fh.size_padded()
         let lz: Vec<u32> = Vec.new()
-        read_splines(mut br, fh.width.to_u64() * fh.height.to_u64(), mut lz)?
+        read_patches(mut br, pw, ph, fh.num_extra_channels.to_u64(), 0, reference_frames, true, mut lz)?
+    } else {
+        PatchesDictionary.default(fh.num_extra_channels.to_u64())
+    }
+    let splines: Splines = if fh.has_splines() {
+        let lz2: Vec<u32> = Vec.new()
+        read_splines(mut br, fh.width.to_u64() * fh.height.to_u64(), mut lz2)?
     } else {
         Splines.default()
     }
     let noise: Noise = if fh.has_noise() { read_noise(mut br)? } else { Noise.default() }
-    FrameFeatures { noise, has_noise: fh.has_noise(), splines, has_splines: fh.has_splines() }
+    FrameFeatures { noise, has_noise: fh.has_noise(), splines, has_splines: fh.has_splines(), patches, has_patches: fh.has_patches() }
 }
 
-/// Decodes the first (main) frame of a bare JPEG XL codestream into 8-bit samples.
+/// Raw colour and extra-channel planes for one frame after the filter pipeline.
+pub struct FramePlanes {
+    pub color: Vec<ImageF32>,
+    pub extra: Vec<ImageF32>,
+}
+
+/// A stored reference frame (jxl-rs `frame::ReferenceFrame`).
+pub struct ReferenceFrame {
+    pub present: bool,
+    pub saved_before_ct: bool,
+    pub color: Vec<ImageF32>,
+    pub extra: Vec<ImageF32>,
+}
+
+pub fn ReferenceFrame.none() -> ReferenceFrame {
+    ReferenceFrame { present: false, saved_before_ct: false, color: Vec.new(), extra: Vec.new() }
+}
+
+/// Pads the colour planes to 3 channels with zero planes (jxl-rs pipeline layout).
+pub fn ensure_three_color(color: Vec<ImageF32>) -> Vec<ImageF32> {
+    if color.len() == 0 || color.len() >= 3 { return color.clone() }
+    let w: u64 = color[0].width
+    let h: u64 = color[0].height
+    let out: Vec<ImageF32> = Vec.with_capacity(3)
+    for c in 0..color.len() { out.push(color[c].clone()) }
+    while out.len() < 3 { out.push(ImageF32.new(w, h)) }
+    out
+}
+
+/// Builds the reference frame list seen by patches: only frames saved before the colour
+/// transform can be used by patches (matching jxl-rs `PatchesDictionary::read_internal`).
+pub fn patch_reference_infos(refs: Vec<ReferenceFrame>) -> Vec<ReferenceFrameInfo> {
+    let out: Vec<ReferenceFrameInfo> = Vec.with_capacity(refs.len())
+    for r in refs {
+        if r.present && r.saved_before_ct && r.color.len() >= 3 {
+            let w: u64 = r.color[0].width
+            let h: u64 = r.color[0].height
+            let channels: Vec<ImageF32> = Vec.with_capacity(3 + r.extra.len())
+            for c in 0..3u64 { channels.push(r.color[c].clone()) }
+            for e in r.extra { channels.push(e.clone()) }
+            out.push(ReferenceFrameInfo { present: true, width: w, height: h, channels })
+        } else {
+            out.push(ReferenceFrameInfo { present: false, width: 0, height: 0, channels: Vec.new() })
+        }
+    }
+    out
+}
+
+/// Coalescing state while decoding all frames of a codestream.
+pub struct DecodeState {
+    pub refs: Vec<ReferenceFrame>,
+    pub lf_frames: Vec<Vec<ImageF32>>,
+    pub data: Vec<f32>,
+    pub num_frames: u64,
+    pub width: u64,
+    pub height: u64,
+    pub channels: u64,
+}
+
+/// Decodes a bare JPEG XL codestream into 8-bit samples (first visible frame).
 pub fn decode_codestream(data: [u8]) -> DecodedImage fails { Error } {
     let f32img: DecodedImageF32 = decode_codestream_f32(data)?
     decoded_f32_to_u8(f32img)
 }
 
-/// Decodes the first (main) frame of a bare JPEG XL codestream into float samples.
+/// Decodes every visible frame of a bare JPEG XL codestream into coalesced float samples.
 pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 fails { Error } {
     let br: BitReader = BitReader.new(data)
     let file: FileHeader = read_file_header(mut br)?
@@ -129,38 +207,258 @@ pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 fails { Error } {
     } else {
         Vec.new()
     }
-    if file.image_metadata.have_preview { fail Error.Unsupported }
-    let ctx: FrameHeaderContext = frame_header_context(file, false)
-    let fh: FrameHeader = read_frame_header(mut br, ctx)?
-    postprocess_frame_header(mut fh, ctx)
-    if !(fh.frame_type is .RegularFrame) { fail Error.Unsupported }
-    if !fh.is_last { fail Error.Unsupported }
 
-    let spans: Vec<SectionSpan> = read_frame_sections(data, mut br, fh)?
-    let out: DecodedImageF32 = if spans.len() == 1 {
-        let section: [u8] = data[spans[0].start..spans[0].start + spans[0].len]
-        let sbr: BitReader = BitReader.new(section)
-        decode_single_section_f32(mut sbr, file, fh)?
-    } else {
-        if !(fh.encoding is .VarDCT) { fail Error.Unsupported }
-        decode_vardct_frame_f32(data, file, fh, spans)?
+    // Preview frame (not part of the main image; skip it entirely).
+    let frame_counters: (u32, u32) = (0, 0)
+    if file.image_metadata.have_preview {
+        let pctx: FrameHeaderContext = frame_header_context(file, true)
+        let pfh: FrameHeader = read_frame_header(mut br, pctx)?
+        postprocess_frame_header(mut pfh, pctx)
+        let pspans: Vec<SectionSpan> = read_frame_sections(data, mut br, pfh)?
+        let ptotal: u64 = total_section_bytes(pspans)
+        br.skip_bits(ptotal * 8)?
+        if pfh.is_visible() { frame_counters = (frame_counters.0 + 1, 0) } else { frame_counters = (frame_counters.0, frame_counters.1 + 1) }
     }
-    out.icc = icc
-    out
+
+    let refs: Vec<ReferenceFrame> = Vec.with_capacity(4)
+    for _ in 0..4 { refs.push(ReferenceFrame.none()) }
+    let lf_frames: Vec<Vec<ImageF32>> = Vec.with_capacity(4)
+    for _ in 0..4 { lf_frames.push(Vec.new()) }
+    let st: DecodeState = DecodeState {
+        refs,
+        lf_frames,
+        data: Vec.new(),
+        num_frames: 0,
+        width: 0,
+        height: 0,
+        channels: 0,
+    }
+
+    while true {
+        let ctx: FrameHeaderContext = frame_header_context(file, false)
+        let fh: FrameHeader = read_frame_header(mut br, ctx)?
+        postprocess_frame_header(mut fh, ctx)
+        let spans: Vec<SectionSpan> = read_frame_sections(data, mut br, fh)?
+        let cur_counters: (u32, u32) = if fh.is_visible() { (frame_counters.0 + 1, 0) } else { (frame_counters.0, frame_counters.1 + 1) }
+        frame_counters = cur_counters
+        let pf_refs: Vec<ReferenceFrameInfo> = patch_reference_infos(st.refs)
+        let planes: FramePlanes = decode_frame_planes(data, file, fh, spans, pf_refs, st.lf_frames, cur_counters)?
+        finish_frame(file, fh, mut planes, mut st)?
+        let total: u64 = total_section_bytes(spans)
+        br.skip_bits(total * 8)?
+        if fh.is_last { break }
+    }
+
+    if st.num_frames == 0 { fail Error.Unsupported }
+    DecodedImageF32 {
+        width: st.width,
+        height: st.height,
+        channels: st.channels,
+        num_frames: st.num_frames,
+        bit_depth: file.image_metadata.bit_depth.bits_per_sample,
+        data: st.data,
+        icc,
+    }
 }
 
-/// Decodes a single-section frame (num_groups == 1 and num_passes == 1) to float samples.
-pub fn decode_single_section_f32(mut br: BitReader, file: FileHeader, fh: FrameHeader) -> DecodedImageF32 fails { Error } {
+/// Decodes one frame's planes (after filters, before the colour transform) and dispatches on
+/// the number of sections.
+pub fn decode_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
+    if spans.len() == 1 {
+        let section: [u8] = data[spans[0].start..spans[0].start + spans[0].len]
+        let sbr: BitReader = BitReader.new(section)
+        return decode_single_section_planes(mut sbr, file, fh, reference_frames, lf_frames, frame_counters)?
+    }
+    if !(fh.encoding is .VarDCT) { fail Error.Unsupported }
+    decode_vardct_frame_planes(data, file, fh, spans, reference_frames, lf_frames, frame_counters)?
+}
+
+priv fn sample_plane(plane: ImageF32, x: i64, y: u64) -> f32 {
+    if x >= 0 && x.to_u64() < plane.width && y < plane.height {
+        plane.data[y * plane.width + x.to_u64()]
+    } else {
+        0.0
+    }
+}
+
+/// Blends the current frame onto a full-size canvas (extending with the reference where the
+/// frame is cropped), following jxl-rs `BlendingStage` + `ExtendToImageDimensionsStage`.
+priv fn blend_frame_onto_canvas(current_color: Vec<ImageF32>, current_extra: Vec<ImageF32>, fh: FrameHeader, metadata: ImageMetadata, image_w: u64, image_h: u64, refs: Vec<ReferenceFrame>) -> (Vec<ImageF32>, Vec<ImageF32>) fails { Error } {
+    let num_ec: u64 = metadata.extra_channel_info.len()
+    let total: u64 = 3 + num_ec
+    let cur_color: Vec<ImageF32> = ensure_three_color(current_color)
+    let (fw, fh_px) = fh.size_upsampled()
+    let x0: i64 = fh.x0.to_i64()
+    let y0: i64 = fh.y0.to_i64()
+
+    for info in fh.ec_blending_info {
+        if refs[info.source.to_u64()].present && refs[info.source.to_u64()].saved_before_ct {
+            fail Error.Unsupported
+        }
+    }
+    if refs[fh.blending_info.source.to_u64()].present && refs[fh.blending_info.source.to_u64()].saved_before_ct {
+        fail Error.Unsupported
+    }
+
+    let canvas: Vec<ImageF32> = Vec.with_capacity(total)
+    for c in 0..3u64 {
+        let slot: u64 = fh.blending_info.source.to_u64()
+        if refs[slot].present && refs[slot].color.len() > c {
+            if refs[slot].color[c].width != image_w || refs[slot].color[c].height != image_h { fail Error.ChannelSizeMismatch }
+            canvas.push(refs[slot].color[c].clone())
+        } else {
+            canvas.push(ImageF32.new(image_w, image_h))
+        }
+    }
+    for i in 0..num_ec {
+        let slot: u64 = fh.ec_blending_info[i].source.to_u64()
+        if refs[slot].present && refs[slot].extra.len() > i {
+            if refs[slot].extra[i].width != image_w || refs[slot].extra[i].height != image_h { fail Error.ChannelSizeMismatch }
+            canvas.push(refs[slot].extra[i].clone())
+        } else {
+            canvas.push(ImageF32.new(image_w, image_h))
+        }
+    }
+
+    let color_blending: PatchBlending = patch_blending_from_info(fh.blending_info)
+    let ec_blending: Vec<PatchBlending> = Vec.with_capacity(num_ec)
+    for i in 0..num_ec { ec_blending.push(patch_blending_from_info(fh.ec_blending_info[i])) }
+
+    let ix0: u64 = if x0 < 0 { 0 } else { x0.to_u64() }
+    let x1_raw: i64 = x0 + fw.to_i64()
+    let ix1: u64 = if x1_raw <= 0 { 0 } else if x1_raw.to_u64() > image_w { image_w } else { x1_raw.to_u64() }
+    if ix0 >= ix1 { return (canvas.slice(0, 3), canvas.slice(3, total)) }
+    let width: u64 = ix1 - ix0
+
+    for y in 0..fh_px {
+        let iy: i64 = y0 + y.to_i64()
+        if iy < 0 || iy.to_u64() >= image_h { continue }
+        let iyu: u64 = iy.to_u64()
+        let bg_row: Vec<Vec<f32>> = Vec.with_capacity(total)
+        let fg_row: Vec<Vec<f32>> = Vec.with_capacity(total)
+        for c in 0..total {
+            let b: Vec<f32> = Vec.with_capacity(width)
+            let f: Vec<f32> = Vec.with_capacity(width)
+            let slot: u64 = if c < 3 { fh.blending_info.source.to_u64() } else { fh.ec_blending_info[c - 3].source.to_u64() }
+            for k in 0..width {
+                let ix: u64 = ix0 + k
+                let fx: i64 = ix.to_i64() - x0
+                // Current frame sample.
+                if c < 3 {
+                    b.push(sample_plane(cur_color[c], fx, y))
+                } else if c - 3 < current_extra.len() {
+                    b.push(sample_plane(current_extra[c - 3], fx, y))
+                } else {
+                    b.push(0.0)
+                }
+                // Reference ("fg") sample.
+                if refs[slot].present {
+                    let plane_ok: bool = if c < 3 {
+                        refs[slot].color.len() > c
+                    } else {
+                        refs[slot].extra.len() > c - 3
+                    }
+                    if plane_ok {
+                        let plane: ImageF32 = if c < 3 { refs[slot].color[c] } else { refs[slot].extra[c - 3] }
+                        f.push(sample_plane(plane, ix.to_i64(), iyu))
+                    } else {
+                        f.push(0.0)
+                    }
+                } else {
+                    f.push(0.0)
+                }
+            }
+            bg_row.push(b)
+            fg_row.push(f)
+        }
+        perform_blending_row(mut bg_row, fg_row, color_blending, ec_blending, metadata.extra_channel_info)?
+        for c in 0..total {
+            for k in 0..width {
+                let ix: u64 = ix0 + k
+                canvas[c].data[iyu * image_w + ix] = bg_row[c][k]
+            }
+        }
+    }
+    let out_color: Vec<ImageF32> = Vec.with_capacity(3)
+    for c in 0..3u64 { out_color.push(canvas[c].clone()) }
+    let out_extra: Vec<ImageF32> = Vec.with_capacity(num_ec)
+    for i in 0..num_ec { out_extra.push(canvas[3 + i].clone()) }
+    (out_color, out_extra)
+}
+
+/// Stores a reference frame saved before the colour transform.
+priv fn save_pre_ct_reference(mut st: DecodeState, slot: u64, color: Vec<ImageF32>, extra: Vec<ImageF32>) -> () fails { Error } {
+    if slot >= 4 { fail Error.PatchesRefTooLarge }
+    st.refs[slot] = ReferenceFrame {
+        present: true,
+        saved_before_ct: true,
+        color: ensure_three_color(color),
+        extra: extra.clone(),
+    }
+}
+
+/// Stores reference/LF frames and appends a visible coalesced frame to the output.
+priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes, mut st: DecodeState) -> () fails { Error } {
+    let metadata: ImageMetadata = file.image_metadata
+    let slot: u64 = fh.save_as_reference.to_u64()
+
+    // LF frames store their pre-colour-transform colour channels.
+    if fh.lf_level != 0 {
+        if fh.can_be_referenced && fh.save_before_ct {
+            save_pre_ct_reference(mut st, slot, planes.color, planes.extra)?
+        }
+        let lvl: u64 = fh.lf_level.to_u64() - 1
+        if lvl >= 4 { fail Error.InvalidLfLevel }
+        st.lf_frames[lvl] = ensure_three_color(planes.color)
+        return
+    }
+
+    // Reference frames saved before the colour transform.
+    if fh.can_be_referenced && fh.save_before_ct {
+        save_pre_ct_reference(mut st, slot, planes.color, planes.extra)?
+    }
+
+    apply_frame_color_transform(mut planes.color, file, fh)?
+
+    let visible: bool = fh.is_visible()
+    let save_after_ct: bool = fh.can_be_referenced && !fh.save_before_ct
+    if visible || save_after_ct {
+        let (canvas_color, canvas_extra) = if fh.needs_blending() {
+            blend_frame_onto_canvas(planes.color, planes.extra, fh, metadata, file.size.xsize.to_u64(), file.size.ysize.to_u64(), st.refs)?
+        } else {
+            (ensure_three_color(planes.color), planes.extra.clone())
+        }
+        if visible {
+            let frame_img: DecodedImageF32 = interleave_frame(canvas_color, canvas_extra, metadata)?
+            for v in frame_img.data { st.data.push(v) }
+            st.num_frames += 1
+            st.width = frame_img.width
+            st.height = frame_img.height
+            st.channels = frame_img.channels
+        }
+        if save_after_ct {
+            if slot >= 4 { fail Error.PatchesRefTooLarge }
+            st.refs[slot] = ReferenceFrame {
+                present: true,
+                saved_before_ct: false,
+                color: canvas_color,
+                extra: canvas_extra,
+            }
+        }
+    }
+}
+
+/// Decodes a single-section frame (num_groups == 1 and num_passes == 1) to frame planes.
+pub fn decode_single_section_planes(mut br: BitReader, file: FileHeader, fh: FrameHeader, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
     if !(fh.encoding is .Modular) {
-        return decode_single_section_vardct_f32(mut br, file, fh)?
+        return decode_single_section_vardct_planes(mut br, file, fh, reference_frames, lf_frames, frame_counters)?
     }
     if !fh.is444() { fail Error.Unsupported }
     if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
     if file.image_metadata.xyb_encoded { fail Error.Unsupported }
     if fh.do_ycbcr { fail Error.Unsupported }
-    if fh.needs_blending() { fail Error.Unsupported }
 
-    let feat: FrameFeatures = read_frame_features(mut br, fh)?
+    let feat: FrameFeatures = read_frame_features(mut br, fh, reference_frames.clone())?
     if feat.has_splines {
         feat.splines.initialize_draw_cache(fh.width.to_u64(), fh.height.to_u64(), ColorCorrelationParams.default(), DrawCacheOptions { high_precision: true, level5_limits: true })?
     }
@@ -186,12 +484,11 @@ pub fn decode_single_section_f32(mut br: BitReader, file: FileHeader, fh: FrameH
     build_modular_image(mut img)?
     decode_modular_section0(mut img, global_tree, mut br)?
     finish_modular_image(mut img)
-    render_modular_output_f32(img, file, fh, mut feat)?
+    render_modular_planes(img, file, fh, mut feat, reference_frames, frame_counters)?
 }
 
-/// Converts the decoded modular output channels to interleaved float samples, applying chroma
-/// upsampling, the restoration filters (gaborish, EPF) and the colour transform.
-pub fn render_modular_output_f32(img: ModularImage, file: FileHeader, fh: FrameHeader, mut feat: FrameFeatures) -> DecodedImageF32 fails { Error } {
+/// Converts the decoded modular output channels to frame planes, applying the filter pipeline.
+pub fn render_modular_planes(img: ModularImage, file: FileHeader, fh: FrameHeader, mut feat: FrameFeatures, reference_frames: Vec<ReferenceFrameInfo>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
     let metadata: ImageMetadata = file.image_metadata
     let color_channels: u64 = img.num_color_channels
 
@@ -219,8 +516,8 @@ pub fn render_modular_output_f32(img: ModularImage, file: FileHeader, fh: FrameH
 
     let sigma: SigmaSource = sigma_source_for_modular(fh)
     let ccp: ColorCorrelationParams = ColorCorrelationParams.default()
-    run_frame_pipeline(mut color, mut extra, file, fh, sigma, feat.noise, FramePipelineOptions { has_noise: feat.has_noise, has_splines: feat.has_splines }, mut feat.splines, ccp)?
-    interleave_frame(color, extra, metadata)?
+    run_frame_pipeline_filters(mut color, mut extra, file, fh, sigma, feat.noise, FramePipelineOptions { has_noise: feat.has_noise, has_splines: feat.has_splines, has_patches: feat.has_patches }, mut feat.splines, ccp, frame_counters, feat.patches, reference_frames)?
+    FramePlanes { color, extra }
 }
 
 /// Finishes a modular image and converts its extra output channels to float planes.
@@ -264,13 +561,11 @@ pub fn describe_modular_header(codestream: [u8]) -> str fails { Error } {
     describe_group_header(gh)
 }
 
-/// Decodes a single-section VarDCT frame to float samples.
-pub fn decode_single_section_vardct_f32(mut br: BitReader, file: FileHeader, fh: FrameHeader) -> DecodedImageF32 fails { Error } {
-// bandage-ignore-next-line code-duplication -- single-section and multi-section VarDCT paths mirror jxl-rs
+/// Decodes a single-section VarDCT frame to frame planes.
+pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, fh: FrameHeader, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
     if !fh.is444() { fail Error.Unsupported }
     if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
     if fh.do_ycbcr { fail Error.Unsupported }
-    if fh.needs_blending() { fail Error.Unsupported }
     if fh.passes.num_passes != 1 { fail Error.Unsupported }
     if fh.num_groups() != 1 { fail Error.Unsupported }
     let cs: ColorSpace = file.image_metadata.color_encoding.color_space
@@ -279,7 +574,7 @@ pub fn decode_single_section_vardct_f32(mut br: BitReader, file: FileHeader, fh:
     let metadata: ImageMetadata = file.image_metadata
 
     // ── LfGlobal ──────────────────────────────────────────────────────────────────────────────
-    let feat: FrameFeatures = read_frame_features(mut br, fh)?
+    let feat: FrameFeatures = read_frame_features(mut br, fh, reference_frames.clone())?
     let lf_quant: LfQuantFactors = read_lf_quant_factors(mut br)?
     let quant_params: QuantizerParams = read_quantizer_params(mut br)?
     let lz77: Vec<u32> = Vec.new()
@@ -307,9 +602,16 @@ pub fn decode_single_section_vardct_f32(mut br: BitReader, file: FileHeader, fh:
 
     // ── LF group 0 ────────────────────────────────────────────────────────────────────────────
     let (bw, bh) = fh.size_blocks()
-    let lf_image: Vec<ImageF32> = [ImageF32.new(bw, bh) for _ in 0..3]
+    let lf_image: Vec<ImageF32> = if fh.has_lf_frame() {
+        if lf_frames.len() == 0 || lf_frames[0].len() < 3 { fail Error.Unsupported }
+        lf_frames[0].clone()
+    } else {
+        [ImageF32.new(bw, bh) for _ in 0..3]
+    }
     let quant_lf: ImageI32 = ImageI32.new(bw, bh)
-    decode_vardct_lf_group(0, fh, metadata, global_tree, color_correlation, quant_params, lf_quant, bctx, mut lf_image, mut quant_lf, mut br)?
+    if !fh.has_lf_frame() {
+        decode_vardct_lf_group(0, fh, metadata, global_tree, color_correlation, quant_params, lf_quant, bctx, mut lf_image, mut quant_lf, mut br)?
+    }
 
     let hf_meta: HfMetadata = HfMetadata.new(fh)
     decode_hf_metadata_group(0, fh, metadata, global_tree, mut hf_meta, mut br)?
@@ -357,16 +659,15 @@ pub fn decode_single_section_vardct_f32(mut br: BitReader, file: FileHeader, fh:
 
     // ── Render ────────────────────────────────────────────────────────────────────────────────
     let sigma: SigmaSource = sigma_source_for_vardct(fh, quant_params, hf_meta.raw_quant_map, hf_meta.transform_map, hf_meta.epf_map)?
-    run_frame_pipeline(mut pixels, mut extra, file, fh, sigma, feat.noise, FramePipelineOptions { has_noise: feat.has_noise, has_splines: feat.has_splines }, mut feat.splines, color_correlation)?
-    interleave_frame(pixels, extra, metadata)?
+    run_frame_pipeline_filters(mut pixels, mut extra, file, fh, sigma, feat.noise, FramePipelineOptions { has_noise: feat.has_noise, has_splines: feat.has_splines, has_patches: feat.has_patches }, mut feat.splines, color_correlation, frame_counters, feat.patches, reference_frames)?
+    FramePlanes { color: pixels, extra }
 }
 
-/// Decodes a multi-section VarDCT frame (single pass) to float samples.
-pub fn decode_vardct_frame_f32(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>) -> DecodedImageF32 fails { Error } {
+/// Decodes a multi-section VarDCT frame (single pass) to frame planes.
+pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
     if !fh.is444() { fail Error.Unsupported }
     if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
     if fh.do_ycbcr { fail Error.Unsupported }
-    if fh.needs_blending() { fail Error.Unsupported }
     if fh.passes.num_passes != 1 { fail Error.Unsupported }
     let cs2: ColorSpace = file.image_metadata.color_encoding.color_space
     if !(cs2 is .RGB) && !(cs2 is .Gray) { fail Error.Unsupported }
@@ -378,7 +679,7 @@ pub fn decode_vardct_frame_f32(data: [u8], file: FileHeader, fh: FrameHeader, sp
     // ── LfGlobal ──────────────────────────────────────────────────────────────────────────────
     let s0: [u8] = data[spans[0].start..spans[0].start + spans[0].len]
     let br0: BitReader = BitReader.new(s0)
-    let feat: FrameFeatures = read_frame_features(mut br0, fh)?
+    let feat: FrameFeatures = read_frame_features(mut br0, fh, reference_frames.clone())?
     let lf_quant: LfQuantFactors = read_lf_quant_factors(mut br0)?
     let quant_params: QuantizerParams = read_quantizer_params(mut br0)?
     let lz77: Vec<u32> = Vec.new()
@@ -403,7 +704,12 @@ pub fn decode_vardct_frame_f32(data: [u8], file: FileHeader, fh: FrameHeader, sp
 
     // ── LF groups ─────────────────────────────────────────────────────────────────────────────
     let (bw, bh) = fh.size_blocks()
-    let lf_image: Vec<ImageF32> = [ImageF32.new(bw, bh) for _ in 0..3]
+    let lf_image: Vec<ImageF32> = if fh.has_lf_frame() {
+        if lf_frames.len() == 0 || lf_frames[0].len() < 3 { fail Error.Unsupported }
+        lf_frames[0].clone()
+    } else {
+        [ImageF32.new(bw, bh) for _ in 0..3]
+    }
     let quant_lf: ImageI32 = ImageI32.new(bw, bh)
     let hf_meta: HfMetadata = HfMetadata.new(fh)
 
@@ -411,7 +717,9 @@ pub fn decode_vardct_frame_f32(data: [u8], file: FileHeader, fh: FrameHeader, sp
         let span: SectionSpan = spans[1 + g]
         let sec: [u8] = data[span.start..span.start + span.len]
         let gbr: BitReader = BitReader.new(sec)
-        decode_vardct_lf_group(g, fh, metadata, global_tree, color_correlation, quant_params, lf_quant, bctx, mut lf_image, mut quant_lf, mut gbr)?
+        if !fh.has_lf_frame() {
+            decode_vardct_lf_group(g, fh, metadata, global_tree, color_correlation, quant_params, lf_quant, bctx, mut lf_image, mut quant_lf, mut gbr)?
+        }
         decode_hf_metadata_group(g, fh, metadata, global_tree, mut hf_meta, mut gbr)?
     }
 
@@ -465,6 +773,6 @@ pub fn decode_vardct_frame_f32(data: [u8], file: FileHeader, fh: FrameHeader, sp
 
     // ── Render ────────────────────────────────────────────────────────────────────────────────
     let sigma: SigmaSource = sigma_source_for_vardct(fh, quant_params, hf_meta.raw_quant_map, hf_meta.transform_map, hf_meta.epf_map)?
-    run_frame_pipeline(mut pixels, mut extra, file, fh, sigma, feat.noise, FramePipelineOptions { has_noise: feat.has_noise, has_splines: feat.has_splines }, mut feat.splines, color_correlation)?
-    interleave_frame(pixels, extra, metadata)?
+    run_frame_pipeline_filters(mut pixels, mut extra, file, fh, sigma, feat.noise, FramePipelineOptions { has_noise: feat.has_noise, has_splines: feat.has_splines, has_patches: feat.has_patches }, mut feat.splines, color_correlation, frame_counters, feat.patches, reference_frames)?
+    FramePlanes { color: pixels, extra }
 }
