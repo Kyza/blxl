@@ -14,6 +14,29 @@ pub struct DecodedImage {
     pub data: Vec<u8>,
 }
 
+/// A decoded image: interleaved float samples (1 = grayscale, 3 = RGB, 4 = RGBA).
+pub struct DecodedImageF32 {
+    pub width: u64,
+    pub height: u64,
+    pub channels: u64,
+    pub bit_depth: u32,
+    pub data: Vec<f32>,
+}
+
+/// Converts float samples to 8-bit samples using the JPEG XL blue-noise dither.
+pub fn decoded_f32_to_u8(img: DecodedImageF32) -> DecodedImage {
+    let out: Vec<u8> = Vec.with_capacity(img.data.len())
+    for y in 0..img.height {
+        for x in 0..img.width {
+            for c in 0..img.channels {
+                let v: f32 = img.data[(y * img.width + x) * img.channels + c]
+                out.push(float_to_u8(v, x, y, c))
+            }
+        }
+    }
+    DecodedImage { width: img.width, height: img.height, channels: img.channels, bit_depth: img.bit_depth, data: out }
+}
+
 /// Builds the FrameHeaderContext for the main image or its preview.
 pub fn frame_header_context(file: FileHeader, is_preview: bool) -> FrameHeaderContext {
     let have_timecode: bool = if file.image_metadata.have_animation {
@@ -53,11 +76,35 @@ pub fn decode_codestream(data: [u8]) -> DecodedImage fails { Error } {
     if byte_offset + section_len > data.len() { fail Error.SectionTooShort }
     let section: [u8] = data[byte_offset..byte_offset + section_len]
     let sbr: BitReader = BitReader.new(section)
-    decode_single_section(mut sbr, file, fh)?
+    let f32img: DecodedImageF32 = decode_single_section_f32(mut sbr, file, fh)?
+    decoded_f32_to_u8(f32img)
 }
 
-/// Decodes a single-section frame (num_groups == 1 and num_passes == 1).
-pub fn decode_single_section(mut br: BitReader, file: FileHeader, fh: FrameHeader) -> DecodedImage fails { Error } {
+/// Decodes the first (main) frame of a bare JPEG XL codestream into float samples.
+pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 fails { Error } {
+    let br: BitReader = BitReader.new(data)
+    let file: FileHeader = read_file_header(mut br)?
+    if file.image_metadata.color_encoding.want_icc { fail Error.Unsupported }
+    if file.image_metadata.have_preview { fail Error.Unsupported }
+    let ctx: FrameHeaderContext = frame_header_context(file, false)
+    let fh: FrameHeader = read_frame_header(mut br, ctx)?
+    postprocess_frame_header(mut fh, ctx)
+    if !(fh.frame_type is .RegularFrame) { fail Error.Unsupported }
+    if !fh.is_last { fail Error.Unsupported }
+
+    let num_entries: u64 = fh.num_toc_entries()
+    let toc: Toc = read_toc(mut br, num_entries)?
+    if toc.entries.len() != 1 { fail Error.Unsupported }
+    let byte_offset: u64 = br.total_bits_read() / 8
+    let section_len: u64 = toc.entries[0].to_u64()
+    if byte_offset + section_len > data.len() { fail Error.SectionTooShort }
+    let section: [u8] = data[byte_offset..byte_offset + section_len]
+    let sbr: BitReader = BitReader.new(section)
+    decode_single_section_f32(mut sbr, file, fh)?
+}
+
+/// Decodes a single-section frame (num_groups == 1 and num_passes == 1) to float samples.
+pub fn decode_single_section_f32(mut br: BitReader, file: FileHeader, fh: FrameHeader) -> DecodedImageF32 fails { Error } {
     if !(fh.encoding is .Modular) { fail Error.Unsupported }
     if fh.has_patches() || fh.has_splines() || fh.has_noise() { fail Error.Unsupported }
     if fh.upsampling != 1 { fail Error.Unsupported }
@@ -89,11 +136,12 @@ pub fn decode_single_section(mut br: BitReader, file: FileHeader, fh: FrameHeade
     build_modular_image(mut img)?
     decode_modular_section0(mut img, global_tree, mut br)?
     finish_modular_image(mut img)?
-    render_modular_output(img, file.image_metadata, fh)?
+    render_modular_output_f32(img, file.image_metadata, fh)?
 }
 
-/// Converts the decoded modular output channels to interleaved 8-bit samples.
-pub fn render_modular_output(img: ModularImage, metadata: ImageMetadata, fh: FrameHeader) -> DecodedImage fails { Error } {
+/// Converts the decoded modular output channels to interleaved float samples, applying chroma
+/// upsampling and the restoration filters (gaborish, EPF) when the frame asks for them.
+pub fn render_modular_output_f32(img: ModularImage, metadata: ImageMetadata, fh: FrameHeader) -> DecodedImageF32 fails { Error } {
     let w: u64 = fh.width.to_u64()
     let h: u64 = fh.height.to_u64()
     let color_channels: u64 = img.num_color_channels
@@ -107,36 +155,89 @@ pub fn render_modular_output(img: ModularImage, metadata: ImageMetadata, fh: Fra
     let out_channels: u32 = color_channels.to_u32() + if has_alpha { 1 } else { 0 }
 
     let color_scale: f32 = 1.0 / ((1u64 << metadata.bit_depth.bits_per_sample) - 1).to_f32()
-    let alpha_scale: f32 = if has_alpha {
-        let bd: u32 = metadata.extra_channel_info[alpha_idx.to_u64()].bit_depth.bits_per_sample
-        1.0 / ((1u64 << bd) - 1).to_f32()
-    } else {
-        1.0
-    }
 
-    let data: Vec<u8> = Vec.with_capacity(w * h * out_channels.to_u64())
+    // Build f32 colour planes from the modular output channels.
+    let color: Vec<ImageF32> = Vec.new()
     for c in 0..color_channels {
         let bid: u64 = img.output_buffers[c]
-        if img.buffers[bid].width != w || img.buffers[bid].height != h { fail Error.Unsupported }
-    }
-    if has_alpha {
-        let bid: u64 = img.output_buffers[3 + alpha_idx.to_u64()]
-        if img.buffers[bid].width != w || img.buffers[bid].height != h { fail Error.Unsupported }
+        let ch: ModularChannel = img.buffers[bid]
+        let plane: ImageF32 = ImageF32.new(ch.width, ch.height)
+        for i in 0..ch.data.len() { plane.data[i] = ch.data[i].to_f32() * color_scale }
+        color.push(plane)
     }
 
+    // Chroma upsampling (non-444).
+    if color_channels == 3 {
+        for c in 0..3u64 {
+            if fh.hshift(c) != 0 { horizontal_chroma_upsample(mut color, c)? }
+            if fh.vshift(c) != 0 { vertical_chroma_upsample(mut color, c)? }
+        }
+    }
+
+    // Restoration filters: gaborish, then EPF.
+    if color.len() == 3 {
+        let rf: RestorationFilter = fh.restoration_filter
+        if rf.gab {
+            gaborish(mut color, [rf.gab_x_weight1, rf.gab_y_weight1, rf.gab_b_weight1], [rf.gab_x_weight2, rf.gab_y_weight2, rf.gab_b_weight2])?
+        }
+        if rf.epf_iters > 0 {
+            let sigma: SigmaSource = sigma_source_for_modular(fh)
+            apply_epf(mut color, fh, sigma)?
+        }
+    }
+
+    // Alpha extra channel plane.
+    let alpha: ImageF32 = ImageF32.new(0, 0)
+    if has_alpha {
+        let bid: u64 = img.output_buffers[3 + alpha_idx.to_u64()]
+        let ch: ModularChannel = img.buffers[bid]
+        let alpha_bd: u32 = metadata.extra_channel_info[alpha_idx.to_u64()].bit_depth.bits_per_sample
+        let alpha_scale: f32 = 1.0 / ((1u64 << alpha_bd) - 1).to_f32()
+        alpha = ImageF32.new(ch.width, ch.height)
+        for i in 0..ch.data.len() { alpha.data[i] = ch.data[i].to_f32() * alpha_scale }
+    }
+
+    // Sizes must now be frame-sized.
+    for c in 0..color.len() {
+        if color[c].width != w || color[c].height != h { fail Error.Unsupported }
+    }
+    if has_alpha && (alpha.width != w || alpha.height != h) { fail Error.Unsupported }
+
+    let data: Vec<f32> = Vec.with_capacity(w * h * out_channels.to_u64())
     for y in 0..h {
         for x in 0..w {
             for c in 0..color_channels {
-                let bid: u64 = img.output_buffers[c]
-                let v: f32 = img.buffers[bid].data[y * w + x].to_f32() * color_scale
-                data.push(float_to_u8(v, x, y, c))
+                data.push(color[c].data[y * w + x])
             }
             if has_alpha {
-                let bid: u64 = img.output_buffers[3 + alpha_idx.to_u64()]
-                let v: f32 = img.buffers[bid].data[y * w + x].to_f32() * alpha_scale
-                data.push(float_to_u8(v, x, y, 3))
+                data.push(alpha.data[y * w + x])
             }
         }
     }
-    DecodedImage { width: w, height: h, channels: out_channels.to_u64(), bit_depth: metadata.bit_depth.bits_per_sample, data }
+    DecodedImageF32 { width: w, height: h, channels: out_channels.to_u64(), bit_depth: metadata.bit_depth.bits_per_sample, data }
+}
+
+/// Debugging aid: parses the modular GroupHeader of a single-section frame and describes it.
+pub fn describe_modular_header(codestream: [u8]) -> str fails { Error } {
+    let br: BitReader = BitReader.new(codestream)
+    let file: FileHeader = read_file_header(mut br)?
+    let ctx: FrameHeaderContext = frame_header_context(file, false)
+    let fh: FrameHeader = read_frame_header(mut br, ctx)?
+    postprocess_frame_header(mut fh, ctx)
+    let toc: Toc = read_toc(mut br, fh.num_toc_entries())?
+    if toc.entries.len() != 1 { fail Error.Unsupported }
+    let byte_offset: u64 = br.total_bits_read() / 8
+    let section: [u8] = codestream[byte_offset..byte_offset + toc.entries[0].to_u64()]
+    let sbr: BitReader = BitReader.new(section)
+    let _lf_quant: LfQuantFactors = read_lf_quant_factors(mut sbr)?
+    if sbr.read(1)? == 1 {
+        let channels: u64 = 3 + file.image_metadata.extra_channel_info.len()
+        let area: u64 = fh.width.to_u64() * fh.height.to_u64()
+        let lim: u64 = 1024 + area * channels / 16
+        let size_limit: u64 = if lim < (1u64 << 22) { lim } else { 1u64 << 22 }
+        let lz77: Vec<u32> = Vec.new()
+        let _tree: Tree = read_tree(mut sbr, size_limit, true, mut lz77)?
+    }
+    let gh: GroupHeader = read_group_header(mut sbr)?
+    describe_group_header(gh)
 }

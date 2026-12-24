@@ -1,0 +1,66 @@
+namespace jxl
+
+// Coefficient order: ISO/IEC 18181-1 Annex I.2.4.
+// Port of jxl-rs jxl/src/frame/coeff_order.rs
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+pub const NUM_ORDERS: u64 = 13
+pub const NUM_PERMUTATION_CONTEXTS: u64 = 8
+pub const COEFF_BLOCK_SIZE: u64 = 64
+
+pub fn transform_type_for_order(ord: u64) -> HfTransformType fails { Error } {
+    if ord == 0 { return HfTransformType.Dct }
+    if ord == 1 { return HfTransformType.Identity }
+    if ord == 2 { return HfTransformType.Dct16x16 }
+    if ord == 3 { return HfTransformType.Dct32x32 }
+    if ord == 4 { return HfTransformType.Dct8x16 }
+    if ord == 5 { return HfTransformType.Dct8x32 }
+    if ord == 6 { return HfTransformType.Dct16x32 }
+    if ord == 7 { return HfTransformType.Dct64x64 }
+    if ord == 8 { return HfTransformType.Dct32x64 }
+    if ord == 9 { return HfTransformType.Dct128x128 }
+    if ord == 10 { return HfTransformType.Dct64x128 }
+    if ord == 11 { return HfTransformType.Dct256x256 }
+    if ord == 12 { return HfTransformType.Dct128x256 }
+    fail Error.Other
+}
+
+/// Decodes the coefficient orders for the used orders mask.
+/// Returns 3 * NUM_ORDERS permutations; entries that were not custom-signalled are empty and
+/// resolve to the natural order via `coeff_order_for`.
+pub fn decode_coeff_orders(used_orders: u32, mut br: BitReader, mut lz77_scratch: Vec<u32>) -> Vec<Permutation> fails { Error } {
+    let permutations: Vec<Permutation> = Vec.with_capacity(3 * NUM_ORDERS)
+    for _ in 0..(3 * NUM_ORDERS) {
+        permutations.push(Permutation.default())
+    }
+    if used_orders == 0 { return permutations }
+    let histograms: Histograms = Histograms.decode(NUM_PERMUTATION_CONTEXTS, mut br, true, mut lz77_scratch)?
+    let reader: SymbolReader = SymbolReader.new(histograms, mut br, .None, mut lz77_scratch)?
+    for ord in 0..NUM_ORDERS {
+        if (used_orders.to_u64() & (1u64 << ord)) == 0 { continue }
+        let transform_type: HfTransformType = transform_type_for_order(ord)?
+        let num_blocks: u64 = covered_blocks_x(transform_type).to_u64() * covered_blocks_y(transform_type).to_u64()
+        for c in 0..3 {
+            let size: u32 = (num_blocks * COEFF_BLOCK_SIZE).to_u32()
+            let permutation: Permutation = decode_permutation_with_reader(size, num_blocks.to_u32(), histograms, mut br, mut reader)?
+            let index: u64 = 3 * ord + c
+            let order: Permutation = Permutation { entries: natural_coeff_order(transform_type) }
+            order.compose(permutation)
+            permutations[index] = order
+        }
+    }
+    reader.reclaim_lz77_scratch(mut lz77_scratch)
+    reader.check_final_state(histograms, mut br)?
+    permutations
+}
+
+/// Returns the coefficient order for `shape_id` and channel `c`: the custom-signalled order if
+/// present, otherwise the natural order.
+pub fn coeff_order_for(orders: Vec<Permutation>, shape_id: u64, c: u64) -> Vec<u32> {
+    let order: Permutation = orders[shape_id * 3 + c]
+    if order.entries.len() == 0 {
+        natural_coeff_order(transform_type_for_order(shape_id) ?? HfTransformType.Dct)
+    } else {
+        order.entries
+    }
+}

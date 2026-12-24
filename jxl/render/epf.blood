@@ -1,0 +1,212 @@
+namespace jxl
+
+// Edge-preserving filter (EPF) and sigma source.
+// Port of jxl-rs jxl/src/features/epf.rs and jxl/src/render/stages/epf/{mod,common,epf0,epf1,epf2}.rs
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+pub const INV_SIGMA_NUM: f32 = -1.1715728752538099024
+pub const MIN_SIGMA: f32 = -3.90524291751269967465540850526868
+
+/// Sigma values for EPF: either a constant (Modular) or a per-block image (VarDCT).
+pub struct SigmaSource {
+    pub is_variable: bool,
+    pub constant: f32,
+    pub image: ImageF32,
+}
+
+pub fn SigmaSource.constant(sigma: f32) -> SigmaSource {
+    SigmaSource { is_variable: false, constant: sigma, image: ImageF32.new(0, 0) }
+}
+
+pub fn SigmaSource.variable(move image: ImageF32) -> SigmaSource {
+    SigmaSource { is_variable: true, constant: 0.0, image }
+}
+
+/// SigmaSource for a Modular frame: a constant `INV_SIGMA_NUM / epf_sigma_for_modular`.
+pub fn sigma_source_for_modular(fh: FrameHeader) -> SigmaSource {
+    SigmaSource.constant(INV_SIGMA_NUM / fh.restoration_filter.epf_sigma_for_modular)
+}
+
+/// SigmaSource for a VarDCT frame from the HF metadata maps (block resolution).
+pub fn sigma_source_for_vardct(fh: FrameHeader, quant_params: QuantizerParams, raw_quant_map: ImageI32, transform_map: ImageI32, epf_map: ImageI32) -> SigmaSource fails { Error } {
+    let (sw, sh) = fh.size_blocks()
+    let sigma_image: ImageF32 = ImageF32.new(sw + 2, sh)
+    let quant_scale: f32 = 1.0 / quant_params.inv_global_scale()
+    let rf: RestorationFilter = fh.restoration_filter
+    for by in 0..sh {
+        for bx in 0..sw {
+            let raw_transform_id: i32 = transform_map.data[by * sw + bx]
+            let transform_id: i32 = raw_transform_id & 127
+            let is_first_block: bool = raw_transform_id >= 128
+            if !is_first_block { continue }
+            let transform_type: HfTransformType = hf_transform_from_u32(transform_id.to_u32())?
+            let cx: u64 = covered_blocks_x(transform_type).to_u64()
+            let cy: u64 = covered_blocks_y(transform_type).to_u64()
+            let raw_quant: i32 = raw_quant_map.data[by * sw + bx]
+            let sigma_quant: f32 = rf.epf_quant_mul / (quant_scale * raw_quant.to_f32() * INV_SIGMA_NUM)
+            for iy in 0..cy {
+                for ix in 0..cx {
+                    let sharpness: u64 = epf_map.data[(by + iy) * sw + bx + ix].to_u64()
+                    let sigma: f32 = sigma_quant * rf.epf_sharp_lut[sharpness]
+                    let clamped: f32 = if sigma < -1e-4 { sigma } else { -1e-4 }
+                    sigma_image.data[(by + iy) * (sw + 2) + bx + ix] = 1.0 / clamped
+                }
+            }
+        }
+    }
+    SigmaSource.variable(move sigma_image)
+}
+
+pub fn sigma_at(s: SigmaSource, x: u64, y: u64) -> f32 {
+    if !s.is_variable { return s.constant }
+    let row: u64 = y / 8
+    let col: u64 = x / 8
+    if row >= s.image.height { return 0.0 }
+    if col >= s.image.width { return 0.0 }
+    s.image.data[row * s.image.width + col]
+}
+
+/// Plus-shaped SAD at (dr, dc): sum of |p((dr,dc)+delta) - p(delta)| over the 5-point plus.
+priv fn plus_sad(ch: ImageF32, x: u64, y: u64, dr: i64, dc: i64) -> f32 {
+    let sum: f32 = 0.0
+    let ddx: [i64; 5] = [0, -1, 1, 0, 0]
+    let ddy: [i64; 5] = [0, 0, 0, -1, 1]
+    for k in 0..5 {
+        let ax: u64 = mirror_index(x.to_i64() + dc + ddx[k], ch.width)
+        let ay: u64 = mirror_index(y.to_i64() + dr + ddy[k], ch.height)
+        let bx: u64 = mirror_index(x.to_i64() + ddx[k], ch.width)
+        let by: u64 = mirror_index(y.to_i64() + ddy[k], ch.height)
+        let va: f32 = ch.data[ay * ch.width + ax]
+        let vb: f32 = ch.data[by * ch.width + bx]
+        sum += std.f32.abs(va - vb)
+    }
+    sum
+}
+
+/// Simple SAD at (dr, dc): |p((dr,dc)) - p(0,0)|.
+priv fn simple_sad(ch: ImageF32, x: u64, y: u64, dr: i64, dc: i64) -> f32 {
+    let ax: u64 = mirror_index(x.to_i64() + dc, ch.width)
+    let ay: u64 = mirror_index(y.to_i64() + dr, ch.height)
+    std.f32.abs(ch.data[ay * ch.width + ax] - ch.data[y * ch.width + x])
+}
+
+pub fn clone_image_f32(img: ImageF32) -> ImageF32 {
+    let data: Vec<f32> = Vec.with_capacity(img.data.len())
+    for i in 0..img.data.len() { data.push(img.data[i]) }
+    ImageF32 { width: img.width, height: img.height, data }
+}
+
+/// Applies one EPF stage (`step` 0, 1 or 2) to channels 0..3 in place.
+/// Border radius is 3 - step.
+pub fn epf_stage(mut channels: Vec<ImageF32>, step: u32, sigma_scale: f32, border_sad_mul: f32, channel_scale: [f32; 3], sigma: SigmaSource) -> () fails { Error } {
+    if channels.len() < 3 { fail Error.Other }
+    let w: u64 = channels[0].width
+    let h: u64 = channels[0].height
+    for c in 1..3 {
+        if channels[c].width != w || channels[c].height != h { fail Error.Other }
+    }
+    if w == 0 || h == 0 { return }
+
+    let sm: f32 = sigma_scale * 1.65
+    let bsm: f32 = sm * border_sad_mul
+
+    // All reads see the unfiltered input.
+    let src: Vec<ImageF32> = Vec.new()
+    for c in 0..3 { src.push(clone_image_f32(channels[c])) }
+
+    let dr: [i64; 12] = [-1, 1, -2, 2, 0, 0, 0, 0, -1, 1, -1, 1]
+    let dc: [i64; 12] = [0, 0, 0, 0, -1, 1, -2, 2, -1, 1, 1, -1]
+    let n: u64 = if step == 0 { 12 } else { 4 }
+
+    for y in 0..h {
+        for x in 0..w {
+            let s_val: f32 = sigma_at(sigma, x, y)
+            if s_val < MIN_SIGMA { continue }
+            let sad_mul: f32 = if (y % 8 == 0) || (y % 8 == 7) || (x % 8 == 0) || (x % 8 == 7) { bsm } else { sm }
+            let inv_sigma: f32 = s_val * sad_mul
+
+            let weights: [f32; 12] = [0.0; 12]
+            for i in 0..n {
+                let s0: f32 = if step == 2 {
+                    simple_sad(src[0], x, y, dr[i], dc[i])
+                } else {
+                    plus_sad(src[0], x, y, dr[i], dc[i])
+                }
+                let s1: f32 = if step == 2 {
+                    simple_sad(src[1], x, y, dr[i], dc[i])
+                } else {
+                    plus_sad(src[1], x, y, dr[i], dc[i])
+                }
+                let s2: f32 = if step == 2 {
+                    simple_sad(src[2], x, y, dr[i], dc[i])
+                } else {
+                    plus_sad(src[2], x, y, dr[i], dc[i])
+                }
+                let a: f32 = s0 * channel_scale[0]
+                let b: f32 = std.f32.fma(s1, channel_scale[1], a)
+                let c: f32 = std.f32.fma(s2, channel_scale[2], b)
+                let wt: f32 = std.f32.max(std.f32.fma(c, inv_sigma, 1.0), 0.0)
+                weights[i] = wt
+            }
+
+            let w_total: f32 = 0.0
+            if step == 0 {
+                w_total = 1.0
+                for g in 0..3 {
+                    w_total += (weights[g * 4] + weights[g * 4 + 1]) + (weights[g * 4 + 2] + weights[g * 4 + 3])
+                }
+            } else {
+                w_total = 1.0
+                for i in 0..4 { w_total += weights[i] }
+            }
+            let inv_w: f32 = 1.0 / w_total
+
+            for c in 0..3 {
+                let base: f32 = src[c].data[y * w + x]
+                let acc: f32 = base
+                if step == 0 {
+                    for g in 0..3 {
+                        let i0: u64 = g * 4
+                        let px0: u64 = mirror_index(x.to_i64() + dc[i0], w)
+                        let py0: u64 = mirror_index(y.to_i64() + dr[i0], h)
+                        let px1: u64 = mirror_index(x.to_i64() + dc[i0 + 1], w)
+                        let py1: u64 = mirror_index(y.to_i64() + dr[i0 + 1], h)
+                        let px2: u64 = mirror_index(x.to_i64() + dc[i0 + 2], w)
+                        let py2: u64 = mirror_index(y.to_i64() + dr[i0 + 2], h)
+                        let px3: u64 = mirror_index(x.to_i64() + dc[i0 + 3], w)
+                        let py3: u64 = mirror_index(y.to_i64() + dr[i0 + 3], h)
+                        let v0: f32 = src[c].data[py0 * w + px0]
+                        let v1: f32 = src[c].data[py1 * w + px1]
+                        let v2: f32 = src[c].data[py2 * w + px2]
+                        let v3: f32 = src[c].data[py3 * w + px3]
+                        let a0: f32 = std.f32.fma(v0, weights[i0], acc)
+                        let a1: f32 = std.f32.fma(v1, weights[i0 + 1], v2 * weights[i0 + 2])
+                        acc = std.f32.fma(v3, weights[i0 + 3], a0 + a1)
+                    }
+                } else {
+                    for i in 0..4 {
+                        let px: u64 = mirror_index(x.to_i64() + dc[i], w)
+                        let py: u64 = mirror_index(y.to_i64() + dr[i], h)
+                        let v: f32 = src[c].data[py * w + px]
+                        acc = std.f32.fma(v, weights[i], acc)
+                    }
+                }
+                channels[c].data[y * w + x] = acc * inv_w
+            }
+        }
+    }
+}
+
+/// Applies the EPF stages for a frame in order: EPF0 (iters >= 3), EPF1 (iters >= 1), EPF2 (iters >= 2).
+pub fn apply_epf(mut channels: Vec<ImageF32>, fh: FrameHeader, sigma: SigmaSource) -> () fails { Error } {
+    let rf: RestorationFilter = fh.restoration_filter
+    if rf.epf_iters >= 3 {
+        epf_stage(mut channels, 0, rf.epf_pass0_sigma_scale, rf.epf_border_sad_mul, rf.epf_channel_scale, sigma)?
+    }
+    if rf.epf_iters >= 1 {
+        epf_stage(mut channels, 1, 1.0, rf.epf_border_sad_mul, rf.epf_channel_scale, sigma)?
+    }
+    if rf.epf_iters >= 2 {
+        epf_stage(mut channels, 2, rf.epf_pass2_sigma_scale, rf.epf_border_sad_mul, rf.epf_channel_scale, sigma)?
+    }
+}

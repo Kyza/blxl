@@ -1,0 +1,62 @@
+namespace jxl
+
+// Decoder tests against real codestreams.
+
+test "decode 3x3 lossless RGB matches expected pixels" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/jxl-rs/3x3_srgb_lossless.jxl")?
+        let img: DecodedImage = decode_codestream(data.view_of())?
+        assert img.width == 3 && img.height == 3 && img.channels == 3
+        let expected: [u8; 27] = [
+            255, 0, 0, 0, 255, 0, 0, 0, 255,
+            128, 64, 64, 64, 128, 64, 64, 64, 128,
+            255, 255, 255, 128, 128, 128, 0, 0, 0,
+        ]
+        assert img.data.len() == 27
+        for i in 0..27 { assert img.data[i] == expected[i] }
+    }
+}
+
+test "decode 3x3 lossless RGBA keeps alpha" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/jxl-rs/3x3a_srgb_lossless.jxl")?
+        let img: DecodedImage = decode_codestream(data.view_of())?
+        assert img.width == 3 && img.height == 3 && img.channels == 4
+        assert img.data.len() == 36
+    }
+}
+
+test "decode gradient lossless pixels" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/gradient_lossless.jxl")?
+        let img: DecodedImage = decode_codestream(data.view_of())?
+        assert img.width == 64 && img.height == 48 && img.channels == 3
+        for y in 0..48u64 {
+            for x in 0..64u64 {
+                let base: u64 = (y * 64 + x) * 3
+                assert img.data[base].to_u64() == (x * 4) % 256
+                assert img.data[base + 1].to_u64() == (y * 5) % 256
+                assert img.data[base + 2].to_u64() == ((x + y) * 3) % 256
+            }
+        }
+    }
+}
+
+test "decode default_squeeze_1xh matches jxl-rs golden floats" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/.reference/jxl-rs/jxl/resources/test/default_squeeze_1xh.jxl")?
+        let img: DecodedImageF32 = decode_codestream_f32(data.view_of())?
+        assert img.width == 1 && img.height == 4 && img.channels == 3
+        let expected: [f32; 12] = [
+            100.0, 114.4265, 114.4265,
+            100.0, 91.1471, 91.1471,
+            100.0, 108.8529, 108.8529,
+            100.0, 85.5736, 85.5736,
+        ]
+        for i in 0..12 {
+            let actual: f32 = img.data[i] * 255.0
+            let diff: f32 = std.f32.abs(actual - expected[i])
+            assert diff < 0.01
+        }
+    }
+}
