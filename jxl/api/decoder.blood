@@ -262,14 +262,16 @@ pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 fails { Error } {
 }
 
 /// Decodes one frame's planes (after filters, before the colour transform) and dispatches on
-/// the number of sections.
+/// the frame encoding and the number of sections.
 pub fn decode_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
+    if fh.encoding is .Modular {
+        return decode_modular_frame_planes(data, file, fh, spans, reference_frames, lf_frames, frame_counters)?
+    }
     if spans.len() == 1 {
         let section: [u8] = data[spans[0].start..spans[0].start + spans[0].len]
         let sbr: BitReader = BitReader.new(section)
-        return decode_single_section_planes(mut sbr, file, fh, reference_frames, lf_frames, frame_counters)?
+        return decode_single_section_vardct_planes(mut sbr, file, fh, reference_frames, lf_frames, frame_counters)?
     }
-    if !(fh.encoding is .VarDCT) { fail Error.Unsupported }
     decode_vardct_frame_planes(data, file, fh, spans, reference_frames, lf_frames, frame_counters)?
 }
 
@@ -448,14 +450,46 @@ priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes,
     }
 }
 
-/// Decodes a single-section frame (num_groups == 1 and num_passes == 1) to frame planes.
-pub fn decode_single_section_planes(mut br: BitReader, file: FileHeader, fh: FrameHeader, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
-    if !(fh.encoding is .Modular) {
-        return decode_single_section_vardct_planes(mut br, file, fh, reference_frames, lf_frames, frame_counters)?
+/// Decodes the modular LF and HF group sections into the full-frame buffers.
+pub fn decode_modular_sections(mut img: ModularImage, data: [u8], fh: FrameHeader, spans: Vec<SectionSpan>, global_tree: Option<Tree>) -> () fails { Error } {
+    let num_lf_groups: u64 = fh.num_lf_groups()
+    let num_groups: u64 = fh.num_groups()
+    let sgx: u64 = fh.size_groups().0
+    let lf_ids: Vec<u64> = modular_section_channel_ids(img, 1, 0, fh)
+    if lf_ids.len() > 0 && num_lf_groups > 0 {
+        let lgx: u64 = fh.size_lf_groups().0
+        for g in 0..num_lf_groups {
+            let gx: u64 = g % lgx
+            let gy: u64 = g / lgx
+            let span: SectionSpan = spans[1 + g]
+            let sec: [u8] = data[span.start..span.start + span.len]
+            let gbr: BitReader = BitReader.new(sec)
+            let stream_id: u64 = 1 + num_lf_groups + g
+            decode_modular_group_tiles(mut img, lf_ids, gx, gy, fh.lf_group_dim(), stream_id, global_tree, mut gbr)?
+        }
     }
+    for pass in 0..fh.passes.num_passes.to_u64() {
+        let hf_ids: Vec<u64> = modular_section_channel_ids(img, 2 + pass, pass, fh)
+        if hf_ids.len() == 0 { continue }
+        for g in 0..num_groups {
+            let gx: u64 = g % sgx
+            let gy: u64 = g / sgx
+            let span: SectionSpan = spans[2 + num_lf_groups + num_groups * pass + g]
+            let sec: [u8] = data[span.start..span.start + span.len]
+            let gbr: BitReader = BitReader.new(sec)
+            let stream_id: u64 = 1 + num_lf_groups * 3 + 17 + num_groups * pass + g
+            decode_modular_group_tiles(mut img, hf_ids, gx, gy, fh.group_dim(), stream_id, global_tree, mut gbr)?
+        }
+    }
+}
+
+/// Decodes a modular frame (single or multi group) to frame planes.
+pub fn decode_modular_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
     if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
     if file.image_metadata.xyb_encoded { fail Error.Unsupported }
 
+    let s0: [u8] = data[spans[0].start..spans[0].start + spans[0].len]
+    let br: BitReader = BitReader.new(s0)
     let feat: FrameFeatures = read_frame_features(mut br, fh, reference_frames.clone())?
     if feat.has_splines {
         feat.splines.initialize_draw_cache(fh.width.to_u64(), fh.height.to_u64(), ColorCorrelationParams.default(), DrawCacheOptions { high_precision: true, level5_limits: true })?
@@ -464,7 +498,7 @@ pub fn decode_single_section_planes(mut br: BitReader, file: FileHeader, fh: Fra
     let lf_quant: LfQuantFactors = read_lf_quant_factors(mut br)?
     let _ = lf_quant
 
-    let is_gray: bool = file.image_metadata.color_encoding.color_space is .Gray
+    let is_gray: bool = !fh.do_ycbcr && !file.image_metadata.xyb_encoded && file.image_metadata.color_encoding.color_space is .Gray
     let color_channels: u64 = if is_gray { 1 } else { 3 }
 
     let global_tree: Option<Tree> = if br.read(1)? == 1 {
@@ -481,6 +515,10 @@ pub fn decode_single_section_planes(mut br: BitReader, file: FileHeader, fh: Fra
     let img: ModularImage = read_modular_image(mut br, fh, file.image_metadata, color_channels)?
     build_modular_image(mut img)?
     decode_modular_section0(mut img, global_tree, mut br)?
+    if !img.section0_only {
+        if spans.len() == 1 { fail Error.Unsupported }
+        decode_modular_sections(mut img, data, fh, spans, global_tree)?
+    }
     finish_modular_image(mut img)
     render_modular_planes(img, file, fh, mut feat, reference_frames, frame_counters)?
 }
@@ -559,10 +597,20 @@ pub fn describe_modular_header(codestream: [u8]) -> str fails { Error } {
     describe_group_header(gh)
 }
 
+/// Returns the initial LF image for a VarDCT frame (from the stored LF frame when `has_lf_frame`).
+priv fn initial_lf_image(fh: FrameHeader, lf_frames: Vec<Vec<ImageF32>>) -> Vec<ImageF32> fails { Error } {
+    let (bw, bh) = fh.size_blocks()
+    if fh.has_lf_frame() {
+        if lf_frames.len() == 0 || lf_frames[0].len() < 3 { fail Error.Unsupported }
+        lf_frames[0].clone()
+    } else {
+        [ImageF32.new(bw, bh) for _ in 0..3]
+    }
+}
+
 /// Decodes a single-section VarDCT frame to frame planes.
 pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, fh: FrameHeader, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
     if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
-    if fh.passes.num_passes != 1 { fail Error.Unsupported }
     if fh.num_groups() != 1 { fail Error.Unsupported }
     let cs: ColorSpace = file.image_metadata.color_encoding.color_space
     if !(cs is .RGB) && !(cs is .Gray) { fail Error.Unsupported }
@@ -592,18 +640,12 @@ pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, 
     let modular_img: ModularImage = read_modular_image(mut br, fh, metadata, 0)?
     build_modular_image(mut modular_img)?
     decode_modular_section0(mut modular_img, global_tree, mut br)?
-// bandage-ignore-next-line code-duplication -- single-section and multi-section VarDCT paths mirror jxl-rs
     if !modular_img.section0_only { fail Error.Unsupported }
     let extra: Vec<ImageF32> = modular_to_extra_planes(mut modular_img, metadata)
 
     // ── LF group 0 ────────────────────────────────────────────────────────────────────────────
     let (bw, bh) = fh.size_blocks()
-    let lf_image: Vec<ImageF32> = if fh.has_lf_frame() {
-        if lf_frames.len() == 0 || lf_frames[0].len() < 3 { fail Error.Unsupported }
-        lf_frames[0].clone()
-    } else {
-        [ImageF32.new(bw, bh) for _ in 0..3]
-    }
+    let lf_image: Vec<ImageF32> = initial_lf_image(fh, lf_frames)?
     let quant_lf: ImageI32 = ImageI32.new(bw, bh)
     if !fh.has_lf_frame() {
         decode_vardct_lf_group(0, fh, metadata, global_tree, color_correlation, quant_params, lf_quant, bctx, mut lf_image, mut quant_lf, mut br)?
@@ -663,7 +705,6 @@ pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, 
 /// Decodes a multi-section VarDCT frame (single pass) to frame planes.
 pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
     if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
-    if fh.passes.num_passes != 1 { fail Error.Unsupported }
     let cs2: ColorSpace = file.image_metadata.color_encoding.color_space
     if !(cs2 is .RGB) && !(cs2 is .Gray) { fail Error.Unsupported }
 
@@ -694,26 +735,31 @@ pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader,
     let modular_img: ModularImage = read_modular_image(mut br0, fh, metadata, 0)?
     build_modular_image(mut modular_img)?
     decode_modular_section0(mut modular_img, global_tree, mut br0)?
-    if !modular_img.section0_only { fail Error.Unsupported }
-    let extra: Vec<ImageF32> = modular_to_extra_planes(mut modular_img, metadata)
+    let modular_lf_ids: Vec<u64> = modular_section_channel_ids(modular_img, 1, 0, fh)
+    let modular_hf_ids: Vec<Vec<u64>> = Vec.with_capacity(fh.passes.num_passes.to_u64())
+    for p in 0..fh.passes.num_passes.to_u64() {
+        modular_hf_ids.push(modular_section_channel_ids(modular_img, 2 + p, p, fh))
+    }
 
     // ── LF groups ─────────────────────────────────────────────────────────────────────────────
     let (bw, bh) = fh.size_blocks()
-    let lf_image: Vec<ImageF32> = if fh.has_lf_frame() {
-        if lf_frames.len() == 0 || lf_frames[0].len() < 3 { fail Error.Unsupported }
-        lf_frames[0].clone()
-    } else {
-        [ImageF32.new(bw, bh) for _ in 0..3]
-    }
+    let lf_image: Vec<ImageF32> = initial_lf_image(fh, lf_frames)?
     let quant_lf: ImageI32 = ImageI32.new(bw, bh)
     let hf_meta: HfMetadata = HfMetadata.new(fh)
 
+    let lf_gx_n: u64 = fh.size_lf_groups().0
     for g in 0..num_lf_groups {
         let span: SectionSpan = spans[1 + g]
         let sec: [u8] = data[span.start..span.start + span.len]
         let gbr: BitReader = BitReader.new(sec)
         if !fh.has_lf_frame() {
             decode_vardct_lf_group(g, fh, metadata, global_tree, color_correlation, quant_params, lf_quant, bctx, mut lf_image, mut quant_lf, mut gbr)?
+        }
+        if modular_lf_ids.len() > 0 {
+            let gx: u64 = g % lf_gx_n
+            let gy: u64 = g / lf_gx_n
+            let stream_id: u64 = 1 + num_lf_groups + g
+            decode_modular_group_tiles(mut modular_img, modular_lf_ids, gx, gy, fh.lf_group_dim(), stream_id, global_tree, mut gbr)?
         }
         decode_hf_metadata_group(g, fh, metadata, global_tree, mut hf_meta, mut gbr)?
     }
@@ -758,14 +804,26 @@ pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader,
         pixels.push(ImageF32.new(shrc(cw, fh.hshift(c)), shrc(ch_, fh.vshift(c))))
     }
     let quant_biases: [f32; 4] = file.transform_data.opsin_inverse_matrix.quant_biases
+    let sgx: u64 = fh.size_groups().0
     for g in 0..num_groups {
-        let span: SectionSpan = spans[2 + num_lf_groups + g]
-        let sec: [u8] = data[span.start..span.start + span.len]
-        let gbr: BitReader = BitReader.new(sec)
-        let pass_bits: Vec<BitReader> = Vec.new()
-        pass_bits.push(move gbr)
+        let pass_bits: Vec<BitReader> = Vec.with_capacity(fh.passes.num_passes.to_u64())
+        for p in 0..fh.passes.num_passes.to_u64() {
+            let span: SectionSpan = spans[2 + num_lf_groups + num_groups * p + g]
+            let sec: [u8] = data[span.start..span.start + span.len]
+            pass_bits.push(BitReader.new(sec))
+        }
         decode_vardct_group(g, mut pass_bits, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, pass_data, num_histograms, quant_biases, mut pixels)?
+        let gx: u64 = g % sgx
+        let gy: u64 = g / sgx
+        for p in 0..fh.passes.num_passes.to_u64() {
+            let hf_ids: Vec<u64> = modular_hf_ids[p]
+            if hf_ids.len() == 0 { continue }
+            let stream_id: u64 = 1 + num_lf_groups * 3 + 17 + num_groups * p + g
+            decode_modular_group_tiles(mut modular_img, hf_ids, gx, gy, fh.group_dim(), stream_id, global_tree, mut pass_bits[p])?
+        }
     }
+
+    let extra: Vec<ImageF32> = modular_to_extra_planes(mut modular_img, metadata)
 
     // ── Render ────────────────────────────────────────────────────────────────────────────────
     let sigma: SigmaSource = sigma_source_for_vardct(fh, quant_params, hf_meta.raw_quant_map, hf_meta.transform_map, hf_meta.epf_map)?
