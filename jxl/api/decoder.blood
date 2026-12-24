@@ -185,6 +185,22 @@ pub fn render_modular_output_f32(img: ModularImage, file: FileHeader, fh: FrameH
     interleave_frame(color, extra, metadata)?
 }
 
+/// Finishes a modular image and converts its extra output channels to float planes.
+pub fn modular_to_extra_planes(mut img: ModularImage, metadata: ImageMetadata) -> Vec<ImageF32> fails { Error } {
+    finish_modular_image(mut img)?
+    let extra: Vec<ImageF32> = Vec.new()
+    for i in 0..metadata.extra_channel_info.len() {
+        let bid: u64 = img.output_buffers[3 + i]
+        let ch: ModularChannel = img.buffers[bid]
+        let bd: u32 = metadata.extra_channel_info[i].bit_depth.bits_per_sample
+        let scale: f32 = 1.0 / ((1u64 << bd) - 1).to_f32()
+        let plane: ImageF32 = ImageF32.new(ch.width, ch.height)
+        for k in 0..ch.data.len() { plane.data[k] = ch.data[k].to_f32() * scale }
+        extra.push(plane)
+    }
+    extra
+}
+
 /// Debugging aid: parses the modular GroupHeader of a single-section frame and describes it.
 pub fn describe_modular_header(codestream: [u8]) -> str fails { Error } {
     let br: BitReader = BitReader.new(codestream)
@@ -221,7 +237,6 @@ pub fn decode_single_section_vardct_f32(mut br: BitReader, file: FileHeader, fh:
     if !(file.image_metadata.orientation is .Identity) { fail Error.Unsupported }
     if fh.passes.num_passes != 1 { fail Error.Unsupported }
     if fh.num_groups() != 1 { fail Error.Unsupported }
-    if file.image_metadata.extra_channel_info.len() != 0 { fail Error.Unsupported }
     if !(file.image_metadata.color_encoding.color_space is .RGB) { fail Error.Unsupported }
 
     let metadata: ImageMetadata = file.image_metadata
@@ -246,7 +261,7 @@ pub fn decode_single_section_vardct_f32(mut br: BitReader, file: FileHeader, fh:
     build_modular_image(mut modular_img)?
     decode_modular_section0(mut modular_img, global_tree, mut br)?
     if !modular_img.section0_only { fail Error.Unsupported }
-    if modular_img.slots.len() > 0 { fail Error.Unsupported }
+    let extra: Vec<ImageF32> = modular_to_extra_planes(mut modular_img, metadata)?
 
     // ── LF group 0 ────────────────────────────────────────────────────────────────────────────
     let (bw, bh) = fh.size_blocks()
@@ -301,7 +316,6 @@ pub fn decode_single_section_vardct_f32(mut br: BitReader, file: FileHeader, fh:
 
     // ── Render ────────────────────────────────────────────────────────────────────────────────
     let sigma: SigmaSource = sigma_source_for_vardct(fh, quant_params, hf_meta.raw_quant_map, hf_meta.transform_map, hf_meta.epf_map)?
-    let extra: Vec<ImageF32> = Vec.new()
     run_frame_pipeline(mut pixels, mut extra, file, fh, sigma)?
     interleave_frame(pixels, extra, metadata)?
 }
@@ -316,7 +330,6 @@ pub fn decode_vardct_frame_f32(data: [u8], file: FileHeader, fh: FrameHeader, sp
     if fh.needs_blending() { fail Error.Unsupported }
     if !(file.image_metadata.orientation is .Identity) { fail Error.Unsupported }
     if fh.passes.num_passes != 1 { fail Error.Unsupported }
-    if file.image_metadata.extra_channel_info.len() != 0 { fail Error.Unsupported }
     if !(file.image_metadata.color_encoding.color_space is .RGB) { fail Error.Unsupported }
 
     let metadata: ImageMetadata = file.image_metadata
@@ -342,7 +355,8 @@ pub fn decode_vardct_frame_f32(data: [u8], file: FileHeader, fh: FrameHeader, sp
     let modular_img: ModularImage = read_modular_image(mut br0, fh, metadata, 0)?
     build_modular_image(mut modular_img)?
     decode_modular_section0(mut modular_img, global_tree, mut br0)?
-    if modular_img.slots.len() > 0 { fail Error.Unsupported }
+    if !modular_img.section0_only { fail Error.Unsupported }
+    let extra: Vec<ImageF32> = modular_to_extra_planes(mut modular_img, metadata)?
 
     // ── LF groups ─────────────────────────────────────────────────────────────────────────────
     let (bw, bh) = fh.size_blocks()
@@ -410,7 +424,6 @@ pub fn decode_vardct_frame_f32(data: [u8], file: FileHeader, fh: FrameHeader, sp
 
     // ── Render ────────────────────────────────────────────────────────────────────────────────
     let sigma: SigmaSource = sigma_source_for_vardct(fh, quant_params, hf_meta.raw_quant_map, hf_meta.transform_map, hf_meta.epf_map)?
-    let extra: Vec<ImageF32> = Vec.new()
     run_frame_pipeline(mut pixels, mut extra, file, fh, sigma)?
     interleave_frame(pixels, extra, metadata)?
 }
