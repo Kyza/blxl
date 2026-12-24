@@ -1,0 +1,179 @@
+namespace jxl
+
+// Port of jxl-rs jxl/src/headers/ (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+// ── Colour encoding ────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+pub enum ColorSpace { RGB, Gray, XYB, Unknown }
+
+pub fn color_space_from_u32(v: u32) -> ColorSpace fails { Error } {
+    if v == 0 { return ColorSpace.RGB }
+    if v == 1 { return ColorSpace.Gray }
+    if v == 2 { return ColorSpace.XYB }
+    if v == 3 { return ColorSpace.Unknown }
+    fail Error.InvalidEnum { value: v }
+}
+
+@derive(Copy, Eq)
+pub enum WhitePoint { D65, Custom, E, DCI }
+
+pub fn white_point_from_u32(v: u32) -> WhitePoint fails { Error } {
+    if v == 1 { return WhitePoint.D65 }
+    if v == 2 { return WhitePoint.Custom }
+    if v == 10 { return WhitePoint.E }
+    if v == 11 { return WhitePoint.DCI }
+    fail Error.InvalidEnum { value: v }
+}
+
+@derive(Copy, Eq)
+pub enum Primaries { SRGB, Custom, BT2100, P3 }
+
+pub fn primaries_from_u32(v: u32) -> Primaries fails { Error } {
+    if v == 1 { return Primaries.SRGB }
+    if v == 2 { return Primaries.Custom }
+    if v == 9 { return Primaries.BT2100 }
+    if v == 11 { return Primaries.P3 }
+    fail Error.InvalidEnum { value: v }
+}
+
+@derive(Copy, Eq)
+pub enum TransferFunction { BT709, Unknown, Linear, SRGB, PQ, DCI, HLG }
+
+pub fn transfer_function_from_u32(v: u32) -> TransferFunction fails { Error } {
+    if v == 1 { return TransferFunction.BT709 }
+    if v == 2 { return TransferFunction.Unknown }
+    if v == 8 { return TransferFunction.Linear }
+    if v == 13 { return TransferFunction.SRGB }
+    if v == 16 { return TransferFunction.PQ }
+    if v == 17 { return TransferFunction.DCI }
+    if v == 18 { return TransferFunction.HLG }
+    fail Error.InvalidEnum { value: v }
+}
+
+@derive(Copy, Eq)
+pub enum RenderingIntent { Perceptual, Relative, Saturation, Absolute }
+
+pub fn rendering_intent_from_u32(v: u32) -> RenderingIntent fails { Error } {
+    if v == 0 { return RenderingIntent.Perceptual }
+    if v == 1 { return RenderingIntent.Relative }
+    if v == 2 { return RenderingIntent.Saturation }
+    if v == 3 { return RenderingIntent.Absolute }
+    fail Error.InvalidEnum { value: v }
+}
+
+@derive(Copy, Eq)
+pub struct CustomXY {
+    pub x: i32,
+    pub y: i32,
+}
+
+pub fn CustomXY.default() -> CustomXY { CustomXY { x: 0, y: 0 } }
+
+pub fn read_custom_xy(mut br: BitReader) -> CustomXY fails { Error } {
+    let x: i32 = unpack_signed(read_u32_select(mut br, U32Coder.bits(19), U32Coder.bits_offset(19, 524288), U32Coder.bits_offset(20, 1048576), U32Coder.bits_offset(21, 2097152))?)
+    let y: i32 = unpack_signed(read_u32_select(mut br, U32Coder.bits(19), U32Coder.bits_offset(19, 524288), U32Coder.bits_offset(20, 1048576), U32Coder.bits_offset(21, 2097152))?)
+    CustomXY { x, y }
+}
+
+pub fn CustomXY.as_f32_coords(c: CustomXY) -> (f32, f32) {
+    (c.x.to_f32() / 1000000.0, c.y.to_f32() / 1000000.0)
+}
+
+@derive(Copy, Eq)
+pub struct CustomTransferFunction {
+    pub have_gamma: bool,
+    pub gamma: u32,
+    pub transfer_function: TransferFunction,
+}
+
+pub fn CustomTransferFunction.default() -> CustomTransferFunction {
+    CustomTransferFunction { have_gamma: false, gamma: 3333333, transfer_function: TransferFunction.SRGB }
+}
+
+pub fn CustomTransferFunction.gamma_value(t: CustomTransferFunction) -> f32 {
+    t.gamma.to_f32() * 0.0000001
+}
+
+/// Reads a CustomTransferFunction. `color_space` is the enclosing ColorEncoding's colour space.
+pub fn read_transfer_function(mut br: BitReader, color_space: ColorSpace) -> CustomTransferFunction fails { Error } {
+    let have_gamma: bool = if color_space is .XYB { false } else { read_bool(mut br)? }
+    let gamma: u32 = if have_gamma { br.read(24)?.to_u32() } else { 3333333 }
+    let transfer_function: TransferFunction = if !have_gamma && !(color_space is .XYB) {
+        let v: u32 = read_enum_value(mut br)?
+        transfer_function_from_u32(v)?
+    } else {
+        TransferFunction.SRGB
+    }
+    let tf: CustomTransferFunction = CustomTransferFunction { have_gamma, gamma, transfer_function }
+    if have_gamma {
+        let g: f32 = tf.gamma_value()
+        if g > 1.0 || g * 8192.0 < 1.0 {
+            fail Error.InvalidGamma
+        }
+    }
+    tf
+}
+
+/// ColourEncoding (ISO/IEC 18181-1 E.2, jxl-rs `headers/color_encoding.rs`).
+@derive(Copy, Eq)
+pub struct ColorEncoding {
+    pub want_icc: bool,
+    pub color_space: ColorSpace,
+    pub white_point: WhitePoint,
+    pub white: CustomXY,
+    pub primaries: Primaries,
+    pub custom_primaries: [CustomXY; 3],
+    pub tf: CustomTransferFunction,
+    pub rendering_intent: RenderingIntent,
+}
+
+pub fn ColorEncoding.default() -> ColorEncoding {
+    ColorEncoding {
+        want_icc: false,
+        color_space: ColorSpace.RGB,
+        white_point: WhitePoint.D65,
+        white: CustomXY.default(),
+        primaries: Primaries.SRGB,
+        custom_primaries: [CustomXY.default(), CustomXY.default(), CustomXY.default()],
+        tf: CustomTransferFunction.default(),
+        rendering_intent: RenderingIntent.Relative,
+    }
+}
+
+pub fn read_color_encoding(mut br: BitReader) -> ColorEncoding fails { Error } {
+    let all_default: bool = read_bool(mut br)?
+    if all_default { return ColorEncoding.default() }
+    let want_icc: bool = read_bool(mut br)?
+    let color_space: ColorSpace = color_space_from_u32(read_enum_value(mut br)?)?
+    let white_point: WhitePoint = if !want_icc && !(color_space is .XYB) {
+        white_point_from_u32(read_enum_value(mut br)?)?
+    } else {
+        WhitePoint.D65
+    }
+    let white: CustomXY = if white_point is .Custom { read_custom_xy(mut br)? } else { CustomXY.default() }
+    let primaries: Primaries = if !want_icc && !(color_space is .XYB) && !(color_space is .Gray) {
+        primaries_from_u32(read_enum_value(mut br)?)?
+    } else {
+        Primaries.SRGB
+    }
+    let custom_primaries: [CustomXY; 3] = if primaries is .Custom {
+        [read_custom_xy(mut br)?, read_custom_xy(mut br)?, read_custom_xy(mut br)?]
+    } else {
+        [CustomXY.default(), CustomXY.default(), CustomXY.default()]
+    }
+    let tf: CustomTransferFunction = if !want_icc {
+        read_transfer_function(mut br, color_space)?
+    } else {
+        CustomTransferFunction.default()
+    }
+    let rendering_intent: RenderingIntent = if !want_icc {
+        rendering_intent_from_u32(read_enum_value(mut br)?)?
+    } else {
+        RenderingIntent.Relative
+    }
+    if !want_icc && (color_space is .Unknown || tf.transfer_function is .Unknown) {
+        fail Error.InvalidColorEncoding
+    }
+    ColorEncoding { want_icc, color_space, white_point, white, primaries, custom_primaries, tf, rendering_intent }
+}
+

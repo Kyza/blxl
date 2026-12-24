@@ -1,0 +1,138 @@
+namespace jxl
+
+// Port of jxl-rs jxl/src/headers/ (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+// ── Orientation, animation, tone mapping ──────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+pub enum Orientation { Identity, FlipHorizontal, Rotate180, FlipVertical, Transpose, Rotate90Cw, AntiTranspose, Rotate90Ccw }
+
+pub fn orientation_from_u32(v: u32) -> Orientation fails { Error } {
+    if v == 1 { return Orientation.Identity }
+    if v == 2 { return Orientation.FlipHorizontal }
+    if v == 3 { return Orientation.Rotate180 }
+    if v == 4 { return Orientation.FlipVertical }
+    if v == 5 { return Orientation.Transpose }
+    if v == 6 { return Orientation.Rotate90Cw }
+    if v == 7 { return Orientation.AntiTranspose }
+    if v == 8 { return Orientation.Rotate90Ccw }
+    fail Error.InvalidEnum { value: v }
+}
+
+pub fn Orientation.is_transposing(o: Orientation) -> bool {
+    o is .Transpose || o is .AntiTranspose || o is .Rotate90Cw || o is .Rotate90Ccw
+}
+
+@derive(Copy, Eq)
+pub struct AnimationHeader {
+    pub tps_numerator: u32,
+    pub tps_denominator: u32,
+    pub num_loops: u32,
+    pub have_timecodes: bool,
+}
+
+pub fn read_animation_header(mut br: BitReader) -> AnimationHeader fails { Error } {
+    let tps_numerator: u32 = read_u32_select(mut br, U32Coder.constant(100), U32Coder.constant(1000), U32Coder.bits_offset(10, 1), U32Coder.bits_offset(30, 1))?
+    let tps_denominator: u32 = read_u32_select(mut br, U32Coder.constant(1), U32Coder.constant(1001), U32Coder.bits_offset(8, 1), U32Coder.bits_offset(10, 1))?
+    let num_loops: u32 = read_u32_select(mut br, U32Coder.constant(0), U32Coder.bits(3), U32Coder.bits(16), U32Coder.bits(32))?
+    let have_timecodes: bool = read_bool(mut br)?
+    AnimationHeader { tps_numerator, tps_denominator, num_loops, have_timecodes }
+}
+
+@derive(Copy, Eq)
+pub struct ToneMapping {
+    pub intensity_target: f32,
+    pub min_nits: f32,
+    pub relative_to_max_display: bool,
+    pub linear_below: f32,
+}
+
+pub fn ToneMapping.default() -> ToneMapping {
+    ToneMapping { intensity_target: 255.0, min_nits: 0.0, relative_to_max_display: false, linear_below: 0.0 }
+}
+
+pub fn read_tone_mapping(mut br: BitReader) -> ToneMapping fails { Error } {
+    let all_default: bool = read_bool(mut br)?
+    if all_default { return ToneMapping.default() }
+    let intensity_target: f32 = read_f32(mut br)?
+    let min_nits: f32 = read_f32(mut br)?
+    let relative_to_max_display: bool = read_bool(mut br)?
+    let linear_below: f32 = read_f32(mut br)?
+    if intensity_target <= 0.0 { fail Error.InvalidIntensityTarget }
+    if min_nits < 0.0 || min_nits > intensity_target { fail Error.InvalidMinNits }
+    if linear_below < 0.0 || (relative_to_max_display && linear_below > 1.0) { fail Error.InvalidLinearBelow }
+    ToneMapping { intensity_target, min_nits, relative_to_max_display, linear_below }
+}
+
+// ── Image metadata ────────────────────────────────────────────────────────────────────────────
+
+pub struct ImageMetadata {
+    pub have_intrinsic_size: bool,
+    pub intrinsic_size: SizeHeader,
+    pub have_preview: bool,
+    pub preview: SizeHeader,
+    pub have_animation: bool,
+    pub animation: AnimationHeader,
+    pub bit_depth: BitDepth,
+    pub modular_16bit_sufficient: bool,
+    pub extra_channel_info: Vec<ExtraChannelInfo>,
+    pub xyb_encoded: bool,
+    pub color_encoding: ColorEncoding,
+    pub orientation: Orientation,
+    pub tone_mapping: ToneMapping,
+}
+
+pub fn read_image_metadata(mut br: BitReader) -> ImageMetadata fails { Error } {
+    let all_default: bool = read_bool(mut br)?
+    if all_default {
+        return ImageMetadata {
+            have_intrinsic_size: false,
+            intrinsic_size: SizeHeader { xsize: 0, ysize: 0 },
+            have_preview: false,
+            preview: SizeHeader { xsize: 0, ysize: 0 },
+            have_animation: false,
+            animation: AnimationHeader { tps_numerator: 100, tps_denominator: 1, num_loops: 0, have_timecodes: false },
+            bit_depth: BitDepth.default(),
+            modular_16bit_sufficient: true,
+            extra_channel_info: Vec.new(),
+            xyb_encoded: true,
+            color_encoding: ColorEncoding.default(),
+            orientation: Orientation.Identity,
+            tone_mapping: ToneMapping.default(),
+        }
+    }
+    let extra_fields: bool = read_bool(mut br)?
+    let orientation: Orientation = if extra_fields { orientation_from_u32(br.read(3)?.to_u32() + 1)? } else { Orientation.Identity }
+    let have_intrinsic_size: bool = if extra_fields { read_bool(mut br)? } else { false }
+    let intrinsic_size: SizeHeader = if have_intrinsic_size { read_size_header(mut br)? } else { SizeHeader { xsize: 0, ysize: 0 } }
+    let have_preview: bool = if extra_fields { read_bool(mut br)? } else { false }
+    let preview: SizeHeader = if have_preview { read_preview_header(mut br)? } else { SizeHeader { xsize: 0, ysize: 0 } }
+    let have_animation: bool = if extra_fields { read_bool(mut br)? } else { false }
+    let animation: AnimationHeader = if have_animation { read_animation_header(mut br)? } else { AnimationHeader { tps_numerator: 100, tps_denominator: 1, num_loops: 0, have_timecodes: false } }
+    let bit_depth: BitDepth = read_bit_depth(mut br)?
+    let modular_16bit_sufficient: bool = read_bool(mut br)?
+    let ec_len: u32 = read_u32_select(mut br, U32Coder.constant(0), U32Coder.constant(1), U32Coder.bits_offset(4, 2), U32Coder.bits_offset(12, 1))?
+    let extra_channel_info: Vec<ExtraChannelInfo> = Vec.with_capacity(ec_len.to_u64())
+    for _ in 0..ec_len {
+        extra_channel_info.push(read_extra_channel_info(mut br)?)
+    }
+    let xyb_encoded: bool = read_bool(mut br)?
+    let color_encoding: ColorEncoding = read_color_encoding(mut br)?
+    let tone_mapping: ToneMapping = if extra_fields { read_tone_mapping(mut br)? } else { ToneMapping.default() }
+    read_extensions(mut br)?
+    ImageMetadata {
+        have_intrinsic_size,
+        intrinsic_size,
+        have_preview,
+        preview,
+        have_animation,
+        animation,
+        bit_depth,
+        modular_16bit_sufficient,
+        extra_channel_info,
+        xyb_encoded,
+        color_encoding,
+        orientation,
+        tone_mapping,
+    }
+}
+

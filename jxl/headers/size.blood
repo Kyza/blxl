@@ -1,0 +1,88 @@
+namespace jxl
+
+// Port of jxl-rs jxl/src/headers/ (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+// ── Aspect ratio and sizes ──────────────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+pub enum AspectRatio { Unknown, Ratio1Over1, Ratio12Over10, Ratio4Over3, Ratio3Over2, Ratio16Over9, Ratio5Over4, Ratio2Over1 }
+
+pub fn aspect_ratio_from_u32(v: u32) -> AspectRatio fails { Error } {
+    if v == 0 { return AspectRatio.Unknown }
+    if v == 1 { return AspectRatio.Ratio1Over1 }
+    if v == 2 { return AspectRatio.Ratio12Over10 }
+    if v == 3 { return AspectRatio.Ratio4Over3 }
+    if v == 4 { return AspectRatio.Ratio3Over2 }
+    if v == 5 { return AspectRatio.Ratio16Over9 }
+    if v == 6 { return AspectRatio.Ratio5Over4 }
+    if v == 7 { return AspectRatio.Ratio2Over1 }
+    fail Error.InvalidEnum { value: v }
+}
+
+@overflow(wrap)
+pub fn map_aspect_ratio(ysize: u32, ratio: AspectRatio, fallback: u32) -> u64 {
+    match ratio {
+        .Unknown => fallback.to_u64(),
+        .Ratio1Over1 => ysize.to_u64(),
+        .Ratio12Over10 => ysize.to_u64() * 12 / 10,
+        .Ratio4Over3 => ysize.to_u64() * 4 / 3,
+        .Ratio3Over2 => ysize.to_u64() * 3 / 2,
+        .Ratio16Over9 => ysize.to_u64() * 16 / 9,
+        .Ratio5Over4 => ysize.to_u64() * 5 / 4,
+        .Ratio2Over1 => ysize.to_u64() * 2,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct SizeHeader {
+    pub xsize: u32,
+    pub ysize: u32,
+}
+
+/// ISO/IEC 18181-1 SizeHeader (jxl-rs `headers/size.rs` `Size`).
+pub fn read_size_header(mut br: BitReader) -> SizeHeader fails { Error } {
+    let small: bool = read_bool(mut br)?
+    let ysize: u32 = if small {
+        (br.read(5)?.to_u32() + 1) * 8
+    } else {
+        1 + read_u32_select(mut br, U32Coder.bits(9), U32Coder.bits(13), U32Coder.bits(18), U32Coder.bits(30))?
+    }
+    let ratio: AspectRatio = aspect_ratio_from_u32(br.read(3)?.to_u32())?
+    let xsize: u32 = if ratio is .Unknown {
+        if small {
+            (br.read(5)?.to_u32() + 1) * 8
+        } else {
+            1 + read_u32_select(mut br, U32Coder.bits(9), U32Coder.bits(13), U32Coder.bits(18), U32Coder.bits(30))?
+        }
+    } else {
+        map_aspect_ratio(ysize, ratio, 0).to_u32()
+    }
+    if xsize > (1u32 << 30) || ysize > (1u32 << 30) || (xsize.to_u64() * ysize.to_u64()) > (1u64 << 40) {
+        fail Error.ImageDimensionTooLarge
+    }
+    SizeHeader { xsize, ysize }
+}
+
+/// ISO/IEC 18181-1 PreviewHeader (jxl-rs `headers/size.rs` `Preview`).
+pub fn read_preview_header(mut br: BitReader) -> SizeHeader fails { Error } {
+    let div8: bool = read_bool(mut br)?
+    let ysize: u32 = if div8 {
+        8 * read_u32_select(mut br, U32Coder.constant(16), U32Coder.constant(32), U32Coder.bits_offset(5, 1), U32Coder.bits_offset(9, 33))?
+    } else {
+        1 + read_u32_select(mut br, U32Coder.bits(6), U32Coder.bits_offset(8, 64), U32Coder.bits_offset(10, 320), U32Coder.bits_offset(12, 1344))?
+    }
+    let ratio: AspectRatio = aspect_ratio_from_u32(br.read(3)?.to_u32())?
+    let xsize: u32 = if ratio is .Unknown {
+        if div8 {
+            8 * read_u32_select(mut br, U32Coder.constant(16), U32Coder.constant(32), U32Coder.bits_offset(5, 1), U32Coder.bits_offset(9, 33))?
+        } else {
+            1 + read_u32_select(mut br, U32Coder.bits(6), U32Coder.bits_offset(8, 64), U32Coder.bits_offset(10, 320), U32Coder.bits_offset(12, 1344))?
+        }
+    } else {
+        map_aspect_ratio(ysize, ratio, 0).to_u32()
+    }
+    if xsize > 4096 || ysize > 4096 {
+        fail Error.ImageDimensionTooLarge
+    }
+    SizeHeader { xsize, ysize }
+}
+

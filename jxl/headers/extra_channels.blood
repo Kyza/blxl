@@ -1,0 +1,75 @@
+namespace jxl
+
+// Port of jxl-rs jxl/src/headers/ (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+// ── Extra channels ─────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+pub enum ExtraChannel { Alpha, Depth, SpotColor, SelectionMask, Black, CFA, Thermal, Reserved, Unknown, Optional }
+
+pub fn extra_channel_from_u32(v: u32) -> ExtraChannel fails { Error } {
+    if v == 0 { return ExtraChannel.Alpha }
+    if v == 1 { return ExtraChannel.Depth }
+    if v == 2 { return ExtraChannel.SpotColor }
+    if v == 3 { return ExtraChannel.SelectionMask }
+    if v == 4 { return ExtraChannel.Black }
+    if v == 5 { return ExtraChannel.CFA }
+    if v == 6 { return ExtraChannel.Thermal }
+    if v >= 7 && v <= 14 { return ExtraChannel.Reserved }
+    if v == 15 { return ExtraChannel.Unknown }
+    if v == 16 { return ExtraChannel.Optional }
+    fail Error.InvalidEnum { value: v }
+}
+
+@derive(Copy, Eq)
+pub struct ExtraChannelInfo {
+    pub ec_type: ExtraChannel,
+    pub bit_depth: BitDepth,
+    pub dim_shift: u32,
+    pub alpha_associated: bool,
+    pub spot_color: [f32; 4],
+    pub has_spot_color: bool,
+    pub cfa_channel: u32,
+}
+
+pub fn ExtraChannelInfo.default() -> ExtraChannelInfo {
+    ExtraChannelInfo {
+        ec_type: ExtraChannel.Alpha,
+        bit_depth: BitDepth.default(),
+        dim_shift: 0,
+        alpha_associated: false,
+        spot_color: [0.0, 0.0, 0.0, 0.0],
+        has_spot_color: false,
+        cfa_channel: 0,
+    }
+}
+
+pub fn read_extra_channel_info(mut br: BitReader) -> ExtraChannelInfo fails { Error } {
+    let all_default: bool = read_bool(mut br)?
+    if all_default { return ExtraChannelInfo.default() }
+    let ec_type: ExtraChannel = extra_channel_from_u32(read_enum_value(mut br)?)?
+    let bit_depth: BitDepth = read_bit_depth(mut br)?
+    let dim_shift: u32 = read_u32_select(mut br, U32Coder.constant(0), U32Coder.constant(3), U32Coder.constant(4), U32Coder.bits_offset(3, 1))?
+    let _name: Vec<u8> = read_bytes(mut br)?
+    let alpha_associated: bool = if ec_type is .Alpha { read_bool(mut br)? } else { false }
+    let spot_color: [f32; 4] = if ec_type is .SpotColor {
+        [read_f32(mut br)?, read_f32(mut br)?, read_f32(mut br)?, read_f32(mut br)?]
+    } else {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+    let cfa_channel: u32 = if ec_type is .CFA {
+        read_u32_select(mut br, U32Coder.constant(1), U32Coder.bits(2), U32Coder.bits_offset(4, 3), U32Coder.bits_offset(8, 19))?
+    } else {
+        0
+    }
+    if dim_shift > 3 { fail Error.InvalidEnum { value: dim_shift } }
+    ExtraChannelInfo {
+        ec_type,
+        bit_depth,
+        dim_shift,
+        alpha_associated,
+        spot_color,
+        has_spot_color: ec_type is .SpotColor,
+        cfa_channel,
+    }
+}
+

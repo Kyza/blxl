@@ -1,0 +1,43 @@
+namespace jxl
+
+// Port of jxl-rs jxl/src/headers/ (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+// ── Bit depth ──────────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+pub struct BitDepth {
+    pub floating_point_sample: bool,
+    pub bits_per_sample: u32,
+    pub exponent_bits_per_sample: u32,
+}
+
+pub fn BitDepth.default() -> BitDepth {
+    BitDepth { floating_point_sample: false, bits_per_sample: 8, exponent_bits_per_sample: 0 }
+}
+
+pub fn read_bit_depth(mut br: BitReader) -> BitDepth fails { Error } {
+    let floating_point_sample: bool = read_bool(mut br)?
+    let bits_per_sample: u32 = if floating_point_sample {
+        read_u32_select(mut br, U32Coder.constant(32), U32Coder.constant(16), U32Coder.constant(24), U32Coder.bits_offset(6, 1))?
+    } else {
+        read_u32_select(mut br, U32Coder.constant(8), U32Coder.constant(10), U32Coder.constant(12), U32Coder.bits_offset(6, 1))?
+    }
+    let exponent_bits_per_sample: u32 = if floating_point_sample { br.read(4)?.to_u32() + 1 } else { 0 }
+    if floating_point_sample {
+        if exponent_bits_per_sample < 2 || exponent_bits_per_sample > 8 {
+            fail Error.InvalidExponent { value: exponent_bits_per_sample }
+        }
+        let mantissa_bits: i32 = bits_per_sample.to_i32() - exponent_bits_per_sample.to_i32() - 1
+        if mantissa_bits < 2 || mantissa_bits > 23 {
+            fail Error.InvalidMantissa { value: mantissa_bits }
+        }
+    } else if bits_per_sample > 31 {
+        fail Error.InvalidBitsPerSample { value: bits_per_sample }
+    }
+    BitDepth { floating_point_sample, bits_per_sample, exponent_bits_per_sample }
+}
+
+/// Number of bits actually used per sample (integer depth).
+pub fn BitDepth.bits_per_sample_of(d: BitDepth) -> u32 {
+    d.bits_per_sample
+}
+

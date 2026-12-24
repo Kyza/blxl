@@ -14,13 +14,21 @@ Reference copies (read-only, outside this repo):
 |---|---|---|
 | `jxl/bit_reader.blood` | `jxl/src/bit_reader.rs` | done |
 | `jxl/error.blood` | `jxl/src/error.rs` (subset) | done |
-| `jxl/fields.blood` | `headers/encodings.rs` (U32, Varint, F16, Bool, String, Extensions), `decode.rs::unpack_signed` | done |
-| `jxl/headers.blood` | `headers/{size,bit_depth,color_encoding,extra_channels,image_metadata}.rs` | done |
-| `jxl/frame_header.blood` | `headers/frame_header.rs` | done |
+| `jxl/headers/fields.blood` | `headers/encodings.rs` (U32, Varint, F16, Bool, String, Extensions, enum coder), `decode.rs::unpack_signed` | done |
+| `jxl/headers/size.blood` | `headers/size.rs` | done |
+| `jxl/headers/bit_depth.blood` | `headers/bit_depth.rs` | done |
+| `jxl/headers/color_encoding.blood` | `headers/color_encoding.rs` | done |
+| `jxl/headers/extra_channels.blood` | `headers/extra_channels.rs` | done |
+| `jxl/headers/image_metadata.rs` -> `jxl/headers/image_metadata.blood` | `headers/image_metadata.rs` | done |
+| `jxl/headers/transform_data.blood` | `headers/transform_data.rs` | done |
+| `jxl/headers/file_header.blood` | `headers/mod.rs` FileHeader | done |
+| `jxl/headers/summary.blood` | human-readable header summary (blxl info) | done |
+| `jxl/headers/frame_header.blood` | `headers/frame_header.rs` | done |
+| `jxl/headers/fields.blood` | see above | done |
 | `jxl/util.blood` | `util/{bits,log2}.rs` | done |
 | `jxl/rect.blood` | `image/rect.rs` | done |
 | `jxl/image.blood` | `image/` (simplified `ImageF32`, `ImageI32`) | done (minimal) |
-| `jxl/permutation.blood` | `headers/permutation.rs` | Lehmer code done; entropy decode pending |
+| `jxl/headers/permutation.blood` | `headers/permutation.rs` | Lehmer code done; entropy decode pending |
 | `jxl/hybrid_uint.blood` | `entropy_coding/hybrid_uint.rs` | delegated (entropy subagent) |
 | `jxl/huffman.blood` | `entropy_coding/huffman.rs` | delegated (entropy subagent) |
 | `jxl/ans.blood` | `entropy_coding/ans.rs` | delegated (entropy subagent) |
@@ -28,9 +36,9 @@ Reference copies (read-only, outside this repo):
 | `jxl/entropy_decode.blood` | `entropy_coding/decode.rs` (Histograms, SymbolReader, LZ77) | delegated (entropy subagent) |
 | `jxl/tf.blood` | `color/tf.rs` (scalar) | delegated (tf subagent) |
 | `jxl/transforms.blood` | `jxl_transforms` crate (`idct2d`, `reinterpreting_dct2d`, `transform.rs`, `transform_map.rs`) | delegated (transforms subagent) |
-| `jxl/modular_header.blood` | `headers/modular.rs` | done |
-| `jxl/modular_predict.blood` | `frame/modular/predict.rs` | done (golden test passes) |
-| `jxl/box.blood` | `api/box_parser.rs` (simplified full-buffer) | done (jxlc/jxlp/jbrd/Exif/xml/jumb/jxll) |
+| `jxl/headers/modular.blood` | `headers/modular.rs` | done |
+| `jxl/modular/predict.blood` | `frame/modular/predict.rs` | done (golden test passes) |
+| `jxl/api/box.blood` | `api/box_parser.rs` (simplified full-buffer) | done (jxlc/jxlp/jbrd/Exif/xml/jumb/jxll) |
 | `jxl/quant_weights.blood` | `frame/quant_weights.rs` | pending |
 | `jxl/quantizer.blood` | `frame/quantizer.rs` | pending |
 | `jxl/coeff_order.blood` | `frame/coeff_order.rs` | pending |
