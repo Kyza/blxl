@@ -141,15 +141,20 @@ priv fn copy_pixels_row(mut pixels: Vec<ImageF32>, c: u64, src: [f32], width: u6
     }
 }
 
-/// Dequantizes a block, transforms it to pixels and writes them into `pixels`.
-/// `lf_image` is at block resolution; `lf_origin[c]` is the block coordinate of the LF group's
-/// origin for channel c.
-pub fn dequant_and_transform_to_pixels(quant_biases: [f32; 4], x_dm_multiplier: f32, b_dm_multiplier: f32, mut pixels: Vec<ImageF32>, inv_global_scale: f32, mut transform_buffer: Vec<Vec<f32>>, hshift: [u64; 3], vshift: [u64; 3], gx: u64, gy: u64, bx: u64, by: u64, sbx: [u64; 3], sby: [u64; 3], lf_image: Vec<ImageF32>, lf_origin_x: [u64; 3], lf_origin_y: [u64; 3], x_cc_mul: f32, b_cc_mul: f32, raw_quant: u32, transform_type: HfTransformType, num_blocks: u64, num_coeffs: u64, coeffs: Vec<Vec<i32>>, dequant_matrices: DequantMatrices, nz: [u64; 3]) {
-    let active: [bool; 3] = [
+/// Which colour channels are active at block `(bx, by)` for the given chroma shifts.
+priv fn channel_active(sbx: [u64; 3], sby: [u64; 3], hshift: [u64; 3], vshift: [u64; 3], bx: u64, by: u64) -> [bool; 3] {
+    [
         (sbx[0] << hshift[0].to_u32()) == bx && (sby[0] << vshift[0].to_u32()) == by,
         (sbx[1] << hshift[1].to_u32()) == bx && (sby[1] << vshift[1].to_u32()) == by,
         (sbx[2] << hshift[2].to_u32()) == bx && (sby[2] << vshift[2].to_u32()) == by,
     ]
+}
+
+/// Dequantizes a block, transforms it to pixels and writes them into `pixels`.
+/// `lf_image` is at block resolution; `lf_origin[c]` is the block coordinate of the LF group's
+/// origin for channel c.
+pub fn dequant_and_transform_to_pixels(quant_biases: [f32; 4], x_dm_multiplier: f32, b_dm_multiplier: f32, mut pixels: Vec<ImageF32>, inv_global_scale: f32, mut transform_buffer: Vec<Vec<f32>>, hshift: [u64; 3], vshift: [u64; 3], gx: u64, gy: u64, bx: u64, by: u64, sbx: [u64; 3], sby: [u64; 3], lf_image: Vec<ImageF32>, lf_origin_x: [u64; 3], lf_origin_y: [u64; 3], x_cc_mul: f32, b_cc_mul: f32, raw_quant: u32, transform_type: HfTransformType, num_blocks: u64, num_coeffs: u64, coeffs: Vec<Vec<i32>>, dequant_matrices: DequantMatrices, nz: [u64; 3]) {
+    let active: [bool; 3] = channel_active(sbx, sby, hshift, vshift, bx, by)
     let dc_only: [bool; 3] = [
         num_blocks == 1 && nz[0] == 0 && (nz[1] == 0 || x_cc_mul == 0.0),
         num_blocks == 1 && nz[1] == 0,
@@ -267,6 +272,7 @@ pub fn decode_vardct_group(group: u64, mut pass_bits: Vec<BitReader>, fh: FrameH
 
             let sbx: [u64; 3] = [bx >> hshift[0].to_u32(), bx >> hshift[1].to_u32(), bx >> hshift[2].to_u32()]
             let sby: [u64; 3] = [by >> vshift[0].to_u32(), by >> vshift[1].to_u32(), by >> vshift[2].to_u32()]
+            let active: [bool; 3] = channel_active(sbx, sby, hshift, vshift, bx, by)
 
             let coeffs: Vec<Vec<i32>> = [Vec.filled(num_coeffs, 0) for _ in 0..3]
             let block_nonzeros: [u64; 3] = [0, 0, 0]
@@ -276,6 +282,7 @@ pub fn decode_vardct_group(group: u64, mut pass_bits: Vec<BitReader>, fh: FrameH
                 let order_c: [u64; 3] = [1, 0, 2]
                 for oi in 0..3 {
                     let c: u64 = order_c[oi]
+                    if !active[c] { continue }
                     let predicted_nzeros: u64 = predict_num_nonzeros(num_nzeros[p * 3 + c], sbx[c], sby[c])
                     let block_context: u64 = bctx.block_context(quant_lf, raw_quant, shape_id, c)
                     let nonzero_context: u64 = bctx.nonzero_context(predicted_nzeros, block_context) + context_offset

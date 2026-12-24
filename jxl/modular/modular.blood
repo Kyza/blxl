@@ -139,13 +139,15 @@ pub fn build_modular_image(mut img: ModularImage) -> () fails { Error } {
             }
         }
     }
-    // Section 0 holds meta and small channels; everything else needs group sections.
+    // Section 0 holds the leading run of meta and small channels; jxl-rs uses take_while,
+    // so the first large channel ends the section-0 list.
     for i in 0..img.slots.len() {
         let s: ChannelSlot = img.slots[i]
         if s.is_meta || (s.width <= img.group_dim && s.height <= img.group_dim) {
             img.section0.push(s.buffer_id)
         } else {
             img.section0_only = false
+            break
         }
     }
 }
@@ -286,6 +288,120 @@ pub fn decode_modular_section0(mut img: ModularImage, global_tree: Option<Tree>,
     let section0: Vec<u64> = img.section0.clone()
     let buffers: [ModularChannel] = img.buffers.items.slice_mut(0, img.buffers.len())
     decode_modular_subbitstream(mut buffers, section0.view_of(), 0, header, true, global_tree, mut br)?
+}
+
+/// Finds the slot metadata for a buffer id (0-sized fallback if not coded).
+pub fn ModularImage.slot_of_buffer(img: ModularImage, bid: u64) -> ChannelSlot {
+    for s in img.slots {
+        if s.buffer_id == bid { return s }
+    }
+    ChannelSlot.new(bid, 0, 0, 0, 0, false, 8, .None)
+}
+
+/// The coded channel buffer ids belonging to a group section, in bitstream order.
+/// Section 0 = meta/small channels, 1 = LF groups, 2+pass = HF groups of that pass.
+pub fn modular_section_channel_ids(img: ModularImage, section: u64, pass: u64, fh: FrameHeader) -> Vec<u64> {
+    if section == 0 { return img.section0.clone() }
+    let min_shift: u64 = if section == 1 {
+        3
+    } else {
+        fh.passes.downsampling_bracket(pass).0
+    }
+    let max_shift: u64 = if section == 1 {
+        std.u64.MAX
+    } else {
+        fh.passes.downsampling_bracket(pass).1
+    }
+    let out: Vec<u64> = Vec.new()
+    let found_large: bool = false
+    for s in img.slots {
+        if !found_large {
+            if s.is_meta || (s.width <= img.group_dim && s.height <= img.group_dim) { continue }
+            found_large = true
+        }
+        if s.is_meta { continue }
+        let sh: u64 = if s.hshift < s.vshift { s.hshift.to_u64() } else { s.vshift.to_u64() }
+        if sh >= min_shift && sh <= max_shift { out.push(s.buffer_id) }
+    }
+    out
+}
+
+/// Decodes one modular group's tiles for `channel_ids` into the full-frame buffers.
+/// `tile_dim` is the group dimension in frame pixels; `group_x`/`group_y` are the group position.
+pub fn decode_modular_group_tiles(mut img: ModularImage, channel_ids: Vec<u64>, group_x: u64, group_y: u64, tile_dim: u64, stream_id: u64, global_tree: Option<Tree>, mut br: BitReader) -> () fails { Error } {
+    let tiles: Vec<ModularChannel> = Vec.new()
+    let tile_slots: Vec<ChannelSlot> = Vec.new()
+    let bids: Vec<u64> = Vec.new()
+    let oxs: Vec<u64> = Vec.new()
+    let oys: Vec<u64> = Vec.new()
+    let tws: Vec<u64> = Vec.new()
+    let ths: Vec<u64> = Vec.new()
+    for i in 0..channel_ids.len() {
+        let bid: u64 = channel_ids[i]
+        let slot: ChannelSlot = ModularImage.slot_of_buffer(img, bid)
+        let tile_w: u64 = tile_dim >> slot.hshift
+        let tile_h: u64 = tile_dim >> slot.vshift
+        let ox: u64 = group_x * tile_w
+        let oy: u64 = group_y * tile_h
+        let full_w: u64 = img.buffers[bid].width
+        let full_h: u64 = img.buffers[bid].height
+        let tw: u64 = if ox >= full_w { 0 } else {
+            let r: u64 = full_w - ox
+            if r < tile_w { r } else { tile_w }
+        }
+        let th: u64 = if oy >= full_h { 0 } else {
+            let r: u64 = full_h - oy
+            if r < tile_h { r } else { tile_h }
+        }
+        // jxl-rs with_buffers skips zero-sized tiles; they do not participate in channel numbering.
+        if tw == 0 || th == 0 { continue }
+        let tid: u64 = tiles.len()
+        tiles.push(ModularChannel.new_shifted(tw, th, slot.hshift, slot.vshift, slot.is_meta, slot.bit_depth))
+        tile_slots.push(ChannelSlot.new(tid, tw, th, slot.hshift, slot.vshift, slot.is_meta, slot.bit_depth, .None))
+        bids.push(bid)
+        oxs.push(ox)
+        oys.push(oy)
+        tws.push(tw)
+        ths.push(th)
+    }
+    let n: u64 = tiles.len()
+    if n == 0 { return }
+
+    let gh: GroupHeader = read_group_header(mut br)?
+    let tmp_out: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { tmp_out.push(i) }
+    let tmp: ModularImage = ModularImage {
+        buffers: tiles,
+        slots: tile_slots,
+        steps: Vec.new(),
+        header: gh.clone(),
+        output_buffers: tmp_out,
+        section0: Vec.new(),
+        section0_only: true,
+        num_color_channels: 0,
+        num_extra_channels: 0,
+        group_dim: tile_dim,
+    }
+    build_modular_image(mut tmp)?
+    let coded_ids: Vec<u64> = Vec.with_capacity(tmp.slots.len())
+    for sl in tmp.slots { coded_ids.push(sl.buffer_id) }
+    let coded_bufs: [ModularChannel] = tmp.buffers.items.slice_mut(0, tmp.buffers.len())
+    decode_modular_subbitstream(mut coded_bufs, coded_ids.view_of(), stream_id, gh, true, global_tree, mut br)?
+    finish_modular_image(mut tmp)
+
+    for i in 0..n {
+        let bid: u64 = bids[i]
+        let ox: u64 = oxs[i]
+        let oy: u64 = oys[i]
+        let tw: u64 = tws[i]
+        let th: u64 = ths[i]
+        let full_w: u64 = img.buffers[bid].width
+        for y in 0..th {
+            for x in 0..tw {
+                img.buffers[bid].data[(oy + y) * full_w + (ox + x)] = tmp.buffers[i].data[y * tw + x]
+            }
+        }
+    }
 }
 
 /// Applies the inverse transform steps (in reverse header order) so that the output channels hold

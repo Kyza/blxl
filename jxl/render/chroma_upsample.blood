@@ -4,12 +4,14 @@ namespace jxl
 // (HorizontalChromaUpsample, VerticalChromaUpsample).
 // BSD-3-Clause, Copyright (c) the JPEG XL Project Authors.
 
-/// Doubles the width of `channels[channel]` by linear interpolation.
-pub fn horizontal_chroma_upsample(mut channels: Vec<ImageF32>, channel: u64) -> () fails { Error } {
+/// Doubles the width of `channels[channel]` by linear interpolation, clipped to `target_width`.
+pub fn horizontal_chroma_upsample(mut channels: Vec<ImageF32>, channel: u64, target_width: u64) -> () fails { Error } {
     if channel >= channels.len() { fail Error.InvalidChannelCount }
     let width: u64 = channels[channel].width
     let height: u64 = channels[channel].height
-    let out: ImageF32 = ImageF32.new(width * 2, height)
+    let full_w: u64 = width * 2
+    let out_w: u64 = if target_width < full_w { target_width } else { full_w }
+    let out: ImageF32 = ImageF32.new(out_w, height)
     for y in 0..height {
         for x in 0..width {
             let prev: f32 = channels[channel].data[y * width + mirror_index(x.to_i64() - 1, width)]
@@ -17,19 +19,21 @@ pub fn horizontal_chroma_upsample(mut channels: Vec<ImageF32>, channel: u64) -> 
             let next: f32 = channels[channel].data[y * width + mirror_index(x.to_i64() + 1, width)]
             let left: f32 = prev.fma(0.25, cur * 0.75)
             let right: f32 = next.fma(0.25, cur * 0.75)
-            out.data[y * width * 2 + x * 2] = left
-            out.data[y * width * 2 + x * 2 + 1] = right
+            if x * 2 < out_w { out.data[y * out_w + x * 2] = left }
+            if x * 2 + 1 < out_w { out.data[y * out_w + x * 2 + 1] = right }
         }
     }
     channels[channel] = out
 }
 
-/// Doubles the height of `channels[channel]` by linear interpolation.
-pub fn vertical_chroma_upsample(mut channels: Vec<ImageF32>, channel: u64) -> () fails { Error } {
+/// Doubles the height of `channels[channel]` by linear interpolation, clipped to `target_height`.
+pub fn vertical_chroma_upsample(mut channels: Vec<ImageF32>, channel: u64, target_height: u64) -> () fails { Error } {
     if channel >= channels.len() { fail Error.InvalidChannelCount }
     let width: u64 = channels[channel].width
     let height: u64 = channels[channel].height
-    let out: ImageF32 = ImageF32.new(width, height * 2)
+    let full_h: u64 = height * 2
+    let out_h: u64 = if target_height < full_h { target_height } else { full_h }
+    let out: ImageF32 = ImageF32.new(width, out_h)
     for y in 0..height {
         let y_prev: u64 = mirror_index(y.to_i64() - 1, height)
         let y_next: u64 = mirror_index(y.to_i64() + 1, height)
@@ -39,8 +43,8 @@ pub fn vertical_chroma_upsample(mut channels: Vec<ImageF32>, channel: u64) -> ()
             let next: f32 = channels[channel].data[y_next * width + x]
             let up: f32 = prev.fma(0.25, cur * 0.75)
             let down: f32 = next.fma(0.25, cur * 0.75)
-            out.data[y * 2 * width + x] = up
-            out.data[(y * 2 + 1) * width + x] = down
+            if y * 2 < out_h { out.data[y * 2 * width + x] = up }
+            if y * 2 + 1 < out_h { out.data[(y * 2 + 1) * width + x] = down }
         }
     }
     channels[channel] = out
