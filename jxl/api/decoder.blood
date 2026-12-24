@@ -860,7 +860,7 @@ pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, 
     hf_meta.quant_lf = quant_lf
 
     // ── HfGlobal ──────────────────────────────────────────────────────────────────────────────
-    let dequant_matrices: DequantMatrices = DequantMatrices.decode(fh, quant_params, lf_quant, global_tree, mut br)?
+    let dequant_matrices: DequantMatrices = DequantMatrices.decode(fh, quant_params, lf_quant, global_tree, mut br, quant_table_mask_for_transform_map(hf_meta.transform_map))?
     let num_histo_bits: u32 = ceil_log2_u64(fh.num_groups()).to_u32()
     let num_histograms: u64 = br.read(num_histo_bits)? + 1
     let pass_data: Vec<PassDecodeData> = Vec.new()
@@ -940,6 +940,31 @@ priv fn decode_vardct_modular_tiles(mut modular_img: ModularImage, modular_hf_id
     }
 }
 
+/// Staged modular HF tiles of one VarDCT group, for parallel decoding.
+pub struct VardctModularStaging {
+    pub stages: Vec<ModularGroupStaging>,
+    pub err: Option<Error>,
+}
+
+/// Decodes the modular HF tiles of one VarDCT group into staging buffers (does not touch
+/// `modular_img`), mirroring `decode_vardct_modular_tiles`.
+priv fn decode_vardct_modular_tiles_staged(modular_img: ModularImage, modular_hf_ids: Vec<Vec<u64>>, g: u64, sgx: u64, fh: FrameHeader, num_lf_groups: u64, num_groups: u64, global_tree: Option<Tree>, mut pass_bits: Vec<BitReader>) -> VardctModularStaging {
+    let gx: u64 = g % sgx
+    let gy: u64 = g / sgx
+    let stages: Vec<ModularGroupStaging> = Vec.new()
+    for p in 0..fh.passes.num_passes.to_u64() {
+        let hf_ids: Vec<u64> = modular_hf_ids[p]
+        if hf_ids.len() == 0 { continue }
+        let stream_id: u64 = 1 + num_lf_groups * 3 + 17 + num_groups * p + g
+        let res: Result<ModularGroupStaging, Error> = try decode_modular_group_to_staging(modular_img, hf_ids, gx, gy, fh.group_dim(), stream_id, global_tree, mut pass_bits[p])
+        match res {
+            .Ok(st) => stages.push(st),
+            .Err(e) => return VardctModularStaging { stages, err: .Some(e) },
+        }
+    }
+    VardctModularStaging { stages, err: .None }
+}
+
 /// Decodes a multi-section VarDCT frame (single pass) to frame planes.
 pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
 
@@ -1004,7 +1029,7 @@ pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader,
     let hg: SectionSpan = spans[1 + num_lf_groups]
     let hsec: [u8] = data[hg.start..hg.start + hg.len]
     let hbr: BitReader = BitReader.new(hsec)
-    let dequant_matrices: DequantMatrices = DequantMatrices.decode(fh, quant_params, lf_quant, global_tree, mut hbr)?
+    let dequant_matrices: DequantMatrices = DequantMatrices.decode(fh, quant_params, lf_quant, global_tree, mut hbr, quant_table_mask_for_transform_map(hf_meta.transform_map))?
     let num_histo_bits: u32 = ceil_log2_u64(num_groups).to_u32()
     let num_histograms: u64 = hbr.read(num_histo_bits)? + 1
     let pass_data: Vec<PassDecodeData> = Vec.new()
@@ -1054,14 +1079,22 @@ pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader,
         for c in 0..3u64 {
             blit_vardct_plane(mut pixels[c].data.view_of_mut(), results, c, pixels[c].width, pixels[c].height, sgx, gd >> fh.vshift(c))
         }
-        for g in 0..num_groups {
+        // The modular HF tiles share their bitstreams with the VarDCT groups; decode them in
+        // parallel into staging buffers, then splice in group order.
+        let modular_results: Vec<VardctModularStaging> = std.tasks.par_map<u64, VardctModularStaging>(group_ids.view_of(), |g: u64| -> VardctModularStaging {
             let pass_bits: Vec<BitReader> = Vec.with_capacity(fh.passes.num_passes.to_u64())
             for p in 0..fh.passes.num_passes.to_u64() {
                 let span: SectionSpan = spans[2 + num_lf_groups + num_groups * p + g]
                 let sec: [u8] = data[span.start..span.start + span.len]
                 pass_bits.push(BitReader.from_state(sec, results[g].pass_states[p]))
             }
-            decode_vardct_modular_tiles(mut modular_img, modular_hf_ids, g, sgx, fh, num_lf_groups, num_groups, global_tree, mut pass_bits)?
+            decode_vardct_modular_tiles_staged(modular_img, modular_hf_ids, g, sgx, fh, num_lf_groups, num_groups, global_tree, mut pass_bits)
+        })
+        for g in 0..num_groups {
+            if modular_results[g].err is .Some(e) { fail e }
+            for st in modular_results[g].stages {
+                apply_modular_group_staging(mut modular_img, st.plan, st.tiles)
+            }
         }
     } else {
         for g in 0..num_groups {

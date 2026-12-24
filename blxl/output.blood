@@ -146,6 +146,32 @@ pub fn npy_bytes_f32(xsize: u64, ysize: u64, num_channels: u64, num_frames: u64,
     b.into_vec()
 }
 
+/// Little-endian float32 bytes for a run of samples.
+pub fn npy_samples_bytes(data: [f32]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() * 4)
+    for v in data {
+        b.push_u32_le(v.to_bits())
+    }
+    b.into_vec()
+}
+
+/// Writes a NumPy float32 4D array to `path` in bounded chunks, so the whole `.npy`
+/// payload never needs a second full-frame buffer.
+pub fn write_npy_f32(path: str, xsize: u64, ysize: u64, num_channels: u64, num_frames: u64, data: [f32]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hdr: Vec<u8> = npy_header(xsize, ysize, num_channels, num_frames)
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, hdr.view_of())?
+    let chunk_floats: u64 = 65536
+    let i: u64 = 0
+    while i < data.len() {
+        let n: u64 = if data.len() - i < chunk_floats { data.len() - i } else { chunk_floats }
+        let chunk: Vec<u8> = npy_samples_bytes(data[i..i + n])
+        std.sys.Fs.write_all(fd, chunk.view_of())?
+        i += n
+    }
+}
+
 // ── Tests ──────────────────────────────────────────────────────────────────────────────────────
 
 test "ppm header and payload" {
@@ -176,6 +202,16 @@ test "png signature, IHDR and chunk CRCs" {
     // ends with IEND
     let n: u64 = out.len()
     assert out[n - 8] == 'I' && out[n - 7] == 'E' && out[n - 6] == 'N' && out[n - 5] == 'D'
+}
+
+test "npy_bytes_f32 matches header plus sample bytes" {
+    let data: [f32] = [0.0, 1.0, -0.5, 123.25]
+    let full: Vec<u8> = npy_bytes_f32(2, 1, 2, 1, data)
+    let hdr: Vec<u8> = npy_header(2, 1, 2, 1)
+    let samples: Vec<u8> = npy_samples_bytes(data)
+    assert full.len() == hdr.len() + samples.len()
+    for i in 0..hdr.len() { assert full[i] == hdr[i] }
+    for i in 0..samples.len() { assert full[hdr.len() + i] == samples[i] }
 }
 
 test "npy header matches libjxl shape text" {

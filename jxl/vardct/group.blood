@@ -47,10 +47,59 @@ pub fn adjust_quant_bias(quant_i: i32, bias_c: f32, bias_num: f32) -> f32 {
 
 // ── Coefficient decoding ──────────────────────────────────────────────────────────────────────
 
+/// Specialized nonzero-coefficient loop for the common ANS, no-LZ77 histograms: keeps the
+/// codes variant, context map and uint configs hoisted out of the per-coefficient loop.
+@overflow(wrap)
+priv fn decode_channel_coeffs_ans(mut current_coeffs: [i32], permutation: [u32], num_blocks: u64, num_coeffs: u64, log_num_blocks: u64, histo_offset: u64, shift: u32, nonzeros_in: u64, mut reader: SymbolReader, ans: AnsCodes, context_map: [u8], uint_configs: [HybridUint], mut br: BitReader) -> () fails { Error } {
+    let nonzeros: u64 = nonzeros_in
+    let prev_var: u64 = if nonzeros > num_coeffs / 16 { 0 } else { 1 }
+    let nz_ctx_var: u64 = histo_offset + COEFF_NUM_NONZERO_CONTEXT[shrc(nonzeros, log_num_blocks) & 63]
+    let nz_left: u64 = nonzeros
+    let state: u32 = reader.ans_reader.state
+    let cm_len: u64 = context_map.len()
+    let uc_len: u64 = uint_configs.len()
+    let shift_i32: i32 = shift.to_i32()
+    for k in num_blocks..num_coeffs {
+        let ctx: u64 = nz_ctx_var + COEFF_FREQ_CONTEXT[(k >> log_num_blocks) & 63] + prev_var
+        let cluster: u64 = if ctx < cm_len { context_map[ctx].to_u64() } else { 0 }
+        let pair: (u32, u32) = ans.read(mut br, state, cluster)?
+        state = pair.1
+        // Token 0 always decodes to coefficient 0 (split_token >= 1), the common case.
+        if pair.0 == 0 {
+            prev_var = 0
+            continue
+        }
+        let uint: HybridUint = if cluster < uc_len {
+            uint_configs[cluster]
+        } else {
+            HybridUint { split_token: 1, split_exponent: 0, msb_in_token: 0, lsb_in_token: 0 }
+        }
+        let u: u32 = uint.read(pair.0, mut br)?
+        let coeff: i32 = unpack_signed(u) << shift_i32
+        let coeff_index: u64 = permutation[k].to_u64()
+        current_coeffs[coeff_index] = current_coeffs[coeff_index].wrapping_add(coeff)
+        nz_left -= 1
+        if nz_left == 0 { break }
+        prev_var = 1
+        nz_ctx_var = histo_offset + COEFF_NUM_NONZERO_CONTEXT[shrc(nz_left, log_num_blocks) & 63]
+    }
+    reader.ans_reader.state = state
+    if nz_left != 0 { fail Error.EndOfBlockResidualNonZeros }
+}
+
 /// Decodes the nonzero coefficients of one channel of one block.
 @overflow(wrap)
-pub fn decode_channel_coeffs(mut current_coeffs: Vec<i32>, permutation: [u32], num_blocks: u64, num_coeffs: u64, log_num_blocks: u64, histo_offset: u64, shift: u32, nonzeros_in: u64, mut reader: SymbolReader, histograms: Histograms, mut br: BitReader) -> () fails { Error } {
+pub fn decode_channel_coeffs(mut current_coeffs: [i32], permutation: [u32], num_blocks: u64, num_coeffs: u64, log_num_blocks: u64, histo_offset: u64, shift: u32, nonzeros_in: u64, mut reader: SymbolReader, histograms: Histograms, mut br: BitReader) -> () fails { Error } {
     if nonzeros_in == 0 { return }
+    if !histograms.lz77_params.enabled {
+        match histograms.codes {
+            .Ans(ans) => {
+                decode_channel_coeffs_ans(mut current_coeffs, permutation, num_blocks, num_coeffs, log_num_blocks, histo_offset, shift, nonzeros_in, mut reader, ans, histograms.context_map, histograms.uint_configs, mut br)?
+                return
+            },
+            .Huffman(_) => {},
+        }
+    }
     let nonzeros: u64 = nonzeros_in
     let prev: u64 = if nonzeros > num_coeffs / 16 { 0 } else { 1 }
     let nz_ctx: u64 = histo_offset + COEFF_NUM_NONZERO_CONTEXT[shrc(nonzeros, log_num_blocks) & 63]
@@ -333,7 +382,7 @@ pub fn decode_vardct_group(group: u64, mut pass_bits: Vec<BitReader>, fh: FrameH
                     block_nonzeros[c] += nonzeros
                     let histo_offset: u64 = bctx.zero_density_context_offset(block_context) + context_offset
                     let order_idx: u64 = shape_id * 3 + c
-                    decode_channel_coeffs(mut coeffs[c], pass_data[p].coeff_orders[order_idx].entries.view_of(), num_blocks, num_coeffs, log_num_blocks, histo_offset, pass_info[p].shift, nonzeros, mut pass_info[p].reader, pass_data[p].histograms, mut pass_bits[p])?
+                    decode_channel_coeffs(mut coeffs[c].view_of_mut(), pass_data[p].coeff_orders[order_idx].entries.view_of(), num_blocks, num_coeffs, log_num_blocks, histo_offset, pass_info[p].shift, nonzeros, mut pass_info[p].reader, pass_data[p].histograms, mut pass_bits[p])?
                 }
             }
 

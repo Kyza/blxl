@@ -662,18 +662,38 @@ pub fn DequantMatrices.matrix(m: DequantMatrices, quant_kind: HfTransformType, c
     table[start..start + num]
 }
 
+/// Bit `i` set when table `i` is used by `transform_map`; unused tables are skipped by
+/// `DequantMatrices.decode` (table 15 alone is 256x256x3 interpolated weights).
+pub fn quant_table_mask_for_transform_map(transform_map: ImageI32) -> u32 {
+    let mask: u32 = 0
+    for by in 0..transform_map.height {
+        for bx in 0..transform_map.width {
+            let raw: i32 = transform_map.data[by * transform_map.width + bx]
+            if raw < 128 { continue }
+            let transform_type: HfTransformType = hf_transform_from_u32((raw & 127).to_u32()) ?? HfTransformType.Dct
+            mask = mask | (1u32 << quant_table_index_for_strategy(transform_type).to_u32())
+        }
+    }
+    mask
+}
+
 pub fn DequantMatrices.decode(
     frame_header: FrameHeader,
     quant_params: QuantizerParams,
     lf_quant: LfQuantFactors,
     global_tree: Option<Tree>,
     mut br: BitReader,
+    used_mask: u32,
 ) -> DequantMatrices fails { Error } {
     let all_default: bool = br.read(1)? == 1
 
     let tables: Vec<Vec<f32>> = Vec.with_capacity(17)
     if all_default {
         for i in 0..17 {
+            if (used_mask & (1u32 << i.to_u32())) == 0 {
+                tables.push(Vec.new())
+                continue
+            }
             let table: Vec<f32> = table_from_encoding(QuantEncoding.Library, i)?
             tables.push(table)
         }
@@ -691,6 +711,10 @@ pub fn DequantMatrices.decode(
                 global_tree,
                 mut br,
             )?
+            if (used_mask & (1u32 << i.to_u32())) == 0 {
+                tables.push(Vec.new())
+                continue
+            }
             let table: Vec<f32> = table_from_encoding(encoding, i)?
             tables.push(table)
         }
