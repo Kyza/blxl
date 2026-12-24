@@ -208,3 +208,28 @@ pub fn decode_modular_subbitstream(mut buffers: [ModularChannel], channel_ids: [
     }
     reader.check_final_state(tree.histograms, mut br)?
 }
+
+/// Decodes one raw quant table from the modular stream `QuantTable(index)`.
+/// Port of jxl-rs `frame/modular/mod.rs` `decode_quant_table`.
+pub fn decode_quant_table(index: u64, frame_header: FrameHeader, required_size_x: u64, required_size_y: u64, global_tree: Option<Tree>, mut br: BitReader) -> Vec<i32> fails { Error } {
+    let buffers: Vec<ModularChannel> = Vec.new()
+    for _ in 0..3 {
+        buffers.push(ModularChannel.new_shifted(required_size_x, required_size_y, 0, 0, false, 8))
+    }
+    let ids: Vec<u64> = [0u64, 1, 2]
+    let stream_id: u64 = 1 + frame_header.num_lf_groups() * 3 + index
+    let hdr: GroupHeader = GroupHeader.default()
+    let bufs: [ModularChannel] = buffers.items.slice_mut(0, 3)
+    decode_modular_subbitstream(mut bufs, ids.view_of(), stream_id, hdr, false, global_tree, mut br)?
+    let qtable: Vec<i32> = Vec.with_capacity(required_size_x * required_size_y * 3)
+    for c in 0..3 {
+        for y in 0..required_size_y {
+            for x in 0..required_size_x {
+                let entry: i32 = buffers[c].data[y * required_size_x + x]
+                if entry <= 0 { fail Error.Other }
+                qtable.push(entry)
+            }
+        }
+    }
+    qtable
+}
