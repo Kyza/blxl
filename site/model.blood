@@ -1,0 +1,166 @@
+namespace site
+
+// Pure state and text helpers for the showcase page (no `ui` dependency, so the
+// `site` package's tests run without linking the native `pkg/ui` host).
+
+// Actions requested by the UI and consumed by the browser glue (`site/site.js`).
+pub const ACTION_NONE: u32 = 0u32
+pub const ACTION_PICK: u32 = 1u32
+pub const ACTION_DOWNLOAD: u32 = 2u32
+pub const ACTION_OPEN_BLXL: u32 = 3u32
+pub const ACTION_OPEN_BLOOD: u32 = 4u32
+pub const ACTION_OPEN_LIBJXL: u32 = 5u32
+pub const ACTION_OPEN_JXLRS: u32 = 6u32
+pub const ACTION_SCROLL_TOP: u32 = 7u32
+pub const ACTION_SCROLL_BOTTOM: u32 = 8u32
+pub const ACTION_COPY_COMMANDS: u32 = 9u32
+pub const ACTION_SAMPLE_GRADIENT_LOSSLESS: u32 = 10u32
+pub const ACTION_SAMPLE_GRADIENT_LOSSY: u32 = 11u32
+pub const ACTION_SAMPLE_ORIENTATION: u32 = 12u32
+pub const ACTION_OPEN_ISO: u32 = 13u32
+pub const ACTION_SAMPLE_HAS_PERMUTATION: u32 = 14u32
+
+// Result kinds passed to `apply_result` / `site_set_result`.
+pub const KIND_ERROR: u32 = 0u32
+pub const KIND_DECODED: u32 = 1u32
+pub const KIND_ENCODED: u32 = 2u32
+pub const KIND_WORKING: u32 = 3u32
+
+// Exact converter status strings (docs/SITE_SPEC.md section 5.3) used by the Blood UI.
+pub const STATUS_IDLE: str = "waiting for a file"
+pub const STATUS_WORKING: str = "converting…"
+pub const STATUS_UNKNOWN: str = "conversion failed"
+
+@derive(Copy, Eq)
+pub enum Msg {
+    PickFile
+    Download
+    OpenGitHub
+    OpenBlood
+    OpenLibjxl
+    OpenJxlrs
+    OpenIso
+    ScrollTop
+    ScrollBottom
+    CopyCommands
+    SampleGradientLossless
+    SampleGradientLossy
+    SampleOrientation
+    SampleHasPermutation
+    TabLibrary
+    TabCli
+    TabWasm
+    Noop
+}
+
+pub struct Model {
+    status_text: str = ""
+    status_error: bool = false
+    file_name: str = ""
+    output_name: str = ""
+    input_len: u64 = 0u64
+    output_len: u64 = 0u64
+    elapsed_tenths_ms: u64 = 0u64
+    has_result: bool = false
+    kind: u32 = 0u32
+    action: u32 = ACTION_NONE
+    tab: u64 = 0u64
+}
+
+pub fn bytes_to_text(data: [u8]) -> str {
+    std.text.from_utf8_lossy(data)
+}
+
+/// Human-readable byte count (B, KB, MB) matching the original page's formatter.
+pub fn format_bytes(n: u64) -> str {
+    if n < 1024u64 {
+        return "${n} B"
+    }
+    if n < 1048576u64 {
+        let tenths: u64 = (n * 10u64 + 512u64) / 1024u64
+        return "${tenths / 10u64}.${tenths % 10u64} KB"
+    }
+    let hundredths: u64 = (n * 100u64 + 524288u64) / 1048576u64
+    let frac: u64 = hundredths % 100u64
+    let pad: str = if frac < 10u64 { "0${frac}" } else { "${frac}" }
+    "${hundredths / 100u64}.${pad} MB"
+}
+
+/// Milliseconds with one decimal (`tenths_ms` = elapsed * 10).
+pub fn format_ms(tenths_ms: u64) -> str {
+    "${tenths_ms / 10u64}.${tenths_ms % 10u64} ms"
+}
+
+/// Output file name: strip the last extension and add `.png` (decoded) or `.jxl` (encoded).
+pub fn output_name(file_name: str, decoded: bool) -> str {
+    let ext: str = if decoded { ".png" } else { ".jxl" }
+    let none: u64 = std.u64.MAX
+    let dot: u64 = none
+    loop (i: u64 = 0) {
+        if i >= file_name.len() { break () }
+        if file_name.byte(i) == '.' { dot = i }
+        continue(i + 1)
+    }
+    if dot == none { return "${file_name}${ext}" }
+    "${file_name[0..dot]}${ext}"
+}
+
+pub fn status_decoded(width: u64, height: u64, channels: u64) -> str {
+    "decoded ${width} × ${height} (${channels} channels)"
+}
+
+pub fn status_encoded(width: u64, height: u64) -> str {
+    "encoded ${width} × ${height} lossless"
+}
+
+/// Applies a converter result to `s`. Kind is one of `KIND_*`.
+pub fn apply_result(
+    mut s: Model,
+    kind: u32,
+    width: u32,
+    height: u32,
+    channels: u32,
+    file_name: str,
+    in_len: u64,
+    out_len: u64,
+    elapsed_tenths_ms: u64,
+    error_text: str,
+) {
+    s.kind = kind
+    if kind == KIND_WORKING {
+        s.status_text = STATUS_WORKING
+        s.status_error = false
+        s.has_result = false
+        s.file_name = ""
+        s.output_name = ""
+        s.input_len = 0u64
+        s.output_len = 0u64
+        s.elapsed_tenths_ms = 0u64
+        return
+    }
+    if kind == KIND_ERROR {
+        s.status_text = if error_text.len() == 0u64 { STATUS_UNKNOWN } else { error_text.clone() }
+        s.status_error = true
+        s.has_result = false
+        s.file_name = ""
+        s.output_name = ""
+        s.input_len = 0u64
+        s.output_len = 0u64
+        s.elapsed_tenths_ms = 0u64
+        return
+    }
+    s.status_error = false
+    s.has_result = true
+    s.file_name = file_name.clone()
+    s.output_name = output_name(file_name, kind == KIND_DECODED)
+    s.input_len = in_len
+    s.output_len = out_len
+    s.elapsed_tenths_ms = elapsed_tenths_ms
+    s.status_text = if kind == KIND_DECODED {
+        status_decoded(width.to_u64(), height.to_u64(), channels.to_u64())
+    } else if kind == KIND_ENCODED {
+        status_encoded(width.to_u64(), height.to_u64())
+    } else {
+        STATUS_UNKNOWN
+    }
+}

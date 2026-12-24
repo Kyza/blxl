@@ -26,8 +26,9 @@ blood run site.main                    # writes the showcase site to site/dist
   the Blood decoder, `jxl_cli` and `djxl`.
 - **Drop-in CLIs**: `blxl`, `djxl`, `cjxl` reproduce libjxl v0.13.0's help text, option
   parsing, output formats and messages for the supported feature set.
-- **Self-contained WebAssembly converter**: `jxl_wasm` exports `blxl_decode` / `blxl_encode`
-  for the Blood-generated showcase site.
+- **Self-contained WebAssembly converter**: `jxl_wasm` exports `blxl_decode` / `blxl_encode`;
+  the showcase site runs the codec in a Web Worker (`worker.js` + `codec.wasm`) and draws its
+  page with the Blood native UI (`pkg/ui` + `ui.web.Surface`).
 
 ## Repository layout
 
@@ -49,7 +50,8 @@ blood run site.main                    # writes the showcase site to site/dist
 | `djxl/`, `cjxl/` | Thin standalone wrapper packages for the drop-in binaries |
 | `tools/` | Blood dev tools: `dump`, `compare` (diff against `djxl`), `encode` |
 | `jxl_wasm/` | WebAssembly converter exports (`blxl_decode`, `blxl_encode`) |
-| `site/` | Blood showcase site generator (writes `site/dist`) |
+| `site/` | Showcase site generator, pure UI model and tests (package `site`) |
+| `site/ui/` | Showcase page as a Blood native UI app (`pkg/ui`, `ui.web.Surface`, package `site.ui`) |
 | `bench/` | Benchmark harness (blxl vs libjxl vs jxl-rs) |
 | `licenses/` | BSD-3-Clause LICENSE and PATENTS from libjxl and jxl-rs |
 | `testdata/` | Small JPEG XL fixtures used by the tests |
@@ -128,13 +130,34 @@ bitstream; the implementation follows the final standard.
 
 ## Showcase site
 
+The showcase site is a Blood native UI app (`pkg/ui` + `ui.web.Surface`) built to wasm32,
+with the JPEG XL codec running in a Web Worker. The normative specification is
+[docs/SITE_SPEC.md](docs/SITE_SPEC.md).
+
 ```sh
 export BLOOD_WASM_LD="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/wasm-ld"
-blood build jxl_wasm.root --target wasm32-unknown-unknown --emit cdylib -o ./bin/blxl.wasm
-blood run site.main                    # writes site/dist/{index.html,styles.css,app.js,blxl.wasm}
+blood build jxl_wasm.root --target wasm32-unknown-unknown --emit cdylib -o ./bin/codec.wasm
+blood build site.ui --target wasm32-unknown-unknown --emit cdylib -o ./bin/surface.wasm
+blood run site.main -- --wasm ./bin/surface.wasm --codec ./bin/codec.wasm --out site/dist
+cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 ```
 
-The generated `site/dist` is deployed from the `gh-pages` branch.
+`site/ui` (package `site.ui`) draws the whole page with Blood UI widgets using `ui.Theme.dark()`,
+`ui.tokens` and `ui.kit`; `site/` (package `site`) holds the pure `Model`/text helpers, its tests
+and the generator. The generated `site/dist` contains the minimal `index.html`, `site.js`,
+`codec-worker.js`, the copied `ui.web` host JS, `ui.wgsl`, `surface.wasm`, `codec.wasm`,
+`samples/` and `.nojekyll`.
+
+`.github/workflows/site.yml` rebuilds the site on pushes to `trunk` (paths under `site/`,
+`jxl/`, `jxl_wasm/`, `testdata/`, `workspace.blood`, `package.lock`, the workflow file) and on
+`workflow_dispatch`: the build job uploads the `site-dist` artifact and the Pages artifact, and
+the deploy job publishes `site/dist` to GitHub Pages with `actions/configure-pages` +
+`actions/deploy-pages` only on `trunk` pushes when the repository is public
+(`github.event.repository.private == false`). The repository is intentionally private, so
+there is no deploy until it becomes public; once public, enable Pages in repository
+Settings → Pages → Build and deployment → Source: GitHub Actions. If Pages is not enabled,
+the build job and `site-dist` artifact still succeed and only the deploy job fails. See
+[docs/DEPLOY.md](docs/DEPLOY.md) for details.
 
 ## License and provenance
 

@@ -1,0 +1,85 @@
+name: site
+
+on:
+  push:
+    branches: [trunk]
+    paths:
+      - "site/**"
+      - "jxl/**"
+      - "jxl_wasm/**"
+      - "testdata/**"
+      - "workspace.blood"
+      - "package.lock"
+      - ".github/workflows/site.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.22
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.22
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install clang and wasm-ld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Build codec wasm
+        env:
+          BLOOD_WASM_LD: /usr/bin/wasm-ld
+        run: blood build jxl_wasm.root --target wasm32-unknown-unknown --emit cdylib -o ./bin/codec.wasm
+
+      - name: Build site wasm
+        env:
+          BLOOD_WASM_LD: /usr/bin/wasm-ld
+        run: blood build site.ui --target wasm32-unknown-unknown --emit cdylib -o ./bin/surface.wasm
+
+      - name: Generate site
+        run: blood run site.main -- --wasm ./bin/surface.wasm --codec ./bin/codec.wasm --out site/dist
+
+      - name: Upload site artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: site-dist
+          path: site/dist
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/dist
+
+  deploy:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/trunk' && github.event.repository.private == false
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

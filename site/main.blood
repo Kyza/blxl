@@ -1,474 +1,56 @@
 namespace site
 
-// Showcase website generator for blxl.
-// `blood run site.main [-- --out DIR] [--wasm FILE]` writes the static site:
-//   index.html, styles.css, app.js, blxl.wasm
+// Showcase site generator for blxl.
+//
+// `blood run site.main [-- --out DIR] [--wasm FILE] [--codec FILE]` writes the static site:
+//   index.html, site.js, codec-worker.js, abi.js, trap.js, host.js, window.js, render.js,
+//   editor.js, ui.wgsl, surface.wasm, codec.wasm, .nojekyll, samples/*
+//
+// The page itself is a Blood native UI (`site/ui/app.blood`, package `site.ui`) compiled to
+// wasm32 with the `ui.web` browser host. The JPEG XL codec runs in a Web Worker
+// (`codec-worker.js`) over a separate `codec.wasm` built from `jxl_wasm`. The generator finds
+// the fetched `ui.web` and `ui` packages in `.blood/pkgs`, copies their browser host files and
+// shaders, and applies small patches so `site.js` can reach the wasm instance opened by the host.
 
-pub const INDEX_HTML: str = r##"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>blxl — JPEG XL in Blood</title>
-<meta name="description" content="blxl: a JPEG XL (ISO/IEC 18181) decoder and encoder written in Blood, compiled to WebAssembly.">
-<link rel="stylesheet" href="styles.css">
-</head>
-<body>
-<header class="hero">
-  <div class="hero-inner">
-    <p class="eyebrow">ISO/IEC 18181 · JPEG XL</p>
-    <h1>blxl</h1>
-    <p class="tagline">A JPEG XL codec written in <strong>Blood</strong>.</p>
-    <p class="sub">Decode and encode right here in your browser. Everything runs locally in WebAssembly — nothing is uploaded.</p>
-    <nav class="links">
-      <a href="https://github.com/Kyza/blxl">GitHub</a>
-      <a href="#converter">Converter</a>
-      <a href="#status">What works</a>
-    </nav>
-  </div>
-</header>
+const UI_WEB_FILES: [str; 6] = ["abi.js", "trap.js", "host.js", "window.js", "render.js", "editor.js"]
 
-<main>
-  <section id="converter" class="card">
-    <h2>Converter</h2>
-    <p class="muted">Pick a <code>.jxl</code> file to decode it to PNG, or pick any image to encode it as a lossless JPEG XL codestream (up to 1024 × 1024).</p>
-    <label class="drop" id="drop">
-      <input type="file" id="file" accept=".jxl,image/*">
-      <span class="drop-title">Choose an image or drop it here</span>
-      <span class="drop-sub">.jxl → PNG preview · PNG / JPEG / WebP → .jxl (lossless)</span>
-    </label>
-    <p class="status" id="statusLine" role="status"></p>
-    <div class="result" id="result" hidden>
-      <div class="preview"><canvas id="canvas"></canvas></div>
-      <dl class="stats">
-        <dt>File</dt><dd id="statFile">—</dd>
-        <dt>Input</dt><dd id="statIn">—</dd>
-        <dt>Output</dt><dd id="statOut">—</dd>
-        <dt>Time</dt><dd id="statTime">—</dd>
-      </dl>
-      <a id="download" class="button" download>Download</a>
-    </div>
-  </section>
+const SAMPLE_NAMES: [str; 4] = [
+    "gradient_lossless.jxl",
+    "gradient_lossy.jxl",
+    "orientation2_flip_horizontal.jxl",
+    "has_permutation.jxl",
+]
+const SAMPLE_SOURCES: [str; 4] = [
+    "testdata/gradient_lossless.jxl",
+    "testdata/gradient_lossy.jxl",
+    "testdata/jxl-rs/orientation2_flip_horizontal.jxl",
+    "testdata/jxl-rs/has_permutation.jxl",
+]
 
-  <section id="status" class="grid">
-    <article class="card small">
-      <h3>Decoder</h3>
-      <p>VarDCT and Modular frames, ANS + prefix entropy, LZ77, RCT, palette, squeeze, MA trees, gaborish, EPF, noise, splines, upsampling, orientation, extra channels.</p>
-    </article>
-    <article class="card small">
-      <h3>Encoder</h3>
-      <p>Lossless modular encoding with a Gradient-predictor MA tree and canonical Huffman prefix codes. The VarDCT encoder is being ported.</p>
-    </article>
-    <article class="card small">
-      <h3>Interfaces</h3>
-      <p><code>jxl</code> library · <code>blxl</code> combined CLI · <code>djxl</code> and <code>cjxl</code> drop-ins · this WebAssembly converter.</p>
-    </article>
-    <article class="card small">
-      <h3>Clean Blood</h3>
-      <p>No unsafe code, no FFI. Pinned to Blood 0.0.22. Ported from libjxl and jxl-rs (BSD-3-Clause).</p>
-    </article>
-  </section>
-</main>
+const WINDOW_FROM: str = r##"  return {
+    get dead() { return dead },"##
+const WINDOW_TO: str = r##"  return {
+    handle,
+    exports: e,
+    get dead() { return dead },"##
 
-<footer>
-  <p>blxl <span id="version">0.1.0</span> · written in <a href="https://github.com/anomalyco/blood">Blood</a> · ported from <a href="https://github.com/libjxl/libjxl">libjxl</a> and <a href="https://github.com/libjxl/jxl-rs">jxl-rs</a> (BSD-3-Clause)</p>
-</footer>
+const HOST_OPEN_FROM: str = r##"    ui = await openWindow(bytes, posFinite(surface.clientWidth), height, matchMedia('(prefers-reduced-motion: reduce)').matches)"##
+const HOST_OPEN_TO: str = r##"    ui = await openWindow(bytes, posFinite(surface.clientWidth), height, matchMedia('(prefers-reduced-motion: reduce)').matches)
+    // no-arg send() requests a fresh repaint at the current size after an external model change.
+    globalThis.__bloodHost = {
+      ui,
+      send: (...args) => args.length > 0 ? send(...args) : send(ev.resize, 0, Math.round(width * 16), Math.round(height * 16)),
+    }"##
 
-<script src="app.js"></script>
-</body>
-</html>
-"##
-
-pub const STYLES_CSS: str = r##":root {
-  --base: #1e1e2e;
-  --mantle: #181825;
-  --crust: #11111b;
-  --surface0: #313244;
-  --surface1: #45475a;
-  --surface2: #585b70;
-  --text: #cdd6f4;
-  --subtext1: #bac2de;
-  --subtext0: #a6adc8;
-  --overlay1: #7f849c;
-  --red: #f38ba8;
-  --maroon: #eba0ac;
-  --pink: #f5c2e7;
-  --mauve: #cba6f7;
-  --teal: #94e2d5;
-  --green: #a6e3a1;
-  --yellow: #f9e2af;
-  --peach: #fab387;
-}
-
-* { box-sizing: border-box; }
-
-html { scroll-behavior: smooth; }
-
-body {
-  margin: 0;
-  background: var(--base);
-  color: var(--text);
-  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  line-height: 1.55;
-}
-
-a { color: var(--teal); text-decoration: none; }
-a:hover { text-decoration: underline; }
-
-code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  font-size: 0.92em;
-  background: var(--surface0);
-  padding: 0.12em 0.4em;
-  border-radius: 6px;
-  color: var(--subtext1);
-}
-
-.hero {
-  background: radial-gradient(1200px 500px at 50% -20%, rgba(243, 139, 168, 0.22), transparent 60%), var(--mantle);
-  border-bottom: 1px solid var(--surface0);
-  padding: 72px 24px 56px;
-}
-
-.hero-inner { max-width: 860px; margin: 0 auto; }
-
-.eyebrow {
-  margin: 0 0 8px;
-  text-transform: uppercase;
-  letter-spacing: 0.18em;
-  font-size: 12px;
-  color: var(--maroon);
-}
-
-h1 {
-  margin: 0;
-  font-size: clamp(56px, 12vw, 112px);
-  line-height: 1;
-  letter-spacing: -0.03em;
-  background: linear-gradient(100deg, var(--mauve), var(--red) 55%, var(--maroon));
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-}
-
-.tagline { font-size: 22px; margin: 12px 0 4px; color: var(--text); }
-.tagline strong { color: var(--red); }
-.sub { margin: 0 0 20px; color: var(--subtext0); max-width: 620px; }
-
-.links { display: flex; gap: 20px; flex-wrap: wrap; }
-.links a { color: var(--subtext1); border-bottom: 1px solid var(--surface1); padding-bottom: 2px; }
-.links a:hover { color: var(--teal); border-color: var(--teal); text-decoration: none; }
-
-main { max-width: 960px; margin: 0 auto; padding: 32px 24px 56px; }
-
-.card {
-  background: var(--mantle);
-  border: 1px solid var(--surface0);
-  border-radius: 16px;
-  padding: 24px;
-  margin-bottom: 24px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
-}
-
-.card h2 { margin: 0 0 8px; font-size: 24px; }
-.card h3 { margin: 0 0 8px; font-size: 17px; color: var(--maroon); }
-.muted { color: var(--subtext0); margin: 0 0 16px; }
-
-.drop {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  border: 2px dashed var(--surface2);
-  border-radius: 12px;
-  padding: 28px 16px;
-  cursor: pointer;
-  transition: border-color 150ms ease, background 150ms ease;
-  text-align: center;
-}
-.drop:hover, .drop.drag { border-color: var(--red); background: rgba(243, 139, 168, 0.06); }
-.drop input { display: none; }
-.drop-title { font-size: 18px; color: var(--text); }
-.drop-sub { font-size: 13px; color: var(--overlay1); }
-
-.status { min-height: 24px; margin: 14px 0 0; font-size: 14px; color: var(--teal); }
-.status.error { color: var(--red); }
-
-.result { margin-top: 18px; display: grid; gap: 16px; }
-.preview {
-  background: repeating-conic-gradient(var(--surface0) 0% 25%, var(--surface1) 0% 50%) 50% / 20px 20px;
-  border-radius: 10px;
-  padding: 8px;
-  display: flex;
-  justify-content: center;
-}
-.preview canvas { max-width: 100%; height: auto; border-radius: 6px; image-rendering: auto; }
-
-.stats {
-  display: grid;
-  grid-template-columns: auto 1fr;
-  gap: 6px 16px;
-  margin: 0;
-  font-size: 14px;
-}
-.stats dt { color: var(--overlay1); }
-.stats dd { margin: 0; color: var(--subtext1); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-
-.button {
-  display: inline-block;
-  align-self: start;
-  background: var(--red);
-  color: var(--crust);
-  font-weight: 700;
-  padding: 10px 18px;
-  border-radius: 10px;
-  transition: background 150ms ease, transform 150ms ease;
-}
-.button:hover { background: var(--maroon); text-decoration: none; transform: translateY(-1px); }
-
-.grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 16px;
-}
-.card.small { margin-bottom: 0; padding: 18px; }
-.card.small p { margin: 0; color: var(--subtext0); font-size: 14px; }
-
-footer {
-  border-top: 1px solid var(--surface0);
-  padding: 24px;
-  text-align: center;
-  color: var(--overlay1);
-  font-size: 13px;
-  background: var(--crust);
-}
-footer p { margin: 0; }
-
-@media (prefers-reduced-motion: reduce) {
-  * { transition: none !important; animation: none !important; }
-}
-"##
-
-pub const APP_JS: str = r##"'use strict';
-
-const $ = (id) => document.getElementById(id);
-
-const state = { ex: null, busy: false };
-
-async function loadWasm() {
-  const res = await fetch('blxl.wasm');
-  const bytes = await res.arrayBuffer();
-  const { instance } = await WebAssembly.instantiate(bytes, {});
-  state.ex = instance.exports;
-  if (typeof state.ex.__wasm_call_ctors === 'function') state.ex.__wasm_call_ctors();
-}
-
-function alloc(n) {
-  const p = state.ex.blood_alloc(n, 1) >>> 0;
-  if (p === 0) throw new Error('WebAssembly memory allocation failed');
-  return p;
-}
-
-function free(p, n) { state.ex.blood_free(p, n); }
-function view(p, n) { return new Uint8Array(state.ex.memory.buffer, p, n); }
-function header(p) { return new DataView(state.ex.memory.buffer, p, 16); }
-
-function decodeJxl(bytes) {
-  const ex = state.ex;
-  const inPtr = alloc(bytes.length);
-  view(inPtr, bytes.length).set(bytes);
-  let outSize = 16;
-  let outPtr = alloc(outSize);
-  let rc = ex.blxl_decode(inPtr, bytes.length, outPtr, outSize) >>> 0;
-  let h = header(outPtr);
-  let status = h.getUint32(0, true);
-  if (rc === 0 && status === 2) {
-    const w = h.getUint32(4, true), ht = h.getUint32(8, true), c = h.getUint32(12, true);
-    free(outPtr, outSize);
-    outSize = 16 + w * ht * c;
-    outPtr = alloc(outSize);
-    rc = ex.blxl_decode(inPtr, bytes.length, outPtr, outSize) >>> 0;
-    h = header(outPtr);
-    status = h.getUint32(0, true);
-  }
-  if (rc === 0) {
-    free(inPtr, bytes.length);
-    free(outPtr, outSize);
-    throw new Error(status === 2 ? 'Image is too large for the browser converter' : 'The decoder could not read this JPEG XL file');
-  }
-  const w = h.getUint32(4, true), ht = h.getUint32(8, true), c = h.getUint32(12, true);
-  const samples = view(outPtr + 16, w * ht * c).slice();
-  free(inPtr, bytes.length);
-  free(outPtr, outSize);
-  return { width: w, height: ht, channels: c, samples };
-}
-
-function encodePixels(width, height, rgba) {
-  const ex = state.ex;
-  let hasAlpha = false;
-  for (let i = 3; i < rgba.length; i += 4) { if (rgba[i] !== 255) { hasAlpha = true; break; } }
-  const channels = hasAlpha ? 4 : 3;
-  const count = width * height * channels;
-  const inSize = 12 + count;
-  const inPtr = alloc(inSize);
-  const v = view(inPtr, inSize);
-  const dv = new DataView(v.buffer, v.byteOffset, 12);
-  dv.setUint32(0, width, true);
-  dv.setUint32(4, height, true);
-  dv.setUint32(8, channels, true);
-  if (channels === 4) {
-    v.set(rgba, 12);
-  } else {
-    let o = 12;
-    for (let i = 0; i < rgba.length; i += 4) {
-      v[o++] = rgba[i]; v[o++] = rgba[i + 1]; v[o++] = rgba[i + 2];
-    }
-  }
-  let outSize = 4096;
-  let outPtr = alloc(outSize);
-  let rc = ex.blxl_encode(inPtr, inSize, outPtr, outSize) >>> 0;
-  let h = header(outPtr);
-  let status = h.getUint32(0, true);
-  if (rc === 0 && status === 2) {
-    const need = 16 + h.getUint32(4, true);
-    free(outPtr, outSize);
-    outSize = need;
-    outPtr = alloc(outSize);
-    rc = ex.blxl_encode(inPtr, inSize, outPtr, outSize) >>> 0;
-    h = header(outPtr);
-    status = h.getUint32(0, true);
-  }
-  if (rc === 0) {
-    free(inPtr, inSize);
-    free(outPtr, outSize);
-    throw new Error('Encoding failed (maximum supported size is 1024 x 1024)');
-  }
-  const len = h.getUint32(4, true);
-  const out = view(outPtr + 16, len).slice();
-  free(inPtr, inSize);
-  free(outPtr, outSize);
-  return out;
-}
-
-function isJxl(bytes, name) {
-  if (name.toLowerCase().endsWith('.jxl')) return true;
-  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0x0a) return true;
-  if (bytes.length >= 12 && bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 0 && bytes[3] === 12 &&
-      bytes[4] === 0x4a && bytes[5] === 0x58 && bytes[6] === 0x4c && bytes[7] === 0x20 &&
-      bytes[8] === 0x0d && bytes[9] === 0x0a && bytes[10] === 0x87 && bytes[11] === 0x0a) return true;
-  return false;
-}
-
-function fmtBytes(n) {
-  if (n < 1024) return n + ' B';
-  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
-  return (n / 1024 / 1024).toFixed(2) + ' MB';
-}
-
-function setStatus(text, isError) {
-  const el = $('statusLine');
-  el.textContent = text;
-  if (isError) { el.classList.add('error'); } else { el.classList.remove('error'); }
-}
-
-function drawPreview(decoded) {
-  const canvas = $('canvas');
-  canvas.width = decoded.width;
-  canvas.height = decoded.height;
-  const ctx = canvas.getContext('2d');
-  const out = ctx.createImageData(decoded.width, decoded.height);
-  const d = out.data;
-  const s = decoded.samples;
-  const n = decoded.width * decoded.height;
-  for (let i = 0; i < n; i++) {
-    if (decoded.channels === 4) {
-      d[i * 4] = s[i * 4]; d[i * 4 + 1] = s[i * 4 + 1]; d[i * 4 + 2] = s[i * 4 + 2]; d[i * 4 + 3] = s[i * 4 + 3];
-    } else if (decoded.channels === 3) {
-      d[i * 4] = s[i * 3]; d[i * 4 + 1] = s[i * 3 + 1]; d[i * 4 + 2] = s[i * 3 + 2]; d[i * 4 + 3] = 255;
-    } else if (decoded.channels === 2) {
-      d[i * 4] = s[i * 2]; d[i * 4 + 1] = s[i * 2]; d[i * 4 + 2] = s[i * 2]; d[i * 4 + 3] = s[i * 2 + 1];
-    } else {
-      d[i * 4] = s[i]; d[i * 4 + 1] = s[i]; d[i * 4 + 2] = s[i]; d[i * 4 + 3] = 255;
-    }
-  }
-  ctx.putImageData(out, 0, 0);
-}
-
-async function handleFile(file) {
-  if (state.busy) return;
-  state.busy = true;
-  setStatus('Working…', false);
-  try {
-    if (!state.ex) await loadWasm();
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    const t0 = performance.now();
-    let outBytes;
-    let outType;
-    const outName = file.name.replace(/\.[^.]*$/, '') + (isJxl(bytes, file.name) ? '.png' : '.jxl');
-    let summary;
-    if (isJxl(bytes, file.name)) {
-      const decoded = decodeJxl(bytes);
-      drawPreview(decoded);
-      const blob = await new Promise((resolve) => $('canvas').toBlob(resolve, 'image/png'));
-      outBytes = new Uint8Array(await blob.arrayBuffer());
-      outType = 'image/png';
-      summary = 'Decoded ' + decoded.width + ' × ' + decoded.height + ' (' + decoded.channels + ' channels)';
-    } else {
-      const bitmap = await createImageBitmap(file);
-      if (bitmap.width > 1024 || bitmap.height > 1024) {
-        throw new Error('Images larger than 1024 × 1024 are not supported by the encoder yet');
-      }
-      const canvas = $('canvas');
-      canvas.width = bitmap.width;
-      canvas.height = bitmap.height;
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(bitmap, 0, 0);
-      const imageData = ctx.getImageData(0, 0, bitmap.width, bitmap.height);
-      outBytes = encodePixels(bitmap.width, bitmap.height, imageData.data);
-      outType = 'image/jxl';
-      summary = 'Encoded ' + bitmap.width + ' × ' + bitmap.height + ' lossless';
-    }
-    const dt = performance.now() - t0;
-    $('statFile').textContent = file.name;
-    $('statIn').textContent = fmtBytes(bytes.length);
-    $('statOut').textContent = fmtBytes(outBytes.length);
-    $('statTime').textContent = dt.toFixed(1) + ' ms';
-    const blob = new Blob([outBytes], { type: outType });
-    const dl = $('download');
-    dl.href = URL.createObjectURL(blob);
-    dl.download = outName;
-    dl.textContent = 'Download ' + outName;
-    $('result').hidden = false;
-    setStatus(summary, false);
-  } catch (err) {
-    setStatus(err && err.message ? err.message : String(err), true);
-  } finally {
-    state.busy = false;
-  }
-}
-
-function wire() {
-  const input = $('file');
-  const drop = $('drop');
-  input.addEventListener('change', () => {
-    if (input.files && input.files.length > 0) handleFile(input.files[0]);
-  });
-  drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('drag'); });
-  drop.addEventListener('dragleave', () => drop.classList.remove('drag'));
-  drop.addEventListener('drop', (e) => {
-    e.preventDefault();
-    drop.classList.remove('drag');
-    if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) handleFile(e.dataTransfer.files[0]);
-  });
-  loadWasm().catch((err) => setStatus(err && err.message ? err.message : String(err), true));
-}
-
-window.addEventListener('DOMContentLoaded', wire);
-"##
+const HOST_FRAME_FROM: str = r##"      paint(frame)
+      sync(frame, type === ev.down)"##
+const HOST_FRAME_TO: str = r##"      paint(frame)
+      sync(frame, type === ev.down)
+      globalThis.__bloodOnFrame?.(frame)"##
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
-    let wasm_path: str = "bin/blxl.wasm"
+    let wasm_path: str = "bin/surface.wasm"
+    let codec_path: str = "bin/codec.wasm"
     let out_dir: str = "site/dist"
     let args: Vec<str> = std.os.args()
     let i: u64 = 0
@@ -479,32 +61,175 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         } else if args[i] == "--wasm" && i + 1 < args.len() {
             wasm_path = args[i + 1]
             i += 2
+        } else if args[i] == "--codec" && i + 1 < args.len() {
+            codec_path = args[i + 1]
+            i += 2
         } else {
             i += 1
         }
     }
+
+    let ui_web_dir: str = match find_pkg_dir("ui.web") {
+        .Some(dir) => dir
+        .None => {
+            std.sys.Stdio.eprintln("error: cannot find the fetched ui.web package under .blood/pkgs (run `blood pkg lock` first)")
+            return 1
+        }
+    }
+    let ui_dir: str = match find_pkg_dir("ui") {
+        .Some(dir) => dir
+        .None => {
+            std.sys.Stdio.eprintln("error: cannot find the fetched ui package under .blood/pkgs (run `blood pkg lock` first)")
+            return 1
+        }
+    }
+
+    let index_html: str = match read_text("site/index.html") {
+        .Some(text) => text
+        .None => { return 1 }
+    }
+    let site_js: str = match read_text("site/site.js") {
+        .Some(text) => text
+        .None => { return 1 }
+    }
+    let worker_js: str = match read_text("site/codec-worker.js") {
+        .Some(text) => text
+        .None => { return 1 }
+    }
+    let host_js: str = match read_text(std.path.join(ui_web_dir, "js/host.js")) {
+        .Some(text) => text
+        .None => { return 1 }
+    }
+    let window_js: str = match read_text(std.path.join(ui_web_dir, "js/window.js")) {
+        .Some(text) => text
+        .None => { return 1 }
+    }
+    let shader: str = match read_text(std.path.join(ui_dir, "linux/shaders.wgsl.inc")) {
+        .Some(text) => text
+        .None => { return 1 }
+    }
+
+    let patched_window: str = match patch_once(window_js, WINDOW_FROM, WINDOW_TO) {
+        .Some(text) => text
+        .None => {
+            std.sys.Stdio.eprintln("error: window.js does not contain the expected openWindow return block")
+            return 1
+        }
+    }
+    let patched_host: str = match patch_once(host_js, HOST_OPEN_FROM, HOST_OPEN_TO) {
+        .Some(text) => text
+        .None => {
+            std.sys.Stdio.eprintln("error: host.js does not contain the expected openWindow call")
+            return 1
+        }
+    }
+    let patched_host: str = match patch_once(patched_host, HOST_FRAME_FROM, HOST_FRAME_TO) {
+        .Some(text) => text
+        .None => {
+            std.sys.Stdio.eprintln("error: host.js does not contain the expected paint(frame) call")
+            return 1
+        }
+    }
+
     try { std.sys.Fs.make_dir_all(out_dir)? } catch { e => {
         std.sys.Stdio.eprintln("error: cannot create ${out_dir}")
         return 1
     } }
 
-    if !write_text(out_dir, "index.html", INDEX_HTML) { return 1 }
-    if !write_text(out_dir, "styles.css", STYLES_CSS) { return 1 }
-    if !write_text(out_dir, "app.js", APP_JS) { return 1 }
+    if !write_text(out_dir, "index.html", index_html) { return 1 }
+    if !write_text(out_dir, "site.js", site_js) { return 1 }
+    if !write_text(out_dir, "codec-worker.js", worker_js) { return 1 }
+    if !write_text(out_dir, "ui.wgsl", shader) { return 1 }
     // .nojekyll so GitHub Pages serves the files as-is.
     if !write_text(out_dir, ".nojekyll", "") { return 1 }
 
-    let wasm: Vec<u8> = try { std.sys.Fs.read(wasm_path)? } catch { e => {
-        std.sys.Stdio.eprintln("error: cannot read ${wasm_path} (build it first: blood build jxl_wasm.root --target wasm32-unknown-unknown --emit cdylib -o ${wasm_path})")
+    for name in UI_WEB_FILES {
+        if name == "host.js" {
+            if !write_text(out_dir, "host.js", patched_host) { return 1 }
+        } else if name == "window.js" {
+            if !write_text(out_dir, "window.js", patched_window) { return 1 }
+        } else {
+            let text: str = match read_text(std.path.join(std.path.join(ui_web_dir, "js"), name)) {
+                .Some(text) => text
+                .None => { return 1 }
+            }
+            if !write_text(out_dir, name, text) { return 1 }
+        }
+    }
+
+    let samples_dir: str = std.path.join(out_dir, "samples")
+    try { std.sys.Fs.make_dir_all(samples_dir)? } catch { e => {
+        std.sys.Stdio.eprintln("error: cannot create ${samples_dir}")
         return 1
     } }
-    let wasm_out: str = std.path.join(out_dir, "blxl.wasm")
+    for i in 0..SAMPLE_NAMES.len() {
+        let src: str = SAMPLE_SOURCES[i]
+        let dst: str = std.path.join(samples_dir, SAMPLE_NAMES[i])
+        let data: Vec<u8> = try { std.sys.Fs.read(src)? } catch { e => {
+            std.sys.Stdio.eprintln("error: cannot read sample ${src}")
+            return 1
+        } }
+        try { std.sys.Fs.write(dst, data)? } catch { e => {
+            std.sys.Stdio.eprintln("error: cannot write ${dst}")
+            return 1
+        } }
+    }
+
+    let wasm: Vec<u8> = try { std.sys.Fs.read(wasm_path)? } catch { e => {
+        std.sys.Stdio.eprintln("error: cannot read ${wasm_path} (build it first: blood build site.ui --target wasm32-unknown-unknown --emit cdylib -o ${wasm_path})")
+        return 1
+    } }
+    let wasm_out: str = std.path.join(out_dir, "surface.wasm")
     try { std.sys.Fs.write(wasm_out, wasm)? } catch { e => {
         std.sys.Stdio.eprintln("error: cannot write ${wasm_out}")
         return 1
     } }
-    std.sys.Stdio.eprintln("wrote site to ${out_dir} (wasm ${wasm_out})")
+    let codec: Vec<u8> = try { std.sys.Fs.read(codec_path)? } catch { e => {
+        std.sys.Stdio.eprintln("error: cannot read ${codec_path} (build it first: blood build jxl_wasm.root --target wasm32-unknown-unknown --emit cdylib -o ${codec_path})")
+        return 1
+    } }
+    let codec_out: str = std.path.join(out_dir, "codec.wasm")
+    try { std.sys.Fs.write(codec_out, codec)? } catch { e => {
+        std.sys.Stdio.eprintln("error: cannot write ${codec_out}")
+        return 1
+    } }
+    std.sys.Stdio.eprintln("wrote site to ${out_dir} (wasm ${wasm_out}, codec ${codec_out})")
     0
+}
+
+priv fn read_text(path: str) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { e => {
+        std.sys.Stdio.eprintln("error: cannot read ${path}")
+        .None
+    } }
+}
+
+priv fn find_pkg_dir(want: str) -> Option<str> needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(".blood/pkgs")? } catch { std.sys.IoError { .. } => {
+        return .None
+    } }
+    let target: str = "name: \"${want}\""
+    for entry in entries {
+        let dir: str = std.path.join(".blood/pkgs", entry.name)
+        let manifest: str = std.path.join(dir, "package.blood")
+        let text: str = try { std.sys.Fs.read_text(manifest)? } catch {
+            std.sys.IoError { .. } => { continue }
+            std.Malformed { .. } => { continue }
+        }
+        for line in text.lines() {
+            let trimmed: str = line.trim()
+            if trimmed.starts_with("name:") {
+                if trimmed == target { return .Some(dir) }
+                break
+            }
+        }
+    }
+    .None
+}
+
+priv fn patch_once(text: str, from: str, to: str) -> Option<str> {
+    if std.text.count(text, from) != 1u64 { return .None }
+    .Some(std.text.replace(text, from, to))
 }
 
 priv fn write_text(dir: str, name: str, text: str) -> bool needs { std.sys.Stdio, std.sys.Fs } {
