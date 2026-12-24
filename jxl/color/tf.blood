@@ -1,0 +1,266 @@
+namespace jxl
+
+// Port of jxl-rs `jxl/src/color/tf.rs`, `jxl/src/util/rational_poly.rs` and
+// `jxl/src/util/fast_math.rs` (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+// Scalar only.
+
+pub const PQ_M1: f64 = 2610.0 / 16384.0
+pub const PQ_M2: f64 = (2523.0 / 4096.0) * 128.0
+pub const PQ_C1: f64 = 3424.0 / 4096.0
+pub const PQ_C2: f64 = (2413.0 / 4096.0) * 32.0
+pub const PQ_C3: f64 = (2392.0 / 4096.0) * 32.0
+
+pub const HLG_A: f64 = 0.17883277
+pub const HLG_B: f64 = 1.0 - 4.0 * HLG_A
+pub const HLG_C: f64 = 0.5599107295
+
+priv const TF_LN_2: f64 = 0.6931471805599453
+priv const TF_LOG2_E: f64 = 1.4426950408889634
+
+priv const TF_SRGB_P: [f32; 5] = [
+    -5.135152395e-4,
+    5.287254571e-3,
+    3.903842876e-1,
+    1.474205315,
+    7.352629620e-1,
+]
+
+priv const TF_SRGB_Q: [f32; 5] = [
+    1.004519624e-2,
+    3.036675394e-1,
+    1.340816930,
+    9.258482155e-1,
+    2.424867759e-2,
+]
+
+priv const TF_BT709_P: [f32; 5] = [
+    -9.625309705734253e-2,
+    -2.2635456919670105e-1,
+    1.935774803161621e1,
+    5.897886276245117e1,
+    2.3947298049926758e1,
+]
+
+priv const TF_BT709_Q: [f32; 5] = [
+    1.0,
+    1.877663230895996e1,
+    5.5292449951171875e1,
+    2.6565317153930664e1,
+    3.269049823284149e-1,
+]
+
+priv const TF_POW2F_NUMER_COEFFS: [f32; 3] = [1.01749063e1, 4.88687798e1, 9.85506591e1]
+priv const TF_POW2F_DENOM_COEFFS: [f32; 4] = [2.10242958e-1, -2.22328856e-2, -1.94414990e1, 9.85506633e1]
+
+priv const TF_LOG2F_P: [f32; 3] = [
+    -1.8503833400518310e-6,
+    1.4287160470083755,
+    7.4245873327820566e-1,
+]
+
+priv const TF_LOG2F_Q: [f32; 3] = [
+    9.9032814277590719e-1,
+    1.0096718572241148,
+    1.7409343003366853e-1,
+]
+
+/// Computes `(p0 + p1 x + p2 x^2 + ...) / (q0 + q1 x + q2 x^2 + ...)` in f32.
+priv fn tf_eval_rational_poly(x: f32, p: [f32], q: [f32]) -> f32 {
+    let yp: f32 = p[p.len() - 1]
+    let i: u64 = p.len() - 1
+    while i > 0 {
+        i -= 1
+        yp = std.f32.fma(yp, x, p[i])
+    }
+    let yq: f32 = q[q.len() - 1]
+    let j: u64 = q.len() - 1
+    while j > 0 {
+        j -= 1
+        yq = std.f32.fma(yq, x, q[j])
+    }
+    yp / yq
+}
+
+/// Linear to sRGB transfer curve. Max error ~5e-7.
+pub fn linear_to_srgb(x: f32) -> f32 {
+    let a: f32 = std.f32.abs(x)
+    let y: f32 = if 0.0031308 > a {
+        a * 12.92
+    } else {
+        tf_eval_rational_poly(std.f32.sqrt(a), TF_SRGB_P, TF_SRGB_Q)
+    }
+    std.f32.copysign(y, x)
+}
+
+/// Linear to BT.709 transfer curve. Max error ~3e-7.
+pub fn linear_to_bt709(x: f32) -> f32 {
+    let low: f32 = x * 4.5
+    let hi: f32 = tf_eval_rational_poly(std.f32.sqrt(std.f32.max(x, 0.0)), TF_BT709_P, TF_BT709_Q)
+    if 0.018 > x { low } else { hi }
+}
+
+/// Converts PQ signal to linear sample using the PQ EOTF, where linear 1.0 represents
+/// `intensity_target` display nits. f64 arithmetic internally.
+pub fn pq_to_linear_precise(intensity_target: f32, mut samples: [f32]) -> () {
+    let mult: f64 = 10000.0 / intensity_target.to_f64()
+    for i in 0..samples.len() {
+        let s: f32 = samples[i]
+        if s == 0.0 { continue }
+        let a: f64 = std.f32.abs(s).to_f64()
+        let xp: f64 = std.f64.pow(a, 1.0 / PQ_M2)
+        let num: f64 = std.f64.max(xp - PQ_C1, 0.0)
+        let den: f64 = PQ_C2 - PQ_C3 * xp
+        let y: f64 = std.f64.pow(num / den, 1.0 / PQ_M1)
+        samples[i] = std.f32.copysign((y * mult).to_f32(), s)
+    }
+}
+
+/// Converts linear samples to PQ signal (OETF), where linear 1.0 represents
+/// `intensity_target` display nits. f64 arithmetic internally.
+pub fn linear_to_pq_precise(intensity_target: f32, mut samples: [f32]) -> () {
+    let mult: f64 = intensity_target.to_f64() * (1.0 / 10000.0)
+    for i in 0..samples.len() {
+        let s: f32 = samples[i]
+        if s == 0.0 { continue }
+        let a: f64 = std.f32.abs(s).to_f64()
+        let xp: f64 = std.f64.pow(a * mult, PQ_M1)
+        let num: f64 = PQ_C1 + xp * PQ_C2
+        let den: f64 = 1.0 + xp * PQ_C3
+        let e: f64 = std.f64.pow(num / den, PQ_M2)
+        let signed: f32 = std.f32.copysign(e.to_f32(), s)
+        samples[i] = std.f32.clamp(signed, 0.0, 1.0)
+    }
+}
+
+pub fn hlg_system_gamma(intensity_display: f32) -> f32 {
+    (1.2 * std.f64.pow(1.111, std.f64.log2(intensity_display.to_f64() / 1000.0))).to_f32()
+}
+
+/// Scalar `tf_fast_log2f` from jxl-rs `util/fast_math.rs`.
+priv fn tf_fast_log2f(x: f32) -> f32 {
+    let x_bits: i32 = std.f32.to_bits(x).to_i32()
+    let exp_bits: i32 = x_bits.wrapping_sub(0x3f2aaaab)
+    let exp_shifted: i32 = exp_bits >> 23
+    let mantissa_bits: i32 = x_bits.wrapping_sub(exp_shifted << 23)
+    let mantissa: f32 = std.f32.from_bits(mantissa_bits.to_u32())
+    let exp_val: f32 = exp_shifted.to_f32()
+    let m: f32 = mantissa - 1.0
+    tf_eval_rational_poly(m, TF_LOG2F_P, TF_LOG2F_Q) + exp_val
+}
+
+/// Scalar `tf_fast_pow2f` from jxl-rs `util/fast_math.rs`.
+priv fn tf_fast_pow2f(x: f32) -> f32 {
+    let x_floor: f32 = std.f32.floor(x)
+    let exp: f32 = std.f32.from_bits((x_floor.to_i32().wrapping_add(127)).to_u32() << 23)
+    let frac: f32 = x - x_floor
+
+    let num: f32 = frac + TF_POW2F_NUMER_COEFFS[0]
+    let num1: f32 = num * frac + TF_POW2F_NUMER_COEFFS[1]
+    let num2: f32 = num1 * frac + TF_POW2F_NUMER_COEFFS[2]
+    let num3: f32 = num2 * exp
+
+    let den: f32 = TF_POW2F_DENOM_COEFFS[0] * frac + TF_POW2F_DENOM_COEFFS[1]
+    let den1: f32 = den * frac + TF_POW2F_DENOM_COEFFS[2]
+    let den2: f32 = den1 * frac + TF_POW2F_DENOM_COEFFS[3]
+
+    num3 / den2
+}
+
+/// Scalar `tf_fast_powf` from jxl-rs `util/fast_math.rs`.
+priv fn tf_fast_powf(base: f32, exp: f32) -> f32 {
+    tf_fast_pow2f(tf_fast_log2f(base) * exp)
+}
+
+/// HLG OOTF from display-referred RGB to scene-referred RGB.
+pub fn hlg_display_to_scene(intensity_display: f32, luminance_rgb: [f32; 3], rgb: [f32; 3]) -> [f32; 3] {
+    let system_gamma: f32 = hlg_system_gamma(intensity_display)
+    let exp: f32 = (1.0 - system_gamma) / system_gamma
+    let mixed: f32 = std.f32.fma(
+        rgb[0],
+        luminance_rgb[0],
+        std.f32.fma(rgb[1], luminance_rgb[1], rgb[2] * luminance_rgb[2]),
+    )
+    let mult: f32 = if std.f32.abs(exp) < 0.01 { 1.0 } else { tf_fast_powf(mixed, exp) }
+    [rgb[0] * mult, rgb[1] * mult, rgb[2] * mult]
+}
+
+/// Converts scene-referred linear sample to HLG signal, clamped to `[-0.074, 1.1]`.
+pub fn scene_to_hlg(x: f32) -> f32 {
+    let a: f32 = std.f32.abs(x)
+    let y_small: f32 = std.f32.sqrt(3.0 * a)
+    let log: f32 = tf_fast_log2f(std.f32.fma(a, 12.0, -HLG_B.to_f32()))
+    // log2 x = ln x / ln 2, therefore ln x = (ln 2)(log2 x)
+    let y_large: f32 = std.f32.fma(log, (HLG_A * TF_LN_2).to_f32(), HLG_C.to_f32())
+    let threshold: f32 = 1.0 / 12.0
+    let y: f32 = if a > threshold { y_large } else { y_small }
+    let signed: f32 = std.f32.copysign(y, x)
+    let lo: f32 = std.f32.max(signed, -0.074)
+    std.f32.min(lo, 1.1)
+}
+
+/// Converts HLG signal to scene-referred linear sample. Max error ~5e-6.
+pub fn hlg_to_scene(x: f32) -> f32 {
+    let a: f32 = std.f32.abs(x)
+    let y: f32 = if a <= 0.5 {
+        a * a / 3.0
+    } else {
+        let pow: f32 = (TF_LOG2_E / HLG_A).to_f32()
+        let add: f32 = (HLG_B / 12.0).to_f32()
+        // Constant: ((-HLG_B / HLG_A).exp() / 12.0)
+        let mul: f32 = 0.003639807
+        tf_fast_pow2f(a * pow) * mul + add
+    }
+    std.f32.copysign(y, x)
+}
+
+@derive(Copy)
+pub enum Tf {
+    Bt709,
+    Srgb,
+    Pq { intensity_target: f32 },
+    Hlg { intensity_target: f32, luminance_rgb: [f32; 3] },
+    Gamma { g: f32 },
+}
+
+pub fn tf_from_encoding(enc: CustomTransferFunction, intensity_target: f32, luminance_rgb: [f32; 3]) -> Tf fails { Error } {
+    if enc.have_gamma {
+        return Tf.Gamma { g: enc.gamma_value() }
+    }
+    match enc.transfer_function {
+        .BT709 => Tf.Bt709,
+        .Unknown => fail Error.InvalidColorEncoding,
+        .Linear => Tf.Gamma { g: 1.0 },
+        .SRGB => Tf.Srgb,
+        .PQ => Tf.Pq { intensity_target },
+        .DCI => Tf.Gamma { g: 1.0 / 2.6 },
+        .HLG => Tf.Hlg { intensity_target, luminance_rgb },
+    }
+}
+
+/// Applies a transfer function to linear RGB samples.
+pub fn tf_apply(tf: Tf, r: f32, g: f32, b: f32) -> [f32; 3] {
+    match tf {
+        .Bt709 => [linear_to_bt709(r), linear_to_bt709(g), linear_to_bt709(b)],
+        .Srgb => [linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(b)],
+        .Pq { intensity_target } => {
+            let samples: [f32; 3] = [r, g, b]
+            linear_to_pq_precise(intensity_target, mut samples)
+            samples
+        },
+        .Hlg { intensity_target, luminance_rgb } => {
+            let scene: [f32; 3] = hlg_display_to_scene(intensity_target, luminance_rgb, [r, g, b])
+            [scene_to_hlg(scene[0]), scene_to_hlg(scene[1]), scene_to_hlg(scene[2])]
+        },
+        .Gamma { g: gamma } => {
+            if gamma == 1.0 {
+                [r, g, b]
+            } else {
+                [
+                    std.f32.signum(r) * std.f32.pow(std.f32.abs(r), gamma),
+                    std.f32.signum(g) * std.f32.pow(std.f32.abs(g), gamma),
+                    std.f32.signum(b) * std.f32.pow(std.f32.abs(b), gamma),
+                ]
+            }
+        },
+    }
+}
