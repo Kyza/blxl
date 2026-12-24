@@ -494,7 +494,6 @@ pub fn decode_modular_sections(mut img: ModularImage, data: [u8], fh: FrameHeade
 
 /// Decodes a modular frame (single or multi group) to frame planes.
 pub fn decode_modular_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
-    if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
 
     let s0: [u8] = data[spans[0].start..spans[0].start + spans[0].len]
     let br: BitReader = BitReader.new(s0)
@@ -530,13 +529,65 @@ pub fn decode_modular_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader
     render_modular_planes(img, file, fh, mut feat, reference_frames, frame_counters, lf_quant)?
 }
 
+/// Converts one modular sample to float, matching jxl-rs `ConvertModularToF32Stage`
+/// (integer scaling) and `custom_float_sample_to_f32` (custom float formats).
+pub fn modular_sample_to_f32(raw: i32, bd: BitDepth) -> f32 {
+    if !bd.floating_point_sample {
+        let scale: f32 = 1.0 / ((1u64 << bd.bits_per_sample) - 1).to_f32()
+        return raw.to_f32() * scale
+    }
+    if bd.bits_per_sample == 32 && bd.exponent_bits_per_sample == 8 {
+        return std.f32.from_bits(raw.to_u32())
+    }
+    if bd.bits_per_sample == 16 && bd.exponent_bits_per_sample == 5 {
+        return std.f16.from_bits(raw.to_u16()).to_f32()
+    }
+    custom_float_sample_to_f32(raw.to_u32(), bd.bits_per_sample, bd.exponent_bits_per_sample)
+}
+
+/// Port of jxl-rs `render/stages/convert.rs` `custom_float_sample_to_f32`.
+priv fn custom_float_sample_to_f32(f_in: u32, bits: u32, exp_bits: u32) -> f32 {
+    let exp_bias: u32 = (1u32 << (exp_bits - 1)) - 1
+    let sign_shift: u32 = bits - 1
+    let mant_bits: u32 = bits - exp_bits - 1
+    let mant_shift: u32 = 23 - mant_bits
+    let signbit: bool = ((f_in >> sign_shift) & 1) != 0
+    let f: u32 = f_in & ((1u32 << sign_shift) - 1)
+    if f == 0 {
+        if signbit { return -0.0 }
+        return 0.0
+    }
+    let exp: i32 = (f >> mant_bits).to_i32()
+    let mantissa: u32 = f & ((1u32 << mant_bits) - 1)
+    if exp == ((1u32 << exp_bits) - 1).to_i32() {
+        let fb: u32 = if signbit { 0x80000000 } else { 0 }
+        return std.f32.from_bits(fb | (0xffu32 << 23) | (mantissa << mant_shift))
+    }
+    let mantissa: u32 = mantissa << mant_shift
+    if exp == 0 && exp_bits < 8 {
+        let m: u32 = mantissa
+        let e: i32 = exp
+        let k: u32 = 0
+        while (m & 0x800000) == 0 {
+            m = m << 1
+            e -= 1
+            k += 1
+        }
+        let e2: i32 = e + 1 - exp_bias.to_i32() + 127
+        let fb: u32 = if signbit { 0x80000000 } else { 0 }
+        return std.f32.from_bits(fb | (e2.to_u32() << 23) | (m & 0x7fffff))
+    }
+    let exp_norm: i32 = exp + 1 - exp_bias.to_i32() + 127
+    let fb: u32 = if signbit { 0x80000000 } else { 0 }
+    std.f32.from_bits(fb | (exp_norm.to_u32() << 23) | (mantissa & 0x7fffff))
+}
+
 /// Converts the decoded modular output channels to frame planes, applying the filter pipeline.
 pub fn render_modular_planes(img: ModularImage, file: FileHeader, fh: FrameHeader, mut feat: FrameFeatures, reference_frames: Vec<ReferenceFrameInfo>, frame_counters: (u32, u32), lf_quant: LfQuantFactors) -> FramePlanes fails { Error } {
     let metadata: ImageMetadata = file.image_metadata
     let color_channels: u64 = img.num_color_channels
 
     let color: Vec<ImageF32> = Vec.new()
-    let color_scale: f32 = 1.0 / ((1u64 << metadata.bit_depth.bits_per_sample) - 1).to_f32()
     for c in 0..color_channels {
         let bid: u64 = img.output_buffers[c]
         let ch: ModularChannel = img.buffers[bid]
@@ -544,7 +595,7 @@ pub fn render_modular_planes(img: ModularImage, file: FileHeader, fh: FrameHeade
         if metadata.xyb_encoded {
             for i in 0..ch.data.len() { plane.data[i] = ch.data[i].to_f32() }
         } else {
-            for i in 0..ch.data.len() { plane.data[i] = ch.data[i].to_f32() * color_scale }
+            for i in 0..ch.data.len() { plane.data[i] = modular_sample_to_f32(ch.data[i], metadata.bit_depth) }
         }
         color.push(plane)
     }
@@ -572,10 +623,9 @@ pub fn render_modular_planes(img: ModularImage, file: FileHeader, fh: FrameHeade
     for i in 0..metadata.extra_channel_info.len() {
         let bid: u64 = img.output_buffers[3 + i]
         let ch: ModularChannel = img.buffers[bid]
-        let bd: u32 = metadata.extra_channel_info[i].bit_depth.bits_per_sample
-        let scale: f32 = 1.0 / ((1u64 << bd) - 1).to_f32()
+        let bd: BitDepth = metadata.extra_channel_info[i].bit_depth
         let plane: ImageF32 = ImageF32.new(ch.width, ch.height)
-        for k in 0..ch.data.len() { plane.data[k] = ch.data[k].to_f32() * scale }
+        for k in 0..ch.data.len() { plane.data[k] = modular_sample_to_f32(ch.data[k], bd) }
         extra.push(plane)
     }
 
@@ -592,10 +642,9 @@ pub fn modular_to_extra_planes(mut img: ModularImage, metadata: ImageMetadata) -
     for i in 0..metadata.extra_channel_info.len() {
         let bid: u64 = img.output_buffers[3 + i]
         let ch: ModularChannel = img.buffers[bid]
-        let bd: u32 = metadata.extra_channel_info[i].bit_depth.bits_per_sample
-        let scale: f32 = 1.0 / ((1u64 << bd) - 1).to_f32()
+        let bd: BitDepth = metadata.extra_channel_info[i].bit_depth
         let plane: ImageF32 = ImageF32.new(ch.width, ch.height)
-        for k in 0..ch.data.len() { plane.data[k] = ch.data[k].to_f32() * scale }
+        for k in 0..ch.data.len() { plane.data[k] = modular_sample_to_f32(ch.data[k], bd) }
         extra.push(plane)
     }
     extra
@@ -639,7 +688,6 @@ priv fn initial_lf_image(fh: FrameHeader, lf_frames: Vec<Vec<ImageF32>>) -> Vec<
 
 /// Decodes a single-section VarDCT frame to frame planes.
 pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, fh: FrameHeader, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
-    if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
     if fh.num_groups() != 1 { fail Error.Unsupported }
 
     let metadata: ImageMetadata = file.image_metadata
@@ -731,7 +779,6 @@ pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, 
 
 /// Decodes a multi-section VarDCT frame (single pass) to frame planes.
 pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
-    if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
 
     let metadata: ImageMetadata = file.image_metadata
     let num_lf_groups: u64 = fh.num_lf_groups()
