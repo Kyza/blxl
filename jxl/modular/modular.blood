@@ -326,11 +326,29 @@ pub fn modular_section_channel_ids(img: ModularImage, section: u64, pass: u64, f
     out
 }
 
-/// Decodes one modular group's tiles for `channel_ids` into the full-frame buffers.
-/// `tile_dim` is the group dimension in frame pixels; `group_x`/`group_y` are the group position.
-pub fn decode_modular_group_tiles(mut img: ModularImage, channel_ids: Vec<u64>, group_x: u64, group_y: u64, tile_dim: u64, stream_id: u64, global_tree: Option<Tree>, mut br: BitReader) -> () fails { Error } {
-    let tiles: Vec<ModularChannel> = Vec.new()
-    let tile_slots: Vec<ChannelSlot> = Vec.new()
+/// Destination geometry of one modular group's non-empty tiles.
+pub struct ModularTilePlan {
+    pub bids: Vec<u64>,
+    pub oxs: Vec<u64>,
+    pub oys: Vec<u64>,
+    pub tws: Vec<u64>,
+    pub ths: Vec<u64>,
+}
+
+/// Decoded staging output of one modular group: its destination plan, the decoded tile buffers
+/// (index i is tile i) and any failure (for results crossing a `std.tasks` worker boundary).
+pub struct ModularGroupStaging {
+    pub plan: ModularTilePlan,
+    pub tiles: Vec<ModularChannel>,
+    pub err: Option<Error>,
+}
+
+pub fn empty_tile_plan() -> ModularTilePlan {
+    ModularTilePlan { bids: Vec.new(), oxs: Vec.new(), oys: Vec.new(), tws: Vec.new(), ths: Vec.new() }
+}
+
+/// Computes the non-empty tile rectangles of group `(group_x, group_y)`.
+pub fn plan_modular_group_tiles(img: ModularImage, channel_ids: Vec<u64>, group_x: u64, group_y: u64, tile_dim: u64) -> ModularTilePlan {
     let bids: Vec<u64> = Vec.new()
     let oxs: Vec<u64> = Vec.new()
     let oys: Vec<u64> = Vec.new()
@@ -355,17 +373,30 @@ pub fn decode_modular_group_tiles(mut img: ModularImage, channel_ids: Vec<u64>, 
         }
         // jxl-rs with_buffers skips zero-sized tiles; they do not participate in channel numbering.
         if tw == 0 || th == 0 { continue }
-        let tid: u64 = tiles.len()
-        tiles.push(ModularChannel.new_shifted(tw, th, slot.hshift, slot.vshift, slot.is_meta, slot.bit_depth))
-        tile_slots.push(ChannelSlot.new(tid, tw, th, slot.hshift, slot.vshift, slot.is_meta, slot.bit_depth, .None))
         bids.push(bid)
         oxs.push(ox)
         oys.push(oy)
         tws.push(tw)
         ths.push(th)
     }
-    let n: u64 = tiles.len()
-    if n == 0 { return }
+    ModularTilePlan { bids, oxs, oys, tws, ths }
+}
+
+/// Decodes one modular group's tiles into fresh staging buffers without writing to `img`.
+pub fn decode_modular_group_to_staging(img: ModularImage, channel_ids: Vec<u64>, group_x: u64, group_y: u64, tile_dim: u64, stream_id: u64, global_tree: Option<Tree>, mut br: BitReader) -> ModularGroupStaging fails { Error } {
+    let plan: ModularTilePlan = plan_modular_group_tiles(img, channel_ids, group_x, group_y, tile_dim)
+    let n: u64 = plan.bids.len()
+    if n == 0 { return ModularGroupStaging { plan, tiles: Vec.new(), err: .None } }
+
+    let tiles: Vec<ModularChannel> = Vec.new()
+    let tile_slots: Vec<ChannelSlot> = Vec.new()
+    for i in 0..n {
+        let bid: u64 = plan.bids[i]
+        let slot: ChannelSlot = ModularImage.slot_of_buffer(img, bid)
+        let tid: u64 = tiles.len()
+        tiles.push(ModularChannel.new_shifted(plan.tws[i], plan.ths[i], slot.hshift, slot.vshift, slot.is_meta, slot.bit_depth))
+        tile_slots.push(ChannelSlot.new(tid, plan.tws[i], plan.ths[i], slot.hshift, slot.vshift, slot.is_meta, slot.bit_depth, .None))
+    }
 
     let gh: GroupHeader = read_group_header(mut br)?
     let tmp_out: Vec<u64> = Vec.with_capacity(n)
@@ -388,20 +419,36 @@ pub fn decode_modular_group_tiles(mut img: ModularImage, channel_ids: Vec<u64>, 
     let coded_bufs: [ModularChannel] = tmp.buffers.items.slice_mut(0, tmp.buffers.len())
     decode_modular_subbitstream(mut coded_bufs, coded_ids.view_of(), stream_id, gh, true, global_tree, mut br)?
     finish_modular_image(mut tmp)
+    ModularGroupStaging { plan, tiles: tmp.buffers, err: .None }
+}
 
-    for i in 0..n {
-        let bid: u64 = bids[i]
-        let ox: u64 = oxs[i]
-        let oy: u64 = oys[i]
-        let tw: u64 = tws[i]
-        let th: u64 = ths[i]
+/// Copies a decoded group's staging tiles into the full-frame buffers of `img`.
+pub fn apply_modular_group_staging(mut img: ModularImage, plan: ModularTilePlan, tiles: Vec<ModularChannel>) {
+    for i in 0..plan.bids.len() {
+        let bid: u64 = plan.bids[i]
+        let ox: u64 = plan.oxs[i]
+        let oy: u64 = plan.oys[i]
+        let tw: u64 = plan.tws[i]
+        let th: u64 = plan.ths[i]
         let full_w: u64 = img.buffers[bid].width
         for y in 0..th {
             for x in 0..tw {
-                img.buffers[bid].data[(oy + y) * full_w + (ox + x)] = tmp.buffers[i].data[y * tw + x]
+                img.buffers[bid].data[(oy + y) * full_w + (ox + x)] = tiles[i].data[y * tw + x]
             }
         }
     }
+}
+
+/// Decodes one modular group's tiles into `img` serially.
+priv fn decode_modular_group_serial(mut img: ModularImage, channel_ids: Vec<u64>, group_x: u64, group_y: u64, tile_dim: u64, stream_id: u64, global_tree: Option<Tree>, mut br: BitReader) -> () fails { Error } {
+    let st: ModularGroupStaging = decode_modular_group_to_staging(img, channel_ids, group_x, group_y, tile_dim, stream_id, global_tree, mut br)?
+    apply_modular_group_staging(mut img, st.plan, st.tiles)
+}
+
+/// Decodes one modular group's tiles for `channel_ids` into the full-frame buffers.
+/// `tile_dim` is the group dimension in frame pixels; `group_x`/`group_y` are the group position.
+pub fn decode_modular_group_tiles(mut img: ModularImage, channel_ids: Vec<u64>, group_x: u64, group_y: u64, tile_dim: u64, stream_id: u64, global_tree: Option<Tree>, mut br: BitReader) -> () fails { Error } {
+    decode_modular_group_serial(mut img, channel_ids, group_x, group_y, tile_dim, stream_id, global_tree, mut br)?
 }
 
 /// Applies the inverse transform steps (in reverse header order) so that the output channels hold

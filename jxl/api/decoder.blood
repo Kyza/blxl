@@ -29,80 +29,98 @@ pub struct DecodedImageF32 {
     pub icc: Vec<u8>,
 }
 
+/// Minimum element count before a stage splits its work across `std.tasks` workers;
+/// below it the pool overhead outweighs the work (tiny test images stay inline).
+priv const PARALLEL_MIN_SAMPLES: u64 = 65536;
+
+/// Converts one row of float samples to 8-bit samples using the JPEG XL blue-noise dither.
+/// `row` is the destination row (width * channels bytes); `src` is the full-frame f32 buffer.
+@overflow(wrap)
+priv fn decoded_row_to_u8(mut row: [u8], src: [f32], width: u64, y: u64, channels: u64) {
+    if channels == 3 {
+        let c255 = std.simd.f32x8.splat(255.0f32)
+        let magic = std.simd.f32x8.splat(8388608.0f32)
+        let zero = std.simd.f32x8.splat(0.0f32)
+        // Dither rows, repeated twice so an 8-lane window can wrap at 32.
+        let rbase: u64 = (y & 31) * 32
+        let gbase: u64 = ((y + 13) & 31) * 32
+        let bbase: u64 = ((y + 26) & 31) * 32
+        let dr: [f32; 64] = [0.0; 64]
+        let dg: [f32; 64] = [0.0; 64]
+        let db: [f32; 64] = [0.0; 64]
+        for i in 0..64 {
+            dr[i] = DITHER_TABLE[rbase + (i & 31)]
+            dg[i] = DITHER_TABLE[gbase + (i & 31)]
+            db[i] = DITHER_TABLE[bbase + (i & 31)]
+        }
+        let row_base: u64 = y * width * 3
+        let x: u64 = 0
+        while x + 8 <= width {
+            let rr: [f32; 8] = [0.0; 8]
+            let gg: [f32; 8] = [0.0; 8]
+            let bb: [f32; 8] = [0.0; 8]
+            for i in 0..8 {
+                let p: u64 = row_base + (x + i) * 3
+                rr[i] = src[p]
+                gg[i] = src[p + 1]
+                bb[i] = src[p + 2]
+            }
+            let vr = std.simd.f32x8.from_array(rr)
+            let vg = std.simd.f32x8.from_array(gg)
+            let vb = std.simd.f32x8.from_array(bb)
+            let dvr = std.simd.f32x8.load_slice(dr, x & 31)
+            let dvg = std.simd.f32x8.load_slice(dg, (x + 23) & 31)
+            let dvb = std.simd.f32x8.load_slice(db, (x + 46) & 31)
+            let tr = std.simd.f32x8.min(std.simd.f32x8.max((vr * c255) + dvr, zero), c255)
+            let tg = std.simd.f32x8.min(std.simd.f32x8.max((vg * c255) + dvg, zero), c255)
+            let tb = std.simd.f32x8.min(std.simd.f32x8.max((vb * c255) + dvb, zero), c255)
+            let ir: [i32; 8] = std.simd.f32x8.to_i32((tr + magic) - magic).to_array()
+            let ig: [i32; 8] = std.simd.f32x8.to_i32((tg + magic) - magic).to_array()
+            let ib: [i32; 8] = std.simd.f32x8.to_i32((tb + magic) - magic).to_array()
+            for i in 0..8 {
+                let p: u64 = (x + i) * 3
+                row[p] = ir[i].to_u8()
+                row[p + 1] = ig[i].to_u8()
+                row[p + 2] = ib[i].to_u8()
+            }
+            x += 8
+        }
+        for xs in x..width {
+            let p: u64 = row_base + xs * 3
+            row[xs * 3] = float_to_u8(src[p], xs, y, 0)
+            row[xs * 3 + 1] = float_to_u8(src[p + 1], xs, y, 1)
+            row[xs * 3 + 2] = float_to_u8(src[p + 2], xs, y, 2)
+        }
+    } else {
+        let row_base: u64 = y * width * channels
+        for x in 0..width {
+            let pix: u64 = row_base + x * channels
+            for c in 0..channels {
+                row[x * channels + c] = float_to_u8(src[pix + c], x, y, c)
+            }
+        }
+    }
+}
+
 /// Converts float samples to 8-bit samples using the JPEG XL blue-noise dither.
 @overflow(wrap)
-pub fn decoded_f32_to_u8(img: DecodedImageF32) -> DecodedImage {
-    let out: Vec<u8> = Vec.filled(img.width * img.height * img.channels, 0u8)
+pub fn decoded_f32_to_u8(img: DecodedImageF32) -> DecodedImage needs { std.tasks.Tasks } {
+    let width: u64 = img.width
+    let height: u64 = img.height
+    let channels: u64 = img.channels
+    let total: u64 = width * height * channels
+    let out: Vec<u8> = Vec.filled(total, 0u8)
     {
         let dst: [u8] = out.view_of_mut()
-        let channels: u64 = img.channels
-        let width: u64 = img.width
-        let height: u64 = img.height
-        if channels == 3 {
-            let c255 = std.simd.f32x8.splat(255.0f32)
-            let magic = std.simd.f32x8.splat(8388608.0f32)
-            let zero = std.simd.f32x8.splat(0.0f32)
-            for y in 0..height {
-                // Dither rows, repeated twice so an 8-lane window can wrap at 32.
-                let rbase: u64 = (y & 31) * 32
-                let gbase: u64 = ((y + 13) & 31) * 32
-                let bbase: u64 = ((y + 26) & 31) * 32
-                let dr: [f32; 64] = [0.0; 64]
-                let dg: [f32; 64] = [0.0; 64]
-                let db: [f32; 64] = [0.0; 64]
-                for i in 0..64 {
-                    dr[i] = DITHER_TABLE[rbase + (i & 31)]
-                    dg[i] = DITHER_TABLE[gbase + (i & 31)]
-                    db[i] = DITHER_TABLE[bbase + (i & 31)]
-                }
-                let row_base: u64 = y * width * 3
-                let x: u64 = 0
-                while x + 8 <= width {
-                    let rr: [f32; 8] = [0.0; 8]
-                    let gg: [f32; 8] = [0.0; 8]
-                    let bb: [f32; 8] = [0.0; 8]
-                    for i in 0..8 {
-                        let p: u64 = row_base + (x + i) * 3
-                        rr[i] = img.data[p]
-                        gg[i] = img.data[p + 1]
-                        bb[i] = img.data[p + 2]
-                    }
-                    let vr = std.simd.f32x8.from_array(rr)
-                    let vg = std.simd.f32x8.from_array(gg)
-                    let vb = std.simd.f32x8.from_array(bb)
-                    let dvr = std.simd.f32x8.load_slice(dr, x & 31)
-                    let dvg = std.simd.f32x8.load_slice(dg, (x + 23) & 31)
-                    let dvb = std.simd.f32x8.load_slice(db, (x + 46) & 31)
-                    let tr = std.simd.f32x8.min(std.simd.f32x8.max((vr * c255) + dvr, zero), c255)
-                    let tg = std.simd.f32x8.min(std.simd.f32x8.max((vg * c255) + dvg, zero), c255)
-                    let tb = std.simd.f32x8.min(std.simd.f32x8.max((vb * c255) + dvb, zero), c255)
-                    let ir: [i32; 8] = std.simd.f32x8.to_i32((tr + magic) - magic).to_array()
-                    let ig: [i32; 8] = std.simd.f32x8.to_i32((tg + magic) - magic).to_array()
-                    let ib: [i32; 8] = std.simd.f32x8.to_i32((tb + magic) - magic).to_array()
-                    for i in 0..8 {
-                        let p: u64 = row_base + (x + i) * 3
-                        dst[p] = ir[i].to_u8()
-                        dst[p + 1] = ig[i].to_u8()
-                        dst[p + 2] = ib[i].to_u8()
-                    }
-                    x += 8
-                }
-                for xs in x..width {
-                    let p: u64 = row_base + xs * 3
-                    dst[p] = float_to_u8(img.data[p], xs, y, 0)
-                    dst[p + 1] = float_to_u8(img.data[p + 1], xs, y, 1)
-                    dst[p + 2] = float_to_u8(img.data[p + 2], xs, y, 2)
-                }
-            }
+        let src: [f32] = img.data.view_of()
+        let row_bytes: u64 = width * channels
+        if row_bytes > 0 && height > 1 && total >= PARALLEL_MIN_SAMPLES {
+            std.tasks.par_for_chunks_mut<u8>(mut dst, row_bytes, |y: u64, mut row: [u8]| {
+                decoded_row_to_u8(mut row, src, width, y, channels)
+            })
         } else {
             for y in 0..height {
-                let row_base: u64 = y * width * channels
-                for x in 0..width {
-                    let pix: u64 = row_base + x * channels
-                    for c in 0..channels {
-                        dst[pix + c] = float_to_u8(img.data[pix + c], x, y, c)
-                    }
-                }
+                decoded_row_to_u8(mut dst[y * row_bytes..(y + 1) * row_bytes], src, width, y, channels)
             }
         }
     }
@@ -262,13 +280,13 @@ pub struct DecodeState {
 }
 
 /// Decodes a bare JPEG XL codestream into 8-bit samples (first visible frame).
-pub fn decode_codestream(data: [u8]) -> DecodedImage fails { Error } {
+pub fn decode_codestream(data: [u8]) -> DecodedImage needs { std.tasks.Tasks } fails { Error } {
     let f32img: DecodedImageF32 = decode_codestream_f32(data)?
     decoded_f32_to_u8(f32img)
 }
 
 /// Decodes every visible frame of a bare JPEG XL codestream into coalesced float samples.
-pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 fails { Error } {
+pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
     let br: BitReader = BitReader.new(data)
     let file: FileHeader = read_file_header(mut br)?
     let icc: Vec<u8> = if file.image_metadata.color_encoding.want_icc {
@@ -334,7 +352,7 @@ pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 fails { Error } {
 
 /// Decodes one frame's planes (after filters, before the colour transform) and dispatches on
 /// the frame encoding and the number of sections.
-pub fn decode_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
+pub fn decode_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
     if fh.encoding is .Modular {
         return decode_modular_frame_planes(data, file, fh, spans, reference_frames, lf_frames, frame_counters)?
     }
@@ -480,7 +498,7 @@ priv fn save_pre_ct_reference(mut st: DecodeState, slot: u64, color: Vec<ImageF3
 }
 
 /// Stores reference/LF frames and appends a visible coalesced frame to the output.
-priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes, mut st: DecodeState) -> () fails { Error } {
+priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes, mut st: DecodeState) -> () needs { std.tasks.Tasks } fails { Error } {
     let metadata: ImageMetadata = file.image_metadata
     let slot: u64 = fh.save_as_reference.to_u64()
 
@@ -537,41 +555,73 @@ priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes,
     }
 }
 
+/// Builds the bit reader for group `g` of a modular section range.
+priv fn modular_group_reader(data: [u8], spans: Vec<SectionSpan>, span_base: u64, g: u64) -> BitReader {
+    let span: SectionSpan = spans[span_base + g]
+    let sec: [u8] = data[span.start..span.start + span.len]
+    BitReader.new(sec)
+}
+
+/// Decodes a range of modular group sections into `img`, in parallel batches when `parallel`
+/// is set. Section index = `span_base + g`, stream id = `stream_base + g`.
+priv fn decode_modular_groups(mut img: ModularImage, channel_ids: Vec<u64>, data: [u8], spans: Vec<SectionSpan>, count: u64, gx_count: u64, tile_dim: u64, span_base: u64, stream_base: u64, global_tree: Option<Tree>, parallel: bool) -> () needs { std.tasks.Tasks } fails { Error } {
+    if count == 0 { return }
+    if !parallel || count < 2 {
+        for g in 0..count {
+            let gx: u64 = g % gx_count
+            let gy: u64 = g / gx_count
+            let gbr: BitReader = modular_group_reader(data, spans, span_base, g)
+            decode_modular_group_tiles(mut img, channel_ids, gx, gy, tile_dim, stream_base + g, global_tree, mut gbr)?
+        }
+        return
+    }
+    let workers: u64 = std.tasks.Tasks.width()
+    let batch: u64 = if workers * 4 > 4 { workers * 4 } else { 4 }
+    let start: u64 = 0
+    while start < count {
+        let n: u64 = if count - start < batch { count - start } else { batch }
+        let ids: Vec<u64> = Vec.with_capacity(n)
+        for i in 0..n { ids.push(start + i) }
+        let results: Vec<ModularGroupStaging> = std.tasks.par_map<u64, ModularGroupStaging>(ids.view_of(), |g: u64| -> ModularGroupStaging {
+            let gx: u64 = g % gx_count
+            let gy: u64 = g / gx_count
+            let gbr: BitReader = modular_group_reader(data, spans, span_base, g)
+            let res: Result<ModularGroupStaging, Error> = try decode_modular_group_to_staging(img, channel_ids, gx, gy, tile_dim, stream_base + g, global_tree, mut gbr)
+            match res {
+                .Ok(st) => st,
+                .Err(e) => ModularGroupStaging { plan: empty_tile_plan(), tiles: Vec.new(), err: .Some(e) },
+            }
+        })
+        for i in 0..n {
+            let st: ModularGroupStaging = results[i]
+            if st.err is .Some(e) { fail e }
+            apply_modular_group_staging(mut img, st.plan, st.tiles)
+        }
+        start += n
+    }
+}
+
 /// Decodes the modular LF and HF group sections into the full-frame buffers.
-pub fn decode_modular_sections(mut img: ModularImage, data: [u8], fh: FrameHeader, spans: Vec<SectionSpan>, global_tree: Option<Tree>) -> () fails { Error } {
+pub fn decode_modular_sections(mut img: ModularImage, data: [u8], fh: FrameHeader, spans: Vec<SectionSpan>, global_tree: Option<Tree>) -> () needs { std.tasks.Tasks } fails { Error } {
     let num_lf_groups: u64 = fh.num_lf_groups()
     let num_groups: u64 = fh.num_groups()
     let sgx: u64 = fh.size_groups().0
+    let (fw, fh_px) = fh.size()
+    let parallel: bool = fw * fh_px >= PARALLEL_MIN_SAMPLES && std.tasks.Tasks.width() > 1
     let lf_ids: Vec<u64> = modular_section_channel_ids(img, 1, 0, fh)
     if lf_ids.len() > 0 && num_lf_groups > 0 {
         let lgx: u64 = fh.size_lf_groups().0
-        for g in 0..num_lf_groups {
-            let gx: u64 = g % lgx
-            let gy: u64 = g / lgx
-            let span: SectionSpan = spans[1 + g]
-            let sec: [u8] = data[span.start..span.start + span.len]
-            let gbr: BitReader = BitReader.new(sec)
-            let stream_id: u64 = 1 + num_lf_groups + g
-            decode_modular_group_tiles(mut img, lf_ids, gx, gy, fh.lf_group_dim(), stream_id, global_tree, mut gbr)?
-        }
+        decode_modular_groups(mut img, lf_ids, data, spans, num_lf_groups, lgx, fh.lf_group_dim(), 1, 1 + num_lf_groups, global_tree, parallel)?
     }
     for pass in 0..fh.passes.num_passes.to_u64() {
         let hf_ids: Vec<u64> = modular_section_channel_ids(img, 2 + pass, pass, fh)
         if hf_ids.len() == 0 { continue }
-        for g in 0..num_groups {
-            let gx: u64 = g % sgx
-            let gy: u64 = g / sgx
-            let span: SectionSpan = spans[2 + num_lf_groups + num_groups * pass + g]
-            let sec: [u8] = data[span.start..span.start + span.len]
-            let gbr: BitReader = BitReader.new(sec)
-            let stream_id: u64 = 1 + num_lf_groups * 3 + 17 + num_groups * pass + g
-            decode_modular_group_tiles(mut img, hf_ids, gx, gy, fh.group_dim(), stream_id, global_tree, mut gbr)?
-        }
+        decode_modular_groups(mut img, hf_ids, data, spans, num_groups, sgx, fh.group_dim(), 2 + num_lf_groups + num_groups * pass, 1 + num_lf_groups * 3 + 17 + num_groups * pass, global_tree, parallel)?
     }
 }
 
 /// Decodes a modular frame (single or multi group) to frame planes.
-pub fn decode_modular_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
+pub fn decode_modular_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
 
     let s0: [u8] = data[spans[0].start..spans[0].start + spans[0].len]
     let br: BitReader = BitReader.new(s0)
@@ -661,7 +711,7 @@ priv fn custom_float_sample_to_f32(f_in: u32, bits: u32, exp_bits: u32) -> f32 {
 }
 
 /// Converts the decoded modular output channels to frame planes, applying the filter pipeline.
-pub fn render_modular_planes(img: ModularImage, file: FileHeader, fh: FrameHeader, mut feat: FrameFeatures, reference_frames: Vec<ReferenceFrameInfo>, frame_counters: (u32, u32), lf_quant: LfQuantFactors) -> FramePlanes fails { Error } {
+pub fn render_modular_planes(img: ModularImage, file: FileHeader, fh: FrameHeader, mut feat: FrameFeatures, reference_frames: Vec<ReferenceFrameInfo>, frame_counters: (u32, u32), lf_quant: LfQuantFactors) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
     let metadata: ImageMetadata = file.image_metadata
     let color_channels: u64 = img.num_color_channels
 
@@ -766,7 +816,7 @@ priv fn initial_lf_image(fh: FrameHeader, lf_frames: Vec<Vec<ImageF32>>) -> Vec<
 }
 
 /// Decodes a single-section VarDCT frame to frame planes.
-pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, fh: FrameHeader, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
+pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, fh: FrameHeader, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
     if fh.num_groups() != 1 { fail Error.Unsupported }
 
     let metadata: ImageMetadata = file.image_metadata
@@ -848,7 +898,8 @@ pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, 
     let pass_bits: Vec<BitReader> = Vec.new()
     pass_bits.push(move br)
     let quant_biases: [f32; 4] = file.transform_data.opsin_inverse_matrix.quant_biases
-    decode_vardct_group(0, mut pass_bits, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, mut pass_data, num_histograms, quant_biases, mut pixels)?
+    fill_used_coeff_orders(mut pass_data, hf_meta.transform_map)
+    decode_vardct_group(0, mut pass_bits, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, pass_data, num_histograms, quant_biases, mut pixels, [0, 0, 0], [0, 0, 0])?
 
     // ── Render ────────────────────────────────────────────────────────────────────────────────
     let sigma: SigmaSource = sigma_source_for_vardct(fh, quant_params, hf_meta.raw_quant_map, hf_meta.transform_map, hf_meta.epf_map)?
@@ -856,8 +907,41 @@ pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, 
     FramePlanes { color: pixels, extra }
 }
 
+/// Copies every group's staging channel `c` into the full-frame plane, one row per chunk.
+priv fn blit_vardct_plane(mut plane: [f32], results: Vec<VardctGroupStaging>, c: u64, pw: u64, ph: u64, sgx: u64, group_px_h: u64) -> () needs { std.tasks.Tasks } {
+    if pw == 0 || ph == 0 || group_px_h == 0 { return }
+    std.tasks.par_for_chunks_mut<f32>(mut plane, pw, |y: u64, mut dst: [f32]| {
+        let gy: u64 = y / group_px_h
+        let ly: u64 = y - gy * group_px_h
+        for gx in 0..sgx {
+            let g: u64 = gy * sgx + gx
+            if g >= results.len() { continue }
+            let lw: u64 = results[g].planes[c].width
+            let lh: u64 = results[g].planes[c].height
+            if lw == 0 || ly >= lh { continue }
+            let lx: u64 = results[g].ox[c]
+            if lx >= pw { continue }
+            let row_len: u64 = if lx + lw <= pw { lw } else { pw - lx }
+            let src: [f32] = results[g].planes[c].data
+            let _ = std.slice.copy_from(mut dst[lx..lx + row_len], src[ly * lw..ly * lw + row_len])
+        }
+    })
+}
+
+/// Decodes the modular HF tiles of one VarDCT group from its pass bit readers.
+priv fn decode_vardct_modular_tiles(mut modular_img: ModularImage, modular_hf_ids: Vec<Vec<u64>>, g: u64, sgx: u64, fh: FrameHeader, num_lf_groups: u64, num_groups: u64, global_tree: Option<Tree>, mut pass_bits: Vec<BitReader>) -> () fails { Error } {
+    let gx: u64 = g % sgx
+    let gy: u64 = g / sgx
+    for p in 0..fh.passes.num_passes.to_u64() {
+        let hf_ids: Vec<u64> = modular_hf_ids[p]
+        if hf_ids.len() == 0 { continue }
+        let stream_id: u64 = 1 + num_lf_groups * 3 + 17 + num_groups * p + g
+        decode_modular_group_tiles(mut modular_img, hf_ids, gx, gy, fh.group_dim(), stream_id, global_tree, mut pass_bits[p])?
+    }
+}
+
 /// Decodes a multi-section VarDCT frame (single pass) to frame planes.
-pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
+pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
 
     let metadata: ImageMetadata = file.image_metadata
     let num_lf_groups: u64 = fh.num_lf_groups()
@@ -955,22 +1039,40 @@ pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader,
         pixels.push(ImageF32.new(shrc(cw, fh.hshift(c)), shrc(ch_, fh.vshift(c))))
     }
     let quant_biases: [f32; 4] = file.transform_data.opsin_inverse_matrix.quant_biases
+    fill_used_coeff_orders(mut pass_data, hf_meta.transform_map)
     let sgx: u64 = fh.size_groups().0
-    for g in 0..num_groups {
-        let pass_bits: Vec<BitReader> = Vec.with_capacity(fh.passes.num_passes.to_u64())
-        for p in 0..fh.passes.num_passes.to_u64() {
-            let span: SectionSpan = spans[2 + num_lf_groups + num_groups * p + g]
-            let sec: [u8] = data[span.start..span.start + span.len]
-            pass_bits.push(BitReader.new(sec))
+    if num_groups >= 2 && cw * ch_ >= PARALLEL_MIN_SAMPLES && std.tasks.Tasks.width() > 1 {
+        let group_ids: Vec<u64> = Vec.with_capacity(num_groups)
+        for g in 0..num_groups { group_ids.push(g) }
+        let results: Vec<VardctGroupStaging> = std.tasks.par_map<u64, VardctGroupStaging>(group_ids.view_of(), |g: u64| -> VardctGroupStaging {
+            decode_vardct_group_staged(g, data, spans, num_lf_groups, num_groups, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, pass_data, num_histograms, quant_biases)
+        })
+        for g in 0..num_groups {
+            if results[g].err is .Some(e) { fail e }
         }
-        decode_vardct_group(g, mut pass_bits, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, mut pass_data, num_histograms, quant_biases, mut pixels)?
-        let gx: u64 = g % sgx
-        let gy: u64 = g / sgx
-        for p in 0..fh.passes.num_passes.to_u64() {
-            let hf_ids: Vec<u64> = modular_hf_ids[p]
-            if hf_ids.len() == 0 { continue }
-            let stream_id: u64 = 1 + num_lf_groups * 3 + 17 + num_groups * p + g
-            decode_modular_group_tiles(mut modular_img, hf_ids, gx, gy, fh.group_dim(), stream_id, global_tree, mut pass_bits[p])?
+        let gd: u64 = fh.group_dim()
+        for c in 0..3u64 {
+            blit_vardct_plane(mut pixels[c].data.view_of_mut(), results, c, pixels[c].width, pixels[c].height, sgx, gd >> fh.vshift(c))
+        }
+        for g in 0..num_groups {
+            let pass_bits: Vec<BitReader> = Vec.with_capacity(fh.passes.num_passes.to_u64())
+            for p in 0..fh.passes.num_passes.to_u64() {
+                let span: SectionSpan = spans[2 + num_lf_groups + num_groups * p + g]
+                let sec: [u8] = data[span.start..span.start + span.len]
+                pass_bits.push(BitReader.from_state(sec, results[g].pass_states[p]))
+            }
+            decode_vardct_modular_tiles(mut modular_img, modular_hf_ids, g, sgx, fh, num_lf_groups, num_groups, global_tree, mut pass_bits)?
+        }
+    } else {
+        for g in 0..num_groups {
+            let pass_bits: Vec<BitReader> = Vec.with_capacity(fh.passes.num_passes.to_u64())
+            for p in 0..fh.passes.num_passes.to_u64() {
+                let span: SectionSpan = spans[2 + num_lf_groups + num_groups * p + g]
+                let sec: [u8] = data[span.start..span.start + span.len]
+                pass_bits.push(BitReader.new(sec))
+            }
+            decode_vardct_group(g, mut pass_bits, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, pass_data, num_histograms, quant_biases, mut pixels, [0, 0, 0], [0, 0, 0])?
+            decode_vardct_modular_tiles(mut modular_img, modular_hf_ids, g, sgx, fh, num_lf_groups, num_groups, global_tree, mut pass_bits)?
         }
     }
 

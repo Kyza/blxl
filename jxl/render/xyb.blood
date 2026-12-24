@@ -131,24 +131,12 @@ pub fn xyb_to_linear_rgb(p: XybParams, x: f32, y: f32, b: f32) -> [f32; 3] {
     [r, g, b2]
 }
 
-/// Converts channels 0..3 from XYB to RGB (applying the transfer function) in place.
+/// Converts pixels `start..start + len` of the three XYB channels into flattened
+/// `[c0 band][c1 band][c2 band]` output. With `start` and `len` multiples of 8, every pixel
+/// takes the same SIMD/scalar path as the full-frame pass.
 @overflow(wrap)
-pub fn xyb_color_convert(mut channels: Vec<ImageF32>, info: OutputColorInfo) -> () fails { Error } {
-    if channels.len() < 3 { fail Error.InvalidChannelCount }
-    let w: u64 = channels[0].width
-    let h: u64 = channels[0].height
-    let params: XybParams = XybParams.new(info.opsin, info.intensity_target)
-    let n: u64 = w * h
-
-    // 0 = sRGB, 1 = BT.709, 2 = gamma 1.0 (identity), 3 = generic scalar TF.
-    let tf_kind: u32 = match info.tf {
-        .Srgb => 0u32,
-        .Bt709 => 1u32,
-        .Gamma { g } => if g == 1.0 { 2u32 } else { 3u32 },
-        .Pq { .. } => 3u32,
-        .Hlg { .. } => 3u32,
-    }
-
+priv fn xyb_band_flat(channels: Vec<ImageF32>, start: u64, len: u64, params: XybParams, tf_kind: u32, info: OutputColorInfo) -> Vec<f32> {
+    let flat: Vec<f32> = Vec.filled(3 * len, 0.0)
     let x: u64 = 0
     if tf_kind != 3 {
         let bias0 = std.simd.f32x8.splat(params.bias_cbrt[0])
@@ -167,10 +155,10 @@ pub fn xyb_color_convert(mut channels: Vec<ImageF32>, info: OutputColorInfo) -> 
         let mat6 = std.simd.f32x8.splat(params.mat[6])
         let mat7 = std.simd.f32x8.splat(params.mat[7])
         let mat8 = std.simd.f32x8.splat(params.mat[8])
-        while x + 8 <= n {
-            let xv = std.simd.f32x8.load_slice(channels[0].data, x)
-            let yv = std.simd.f32x8.load_slice(channels[1].data, x)
-            let bv = std.simd.f32x8.load_slice(channels[2].data, x)
+        while x + 8 <= len {
+            let xv = std.simd.f32x8.load_slice(channels[0].data, start + x)
+            let yv = std.simd.f32x8.load_slice(channels[1].data, start + x)
+            let bv = std.simd.f32x8.load_slice(channels[2].data, start + x)
             let l0 = (yv + xv) - bias0
             let m0 = (yv - xv) - bias1
             let s0 = bv - bias2
@@ -189,18 +177,74 @@ pub fn xyb_color_convert(mut channels: Vec<ImageF32>, info: OutputColorInfo) -> 
             let out_r = if tf_kind == 0 { linear_to_srgb_x8(r) } else if tf_kind == 1 { linear_to_bt709_x8(r) } else { r }
             let out_g = if tf_kind == 0 { linear_to_srgb_x8(g) } else if tf_kind == 1 { linear_to_bt709_x8(g) } else { g }
             let out_b = if tf_kind == 0 { linear_to_srgb_x8(b) } else if tf_kind == 1 { linear_to_bt709_x8(b) } else { b }
-            std.simd.f32x8.store_slice(out_r, mut channels[0].data, x)
-            std.simd.f32x8.store_slice(out_g, mut channels[1].data, x)
-            std.simd.f32x8.store_slice(out_b, mut channels[2].data, x)
+            std.simd.f32x8.store_slice(out_r, mut flat, x)
+            std.simd.f32x8.store_slice(out_g, mut flat, len + x)
+            std.simd.f32x8.store_slice(out_b, mut flat, 2 * len + x)
             x += 8
         }
     }
-    // Scalar tail (and the whole frame for the non-vectorized transfer functions).
-    for i in x..n {
-        let lin: [f32; 3] = xyb_to_linear_rgb(params, channels[0].data[i], channels[1].data[i], channels[2].data[i])
+    // Scalar tail (and the whole band for the non-vectorized transfer functions).
+    for i in x..len {
+        let lin: [f32; 3] = xyb_to_linear_rgb(params, channels[0].data[start + i], channels[1].data[start + i], channels[2].data[start + i])
         let out: [f32; 3] = tf_apply(info.tf, lin[0], lin[1], lin[2])
-        channels[0].data[i] = out[0]
-        channels[1].data[i] = out[1]
-        channels[2].data[i] = out[2]
+        flat[i] = out[0]
+        flat[len + i] = out[1]
+        flat[2 * len + i] = out[2]
+    }
+    flat
+}
+
+/// Copies channel `c` of every decoded band back into its full-frame plane.
+priv fn blit_xyb_bands(mut plane: [f32], bands: Vec<Vec<f32>>, c: u64, chunk_len: u64) -> () needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut<f32>(mut plane, chunk_len, |b: u64, mut dst: [f32]| {
+        let src: [f32] = bands[b]
+        let len: u64 = src.len() / 3
+        let _ = std.slice.copy_from(mut dst, src[c * len..(c + 1) * len])
+    })
+}
+
+/// Converts channels 0..3 from XYB to RGB (applying the transfer function) in place.
+@overflow(wrap)
+pub fn xyb_color_convert(mut channels: Vec<ImageF32>, info: OutputColorInfo) -> () needs { std.tasks.Tasks } fails { Error } {
+    if channels.len() < 3 { fail Error.InvalidChannelCount }
+    let w: u64 = channels[0].width
+    let h: u64 = channels[0].height
+    let params: XybParams = XybParams.new(info.opsin, info.intensity_target)
+    let n: u64 = w * h
+
+    // 0 = sRGB, 1 = BT.709, 2 = gamma 1.0 (identity), 3 = generic scalar TF.
+    let tf_kind: u32 = match info.tf {
+        .Srgb => 0u32,
+        .Bt709 => 1u32,
+        .Gamma { g } => if g == 1.0 { 2u32 } else { 3u32 },
+        .Pq { .. } => 3u32,
+        .Hlg { .. } => 3u32,
+    }
+
+    let workers: u64 = std.tasks.Tasks.width()
+    if n >= PARALLEL_MIN_SAMPLES && workers > 1 {
+        // Chunk in whole 8-pixel groups so every pixel keeps its SIMD/scalar path.
+        let target: u64 = workers * 2
+        let per: u64 = (n + target - 1) / target
+        let groups: u64 = (per + 7) / 8
+        let chunk_len: u64 = if groups == 0 { 8 } else { groups * 8 }
+        let num_chunks: u64 = (n + chunk_len - 1) / chunk_len
+        let chunk_ids: Vec<u64> = Vec.with_capacity(num_chunks)
+        for b in 0..num_chunks { chunk_ids.push(b) }
+        let bands: Vec<Vec<f32>> = std.tasks.par_map<u64, Vec<f32>>(chunk_ids.view_of(), |b: u64| -> Vec<f32> {
+            let start: u64 = b * chunk_len
+            let len: u64 = if start + chunk_len < n { chunk_len } else { n - start }
+            xyb_band_flat(channels, start, len, params, tf_kind, info)
+        })
+        for c in 0..3 {
+            blit_xyb_bands(mut channels[c].data.view_of_mut(), bands, c, chunk_len)
+        }
+        return
+    }
+
+    // Single band: the whole frame, in place after one staging copy.
+    let band: Vec<f32> = xyb_band_flat(channels, 0, n, params, tf_kind, info)
+    for c in 0..3 {
+        let _ = std.slice.copy_from(mut channels[c].data.view_of_mut(), band[c * n..(c + 1) * n])
     }
 }

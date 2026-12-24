@@ -20,7 +20,7 @@ priv fn clamp01(v: f32) -> f32 {
     v.max(0.0).min(1.0)
 }
 
-priv fn upsample_one(move input: ImageF32, factor: u32) -> Vec<ImageF32> fails { Error } {
+priv fn upsample_one(move input: ImageF32, factor: u32) -> Vec<ImageF32> needs { std.tasks.Tasks } fails { Error } {
     let channels: Vec<ImageF32> = Vec.new<ImageF32>()
     let target_w: u64 = input.width * factor.to_u64()
     let target_h: u64 = input.height * factor.to_u64()
@@ -36,7 +36,7 @@ test "upsample2x constant" {
     let image_h: u64 = 412
     let val: f32 = 0.777
     let input: ImageF32 = ImageF32.new_with_value(image_w / 2, image_h / 2, val)
-    let output: Vec<ImageF32> = upsample_one(move input, 2)?
+    let output: Vec<ImageF32> = provide { std.tasks.Tasks = std.tasks.PoolTasks } { upsample_one(move input, 2)? }
     assert output[0].width == image_w && output[0].height == image_h
     for x in 0..image_w {
         for y in 0..image_h {
@@ -50,7 +50,7 @@ test "upsample4x constant" {
     let image_h: u64 = 412
     let val: f32 = 0.777
     let input: ImageF32 = ImageF32.new_with_value(image_w / 4, image_h / 4, val)
-    let output: Vec<ImageF32> = upsample_one(move input, 4)?
+    let output: Vec<ImageF32> = provide { std.tasks.Tasks = std.tasks.PoolTasks } { upsample_one(move input, 4)? }
     assert output[0].width == image_w && output[0].height == image_h
     for x in 0..image_w {
         for y in 0..image_h {
@@ -64,7 +64,7 @@ test "upsample8x constant" {
     let image_h: u64 = 416
     let val: f32 = 0.777
     let input: ImageF32 = ImageF32.new_with_value(image_w / 8, image_h / 8, val)
-    let output: Vec<ImageF32> = upsample_one(move input, 8)?
+    let output: Vec<ImageF32> = provide { std.tasks.Tasks = std.tasks.PoolTasks } { upsample_one(move input, 8)? }
     assert output[0].width == image_w && output[0].height == image_h
     for x in 0..image_w {
         for y in 0..image_h {
@@ -81,7 +81,7 @@ test "test upsample2" {
     // Put a single "1.0" in the middle of the image.
     ImageF32.set(mut input, 3, 3, 1.0)
     let tdata: CustomTransformData = default_transform_data()
-    let output: Vec<ImageF32> = upsample_one(move input, 2)?
+    let output: Vec<ImageF32> = provide { std.tasks.Tasks = std.tasks.PoolTasks } { upsample_one(move input, 2)? }
     assert output[0].width == 14 && output[0].height == 14
     // Check we have a border with zeros
     for i in 0..14 {
@@ -124,7 +124,7 @@ test "test upsample4" {
     // Put a single "1.0" in the middle of the image.
     ImageF32.set(mut input, 3, 3, 1.0)
     let tdata: CustomTransformData = default_transform_data()
-    let output: Vec<ImageF32> = upsample_one(move input, 4)?
+    let output: Vec<ImageF32> = provide { std.tasks.Tasks = std.tasks.PoolTasks } { upsample_one(move input, 4)? }
     assert output[0].width == 28 && output[0].height == 28
     // Check we have a border with zeros
     for i in 0..28 {
@@ -194,7 +194,7 @@ test "test upsample8" {
     // Put a single "1.0" in the middle of the image.
     ImageF32.set(mut input, 3, 3, 1.0)
     let tdata: CustomTransformData = default_transform_data()
-    let output: Vec<ImageF32> = upsample_one(move input, 8)?
+    let output: Vec<ImageF32> = provide { std.tasks.Tasks = std.tasks.PoolTasks } { upsample_one(move input, 8)? }
     assert output[0].width == 56 && output[0].height == 56
     // Check we have a border with zeros
     for i in 0..56 {
@@ -334,7 +334,7 @@ priv fn ramp(x: i64, y: i64) -> f32 {
     0.5 * x.to_f32() + 1.25 * y.to_f32() - 2.0
 }
 
-priv fn check_ramp(factor: u32) -> () fails { Error } {
+priv fn check_ramp(factor: u32) -> () needs { std.tasks.Tasks } fails { Error } {
     let eps: f32 = 0.000001
     let w: u64 = 9
     let h: u64 = 7
@@ -378,9 +378,11 @@ priv fn check_ramp(factor: u32) -> () fails { Error } {
 }
 
 test "upsample ramp matches linear interpolation" {
-    check_ramp(2)?
-    check_ramp(4)?
-    check_ramp(8)?
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        check_ramp(2)?
+        check_ramp(4)?
+        check_ramp(8)?
+    }
 }
 
 test "build upsample kernels shapes and mirror symmetry" {
@@ -426,7 +428,7 @@ test "upsample channel replaces only the requested channel" {
     let channels: Vec<ImageF32> = Vec.new<ImageF32>()
     channels.push(ImageF32.new_with_value(3, 2, 0.25))
     channels.push(ImageF32.new_with_value(3, 2, 0.5))
-    upsample_channel(mut channels, 1, 2, 6, 4, default_transform_data())?
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } { upsample_channel(mut channels, 1, 2, 6, 4, default_transform_data())? }
     assert channels[0].width == 3 && channels[0].height == 2
     assert channels[1].width == 6 && channels[1].height == 4
     for x in 0..3 {
@@ -445,7 +447,7 @@ test "upsample channel rejects invalid factor and channel" {
     let channels: Vec<ImageF32> = Vec.new<ImageF32>()
     channels.push(ImageF32.new_with_value(2, 2, 1.0))
     let bad_factor: bool = try {
-        upsample_channel(mut channels, 0, 3, 4, 4, default_transform_data())?
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } { upsample_channel(mut channels, 0, 3, 4, 4, default_transform_data())? }
         false
     } catch {
         Error.InvalidUpsampleFactor => true,
@@ -454,7 +456,7 @@ test "upsample channel rejects invalid factor and channel" {
     assert(bad_factor)
     assert channels[0].width == 2 && channels[0].height == 2
     let bad_channel: bool = try {
-        upsample_channel(mut channels, 1, 2, 4, 4, default_transform_data())?
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } { upsample_channel(mut channels, 1, 2, 4, 4, default_transform_data())? }
         false
     } catch {
         Error.InvalidChannelCount => true,
@@ -464,7 +466,7 @@ test "upsample channel rejects invalid factor and channel" {
     assert channels[0].width == 2 && channels[0].height == 2
 }
 
-priv fn upsample_clips_to(src_w: u64, src_h: u64, factor: u32, target_w: u64, target_h: u64) -> bool fails { Error } {
+priv fn upsample_clips_to(src_w: u64, src_h: u64, factor: u32, target_w: u64, target_h: u64) -> bool needs { std.tasks.Tasks } fails { Error } {
     let channels: Vec<ImageF32> = [ImageF32.new_with_value(src_w, src_h, 0.5)]
     upsample_channel(mut channels, 0, factor, target_w, target_h, default_transform_data())?
     channels[0].width == target_w && channels[0].height == target_h &&
@@ -478,6 +480,6 @@ test "upsample clips to the target size on odd frames" {
         let src_h: u64 = t.uint_span(1u64, 24u64)
         let target_w: u64 = t.uint_span(1u64, src_w * factor.to_u64())
         let target_h: u64 = t.uint_span(1u64, src_h * factor.to_u64())
-        upsample_clips_to(src_w, src_h, factor, target_w, target_h) ?? false
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } { upsample_clips_to(src_w, src_h, factor, target_w, target_h) ?? false }
     }
 }
