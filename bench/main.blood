@@ -294,16 +294,40 @@ pub fn pad_left(s: str, width: u64) -> str {
 }
 
 pub fn format_header() -> str {
-    "${pad_right("decoder", 20)}${pad_left("mean (ms)", 10)}  ${pad_left("stddev", 10)}  ${pad_left("min", 10)}  ${pad_left("max", 10)}  ${pad_left("median", 10)}  ${pad_left("speed (MP/s)", 14)}  ${pad_left("ratio vs blxl", 14)}"
+    "${pad_right("decoder", 20)}${pad_left("mean (ms)", 10)}  ${pad_left("stddev", 10)}  ${pad_left("min", 10)}  ${pad_left("max", 10)}  ${pad_left("median", 10)}  ${pad_left("speed (MP/s)", 14)}  ${pad_left("ratio vs blxl", 14)}  ${pad_left("rss mean (MiB)", 14)}  ${pad_left("rss max (MiB)", 14)}"
 }
 
-pub fn format_row(label: str, stats: Stats, megapixels: f64, baseline_speed: f64, has_baseline: bool) -> str {
+pub fn format_row(label: str, stats: Stats, memory: Option<Stats>, megapixels: f64, baseline_speed: f64, has_baseline: bool) -> str {
     let speed: f64 = speed_mps(megapixels, stats.mean)
     let ratio: f64 = speed_ratio(speed, baseline_speed)
-    "${pad_right(label, 20)}${pad_left(fmt_f2(stats.mean * 1000.0), 10)}  ${pad_left(fmt_f2(stats.stddev * 1000.0), 10)}  ${pad_left(fmt_f2(stats.min * 1000.0), 10)}  ${pad_left(fmt_f2(stats.max * 1000.0), 10)}  ${pad_left(fmt_f2(stats.median * 1000.0), 10)}  ${pad_left(fmt_f3(speed), 14)}  ${pad_left(fmt_ratio(ratio, has_baseline), 14)}"
+    let rss_mean: str = match memory {
+        .Some(m) => fmt_mib(m.mean),
+        .None => "-",
+    }
+    let rss_max: str = match memory {
+        .Some(m) => fmt_mib(m.max),
+        .None => "-",
+    }
+    "${pad_right(label, 20)}${pad_left(fmt_f2(stats.mean * 1000.0), 10)}  ${pad_left(fmt_f2(stats.stddev * 1000.0), 10)}  ${pad_left(fmt_f2(stats.min * 1000.0), 10)}  ${pad_left(fmt_f2(stats.max * 1000.0), 10)}  ${pad_left(fmt_f2(stats.median * 1000.0), 10)}  ${pad_left(fmt_f3(speed), 14)}  ${pad_left(fmt_ratio(ratio, has_baseline), 14)}  ${pad_left(rss_mean, 14)}  ${pad_left(rss_max, 14)}"
+}
+
+pub fn bytes_to_mib(bytes: f64) -> f64 {
+    bytes / 1048576.0
+}
+
+pub fn fmt_mib(bytes: f64) -> str {
+    fmt_f2(bytes_to_mib(bytes))
 }
 
 pub fn hyperfine_stats(root: std.json.Value, name: str) -> Option<Stats> {
+    hyperfine_metric_stats(root, name, "time_wall_clock")
+}
+
+pub fn hyperfine_memory_stats(root: std.json.Value, name: str) -> Option<Stats> {
+    hyperfine_metric_stats(root, name, "memory_peak_resident")
+}
+
+priv fn hyperfine_metric_stats(root: std.json.Value, name: str, metric_name: str) -> Option<Stats> {
     let .Some(results) = root.get_view("results") else { return .None }
     for i in 0..results.len() {
         let .Some(entry) = results.at_view(i) else { continue }
@@ -316,7 +340,7 @@ pub fn hyperfine_stats(root: std.json.Value, name: str) -> Option<Stats> {
         }
         if !matches { continue }
         let .Some(summary) = entry.get_view("summary") else { return .None }
-        let .Some(metric) = summary.get_view("time_wall_clock") else { return .None }
+        let .Some(metric) = summary.get_view(metric_name) else { return .None }
         let .Some(mean) = json_f64_field(metric, "mean") else { return .None }
         let stddev: f64 = json_f64_field(metric, "stddev") ?? 0.0
         let min_v: f64 = json_f64_field(metric, "min") ?? mean
@@ -458,6 +482,8 @@ priv fn run_thread_block(config: CompareConfig, mode: ThreadMode, tmp_dir: str, 
         return 1
     } }
     let stats_list: Vec<Option<Stats>> = Vec.new()
+    let memory_list: Vec<Option<Stats>> = Vec.new()
+    let missing_memory: Vec<str> = Vec.new()
     let blxl_speed: f64 = 0.0
     for row in rows {
         let stats: Option<Stats> = hyperfine_stats(root, row.name)
@@ -469,15 +495,22 @@ priv fn run_thread_block(config: CompareConfig, mode: ThreadMode, tmp_dir: str, 
             if stats is .Some(s) { blxl_speed = speed_mps(megapixels, s.mean) }
         }
         stats_list.push(stats)
+        let memory: Option<Stats> = hyperfine_memory_stats(root, row.name)
+        if memory is .None { missing_memory.push(row.name.clone()) }
+        memory_list.push(memory)
     }
     let has_baseline: bool = blxl_speed > 0.0
     std.sys.Stdio.eprintln(thread_mode_label(mode))
     std.sys.Stdio.eprintln(format_header())
     for i in 0..rows.len() {
         let stats: Option<Stats> = stats_list[i]
+        let memory: Option<Stats> = memory_list[i]
         if stats is .Some(s) {
-            std.sys.Stdio.eprintln(format_row(rows[i].label, s, megapixels, blxl_speed, has_baseline))
+            std.sys.Stdio.eprintln(format_row(rows[i].label, s, memory, megapixels, blxl_speed, has_baseline))
         }
+    }
+    for name in missing_memory {
+        std.sys.Stdio.eprintln("note: peak RSS unavailable for ${name}: hyperfine output has no memory_peak_resident summary")
     }
     0
 }

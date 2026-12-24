@@ -175,6 +175,8 @@ than `jxl_cli`'s.
       every `.jxl` file with the Blood decoder and prints per-file lines plus a summary
 - [x] Decode benchmark numbers recorded (see below)
 - [x] Matched thread modes in the hyperfine harness: `--threads 1|max|both` (default `both`)
+- [x] Peak memory (peak RSS, MiB) reported for all three decoders in both thread modes, parsed
+      from hyperfine's `summary.memory_peak_resident` in the same JSON run
 - [ ] Encode benchmarks (size / quality vs `cjxl`) once the VarDCT encoder exists
 - [ ] Conformance report script (decode every conformance testcase, diff against reference images)
 
@@ -199,25 +201,26 @@ The decoder is **scalar and single-threaded**: it does not use `std.simd.*` and 
 Benchmark harness (`./bin/bench FILE.jxl [--runs N] [--warmup N] [--threads 1|max|both]`;
 hyperfine 2.0.0 runs blxl, libjxl `djxl` and jxl-rs `jxl_cli` as whole processes with identical
 input and `.npy` output; default `--threads both` prints one block per thread mode; numbers below
-are mean ms / MP/s with ratio vs blxl in parentheses, `runs: 10, warmup: 3`):
+are mean ms / MP/s with ratio vs blxl in parentheses and peak RSS in MiB as mean (max), parsed
+from the same hyperfine JSON's `summary.memory_peak_resident`, `runs: 10, warmup: 3`):
 
 `threads: 1 (matched)`:
 
-| File | blxl (Blood) | libjxl `djxl` | jxl-rs `jxl_cli` |
-|---|---:|---:|---:|
-| `zoltan_tasi_unsplash.jxl` (896×1080) | 49.85 ms · 19.410 MP/s | 44.42 ms · 21.785 MP/s (1.12x) | 35.39 ms · 27.345 MP/s (1.41x) |
-| `green_queen_vardct_e3.jxl` (438×589) | 16.26 ms · 15.862 MP/s | 13.18 ms · 19.580 MP/s (1.23x) | 10.11 ms · 25.516 MP/s (1.61x) |
-| `gradient_lossy.jxl` (64×48) | 5.46 ms · 0.563 MP/s | 2.63 ms · 1.170 MP/s (2.08x) | 1.25 ms · 2.449 MP/s (4.35x) |
-| `gradient_lossless.jxl` (64×48) | 2.37 ms · 1.295 MP/s | 2.80 ms · 1.099 MP/s (0.85x) | 1.44 ms · 2.140 MP/s (1.65x) |
+| File | blxl (Blood) | libjxl `djxl` | jxl-rs `jxl_cli` | blxl RSS (MiB) | djxl RSS (MiB) | jxl_cli RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| `zoltan_tasi_unsplash.jxl` (896×1080) | 49.74 ms · 19.455 MP/s (1.00x) | 43.73 ms · 22.128 MP/s (1.14x) | 35.10 ms · 27.572 MP/s (1.42x) | 39.23 (max 39.36) | 43.86 (max 43.92) | 19.86 (max 19.99) |
+| `green_queen_vardct_e3.jxl` (438×589) | 16.36 ms · 15.773 MP/s (1.00x) | 13.31 ms · 19.382 MP/s (1.23x) | 9.89 ms · 26.080 MP/s (1.65x) | 10.95 (max 11.05) | 19.14 (max 19.30) | 10.50 (max 10.58) |
+| `gradient_lossy.jxl` (64×48) | 4.87 ms · 0.631 MP/s (1.00x) | 2.55 ms · 1.206 MP/s (1.91x) | 1.31 ms · 2.338 MP/s (3.71x) | 4.97 (max 5.05) | 9.56 (max 9.69) | 6.60 (max 6.79) |
+| `gradient_lossless.jxl` (64×48) | 1.90 ms · 1.620 MP/s (1.00x) | 2.76 ms · 1.114 MP/s (0.69x) | 1.44 ms · 2.138 MP/s (1.32x) | 3.94 (max 4.02) | 9.20 (max 9.27) | 5.89 (max 6.06) |
 
 `threads: max (machine default)`:
 
-| File | blxl (Blood) | libjxl `djxl` | jxl-rs `jxl_cli` |
-|---|---:|---:|---:|
-| `zoltan_tasi_unsplash.jxl` (896×1080) | 25.89 ms · 37.372 MP/s | 24.41 ms · 39.641 MP/s (1.06x) | 16.52 ms · 58.580 MP/s (1.57x) |
-| `green_queen_vardct_e3.jxl` (438×589) | 12.86 ms · 20.057 MP/s | 8.60 ms · 30.001 MP/s (1.50x) | 7.39 ms · 34.895 MP/s (1.74x) |
-| `gradient_lossy.jxl` (64×48) | 5.43 ms · 0.566 MP/s | 3.18 ms · 0.966 MP/s (1.71x) | 1.69 ms · 1.819 MP/s (3.22x) |
-| `gradient_lossless.jxl` (64×48) | 2.25 ms · 1.363 MP/s | 3.69 ms · 0.833 MP/s (0.61x) | 1.81 ms · 1.699 MP/s (1.25x) |
+| File | blxl (Blood) | libjxl `djxl` | jxl-rs `jxl_cli` | blxl RSS (MiB) | djxl RSS (MiB) | jxl_cli RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| `zoltan_tasi_unsplash.jxl` (896×1080) | 25.88 ms · 37.395 MP/s (1.00x) | 24.36 ms · 39.726 MP/s (1.06x) | 16.69 ms · 57.997 MP/s (1.55x) | 55.78 (max 56.80) | 52.59 (max 53.26) | 31.66 (max 32.37) |
+| `green_queen_vardct_e3.jxl` (438×589) | 12.73 ms · 20.258 MP/s (1.00x) | 8.89 ms · 29.007 MP/s (1.43x) | 7.24 ms · 35.649 MP/s (1.76x) | 15.53 (max 16.12) | 20.64 (max 20.85) | 12.44 (max 12.69) |
+| `gradient_lossy.jxl` (64×48) | 5.30 ms · 0.579 MP/s (1.00x) | 3.85 ms · 0.798 MP/s (1.38x) | 1.86 ms · 1.649 MP/s (2.85x) | 4.93 (max 5.07) | 9.53 (max 9.73) | 6.84 (max 6.97) |
+| `gradient_lossless.jxl` (64×48) | 1.86 ms · 1.651 MP/s (1.00x) | 3.59 ms · 0.856 MP/s (0.52x) | 1.84 ms · 1.673 MP/s (1.01x) | 3.91 (max 4.08) | 9.51 (max 9.65) | 6.12 (max 6.22) |
 
 Profile (`blood profile blxl.main --release -- decode zoltan_tasi_unsplash.jxl out.ppm`, SIGPROF
 fallback; `perf` is not installed):
