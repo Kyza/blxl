@@ -22,8 +22,10 @@ priv fn clamp01(v: f32) -> f32 {
 
 priv fn upsample_one(move input: ImageF32, factor: u32) -> Vec<ImageF32> fails { Error } {
     let channels: Vec<ImageF32> = Vec.new<ImageF32>()
+    let target_w: u64 = input.width * factor.to_u64()
+    let target_h: u64 = input.height * factor.to_u64()
     channels.push(move input)
-    upsample_channel(mut channels, 0, factor, default_transform_data())?
+    upsample_channel(mut channels, 0, factor, target_w, target_h, default_transform_data())?
     channels
 }
 
@@ -424,7 +426,7 @@ test "upsample channel replaces only the requested channel" {
     let channels: Vec<ImageF32> = Vec.new<ImageF32>()
     channels.push(ImageF32.new_with_value(3, 2, 0.25))
     channels.push(ImageF32.new_with_value(3, 2, 0.5))
-    upsample_channel(mut channels, 1, 2, default_transform_data())?
+    upsample_channel(mut channels, 1, 2, 6, 4, default_transform_data())?
     assert channels[0].width == 3 && channels[0].height == 2
     assert channels[1].width == 6 && channels[1].height == 4
     for x in 0..3 {
@@ -443,7 +445,7 @@ test "upsample channel rejects invalid factor and channel" {
     let channels: Vec<ImageF32> = Vec.new<ImageF32>()
     channels.push(ImageF32.new_with_value(2, 2, 1.0))
     let bad_factor: bool = try {
-        upsample_channel(mut channels, 0, 3, default_transform_data())?
+        upsample_channel(mut channels, 0, 3, 4, 4, default_transform_data())?
         false
     } catch {
         Error.Other => true,
@@ -452,7 +454,7 @@ test "upsample channel rejects invalid factor and channel" {
     assert(bad_factor)
     assert channels[0].width == 2 && channels[0].height == 2
     let bad_channel: bool = try {
-        upsample_channel(mut channels, 1, 2, default_transform_data())?
+        upsample_channel(mut channels, 1, 2, 4, 4, default_transform_data())?
         false
     } catch {
         Error.Other => true,
@@ -460,4 +462,22 @@ test "upsample channel rejects invalid factor and channel" {
     }
     assert(bad_channel)
     assert channels[0].width == 2 && channels[0].height == 2
+}
+
+priv fn upsample_clips_to(src_w: u64, src_h: u64, factor: u32, target_w: u64, target_h: u64) -> bool fails { Error } {
+    let channels: Vec<ImageF32> = [ImageF32.new_with_value(src_w, src_h, 0.5)]
+    upsample_channel(mut channels, 0, factor, target_w, target_h, default_transform_data())?
+    channels[0].width == target_w && channels[0].height == target_h &&
+        std.f32.abs(ImageF32.get(channels[0], target_w - 1, target_h - 1) - 0.5) <= 0.0000001
+}
+
+test "upsample clips to the target size on odd frames" {
+    verify.property(name: "upsample_clips_to_target", seed: 0x5550_5341u64, trials: 24u64) { mut t =>
+        let factor: u32 = [2u32, 4u32, 8u32][t.pick(3u64)]
+        let src_w: u64 = t.uint_span(1u64, 24u64)
+        let src_h: u64 = t.uint_span(1u64, 24u64)
+        let target_w: u64 = t.uint_span(1u64, src_w * factor.to_u64())
+        let target_h: u64 = t.uint_span(1u64, src_h * factor.to_u64())
+        upsample_clips_to(src_w, src_h, factor, target_w, target_h) ?? false
+    }
 }

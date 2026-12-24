@@ -47,8 +47,11 @@ pub fn build_upsample_kernels(factor: u32, weights: [f32]) -> Vec<f32> {
 }
 
 /// Upsamples `channels[channel]` in place by `factor` (2, 4 or 8), using the matching
-/// weights from `transform_data`. The upsampled image is `factor` times larger in each dimension.
-pub fn upsample_channel(mut channels: Vec<ImageF32>, channel: u64, factor: u32, transform_data: CustomTransformData) -> () fails { Error } {
+/// weights from `transform_data`.
+///
+/// The output is clipped to `target_width` × `target_height` (the frame's upsampled size), so a
+/// factor that overshoots an odd frame dimension does not grow the image past the frame.
+pub fn upsample_channel(mut channels: Vec<ImageF32>, channel: u64, factor: u32, target_width: u64, target_height: u64, transform_data: CustomTransformData) -> () fails { Error } {
     if factor != 2 && factor != 4 && factor != 8 { fail Error.Other }
     if channel >= channels.len() { fail Error.Other }
     let kernels: Vec<f32> = match factor {
@@ -60,8 +63,10 @@ pub fn upsample_channel(mut channels: Vec<ImageF32>, channel: u64, factor: u32, 
     let src_w: u64 = channels[channel].width
     let src_h: u64 = channels[channel].height
     let f: u64 = factor.to_u64()
-    let out_w: u64 = src_w * f
-    let out_h: u64 = src_h * f
+    let full_w: u64 = src_w * f
+    let full_h: u64 = src_h * f
+    let out_w: u64 = if target_width < full_w { target_width } else { full_w }
+    let out_h: u64 = if target_height < full_h { target_height } else { full_h }
     let output: ImageF32 = ImageF32.new(out_w, out_h)
     for y in 0..src_h {
         for x in 0..src_w {
@@ -82,7 +87,11 @@ pub fn upsample_channel(mut channels: Vec<ImageF32>, channel: u64, factor: u32, 
                 maxval = std.f32.max(maxval, v)
             }
             for oy in 0..f {
+                let dy: u64 = y * f + oy
+                if dy >= out_h { continue }
                 for ox in 0..f {
+                    let dx: u64 = x * f + ox
+                    if dx >= out_w { continue }
                     let acc: f32 = first * kernels[kernel_index(f, oy, 0, 0, ox)]
                     for ty in 0..5 {
                         for tx in 0..5 {
@@ -91,7 +100,7 @@ pub fn upsample_channel(mut channels: Vec<ImageF32>, channel: u64, factor: u32, 
                         }
                     }
                     // Clamp like the Rust code: `acc.max(minval).min(maxval)`.
-                    output.data[(y * f + oy) * out_w + x * f + ox] = std.f32.min(std.f32.max(acc, minval), maxval)
+                    output.data[dy * out_w + dx] = std.f32.min(std.f32.max(acc, minval), maxval)
                 }
             }
         }

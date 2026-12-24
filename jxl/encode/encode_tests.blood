@@ -139,3 +139,29 @@ test "encode rejects sizes over 1024" {
     } catch { Error.Unsupported => true, _ => fail Error.Other }
     assert ok
 }
+
+priv fn encode_decode_matches(width: u64, height: u64, channels: u64, samples: [u8]) -> bool fails { Error } {
+    let encoded: Vec<u8> = encode_modular_lossless(width, height, channels, samples)?
+    let img: DecodedImage = decode_codestream(encoded.view_of())?
+    if img.width != width || img.height != height || img.channels != channels || img.data.len() != samples.len() {
+        return false
+    }
+    for i in 0..samples.len() {
+        if img.data[i] != samples[i] { return false }
+    }
+    true
+}
+
+test "encode round-trips random images" {
+    verify.property(name: "encode_modular_roundtrip", seed: 0x454e_434f_4445u64, trials: 32u64, shrink_replays: 64u64) { mut t =>
+        let channels: u64 = [1u64, 3u64, 4u64][t.pick(3u64)]
+        let width: u64 = t.uint_span(1u64, 32u64)
+        let height: u64 = t.uint_span(1u64, 32u64)
+        let need: u64 = width * height * channels
+        let samples: Vec<u8> = Vec.with_capacity(need)
+        for _ in 0..need {
+            samples.push(t.draw<u8>())
+        }
+        encode_decode_matches(width, height, channels, samples.view_of()) ?? false
+    }
+}
