@@ -332,6 +332,30 @@ priv fn blend_frame_onto_canvas(current_color: Vec<ImageF32>, current_extra: Vec
     if ix0 >= ix1 { return (canvas.slice(0, 3), canvas.slice(3, total)) }
     let width: u64 = ix1 - ix0
 
+    // Resolve the reference planes once; indexing/copying them per pixel is prohibitively slow.
+    let ref_planes: Vec<ImageF32> = Vec.with_capacity(total)
+    for c in 0..total {
+        let slot: u64 = if c < 3 { fh.blending_info.source.to_u64() } else { fh.ec_blending_info[c - 3].source.to_u64() }
+        let plane_ok: bool = if refs[slot].present {
+            if c < 3 {
+                refs[slot].color.len() > c
+            } else {
+                refs[slot].extra.len() > c - 3
+            }
+        } else {
+            false
+        }
+        if plane_ok {
+            if c < 3 {
+                ref_planes.push(refs[slot].color[c].clone())
+            } else {
+                ref_planes.push(refs[slot].extra[c - 3].clone())
+            }
+        } else {
+            ref_planes.push(ImageF32.new(0, 0))
+        }
+    }
+
     for y in 0..fh_px {
         let iy: i64 = y0 + y.to_i64()
         if iy < 0 || iy.to_u64() >= image_h { continue }
@@ -341,7 +365,6 @@ priv fn blend_frame_onto_canvas(current_color: Vec<ImageF32>, current_extra: Vec
         for c in 0..total {
             let b: Vec<f32> = Vec.with_capacity(width)
             let f: Vec<f32> = Vec.with_capacity(width)
-            let slot: u64 = if c < 3 { fh.blending_info.source.to_u64() } else { fh.ec_blending_info[c - 3].source.to_u64() }
             for k in 0..width {
                 let ix: u64 = ix0 + k
                 let fx: i64 = ix.to_i64() - x0
@@ -354,21 +377,7 @@ priv fn blend_frame_onto_canvas(current_color: Vec<ImageF32>, current_extra: Vec
                     b.push(0.0)
                 }
                 // Reference ("fg") sample.
-                if refs[slot].present {
-                    let plane_ok: bool = if c < 3 {
-                        refs[slot].color.len() > c
-                    } else {
-                        refs[slot].extra.len() > c - 3
-                    }
-                    if plane_ok {
-                        let plane: ImageF32 = if c < 3 { refs[slot].color[c] } else { refs[slot].extra[c - 3] }
-                        f.push(sample_plane(plane, ix.to_i64(), iyu))
-                    } else {
-                        f.push(0.0)
-                    }
-                } else {
-                    f.push(0.0)
-                }
+                f.push(sample_plane(ref_planes[c], ix.to_i64(), iyu))
             }
             bg_row.push(b)
             fg_row.push(f)
@@ -612,8 +621,6 @@ priv fn initial_lf_image(fh: FrameHeader, lf_frames: Vec<Vec<ImageF32>>) -> Vec<
 pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, fh: FrameHeader, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
     if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
     if fh.num_groups() != 1 { fail Error.Unsupported }
-    let cs: ColorSpace = file.image_metadata.color_encoding.color_space
-    if !(cs is .RGB) && !(cs is .Gray) { fail Error.Unsupported }
 
     let metadata: ImageMetadata = file.image_metadata
 
@@ -705,8 +712,6 @@ pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, 
 /// Decodes a multi-section VarDCT frame (single pass) to frame planes.
 pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
     if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
-    let cs2: ColorSpace = file.image_metadata.color_encoding.color_space
-    if !(cs2 is .RGB) && !(cs2 is .Gray) { fail Error.Unsupported }
 
     let metadata: ImageMetadata = file.image_metadata
     let num_lf_groups: u64 = fh.num_lf_groups()
