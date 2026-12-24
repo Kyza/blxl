@@ -30,19 +30,78 @@ pub struct DecodedImageF32 {
 }
 
 /// Converts float samples to 8-bit samples using the JPEG XL blue-noise dither.
+@overflow(wrap)
 pub fn decoded_f32_to_u8(img: DecodedImageF32) -> DecodedImage {
-    let out: Vec<u8> = Vec.filled(img.data.len(), 0u8)
+    let out: Vec<u8> = Vec.filled(img.width * img.height * img.channels, 0u8)
     {
         let dst: [u8] = out.view_of_mut()
         let channels: u64 = img.channels
         let width: u64 = img.width
         let height: u64 = img.height
-        for y in 0..height {
-            let row_base: u64 = y * width * channels
-            for x in 0..width {
-                let pix: u64 = row_base + x * channels
-                for c in 0..channels {
-                    dst[pix + c] = float_to_u8(img.data[pix + c], x, y, c)
+        if channels == 3 {
+            let c255 = std.simd.f32x8.splat(255.0f32)
+            let magic = std.simd.f32x8.splat(8388608.0f32)
+            let zero = std.simd.f32x8.splat(0.0f32)
+            for y in 0..height {
+                // Dither rows, repeated twice so an 8-lane window can wrap at 32.
+                let rbase: u64 = (y & 31) * 32
+                let gbase: u64 = ((y + 13) & 31) * 32
+                let bbase: u64 = ((y + 26) & 31) * 32
+                let dr: [f32; 64] = [0.0; 64]
+                let dg: [f32; 64] = [0.0; 64]
+                let db: [f32; 64] = [0.0; 64]
+                for i in 0..64 {
+                    dr[i] = DITHER_TABLE[rbase + (i & 31)]
+                    dg[i] = DITHER_TABLE[gbase + (i & 31)]
+                    db[i] = DITHER_TABLE[bbase + (i & 31)]
+                }
+                let row_base: u64 = y * width * 3
+                let x: u64 = 0
+                while x + 8 <= width {
+                    let rr: [f32; 8] = [0.0; 8]
+                    let gg: [f32; 8] = [0.0; 8]
+                    let bb: [f32; 8] = [0.0; 8]
+                    for i in 0..8 {
+                        let p: u64 = row_base + (x + i) * 3
+                        rr[i] = img.data[p]
+                        gg[i] = img.data[p + 1]
+                        bb[i] = img.data[p + 2]
+                    }
+                    let vr = std.simd.f32x8.from_array(rr)
+                    let vg = std.simd.f32x8.from_array(gg)
+                    let vb = std.simd.f32x8.from_array(bb)
+                    let dvr = std.simd.f32x8.load_slice(dr, x & 31)
+                    let dvg = std.simd.f32x8.load_slice(dg, (x + 23) & 31)
+                    let dvb = std.simd.f32x8.load_slice(db, (x + 46) & 31)
+                    let tr = std.simd.f32x8.min(std.simd.f32x8.max((vr * c255) + dvr, zero), c255)
+                    let tg = std.simd.f32x8.min(std.simd.f32x8.max((vg * c255) + dvg, zero), c255)
+                    let tb = std.simd.f32x8.min(std.simd.f32x8.max((vb * c255) + dvb, zero), c255)
+                    let ir: [i32; 8] = std.simd.f32x8.to_i32((tr + magic) - magic).to_array()
+                    let ig: [i32; 8] = std.simd.f32x8.to_i32((tg + magic) - magic).to_array()
+                    let ib: [i32; 8] = std.simd.f32x8.to_i32((tb + magic) - magic).to_array()
+                    for i in 0..8 {
+                        let p: u64 = row_base + (x + i) * 3
+                        dst[p] = ir[i].to_u8()
+                        dst[p + 1] = ig[i].to_u8()
+                        dst[p + 2] = ib[i].to_u8()
+                    }
+                    x += 8
+                }
+                for xs in x..width {
+                    let p: u64 = row_base + xs * 3
+                    dst[p] = float_to_u8(img.data[p], xs, y, 0)
+                    dst[p + 1] = float_to_u8(img.data[p + 1], xs, y, 1)
+                    dst[p + 2] = float_to_u8(img.data[p + 2], xs, y, 2)
+                }
+            }
+        } else {
+            for y in 0..height {
+                let row_base: u64 = y * width * channels
+                for x in 0..width {
+                    let pix: u64 = row_base + x * channels
+                    for c in 0..channels {
+                        dst[pix + c] = float_to_u8(img.data[pix + c], x, y, c)
+                    }
                 }
             }
         }
@@ -158,13 +217,7 @@ pub fn ReferenceFrame.none() -> ReferenceFrame {
 
 /// Pads the colour planes to 3 channels with zero planes (jxl-rs pipeline layout).
 pub fn ensure_three_color(color: Vec<ImageF32>) -> Vec<ImageF32> {
-    if color.len() == 0 || color.len() >= 3 { return color.clone() }
-    let w: u64 = color[0].width
-    let h: u64 = color[0].height
-    let out: Vec<ImageF32> = Vec.with_capacity(3)
-    for c in 0..color.len() { out.push(color[c].clone()) }
-    while out.len() < 3 { out.push(ImageF32.new(w, h)) }
-    out
+    ensure_three_color_owned(color.clone())
 }
 
 /// Like `ensure_three_color`, but moves the already-3-channel case instead of cloning it.

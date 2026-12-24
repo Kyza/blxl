@@ -123,6 +123,7 @@ pub fn precompute_references(buffers: [ModularChannel], channel_ids: [u64], chan
 
 /// Decodes one whole channel: channel `channel_ids[chan_idx]` of `buffers`, using `chan_idx` as
 /// the tree's channel property.
+@overflow(wrap)
 pub fn decode_modular_channel(mut buffers: [ModularChannel], channel_ids: [u64], chan_idx: u64, stream_id: u64, wp_header: WeightedHeader, tree: Tree, mut reader: SymbolReader, mut br: BitReader) -> () fails { Error } {
     let bid: u64 = channel_ids[chan_idx]
     let w: u64 = buffers[bid].width
@@ -138,27 +139,29 @@ pub fn decode_modular_channel(mut buffers: [ModularChannel], channel_ids: [u64],
     for y in 0..h {
         precompute_references(buffers, channel_ids, chan_idx, y, num_ref_props, mut references)
         property_buffer[9] = 0
+        let row: u64 = y * w
+        let data: [i32] = buffers[bid].data.view_of_mut()
         for x in 0..w {
-            let base: u64 = y * w + x
+            let base: u64 = row + x
             let left: i32 = if x > 0 {
-                buffers[bid].data[base - 1]
+                data[base - 1]
             } else if y > 0 {
-                buffers[bid].data[base - w]
+                data[row - w]
             } else {
                 0
             }
-            let top: i32 = if y > 0 { buffers[bid].data[base - w] } else { left }
-            let topleft: i32 = if x > 0 && y > 0 { buffers[bid].data[base - w - 1] } else { left }
-            let topright: i32 = if x + 1 < w && y > 0 { buffers[bid].data[base - w + 1] } else { top }
-            let leftleft: i32 = if x > 1 { buffers[bid].data[base - 2] } else { left }
-            let toptop: i32 = if y > 1 { buffers[bid].data[base - 2 * w] } else { top }
-            let toprightright: i32 = if x + 2 < w && y > 0 { buffers[bid].data[base - w + 2] } else { topright }
+            let top: i32 = if y > 0 { data[base - w] } else { left }
+            let topleft: i32 = if x > 0 && y > 0 { data[base - w - 1] } else { left }
+            let topright: i32 = if x + 1 < w && y > 0 { data[base - w + 1] } else { top }
+            let leftleft: i32 = if x > 1 { data[base - 2] } else { left }
+            let toptop: i32 = if y > 1 { data[base - 2 * w] } else { top }
+            let toprightright: i32 = if x + 2 < w && y > 0 { data[base - w + 2] } else { topright }
             let pd: PredictionData = PredictionData { left, top, toptop, topleft, topright, leftleft, toprightright }
             let pred: PredictionResult = tree_predict(tree, pd, mut wp_state, true, x, y, references.view_of(), num_ref_props, mut property_buffer)
             let dec: i32 = reader.read_signed(tree.histograms, mut br, pred.context.to_u64())?
             let val: i32 = (pred.guess + pred.multiplier.to_i64() * dec.to_i64()).to_i32()
             wp_state.update_errors(val, x, y)
-            buffers[bid].data[base] = val
+            data[base] = val
         }
     }
 }

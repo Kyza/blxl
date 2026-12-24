@@ -57,6 +57,7 @@ pub fn sigma_source_for_vardct(fh: FrameHeader, quant_params: QuantizerParams, r
     SigmaSource.variable(move sigma_image)
 }
 
+@overflow(wrap)
 pub fn sigma_at(s: SigmaSource, x: u64, y: u64) -> f32 {
     if !s.is_variable { return s.constant }
     let row: u64 = y / 8
@@ -67,6 +68,7 @@ pub fn sigma_at(s: SigmaSource, x: u64, y: u64) -> f32 {
 }
 
 /// Plus-shaped SAD at (dr, dc): sum of |p((dr,dc)+delta) - p(delta)| over the 5-point plus.
+@overflow(wrap)
 priv fn plus_sad(ch: ImageF32, x: u64, y: u64, dr: i64, dc: i64) -> f32 {
     let sum: f32 = 0.0
     let ddx: [i64; 5] = [0, -1, 1, 0, 0]
@@ -83,6 +85,7 @@ priv fn plus_sad(ch: ImageF32, x: u64, y: u64, dr: i64, dc: i64) -> f32 {
     sum
 }
 
+@overflow(wrap)
 @inline(always)
 priv fn epf_apply4(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, row_m1: u64, row_0: u64, row_p1: u64, xm1: u64, x: u64, xp1: u64, sads: [[f32; 4]; 3], channel_scale: [f32; 3], inv_sigma: f32) {
     let weights: [f32; 4] = [0.0; 4]
@@ -107,6 +110,7 @@ priv fn epf_apply4(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, row_m1: u64,
 
 // Step 1 (and any step other than 0/2): plus-shaped SAD over the 4 neighbor offsets
 // up, down, left, right. Reads the 5x5 neighborhood with hoisted indices.
+@overflow(wrap)
 @inline(always)
 priv fn epf_step1_sads(data: [f32], row_m2: u64, row_m1: u64, row_0: u64, row_p1: u64, row_p2: u64, xm2: u64, xm1: u64, x: u64, xp1: u64, xp2: u64) -> [f32; 4] {
     let center: f32 = data[row_0 + x]
@@ -130,6 +134,7 @@ priv fn epf_step1_sads(data: [f32], row_m2: u64, row_m1: u64, row_0: u64, row_p1
 }
 
 // Step 2: simple SAD over the 4 neighbor offsets.
+@overflow(wrap)
 @inline(always)
 priv fn epf_step2_sads(data: [f32], row_m1: u64, row_0: u64, row_p1: u64, xm1: u64, x: u64, xp1: u64) -> [f32; 4] {
     let center: f32 = data[row_0 + x]
@@ -141,11 +146,85 @@ priv fn epf_step2_sads(data: [f32], row_m1: u64, row_0: u64, row_p1: u64, xm1: u
     ]
 }
 
-pub fn clone_image_f32(img: ImageF32) -> ImageF32 {
-    ImageF32 { width: img.width, height: img.height, data: img.data.clone() }
+// Step 1 SIMD: the 4 plus-shaped SADs for 8 consecutive pixels (interior, no mirroring).
+@overflow(wrap)
+@inline(always)
+priv fn epf_step1_sads_x8(data: [f32], row_m2: u64, row_m1: u64, row_0: u64, row_p1: u64, row_p2: u64, x: u64) -> [simd<f32, 8>; 4] {
+    let center = std.simd.f32x8.load_slice(data, row_0 + x)
+    let left = std.simd.f32x8.load_slice(data, row_0 + x - 1)
+    let right = std.simd.f32x8.load_slice(data, row_0 + x + 1)
+    let up = std.simd.f32x8.load_slice(data, row_m1 + x)
+    let down = std.simd.f32x8.load_slice(data, row_p1 + x)
+    let up_l = std.simd.f32x8.load_slice(data, row_m1 + x - 1)
+    let up_r = std.simd.f32x8.load_slice(data, row_m1 + x + 1)
+    let dn_l = std.simd.f32x8.load_slice(data, row_p1 + x - 1)
+    let dn_r = std.simd.f32x8.load_slice(data, row_p1 + x + 1)
+    let l2 = std.simd.f32x8.load_slice(data, row_0 + x - 2)
+    let r2 = std.simd.f32x8.load_slice(data, row_0 + x + 2)
+    let u2 = std.simd.f32x8.load_slice(data, row_m2 + x)
+    let d2 = std.simd.f32x8.load_slice(data, row_p2 + x)
+    let s_up = ((((std.simd.f32x8.abs(up - center) + std.simd.f32x8.abs(up_l - left)) + std.simd.f32x8.abs(up_r - right)) + std.simd.f32x8.abs(u2 - up)) + std.simd.f32x8.abs(center - down))
+    let s_dn = ((((std.simd.f32x8.abs(down - center) + std.simd.f32x8.abs(dn_l - left)) + std.simd.f32x8.abs(dn_r - right)) + std.simd.f32x8.abs(center - up)) + std.simd.f32x8.abs(d2 - down))
+    let s_lf = ((((std.simd.f32x8.abs(left - center) + std.simd.f32x8.abs(l2 - left)) + std.simd.f32x8.abs(center - right)) + std.simd.f32x8.abs(up_l - up)) + std.simd.f32x8.abs(dn_l - down))
+    let s_rt = ((((std.simd.f32x8.abs(right - center) + std.simd.f32x8.abs(center - left)) + std.simd.f32x8.abs(r2 - right)) + std.simd.f32x8.abs(up_r - up)) + std.simd.f32x8.abs(dn_r - down))
+    [s_up, s_dn, s_lf, s_rt]
 }
 
+@overflow(wrap)
+@inline(always)
+priv fn epf_sigma_at(sigma: SigmaSource, x: u64, y: u64, sw: u64, sh: u64) -> f32 {
+    if !sigma.is_variable {
+        sigma.constant
+    } else if (y >> 3) >= sh || (x >> 3) >= sw {
+        0.0
+    } else {
+        sigma.image.data[(y >> 3) * sw + (x >> 3)]
+    }
+}
+
+// One scalar pixel for step 1 / step 2 (borders, tails and non-vectorized widths).
+@overflow(wrap)
+@inline(always)
+priv fn epf_scalar_pixel(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, x: u64, y: u64, w: u64, h: u64, sm: f32, bsm: f32, channel_scale: [f32; 3], sigma: SigmaSource, sw: u64, sh: u64, is_step2: bool) {
+    let s_val: f32 = epf_sigma_at(sigma, x, y, sw, sh)
+    if s_val < MIN_SIGMA {
+        for c in 0..3 {
+            channels[c].data[y * w + x] = src[c].data[y * w + x]
+        }
+        return
+    }
+    let sad_mul: f32 = if ((y & 7) == 0) || ((y & 7) == 7) || ((x & 7) == 0) || ((x & 7) == 7) { bsm } else { sm }
+    let inv_sigma: f32 = s_val * sad_mul
+    let row_0: u64 = y * w
+    let row_m1: u64 = mirror_index(y.to_i64() - 1, h) * w
+    let row_p1: u64 = mirror_index(y.to_i64() + 1, h) * w
+    let row_m2: u64 = mirror_index(y.to_i64() - 2, h) * w
+    let row_p2: u64 = mirror_index(y.to_i64() + 2, h) * w
+    let xm2: u64 = mirror_index(x.to_i64() - 2, w)
+    let xm1: u64 = mirror_index(x.to_i64() - 1, w)
+    let xp1: u64 = mirror_index(x.to_i64() + 1, w)
+    let xp2: u64 = mirror_index(x.to_i64() + 2, w)
+    let s0: [f32; 4] = if is_step2 {
+        epf_step2_sads(src[0].data, row_m1, row_0, row_p1, xm1, x, xp1)
+    } else {
+        epf_step1_sads(src[0].data, row_m2, row_m1, row_0, row_p1, row_p2, xm2, xm1, x, xp1, xp2)
+    }
+    let s1: [f32; 4] = if is_step2 {
+        epf_step2_sads(src[1].data, row_m1, row_0, row_p1, xm1, x, xp1)
+    } else {
+        epf_step1_sads(src[1].data, row_m2, row_m1, row_0, row_p1, row_p2, xm2, xm1, x, xp1, xp2)
+    }
+    let s2: [f32; 4] = if is_step2 {
+        epf_step2_sads(src[2].data, row_m1, row_0, row_p1, xm1, x, xp1)
+    } else {
+        epf_step1_sads(src[2].data, row_m2, row_m1, row_0, row_p1, row_p2, xm2, xm1, x, xp1, xp2)
+    }
+    epf_apply4(mut channels, src, row_m1, row_0, row_p1, xm1, x, xp1, [s0, s1, s2], channel_scale, inv_sigma)
+}
+
+
 /// Step 0 (EPF0): 12 offsets (7x7 neighborhood), plus-shaped SAD.
+@overflow(wrap)
 priv fn epf_step0(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, sm: f32, bsm: f32, channel_scale: [f32; 3], sigma: SigmaSource) {
     let w: u64 = channels[0].width
     let h: u64 = channels[0].height
@@ -154,7 +233,12 @@ priv fn epf_step0(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, sm: f32, bsm:
     for y in 0..h {
         for x in 0..w {
             let s_val: f32 = sigma_at(sigma, x, y)
-            if s_val < MIN_SIGMA { continue }
+            if s_val < MIN_SIGMA {
+                for c in 0..3 {
+                    channels[c].data[y * w + x] = src[c].data[y * w + x]
+                }
+                continue
+            }
             let sad_mul: f32 = if (y % 8 == 0) || (y % 8 == 7) || (x % 8 == 0) || (x % 8 == 7) { bsm } else { sm }
             let inv_sigma: f32 = s_val * sad_mul
 
@@ -206,6 +290,7 @@ priv fn epf_step0(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, sm: f32, bsm:
 
 /// Applies one EPF stage (`step` 0, 1 or 2) to channels 0..3 in place.
 /// Border radius is 3 - step.
+@overflow(wrap)
 pub fn epf_stage(mut channels: Vec<ImageF32>, step: u32, sigma_scale: f32, border_sad_mul: f32, channel_scale: [f32; 3], sigma: SigmaSource) -> () fails { Error } {
     if channels.len() < 3 { fail Error.InvalidChannelCount }
     let w: u64 = channels[0].width
@@ -218,18 +303,25 @@ pub fn epf_stage(mut channels: Vec<ImageF32>, step: u32, sigma_scale: f32, borde
     let sm: f32 = sigma_scale * 1.65
     let bsm: f32 = sm * border_sad_mul
 
-    // All reads see the unfiltered input.
-    let src: Vec<ImageF32> = Vec.new()
-    for c in 0..3 { src.push(clone_image_f32(channels[c])) }
+    // All reads see the unfiltered input; writes go to fresh planes that replace it,
+    // avoiding a full-frame clone per stage.
+    let out: Vec<ImageF32> = Vec.with_capacity(3)
+    for _ in 0..3 { out.push(ImageF32.new(w, h)) }
 
     if step == 0 {
-        epf_step0(mut channels, src, sm, bsm, channel_scale, sigma)
+        epf_step0(mut out, channels, sm, bsm, channel_scale, sigma)
+        channels = out
         return
     }
 
     let is_step2: bool = step == 2
     let sw: u64 = sigma.image.width
     let sh: u64 = sigma.image.height
+    let cs0 = std.simd.f32x8.splat(channel_scale[0])
+    let cs1 = std.simd.f32x8.splat(channel_scale[1])
+    let cs2 = std.simd.f32x8.splat(channel_scale[2])
+    let one = std.simd.f32x8.splat(1.0f32)
+    let zero = std.simd.f32x8.splat(0.0f32)
     for y in 0..h {
         let row_0: u64 = y * w
         let row_m2: u64 = mirror_index(y.to_i64() - 2, h) * w
@@ -237,43 +329,60 @@ pub fn epf_stage(mut channels: Vec<ImageF32>, step: u32, sigma_scale: f32, borde
         let row_p1: u64 = mirror_index(y.to_i64() + 1, h) * w
         let row_p2: u64 = mirror_index(y.to_i64() + 2, h) * w
         let y_border: bool = (y & 7) == 0 || (y & 7) == 7
-        let s_row_ok: bool = (y >> 3) < sh
-        let s_row_base: u64 = (y >> 3) * sw
-        for x in 0..w {
-            let s_val: f32 = if !sigma.is_variable {
-                sigma.constant
-            } else if !s_row_ok {
-                0.0
-            } else if (x >> 3) >= sw {
-                0.0
-            } else {
-                sigma.image.data[s_row_base + (x >> 3)]
+        let x: u64 = 0
+        if !is_step2 && y >= 2 && y + 3 <= h && w >= 18 {
+            // Scalar prefix for the mirrored left border.
+            for xs in 0..8u64 {
+                epf_scalar_pixel(mut out, channels, xs, y, w, h, sm, bsm, channel_scale, sigma, sw, sh, false)
             }
-            if s_val < MIN_SIGMA { continue }
-            let sad_mul: f32 = if y_border || ((x & 7) == 0) || ((x & 7) == 7) { bsm } else { sm }
-            let inv_sigma: f32 = s_val * sad_mul
-            let xm2: u64 = mirror_index(x.to_i64() - 2, w)
-            let xm1: u64 = mirror_index(x.to_i64() - 1, w)
-            let xp1: u64 = mirror_index(x.to_i64() + 1, w)
-            let xp2: u64 = mirror_index(x.to_i64() + 2, w)
-            let s0: [f32; 4] = if is_step2 {
-                epf_step2_sads(src[0].data, row_m1, row_0, row_p1, xm1, x, xp1)
-            } else {
-                epf_step1_sads(src[0].data, row_m2, row_m1, row_0, row_p1, row_p2, xm2, xm1, x, xp1, xp2)
+            x = 8
+            while x + 10 <= w {
+                let s_val: f32 = epf_sigma_at(sigma, x, y, sw, sh)
+                if s_val >= MIN_SIGMA {
+                    let inv_sigma = if y_border {
+                        std.simd.f32x8.splat(s_val * bsm)
+                    } else {
+                        std.simd.f32x8.from_array([
+                            s_val * bsm, s_val * sm, s_val * sm, s_val * sm,
+                            s_val * sm, s_val * sm, s_val * sm, s_val * bsm,
+                        ])
+                    }
+                    let s0: [simd<f32, 8>; 4] = epf_step1_sads_x8(channels[0].data, row_m2, row_m1, row_0, row_p1, row_p2, x)
+                    let s1: [simd<f32, 8>; 4] = epf_step1_sads_x8(channels[1].data, row_m2, row_m1, row_0, row_p1, row_p2, x)
+                    let s2: [simd<f32, 8>; 4] = epf_step1_sads_x8(channels[2].data, row_m2, row_m1, row_0, row_p1, row_p2, x)
+                    let weights: [simd<f32, 8>; 4] = [zero, zero, zero, zero]
+                    for i in 0..4 {
+                        let a = s0[i] * cs0
+                        let b = std.simd.f32x8.fma(s1[i], cs1, a)
+                        let c = std.simd.f32x8.fma(s2[i], cs2, b)
+                        weights[i] = std.simd.f32x8.max(std.simd.f32x8.fma(c, inv_sigma, one), zero)
+                    }
+                    let w_total = one
+                    for i in 0..4 { w_total = w_total + weights[i] }
+                    let inv_w = std.simd.f32x8.div(one, w_total)
+                    for c in 0..3 {
+                        let cdata: [f32] = channels[c].data
+                        let acc0 = std.simd.f32x8.load_slice(cdata, row_0 + x)
+                        let acc1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(cdata, row_m1 + x), weights[0], acc0)
+                        let acc2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(cdata, row_p1 + x), weights[1], acc1)
+                        let acc3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(cdata, row_0 + x - 1), weights[2], acc2)
+                        let acc4 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(cdata, row_0 + x + 1), weights[3], acc3)
+                        std.simd.f32x8.store_slice(acc4 * inv_w, mut out[c].data, row_0 + x)
+                    }
+                } else {
+                    for c in 0..3 {
+                        let v = std.simd.f32x8.load_slice(channels[c].data, row_0 + x)
+                        std.simd.f32x8.store_slice(v, mut out[c].data, row_0 + x)
+                    }
+                }
+                x += 8
             }
-            let s1: [f32; 4] = if is_step2 {
-                epf_step2_sads(src[1].data, row_m1, row_0, row_p1, xm1, x, xp1)
-            } else {
-                epf_step1_sads(src[1].data, row_m2, row_m1, row_0, row_p1, row_p2, xm2, xm1, x, xp1, xp2)
-            }
-            let s2: [f32; 4] = if is_step2 {
-                epf_step2_sads(src[2].data, row_m1, row_0, row_p1, xm1, x, xp1)
-            } else {
-                epf_step1_sads(src[2].data, row_m2, row_m1, row_0, row_p1, row_p2, xm2, xm1, x, xp1, xp2)
-            }
-            epf_apply4(mut channels, src, row_m1, row_0, row_p1, xm1, x, xp1, [s0, s1, s2], channel_scale, inv_sigma)
+        }
+        for xs in x..w {
+            epf_scalar_pixel(mut out, channels, xs, y, w, h, sm, bsm, channel_scale, sigma, sw, sh, is_step2)
         }
     }
+    channels = out
 }
 
 /// Applies the EPF stages for a frame in order: EPF0 (iters >= 3), EPF1 (iters >= 1), EPF2 (iters >= 2).
@@ -287,5 +396,41 @@ pub fn apply_epf(mut channels: Vec<ImageF32>, fh: FrameHeader, sigma: SigmaSourc
     }
     if rf.epf_iters >= 2 {
         epf_stage(mut channels, 2, rf.epf_pass2_sigma_scale, rf.epf_border_sad_mul, rf.epf_channel_scale, sigma)?
+    }
+}
+
+test "epf stage 1 simd matches scalar across widths" {
+    verify.property(name: "epf_stage1_simd_matches_scalar", seed: 0x4550_4631u64, trials: 20u64) { mut t =>
+        let w: u64 = t.uint_span(1u64, 40u64)
+        let h: u64 = t.uint_span(1u64, 8u64)
+        let input: Vec<ImageF32> = Vec.with_capacity(3)
+        for _ in 0..3 {
+            let plane: ImageF32 = ImageF32.new(w, h)
+            for i in 0..w * h {
+                let r: i32 = (t.draw<u32>() % 2001).to_i32() - 1000
+                plane.data[i] = r.to_f32() / 1000.0
+            }
+            input.push(plane)
+        }
+        let sigma: SigmaSource = SigmaSource.constant(1.5)
+        let channel_scale: [f32; 3] = [40.0, 5.0, 3.5]
+        let sm: f32 = 1.65
+        let bsm: f32 = sm * 0.6666667
+        let expected: Vec<ImageF32> = Vec.with_capacity(3)
+        for _ in 0..3 { expected.push(ImageF32.new(w, h)) }
+        for y in 0..h {
+            for x in 0..w {
+                epf_scalar_pixel(mut expected, input, x, y, w, h, sm, bsm, channel_scale, sigma, 1, 1, false)
+            }
+        }
+        let actual: Vec<ImageF32> = Vec.with_capacity(3)
+        for c in 0..3 { actual.push(input[c].clone()) }
+        epf_stage(mut actual, 1, 1.0, 0.6666667, channel_scale, sigma)?
+        for c in 0..3 {
+            for i in 0..w * h {
+                if actual[c].data[i].to_bits() != expected[c].data[i].to_bits() { return false }
+            }
+        }
+        true
     }
 }

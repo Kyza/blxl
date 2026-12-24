@@ -205,6 +205,7 @@ pub fn WeightedPredictorState.entry(s: WeightedPredictorState, x: u64, slot: u64
 }
 
 /// Returns (prediction, property).
+@overflow(wrap)
 pub fn WeightedPredictorState.predict_and_property(mut s: WeightedPredictorState, x0: u64, y0: u64, data: PredictionData) -> (i64, i32) {
     let x: u64 = x0 & 0x7fff_ffff_ffff_ffff
     let xsize: u64 = s.buffers.len() / 2 - 1
@@ -329,23 +330,33 @@ pub fn WeightedPredictorState.predict_and_property(mut s: WeightedPredictorState
     ((pred + PREDICTION_ROUND) >> PRED_EXTRA_BITS, p)
 }
 
+@overflow(wrap)
 pub fn WeightedPredictorState.update_errors(mut s: WeightedPredictorState, correct_val: i32, x0: u64, y0: u64) -> () {
     let x: u64 = x0 & 0x7fff_ffff_ffff_ffff
     let cur_row: u64 = (y0 & 1) ^ 1
     let prev_row: u64 = y0 & 1
 
     let val: i64 = correct_val.to_i64() << 3
-    s.buffers[(x + 1) * 2 + cur_row].error = (s.pred - val).to_i32()
+    let cur_idx: u64 = (x + 1) * 2 + cur_row
+    let prev_idx: u64 = (x + 1) * 2 + prev_row
+    let mut_cur: WpRowEntry = s.buffers[cur_idx]
+    mut_cur.error = (s.pred - val).to_i32()
+    s.buffers[cur_idx] = mut_cur
 
     let err0: u32 = ((abs_i64(s.prediction[0] - val) + PREDICTION_ROUND) >> PRED_EXTRA_BITS).to_u32()
     let err1: u32 = ((abs_i64(s.prediction[1] - val) + PREDICTION_ROUND) >> PRED_EXTRA_BITS).to_u32()
     let err2: u32 = ((abs_i64(s.prediction[2] - val) + PREDICTION_ROUND) >> PRED_EXTRA_BITS).to_u32()
     let err3: u32 = ((abs_i64(s.prediction[3] - val) + PREDICTION_ROUND) >> PRED_EXTRA_BITS).to_u32()
 
-    s.buffers[x * 2 + cur_row].pred_errors = [err0, err1, err2, err3]
+    let own_idx: u64 = x * 2 + cur_row
+    let mut_own: WpRowEntry = s.buffers[own_idx]
+    mut_own.pred_errors = [err0, err1, err2, err3]
+    s.buffers[own_idx] = mut_own
 
-    s.buffers[(x + 1) * 2 + prev_row].pred_errors[0] = s.buffers[(x + 1) * 2 + prev_row].pred_errors[0].wrapping_add(err0)
-    s.buffers[(x + 1) * 2 + prev_row].pred_errors[1] = s.buffers[(x + 1) * 2 + prev_row].pred_errors[1].wrapping_add(err1)
-    s.buffers[(x + 1) * 2 + prev_row].pred_errors[2] = s.buffers[(x + 1) * 2 + prev_row].pred_errors[2].wrapping_add(err2)
-    s.buffers[(x + 1) * 2 + prev_row].pred_errors[3] = s.buffers[(x + 1) * 2 + prev_row].pred_errors[3].wrapping_add(err3)
+    let mut_prev: WpRowEntry = s.buffers[prev_idx]
+    mut_prev.pred_errors[0] = mut_prev.pred_errors[0].wrapping_add(err0)
+    mut_prev.pred_errors[1] = mut_prev.pred_errors[1].wrapping_add(err1)
+    mut_prev.pred_errors[2] = mut_prev.pred_errors[2].wrapping_add(err2)
+    mut_prev.pred_errors[3] = mut_prev.pred_errors[3].wrapping_add(err3)
+    s.buffers[prev_idx] = mut_prev
 }
