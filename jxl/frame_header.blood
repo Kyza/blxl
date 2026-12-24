@@ -1,0 +1,710 @@
+namespace jxl
+
+// Frame header: ISO/IEC 18181-1 Annex F (2024) / Annex C (2022).
+// Port of jxl-rs jxl/src/headers/frame_header.rs
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+@derive(Copy, Eq)
+pub enum FrameType { RegularFrame, LFFrame, ReferenceOnly, SkipProgressive }
+
+pub fn frame_type_from_u32(v: u32) -> FrameType fails { Error } {
+    if v == 0 { return FrameType.RegularFrame }
+    if v == 1 { return FrameType.LFFrame }
+    if v == 2 { return FrameType.ReferenceOnly }
+    if v == 3 { return FrameType.SkipProgressive }
+    fail Error.InvalidEnum { value: v }
+}
+
+@derive(Copy, Eq)
+pub enum Encoding { VarDCT, Modular }
+
+pub fn encoding_from_u32(v: u32) -> Encoding fails { Error } {
+    if v == 0 { return Encoding.VarDCT }
+    if v == 1 { return Encoding.Modular }
+    fail Error.InvalidEnum { value: v }
+}
+
+@derive(Copy, Eq)
+pub enum BlendingMode { Replace, Add, Blend, AlphaWeightedAdd, Mul }
+
+pub fn blending_mode_from_u32(v: u32) -> BlendingMode fails { Error } {
+    if v == 0 { return BlendingMode.Replace }
+    if v == 1 { return BlendingMode.Add }
+    if v == 2 { return BlendingMode.Blend }
+    if v == 3 { return BlendingMode.AlphaWeightedAdd }
+    if v == 4 { return BlendingMode.Mul }
+    fail Error.InvalidEnum { value: v }
+}
+
+pub const FLAG_ENABLE_NOISE: u64 = 1
+pub const FLAG_ENABLE_PATCHES: u64 = 2
+pub const FLAG_ENABLE_SPLINES: u64 = 0x10
+pub const FLAG_USE_LF_FRAME: u64 = 0x20
+pub const FLAG_SKIP_ADAPTIVE_LF_SMOOTHING: u64 = 0x80
+
+pub const BLOCK_DIM: u64 = 8
+pub const GROUP_DIM: u64 = 256
+
+// ── Passes ─────────────────────────────────────────────────────────────────────────────────────
+
+pub struct Passes {
+    pub num_passes: u32,
+    pub num_ds: u32,
+    pub shift: Vec<u32>,
+    pub downsample: Vec<u32>,
+    pub last_pass: Vec<u32>,
+}
+
+pub fn Passes.default() -> Passes {
+    Passes { num_passes: 1, num_ds: 0, shift: Vec.new(), downsample: Vec.new(), last_pass: Vec.new() }
+}
+
+pub fn read_passes(mut br: BitReader) -> Passes fails { Error } {
+    let num_passes: u32 = read_u32_select(mut br, U32Coder.constant(1), U32Coder.constant(2), U32Coder.constant(3), U32Coder.bits_offset(3, 4))?
+    if num_passes == 1 { return Passes { num_passes: 1, num_ds: 0, shift: Vec.new(), downsample: Vec.new(), last_pass: Vec.new() } }
+    let num_ds: u32 = read_u32_select(mut br, U32Coder.constant(0), U32Coder.constant(1), U32Coder.constant(2), U32Coder.bits_offset(1, 3))?
+    let shift: Vec<u32> = Vec.with_capacity((num_passes - 1).to_u64())
+    for _ in 0..(num_passes - 1) {
+        shift.push(br.read(2)?.to_u32())
+    }
+    let downsample: Vec<u32> = Vec.with_capacity(num_ds.to_u64())
+    for _ in 0..num_ds {
+        downsample.push(read_u32_select(mut br, U32Coder.constant(1), U32Coder.constant(2), U32Coder.constant(4), U32Coder.constant(8))?)
+    }
+    let last_pass: Vec<u32> = Vec.with_capacity(num_ds.to_u64())
+    for _ in 0..num_ds {
+        last_pass.push(read_u32_select(mut br, U32Coder.constant(0), U32Coder.constant(1), U32Coder.constant(2), U32Coder.bits(3))?)
+    }
+    Passes { num_passes, num_ds, shift, downsample, last_pass }
+}
+
+/// (min_shift, max_shift, is_end, is_start)
+pub fn Passes.bracket(p: Passes, pass: u64) -> (u32, u32, bool, bool) {
+    let min_shift: u32 = 3
+    let is_start: bool = true
+    for i in 0..p.num_passes.to_u64() {
+        let max_shift: u32 = min_shift
+        let found: bool = false
+        for j in 0..p.num_ds.to_u64() {
+            if i == p.last_pass[j].to_u64() {
+                min_shift = floor_log2_u32(p.downsample[j])
+                found = true
+            }
+        }
+        if i + 1 == p.num_passes.to_u64() {
+            min_shift = 0
+            found = true
+        }
+        if i >= pass && found {
+            return (min_shift, max_shift, i == pass, is_start)
+        }
+        if !found {
+            min_shift = max_shift
+        }
+        if i < pass {
+            is_start = found
+        }
+    }
+    (0, 0, false, false)
+}
+
+pub fn Passes.downsampling_bracket(p: Passes, pass: u64) -> (u64, u64) {
+    let (min_shift, max_shift, is_end, _) = p.bracket(pass)
+    if is_end && min_shift < max_shift {
+        (min_shift.to_u64(), (max_shift - 1).to_u64())
+    } else {
+        (1, 0)
+    }
+}
+
+// ── Blending info ──────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy, Eq)
+pub struct BlendingInfo {
+    pub mode: BlendingMode,
+    pub alpha_channel: u32,
+    pub clamp: bool,
+    pub source: u32,
+}
+
+pub fn BlendingInfo.default() -> BlendingInfo {
+    BlendingInfo { mode: BlendingMode.Replace, alpha_channel: 0, clamp: false, source: 0 }
+}
+
+pub fn BlendingMode.uses_alpha(m: BlendingMode) -> bool {
+    m is .Blend || m is .AlphaWeightedAdd
+}
+
+pub fn read_blending_info(mut br: BitReader, num_extra_channels: u32, full_frame: bool) -> BlendingInfo fails { Error } {
+    let mode: BlendingMode = blending_mode_from_u32(read_u32_select(mut br, U32Coder.constant(0), U32Coder.constant(1), U32Coder.constant(2), U32Coder.bits_offset(2, 3))?)?
+    let uses_alpha: bool = mode.uses_alpha()
+    let alpha_channel: u32 = if num_extra_channels > 0 && uses_alpha {
+        read_u32_select(mut br, U32Coder.constant(0), U32Coder.constant(1), U32Coder.constant(2), U32Coder.bits_offset(3, 3))?
+    } else {
+        0
+    }
+    let clamp: bool = if (num_extra_channels > 0 && uses_alpha) || mode is .Mul {
+        read_bool(mut br)?
+    } else {
+        false
+    }
+    let source: u32 = if !(full_frame && mode is .Replace) {
+        read_u32_select(mut br, U32Coder.constant(0), U32Coder.constant(1), U32Coder.constant(2), U32Coder.constant(3))?
+    } else {
+        0
+    }
+    BlendingInfo { mode, alpha_channel, clamp, source }
+}
+
+// ── Restoration filter ────────────────────────────────────────────────────────────────────────
+
+pub struct RestorationFilter {
+    pub gab: bool,
+    pub gab_x_weight1: f32,
+    pub gab_x_weight2: f32,
+    pub gab_y_weight1: f32,
+    pub gab_y_weight2: f32,
+    pub gab_b_weight1: f32,
+    pub gab_b_weight2: f32,
+    pub epf_iters: u32,
+    pub epf_sharp_lut: [f32; 8],
+    pub epf_channel_scale: [f32; 3],
+    pub epf_pass1_zeroflush: f32,
+    pub epf_pass2_zeroflush: f32,
+    pub epf_quant_mul: f32,
+    pub epf_pass0_sigma_scale: f32,
+    pub epf_pass2_sigma_scale: f32,
+    pub epf_border_sad_mul: f32,
+    pub epf_sigma_for_modular: f32,
+}
+
+pub fn RestorationFilter.default() -> RestorationFilter {
+    RestorationFilter {
+        gab: true,
+        gab_x_weight1: 0.115169525,
+        gab_x_weight2: 0.061248592,
+        gab_y_weight1: 0.115169525,
+        gab_y_weight2: 0.061248592,
+        gab_b_weight1: 0.115169525,
+        gab_b_weight2: 0.061248592,
+        epf_iters: 2,
+        epf_sharp_lut: [0.0, 1.0 / 7.0, 2.0 / 7.0, 3.0 / 7.0, 4.0 / 7.0, 5.0 / 7.0, 6.0 / 7.0, 1.0],
+        epf_channel_scale: [40.0, 5.0, 3.5],
+        epf_pass1_zeroflush: 0.45,
+        epf_pass2_zeroflush: 0.6,
+        epf_quant_mul: 0.46,
+        epf_pass0_sigma_scale: 0.9,
+        epf_pass2_sigma_scale: 6.5,
+        epf_border_sad_mul: 2.0 / 3.0,
+        epf_sigma_for_modular: 1.0,
+    }
+}
+
+pub fn read_restoration_filter(mut br: BitReader, encoding: Encoding) -> RestorationFilter fails { Error } {
+    let all_default: bool = read_bool(mut br)?
+    if all_default { return RestorationFilter.default() }
+    let gab: bool = read_bool(mut br)?
+    let gab_custom: bool = if gab { read_bool(mut br)? } else { false }
+    let gab_x_weight1: f32 = if gab_custom { read_f32(mut br)? } else { 0.115169525 }
+    let gab_x_weight2: f32 = if gab_custom { read_f32(mut br)? } else { 0.061248592 }
+    let gab_y_weight1: f32 = if gab_custom { read_f32(mut br)? } else { 0.115169525 }
+    let gab_y_weight2: f32 = if gab_custom { read_f32(mut br)? } else { 0.061248592 }
+    let gab_b_weight1: f32 = if gab_custom { read_f32(mut br)? } else { 0.115169525 }
+    let gab_b_weight2: f32 = if gab_custom { read_f32(mut br)? } else { 0.061248592 }
+    let epf_iters: u32 = br.read(2)?.to_u32()
+    let epf_sharp_custom: bool = if epf_iters > 0 && encoding is .VarDCT { read_bool(mut br)? } else { false }
+    let epf_sharp_lut: [f32; 8] = if epf_sharp_custom {
+        [read_f32(mut br)?, read_f32(mut br)?, read_f32(mut br)?, read_f32(mut br)?, read_f32(mut br)?, read_f32(mut br)?, read_f32(mut br)?, read_f32(mut br)?]
+    } else {
+        [0.0, 1.0 / 7.0, 2.0 / 7.0, 3.0 / 7.0, 4.0 / 7.0, 5.0 / 7.0, 6.0 / 7.0, 1.0]
+    }
+    let epf_weight_custom: bool = if epf_iters > 0 { read_bool(mut br)? } else { false }
+    let epf_channel_scale: [f32; 3] = if epf_weight_custom {
+        [read_f32(mut br)?, read_f32(mut br)?, read_f32(mut br)?]
+    } else {
+        [40.0, 5.0, 3.5]
+    }
+    let epf_pass1_zeroflush: f32 = if epf_weight_custom { read_f32(mut br)? } else { 0.45 }
+    let epf_pass2_zeroflush: f32 = if epf_weight_custom { read_f32(mut br)? } else { 0.6 }
+    let epf_sigma_custom: bool = if epf_iters > 0 { read_bool(mut br)? } else { false }
+    let epf_quant_mul: f32 = if epf_sigma_custom && encoding is .VarDCT { read_f32(mut br)? } else { 0.46 }
+    let epf_pass0_sigma_scale: f32 = if epf_sigma_custom { read_f32(mut br)? } else { 0.9 }
+    let epf_pass2_sigma_scale: f32 = if epf_sigma_custom { read_f32(mut br)? } else { 6.5 }
+    let epf_border_sad_mul: f32 = if epf_sigma_custom { read_f32(mut br)? } else { 2.0 / 3.0 }
+    let epf_sigma_for_modular: f32 = if epf_iters > 0 && encoding is .Modular { read_f32(mut br)? } else { 1.0 }
+    read_extensions(mut br)?
+    if std.f32.abs(1.0 + (gab_x_weight1 + gab_x_weight2) * 4.0) < 1e-6
+        || std.f32.abs(1.0 + (gab_y_weight1 + gab_y_weight2) * 4.0) < 1e-6
+        || std.f32.abs(1.0 + (gab_b_weight1 + gab_b_weight2) * 4.0) < 1e-6 {
+        fail Error.FloatNaNOrInf
+    }
+    if !std.f32.is_finite(epf_sigma_for_modular) || epf_sigma_for_modular <= 0.0 {
+        fail Error.FloatNaNOrInf
+    }
+    RestorationFilter {
+        gab,
+        gab_x_weight1,
+        gab_x_weight2,
+        gab_y_weight1,
+        gab_y_weight2,
+        gab_b_weight1,
+        gab_b_weight2,
+        epf_iters,
+        epf_sharp_lut,
+        epf_channel_scale,
+        epf_pass1_zeroflush,
+        epf_pass2_zeroflush,
+        epf_quant_mul,
+        epf_pass0_sigma_scale,
+        epf_pass2_sigma_scale,
+        epf_border_sad_mul,
+        epf_sigma_for_modular,
+    }
+}
+
+// ── Frame header ──────────────────────────────────────────────────────────────────────────────
+
+/// Everything from the environment that FrameHeader parsing depends on.
+pub struct FrameHeaderContext {
+    pub xyb_encoded: bool,
+    pub num_extra_channels: u32,
+    pub extra_channel_info: Vec<ExtraChannelInfo>,
+    pub have_animation: bool,
+    pub have_timecode: bool,
+    pub img_width: u32,
+    pub img_height: u32,
+    pub is_preview: bool,
+}
+
+pub struct FrameHeader {
+    pub frame_type: FrameType,
+    pub encoding: Encoding,
+    pub flags: u64,
+    pub do_ycbcr: bool,
+    pub jpeg_upsampling: [u32; 3],
+    pub upsampling: u32,
+    pub ec_upsampling: Vec<u32>,
+    pub group_size_shift: u32,
+    pub x_qm_scale: u32,
+    pub b_qm_scale: u32,
+    pub passes: Passes,
+    pub lf_level: u32,
+    pub have_crop: bool,
+    pub x0: i32,
+    pub y0: i32,
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub full_frame: bool,
+    pub blending_info: BlendingInfo,
+    pub ec_blending_info: Vec<BlendingInfo>,
+    pub duration: u32,
+    pub timecode: u32,
+    pub is_last: bool,
+    pub save_as_reference: u32,
+    pub can_be_referenced: bool,
+    pub save_before_ct: bool,
+    pub name: Vec<u8>,
+    pub restoration_filter: RestorationFilter,
+    pub width: u32,
+    pub height: u32,
+    pub maxhs: u32,
+    pub maxvs: u32,
+    pub num_extra_channels: u32,
+    /// The frame has been through `postprocess`.
+    pub postprocessed: bool,
+}
+
+pub const H_SHIFT: [u64; 4] = [0, 1, 1, 0]
+pub const V_SHIFT: [u64; 4] = [0, 1, 0, 1]
+
+pub fn compute_jpeg_shift(jpeg_upsampling: [u32; 3], shift_table: [u64; 4]) -> u32 {
+    let m: u64 = 0
+    for i in 0..3 {
+        let s: u64 = shift_table[jpeg_upsampling[i].to_u64()]
+        if s > m { m = s }
+    }
+    m.to_u32()
+}
+
+pub fn read_frame_header(mut br: BitReader, ctx: FrameHeaderContext) -> FrameHeader fails { Error } {
+    br.jump_to_byte_boundary()?
+    let all_default: bool = read_bool(mut br)?
+
+    let frame_type: FrameType = if all_default { FrameType.RegularFrame } else { frame_type_from_u32(br.read(2)?.to_u32())? }
+    let encoding: Encoding = if all_default { Encoding.VarDCT } else { encoding_from_u32(br.read(1)?.to_u32())? }
+    let flags: u64 = if all_default { 0 } else { read_varint(mut br)? }
+    let do_ycbcr: bool = if !all_default && !ctx.xyb_encoded { read_bool(mut br)? } else { false }
+    let jpeg_upsampling: [u32; 3] = if do_ycbcr && (flags & FLAG_USE_LF_FRAME) == 0 {
+        [br.read(2)?.to_u32(), br.read(2)?.to_u32(), br.read(2)?.to_u32()]
+    } else {
+        [0, 0, 0]
+    }
+    let upsampling: u32 = if (flags & FLAG_USE_LF_FRAME) == 0 {
+        read_u32_select(mut br, U32Coder.constant(1), U32Coder.constant(2), U32Coder.constant(4), U32Coder.constant(8))?
+    } else {
+        1
+    }
+    let ec_upsampling: Vec<u32> = Vec.with_capacity(ctx.num_extra_channels.to_u64())
+    for _ in 0..ctx.num_extra_channels {
+        if (flags & FLAG_USE_LF_FRAME) == 0 {
+            ec_upsampling.push(read_u32_select(mut br, U32Coder.constant(1), U32Coder.constant(2), U32Coder.constant(4), U32Coder.constant(8))?)
+        } else {
+            ec_upsampling.push(1)
+        }
+    }
+    let group_size_shift: u32 = if !all_default && encoding is .Modular { br.read(2)?.to_u32() } else { 1 }
+    let x_qm_scale: u32 = if !all_default && encoding is .VarDCT && ctx.xyb_encoded { br.read(3)?.to_u32() } else { 3 }
+    let b_qm_scale: u32 = if !all_default && encoding is .VarDCT && ctx.xyb_encoded { br.read(3)?.to_u32() } else { 2 }
+
+    let passes: Passes = if all_default || frame_type is .ReferenceOnly { Passes.default() } else { read_passes(mut br)? }
+    let lf_level: u32 = if !all_default && frame_type is .LFFrame {
+        read_u32_select(mut br, U32Coder.constant(1), U32Coder.constant(2), U32Coder.constant(3), U32Coder.constant(4))?
+    } else {
+        0
+    }
+    let have_crop: bool = if !all_default && !(frame_type is .LFFrame) { read_bool(mut br)? } else { false }
+    let x0: i32 = if have_crop && !(frame_type is .ReferenceOnly) {
+        unpack_signed(read_u32_select(mut br, U32Coder.bits(8), U32Coder.bits_offset(11, 256), U32Coder.bits_offset(14, 2304), U32Coder.bits_offset(30, 18688))?)
+    } else {
+        0
+    }
+    let y0: i32 = if have_crop && !(frame_type is .ReferenceOnly) {
+        unpack_signed(read_u32_select(mut br, U32Coder.bits(8), U32Coder.bits_offset(11, 256), U32Coder.bits_offset(14, 2304), U32Coder.bits_offset(30, 18688))?)
+    } else {
+        0
+    }
+    let frame_width: u32 = if have_crop {
+        read_u32_select(mut br, U32Coder.bits(8), U32Coder.bits_offset(11, 256), U32Coder.bits_offset(14, 2304), U32Coder.bits_offset(30, 18688))?
+    } else {
+        0
+    }
+    let frame_height: u32 = if have_crop {
+        read_u32_select(mut br, U32Coder.bits(8), U32Coder.bits_offset(11, 256), U32Coder.bits_offset(14, 2304), U32Coder.bits_offset(30, 18688))?
+    } else {
+        0
+    }
+    let completely_covers: bool = x0 <= 0 && y0 <= 0
+        && (frame_width.to_i64() + x0.to_i64()) >= ctx.img_width.to_i64()
+        && (frame_height.to_i64() + y0.to_i64()) >= ctx.img_height.to_i64()
+    let full_frame: bool = !have_crop || completely_covers
+
+    let is_regular_or_skip: bool = frame_type is .RegularFrame || frame_type is .SkipProgressive
+    let blending_info: BlendingInfo = if is_regular_or_skip {
+        read_blending_info(mut br, ctx.num_extra_channels, full_frame)?
+    } else {
+        BlendingInfo.default()
+    }
+    let ec_blending_info: Vec<BlendingInfo> = Vec.with_capacity(ctx.num_extra_channels.to_u64())
+    for _ in 0..ctx.num_extra_channels {
+        if is_regular_or_skip {
+            ec_blending_info.push(read_blending_info(mut br, ctx.num_extra_channels, full_frame)?)
+        } else {
+            ec_blending_info.push(BlendingInfo.default())
+        }
+    }
+    let duration: u32 = if is_regular_or_skip && ctx.have_animation {
+        read_u32_select(mut br, U32Coder.constant(0), U32Coder.constant(1), U32Coder.bits(8), U32Coder.bits(32))?
+    } else {
+        0
+    }
+    let timecode: u32 = if is_regular_or_skip && ctx.have_timecode { br.read(32)?.to_u32() } else { 0 }
+    let is_last: bool = if is_regular_or_skip { read_bool(mut br)? } else { frame_type is .RegularFrame }
+    let save_as_reference: u32 = if !(frame_type is .LFFrame) && !is_last { br.read(2)?.to_u32() } else { 0 }
+    let can_be_referenced: bool = !is_last && !(frame_type is .LFFrame) && (duration == 0 || save_as_reference != 0)
+    let save_before_ct_def_false: bool = can_be_referenced && (blending_info.mode is .Replace) && full_frame && is_regular_or_skip
+    let save_before_ct: bool = if frame_type is .ReferenceOnly || save_before_ct_def_false {
+        read_bool(mut br)?
+    } else {
+        frame_type is .LFFrame
+    }
+    let name: Vec<u8> = read_bytes(mut br)?
+    let restoration_filter: RestorationFilter = read_restoration_filter(mut br, encoding)?
+    if !all_default {
+        read_extensions(mut br)?
+    }
+    let width: u32 = if !have_crop { ctx.img_width } else { frame_width }
+    let height: u32 = if !have_crop { ctx.img_height } else { frame_height }
+    let maxhs: u32 = compute_jpeg_shift(jpeg_upsampling, H_SHIFT)
+    let maxvs: u32 = compute_jpeg_shift(jpeg_upsampling, V_SHIFT)
+    let num_extra_channels: u32 = ctx.num_extra_channels
+    let fh: FrameHeader = FrameHeader {
+        frame_type,
+        encoding,
+        flags,
+        do_ycbcr,
+        jpeg_upsampling,
+        upsampling,
+        ec_upsampling,
+        group_size_shift,
+        x_qm_scale,
+        b_qm_scale,
+        passes,
+        lf_level,
+        have_crop,
+        x0,
+        y0,
+        frame_width,
+        frame_height,
+        full_frame,
+        blending_info,
+        ec_blending_info,
+        duration,
+        timecode,
+        is_last,
+        save_as_reference,
+        can_be_referenced,
+        save_before_ct,
+        name,
+        restoration_filter,
+        width,
+        height,
+        maxhs,
+        maxvs,
+        num_extra_channels,
+        postprocessed: false,
+    }
+    check_frame_header(fh, ctx)?
+    fh
+}
+
+pub fn check_frame_header(fh: FrameHeader, ctx: FrameHeaderContext) -> () fails { Error } {
+    if fh.width == 0 || fh.height == 0 {
+        fail Error.InvalidImageSize
+    }
+    if fh.width > (1u32 << 30) || fh.height > (1u32 << 30) || (fh.width.to_u64() * fh.height.to_u64()) > (1u64 << 40) {
+        fail Error.ImageDimensionTooLarge
+    }
+    for i in 0..fh.ec_upsampling.len() {
+        let info: ExtraChannelInfo = ctx.extra_channel_info[i]
+        let eff: u32 = (fh.ec_upsampling[i] << info.dim_shift)
+        if eff < fh.upsampling || eff > 8 {
+            fail Error.InvalidEcUpsampling
+        }
+    }
+    if fh.has_patches() && fh.upsampling != 1 {
+        for i in 0..fh.ec_upsampling.len() {
+            let info: ExtraChannelInfo = ctx.extra_channel_info[i]
+            let eff: u32 = (fh.ec_upsampling[i] << info.dim_shift)
+            if eff != fh.upsampling {
+                fail Error.PatchesUnsupportedMixedUpsampling
+            }
+        }
+    }
+    if fh.num_extra_channels > 0 && fh.blending_info.mode.uses_alpha() && fh.blending_info.alpha_channel >= fh.num_extra_channels {
+        fail Error.InvalidBlendingAlphaChannel
+    }
+    for i in 0..fh.ec_blending_info.len() {
+        let info: BlendingInfo = fh.ec_blending_info[i]
+        if fh.num_extra_channels > 0 && info.mode.uses_alpha() && info.alpha_channel >= fh.num_extra_channels {
+            fail Error.InvalidBlendingAlphaChannel
+        }
+    }
+    if fh.has_lf_frame() && fh.lf_level >= 4 {
+        fail Error.InvalidLfLevel
+    }
+    if fh.passes.num_ds >= fh.passes.num_passes {
+        fail Error.NumPassesTooLarge
+    }
+    for i in 1..fh.passes.downsample.len() {
+        if fh.passes.downsample[i] >= fh.passes.downsample[i - 1] {
+            fail Error.PassesDownsampleNonDecreasing
+        }
+    }
+    for i in 1..fh.passes.last_pass.len() {
+        if fh.passes.last_pass[i] <= fh.passes.last_pass[i - 1] {
+            fail Error.PassesLastPassNonIncreasing
+        }
+    }
+    for i in 0..fh.passes.last_pass.len() {
+        if fh.passes.last_pass[i] >= fh.passes.num_passes {
+            fail Error.PassesLastPassTooLarge
+        }
+    }
+    if !fh.save_before_ct && !fh.full_frame && fh.frame_type is .ReferenceOnly {
+        fail Error.NonPatchReferenceWithCrop
+    }
+    if ctx.is_preview {
+        let bad: bool = !(fh.frame_type is .RegularFrame) || fh.lf_level != 0 || fh.have_crop
+            || !(fh.blending_info.mode is .Replace) || fh.save_as_reference != 0
+        if bad { fail Error.InvalidPreviewFrame }
+        for i in 0..fh.ec_blending_info.len() {
+            if !(fh.ec_blending_info[i].mode is .Replace) { fail Error.InvalidPreviewFrame }
+        }
+    }
+}
+
+/// Applies the post-read adjustments (ec upsampling shift, x_qm_scale, preview flags).
+pub fn postprocess_frame_header(mut fh: FrameHeader, ctx: FrameHeaderContext) -> () {
+    for i in 0..fh.ec_upsampling.len() {
+        let info: ExtraChannelInfo = ctx.extra_channel_info[i]
+        fh.ec_upsampling[i] = fh.ec_upsampling[i] << info.dim_shift
+    }
+    if !(fh.encoding is .VarDCT) || !ctx.xyb_encoded {
+        fh.x_qm_scale = 2
+    }
+    if ctx.is_preview {
+        fh.is_last = true
+        fh.can_be_referenced = false
+    }
+    fh.postprocessed = true
+}
+
+// ── Frame geometry ────────────────────────────────────────────────────────────────────────────
+
+pub fn FrameHeader.has_patches(fh: FrameHeader) -> bool { (fh.flags & FLAG_ENABLE_PATCHES) != 0 }
+pub fn FrameHeader.has_noise(fh: FrameHeader) -> bool { (fh.flags & FLAG_ENABLE_NOISE) != 0 }
+pub fn FrameHeader.has_splines(fh: FrameHeader) -> bool { (fh.flags & FLAG_ENABLE_SPLINES) != 0 }
+pub fn FrameHeader.has_lf_frame(fh: FrameHeader) -> bool { (fh.flags & FLAG_USE_LF_FRAME) != 0 }
+
+pub fn FrameHeader.should_do_adaptive_lf_smoothing(fh: FrameHeader) -> bool {
+    (fh.flags & FLAG_SKIP_ADAPTIVE_LF_SMOOTHING) == 0 && !fh.has_lf_frame() && fh.encoding is .VarDCT
+}
+
+pub fn FrameHeader.raw_hshift(fh: FrameHeader, c: u64) -> u64 {
+    H_SHIFT[fh.jpeg_upsampling[c].to_u64()]
+}
+
+pub fn FrameHeader.hshift(fh: FrameHeader, c: u64) -> u64 {
+    fh.maxhs.to_u64() - fh.raw_hshift(c)
+}
+
+pub fn FrameHeader.raw_vshift(fh: FrameHeader, c: u64) -> u64 {
+    V_SHIFT[fh.jpeg_upsampling[c].to_u64()]
+}
+
+pub fn FrameHeader.vshift(fh: FrameHeader, c: u64) -> u64 {
+    fh.maxvs.to_u64() - fh.raw_vshift(c)
+}
+
+pub fn FrameHeader.is444(fh: FrameHeader) -> bool {
+    fh.hshift(0) == 0 && fh.vshift(0) == 0 && fh.hshift(2) == 0 && fh.vshift(2) == 0 && fh.hshift(1) == 0 && fh.vshift(1) == 0
+}
+
+pub fn FrameHeader.is_visible(fh: FrameHeader) -> bool {
+    (fh.is_last || fh.duration > 0) && (fh.frame_type is .RegularFrame || fh.frame_type is .SkipProgressive)
+}
+
+pub fn FrameHeader.log_group_dim(fh: FrameHeader) -> u64 {
+    8 - 1 + fh.group_size_shift.to_u64()
+}
+
+pub fn FrameHeader.group_dim(fh: FrameHeader) -> u64 {
+    1u64 << fh.log_group_dim()
+}
+
+pub fn FrameHeader.lf_group_dim(fh: FrameHeader) -> u64 {
+    fh.group_dim() * BLOCK_DIM
+}
+
+/// Dimensions of the frame as coded, excluding padding pixels.
+pub fn FrameHeader.size(fh: FrameHeader) -> (u64, u64) {
+    let (w, h) = fh.size_upsampled()
+    let ups: u64 = fh.upsampling.to_u64()
+    ((w + ups - 1) / ups, (h + ups - 1) / ups)
+}
+
+/// Dimensions of the frame in 8x8 blocks (coded size).
+pub fn FrameHeader.size_blocks(fh: FrameHeader) -> (u64, u64) {
+    let (w, h) = fh.size()
+    let mh: u64 = fh.maxhs.to_u64()
+    let mv: u64 = fh.maxvs.to_u64()
+    let bw: u64 = BLOCK_DIM << mh.to_u32()
+    let bh: u64 = BLOCK_DIM << mv.to_u32()
+    (((w + bw - 1) / bw) << mh.to_u32(), ((h + bh - 1) / bh) << mv.to_u32())
+}
+
+/// Dimensions including padding pixels.
+pub fn FrameHeader.size_padded(fh: FrameHeader) -> (u64, u64) {
+    if fh.encoding is .Modular {
+        fh.size()
+    } else {
+        let (bw, bh) = fh.size_blocks()
+        (bw * BLOCK_DIM, bh * BLOCK_DIM)
+    }
+}
+
+/// Dimensions after upsampling.
+pub fn FrameHeader.size_upsampled(fh: FrameHeader) -> (u64, u64) {
+    let d: u64 = 1u64 << (3 * fh.lf_level)
+    ((fh.width.to_u64() + d - 1) / d, (fh.height.to_u64() + d - 1) / d)
+}
+
+pub fn FrameHeader.size_groups(fh: FrameHeader) -> (u64, u64) {
+    let (w, h) = fh.size()
+    let gd: u64 = fh.group_dim()
+    ((w + gd - 1) / gd, (h + gd - 1) / gd)
+}
+
+pub fn FrameHeader.size_lf_groups(fh: FrameHeader) -> (u64, u64) {
+    let (w, h) = fh.size_blocks()
+    let gd: u64 = fh.group_dim()
+    ((w + gd - 1) / gd, (h + gd - 1) / gd)
+}
+
+pub fn FrameHeader.num_groups(fh: FrameHeader) -> u64 {
+    let (a, b) = fh.size_groups()
+    a * b
+}
+
+pub fn FrameHeader.num_lf_groups(fh: FrameHeader) -> u64 {
+    let (a, b) = fh.size_lf_groups()
+    a * b
+}
+
+pub fn FrameHeader.num_toc_entries(fh: FrameHeader) -> u64 {
+    let num_groups: u64 = fh.num_groups()
+    let num_dc_groups: u64 = fh.num_lf_groups()
+    if num_groups == 1 && fh.passes.num_passes == 1 { 1 } else { 2 + num_dc_groups + num_groups * fh.passes.num_passes.to_u64() }
+}
+
+/// Dimensions of frame data after upsampling, in pixels.
+pub fn FrameHeader.is_visible_static(fh: FrameHeader) -> bool { fh.is_visible() }
+
+pub fn FrameHeader.group_rect(fh: FrameHeader, group: u64) -> Rect {
+    let (gx_n, gy_n) = fh.size_groups()
+    let (dw, dh) = fh.size()
+    let gx: u64 = group % gx_n
+    let gy: u64 = group / gx_n
+    let gd: u64 = fh.group_dim()
+    let ox: u64 = gx * gd
+    let oy: u64 = gy * gd
+    let w: u64 = if dw > ox { let r = dw - ox; if r < gd { r } else { gd } } else { 0 }
+    let h: u64 = if dh > oy { let r = dh - oy; if r < gd { r } else { gd } } else { 0 }
+    Rect { origin_x: ox, origin_y: oy, width: w, height: h }
+}
+
+pub fn FrameHeader.block_group_rect(fh: FrameHeader, group: u64) -> Rect {
+    let (gx_n, gy_n) = fh.size_groups()
+    let (dw, dh) = fh.size_blocks()
+    let gd: u64 = fh.group_dim()
+    let gd_blocks: u64 = gd >> 3
+    let gx: u64 = group % gx_n
+    let gy: u64 = group / gx_n
+    let ox: u64 = gx * gd_blocks
+    let oy: u64 = gy * gd_blocks
+    let w: u64 = if dw > ox { let r = dw - ox; if r < gd_blocks { r } else { gd_blocks } } else { 0 }
+    let h: u64 = if dh > oy { let r = dh - oy; if r < gd_blocks { r } else { gd_blocks } } else { 0 }
+    Rect { origin_x: ox, origin_y: oy, width: w, height: h }
+}
+
+pub fn FrameHeader.lf_group_rect(fh: FrameHeader, group: u64) -> Rect {
+    let (gx_n, gy_n) = fh.size_lf_groups()
+    let (dw, dh) = fh.size_blocks()
+    let gd: u64 = fh.group_dim()
+    let gx: u64 = group % gx_n
+    let gy: u64 = group / gx_n
+    let ox: u64 = gx * gd
+    let oy: u64 = gy * gd
+    let w: u64 = if dw > ox { let r = dw - ox; if r < gd { r } else { gd } } else { 0 }
+    let h: u64 = if dh > oy { let r = dh - oy; if r < gd { r } else { gd } } else { 0 }
+    Rect { origin_x: ox, origin_y: oy, width: w, height: h }
+}
+
+pub fn FrameHeader.needs_blending(fh: FrameHeader) -> bool {
+    if !(fh.frame_type is .RegularFrame || fh.frame_type is .SkipProgressive) { return false }
+    let replace_all: bool = (fh.blending_info.mode is .Replace)
+    for i in 0..fh.ec_blending_info.len() {
+        if !(fh.ec_blending_info[i].mode is .Replace) { replace_all = false }
+    }
+    fh.have_crop || !replace_all
+}

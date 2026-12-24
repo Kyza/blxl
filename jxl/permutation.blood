@@ -1,0 +1,144 @@
+namespace jxl
+
+priv fn range_u32(from: u32, to: u32) -> Vec<u32> {
+    let v: Vec<u32> = Vec.new()
+    for i in from..to { v.push(i) }
+    v
+}
+
+/// A permutation of `0..size`. Port of jxl-rs `headers/permutation.rs` `Permutation`.
+pub struct Permutation {
+    pub entries: Vec<u32>,
+}
+
+pub fn Permutation.default() -> Permutation {
+    Permutation { entries: Vec.new() }
+}
+
+/// Context for decoding the Lehmer code of a permutation.
+pub fn permutation_context(x: u32) -> u64 {
+    let c: u32 = ceil_log2_u32(x + 1)
+    if c > 7 { 7 } else { c }.to_u64()
+}
+
+/// Decodes a Lehmer code into a permuted slice.
+///
+/// Port of jxl-rs `headers/permutation.rs` `decode_lehmer_code`
+/// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+pub fn decode_lehmer_code(code: [u32], permutation_slice: [u32]) -> Vec<u32> fails { Error } {
+    let n: u64 = permutation_slice.len()
+    if n == 0 || n > (1u64 << 30) {
+        fail Error.InvalidPermutation
+    }
+
+    let permuted: Vec<u32> = Vec.with_capacity(n)
+    for v in permutation_slice {
+        permuted.push(v)
+    }
+
+    // padded_n = next power of two >= n
+    let padded_n: u64 = next_power_of_two_u64(n)
+
+    let temp: Vec<u32> = Vec.with_capacity(padded_n)
+    for i in 0..padded_n {
+        temp.push(value_of_lowest_1_bit((i + 1).to_u32()))
+    }
+
+    for i in 0..n {
+        let code_i: u32 = if i < code.len() { code[i] } else { 0 }
+
+        if code_i.to_u64() > n - i - 1 {
+            fail Error.InvalidPermutation
+        }
+
+        let rank: u32 = code_i + 1
+
+        // Extract i-th unused element via implicit order-statistics tree.
+        let bit: u64 = padded_n
+        let next: u64 = 0
+        loop {
+            if bit == 0 { break }
+            let cand: u64 = next + bit
+            if cand == 0 || cand > padded_n {
+                fail Error.InvalidPermutation
+            }
+            bit >>= 1
+            if temp[cand - 1] < rank {
+                next = cand
+                rank -= temp[cand - 1]
+            }
+        }
+
+        permuted[i] = permutation_slice[next]
+
+        next += 1
+        while next <= padded_n {
+            temp[next - 1] -= 1
+            next += value_of_lowest_1_bit(next.to_u32()).to_u64()
+        }
+    }
+
+    permuted
+}
+
+/// Composes two permutations in place: `self[i] = self[other[i]]`.
+pub fn Permutation.compose(mut p: Permutation, other: Permutation) -> () {
+    let tmp: Vec<u32> = Vec.with_capacity(p.entries.len())
+    for i in 0..p.entries.len() {
+        tmp.push(p.entries[other.entries[i].to_u64()])
+    }
+    p.entries = tmp
+}
+
+// ── Tests (ports of jxl-rs permutation.rs tests) ─────────────────────────────────────────────
+
+test "lehmer code simple" {
+    let code: Vec<u32> = [1u32, 1, 2, 3, 3, 6, 0, 1]
+    let skip: u32 = 4
+    let size: u32 = 16
+    let slice: Vec<u32> = range_u32(skip, size)
+    let permuted: Vec<u32> = decode_lehmer_code(code.view_of(), slice.view_of())?
+    assert permuted.len() == 12
+    let permutation: Vec<u32> = range_u32(0, skip)
+    for v in permuted { permutation.push(v) }
+    let expected: [u32; 16] = [0, 1, 2, 3, 5, 6, 8, 10, 11, 15, 4, 9, 7, 12, 13, 14]
+    for i in 0..16 { assert permutation[i] == expected[i] }
+}
+
+test "lehmer code different length" {
+    let code: Vec<u32> = [1u32, 1, 2, 3, 3, 6, 0, 1]
+    let skip: u32 = 4
+    let size: u32 = 16
+    let slice: Vec<u32> = range_u32(skip, size)
+    let permuted: Vec<u32> = decode_lehmer_code(code.view_of(), slice.view_of())?
+    let expected: [u32; 12] = [5, 6, 8, 10, 11, 15, 4, 9, 7, 12, 13, 14]
+    for i in 0..12 { assert permuted[i] == expected[i] }
+}
+
+test "lehmer code same length" {
+    let code: Vec<u32> = [2u32, 3, 0, 0, 0]
+    let n: u32 = 5
+    let slice: Vec<u32> = range_u32(0, n)
+    let permuted: Vec<u32> = decode_lehmer_code(code.view_of(), slice.view_of())?
+    let expected: [u32; 5] = [2, 4, 0, 1, 3]
+    for i in 0..5 { assert permuted[i] == expected[i] }
+}
+
+test "lehmer code out of bounds" {
+    let code: Vec<u32> = [4]
+    let slice: Vec<u32> = range_u32(4, 8)
+    let ok: bool = try {
+        let _ = decode_lehmer_code(code.view_of(), slice.view_of())?
+        false
+    } catch { Error.InvalidPermutation => true, _ => false }
+    assert ok
+}
+
+test "permutation context" {
+    assert permutation_context(0) == 0
+    assert permutation_context(1) == 1
+    assert permutation_context(2) == 2
+    assert permutation_context(3) == 2
+    assert permutation_context(127) == 7
+    assert permutation_context(255) == 7
+}

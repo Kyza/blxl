@@ -1,0 +1,65 @@
+# Port map: jxl-rs / libjxl → Blood (`jxl` package)
+
+Goal: the **default** `cjxl` and `djxl` behaviour first (drop-in CLIs on top of the combined `blxl` binary),
+then the remaining features.
+
+Reference copies (read-only, outside this repo):
+- `~/Projects/.reference/jxl-rs` (Rust decoder, `jxl/` crate) — primary port source.
+- `~/Projects/.reference/libjxl` (C++ reference encoder + decoder).
+- `/usr/sbin/cjxl`, `/usr/sbin/djxl` (libjxl v0.13.0 binaries).
+
+## Blood files
+
+| Blood file | Ports (jxl-rs / libjxl) | Status |
+|---|---|---|
+| `jxl/bit_reader.blood` | `jxl/src/bit_reader.rs` | done |
+| `jxl/error.blood` | `jxl/src/error.rs` (subset) | done |
+| `jxl/fields.blood` | `headers/encodings.rs` (U32, Varint, F16, Bool, String, Extensions), `decode.rs::unpack_signed` | done |
+| `jxl/headers.blood` | `headers/{size,bit_depth,color_encoding,extra_channels,image_metadata}.rs` | done |
+| `jxl/frame_header.blood` | `headers/frame_header.rs` | done |
+| `jxl/util.blood` | `util/{bits,log2}.rs` | done |
+| `jxl/rect.blood` | `image/rect.rs` | done |
+| `jxl/image.blood` | `image/` (simplified `ImageF32`, `ImageI32`) | done (minimal) |
+| `jxl/permutation.blood` | `headers/permutation.rs` | Lehmer code done; entropy decode pending |
+| `jxl/hybrid_uint.blood` | `entropy_coding/hybrid_uint.rs` | delegated (entropy subagent) |
+| `jxl/huffman.blood` | `entropy_coding/huffman.rs` | delegated (entropy subagent) |
+| `jxl/ans.blood` | `entropy_coding/ans.rs` | delegated (entropy subagent) |
+| `jxl/context_map.blood` | `entropy_coding/context_map.rs` | delegated (entropy subagent) |
+| `jxl/entropy_decode.blood` | `entropy_coding/decode.rs` (Histograms, SymbolReader, LZ77) | delegated (entropy subagent) |
+| `jxl/tf.blood` | `color/tf.rs` (scalar) | delegated (tf subagent) |
+| `jxl/transforms.blood` | `jxl_transforms` crate (`idct2d`, `reinterpreting_dct2d`, `transform.rs`, `transform_map.rs`) | delegated (transforms subagent) |
+| `jxl/quant_weights.blood` | `frame/quant_weights.rs` | pending |
+| `jxl/quantizer.blood` | `frame/quantizer.rs` | pending |
+| `jxl/coeff_order.blood` | `frame/coeff_order.rs` | pending |
+| `jxl/block_context_map.blood` | `frame/block_context_map.rs` | pending |
+| `jxl/color_correlation.blood` | `frame/color_correlation_map.rs` | pending |
+| `jxl/modular_header.blood` | `headers/modular.rs` (WeightedHeader, SqueezeParams, TransformId, Transform, GroupHeader) | pending |
+| `jxl/modular_tree.blood` | `frame/modular/tree.rs`, `flat_tree.rs` | pending |
+| `jxl/modular_predict.blood` | `frame/modular/predict.rs` | pending |
+| `jxl/modular_rct.blood` | `frame/modular/transforms/rct.rs` | pending |
+| `jxl/modular_palette.blood` | `frame/modular/transforms/palette.rs` | pending |
+| `jxl/modular_squeeze.blood` | `frame/modular/transforms/squeeze.rs`, `smooth_squeeze.rs` | pending |
+| `jxl/modular_transforms.blood` | `frame/modular/transforms/{meta_apply,apply_local,step,mod}.rs` | pending |
+| `jxl/modular_decode.blood` | `frame/modular/decode/{bitstream,channel,common,mod}.rs` | pending |
+| `jxl/modular.blood` | `frame/modular/mod.rs`, `buffers.rs` | pending |
+| `jxl/icc.blood` | `icc/{mod,header,stream,tag}.rs` | pending |
+| `jxl/frame_decode.blood` | `frame/decode.rs` | pending |
+| `jxl/group.blood` | `frame/group.rs` (DC/AC group decode, dequant+IDCT) | pending |
+| `jxl/render.blood` | `frame/render.rs` + `render/stages/*` (full-frame simplified) | pending |
+| `jxl/features_*.blood` | `features/{blending,epf,noise,patches,spline}.rs` | pending |
+| `jxl/color.blood` | `api/color.rs` (color encoding ↔ XYZ, ICC creation), `api/xyb_constants.rs` | pending |
+| `jxl/box.blood` | `api/box_parser.rs` | pending |
+| `jxl/api.blood` | `api/{decoder,codestream_parser,input,options,signature}.rs` | pending |
+| `jxl/encode.blood` | `libjxl/lib/jxl/enc_*.cc` (modular, then VarDCT) | pending |
+| `blxl/main.blood` | CLI: `blxl`, `cjxl`, `djxl` drop-in | skeleton only |
+| `blxl/output.blood` | PNG/PPM/PFM/PGX/PAM/npy/JSON writers | pending |
+| `jxl_wasm/` | wasm32 converter | pending |
+| `site/` | showcase site generator | pending |
+
+## Current decoder milestone (PoC)
+
+1. Default `djxl file.jxl out.ppm|png` for:
+   - modular lossless (`cjxl -d 0`, e.g. `testdata/gradient_lossless.jxl`, `testdata/jxl-rs/3x3_srgb_lossless.jxl`)
+   - VarDCT default (`cjxl -d 1`, e.g. `testdata/gradient_lossy.jxl`, `testdata/jxl-rs/basic.jxl`)
+2. `blxl info FILE`
+3. `cjxl in.ppm|png out.jxl` lossless (modular) then VarDCT.
