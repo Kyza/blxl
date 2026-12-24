@@ -1,0 +1,150 @@
+namespace jxl
+
+// XYB to RGB colour conversion, including the output colour info derived from the file header.
+// Port of jxl-rs jxl/src/render/stages/xyb.rs
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+pub const SRGB_LUMINANCES: [f32; 3] = [0.2126, 0.7152, 0.0722]
+
+pub struct OutputColorInfo {
+    pub luminances: [f32; 3],
+    pub intensity_target: f32,
+    pub opsin: OpsinInverseMatrix,
+    pub tf: Tf,
+}
+
+pub fn Matrix3x3.from_flat_f32(m: [f32; 9]) -> Matrix3x3 {
+    Matrix3x3 { m: [
+        m[0].to_f64(), m[1].to_f64(), m[2].to_f64(),
+        m[3].to_f64(), m[4].to_f64(), m[5].to_f64(),
+        m[6].to_f64(), m[7].to_f64(), m[8].to_f64(),
+    ] }
+}
+
+pub fn Matrix3x3.to_flat_f32(m: Matrix3x3) -> [f32; 9] {
+    [
+        m.m[0].to_f32(), m.m[1].to_f32(), m.m[2].to_f32(),
+        m.m[3].to_f32(), m.m[4].to_f32(), m.m[5].to_f32(),
+        m.m[6].to_f32(), m.m[7].to_f32(), m.m[8].to_f32(),
+    ]
+}
+
+priv fn srgb_luminance_matrix() -> Matrix3x3 {
+    Matrix3x3.new(
+        SRGB_LUMINANCES[0].to_f64(), SRGB_LUMINANCES[1].to_f64(), SRGB_LUMINANCES[2].to_f64(),
+        SRGB_LUMINANCES[0].to_f64(), SRGB_LUMINANCES[1].to_f64(), SRGB_LUMINANCES[2].to_f64(),
+        SRGB_LUMINANCES[0].to_f64(), SRGB_LUMINANCES[1].to_f64(), SRGB_LUMINANCES[2].to_f64())
+}
+
+/// Builds the output colour info from the file header (jxl-rs `OutputColorInfo::from_header`).
+pub fn output_color_info_from_header(header: FileHeader) -> OutputColorInfo fails { Error } {
+    let intensity_target: f32 = header.image_metadata.tone_mapping.intensity_target
+    let ce: ColorEncoding = header.image_metadata.color_encoding
+    let opsin: OpsinInverseMatrix = header.transform_data.opsin_inverse_matrix
+    let luminances: [f32; 3] = SRGB_LUMINANCES
+
+    if ce.want_icc {
+        if ce.color_space is .Gray {
+            let inv: Matrix3x3 = mul_3x3_matrix(srgb_luminance_matrix(), Matrix3x3.from_flat_f32(opsin.inverse_matrix))
+            opsin.inverse_matrix = inv.to_flat_f32()
+        }
+        return OutputColorInfo { luminances: SRGB_LUMINANCES, intensity_target, opsin, tf: Tf.Srgb }
+    }
+
+    if ce.color_space is .XYB {
+        return OutputColorInfo { luminances: SRGB_LUMINANCES, intensity_target, opsin, tf: Tf.Srgb }
+    }
+
+    let inverse_matrix: Matrix3x3 = Matrix3x3.from_flat_f32(opsin.inverse_matrix)
+    if ce.color_space is .Gray {
+        inverse_matrix = mul_3x3_matrix(srgb_luminance_matrix(), inverse_matrix)
+    } else {
+        if !(ce.primaries is .SRGB) || !(ce.white_point is .D65) {
+            let sp: [(f32, f32); 3] = primaries_xy(Primaries.SRGB, [CustomXY.default(), CustomXY.default(), CustomXY.default()])
+            let wsrgb: (f32, f32) = white_point_xy(WhitePoint.D65, CustomXY.default())
+            let srgb_to_xyzd50: Matrix3x3 = primaries_to_xyz_d50(sp[0].0, sp[0].1, sp[1].0, sp[1].1, sp[2].0, sp[2].1, wsrgb.0, wsrgb.1)?
+            let pp: [(f32, f32); 3] = primaries_xy(ce.primaries, ce.custom_primaries)
+            let wp: (f32, f32) = white_point_xy(ce.white_point, ce.white)
+            let original_to_xyz: Matrix3x3 = primaries_to_xyz(pp[0].0, pp[0].1, pp[1].0, pp[1].1, pp[2].0, pp[2].1, wp.0, wp.1)?
+            luminances = [original_to_xyz.m[3].to_f32(), original_to_xyz.m[4].to_f32(), original_to_xyz.m[5].to_f32()]
+            let adapt: Matrix3x3 = adapt_to_xyz_d50(wp.0, wp.1)?
+            let original_to_xyzd50: Matrix3x3 = mul_3x3_matrix(adapt, original_to_xyz)
+            let xyzd50_to_original: Matrix3x3 = inv_3x3_matrix(original_to_xyzd50)?
+            let srgb_to_original: Matrix3x3 = mul_3x3_matrix(xyzd50_to_original, srgb_to_xyzd50)
+            inverse_matrix = mul_3x3_matrix(srgb_to_original, inverse_matrix)
+        }
+    }
+
+    let tf: Tf = tf_from_encoding(ce.tf, intensity_target, luminances)?
+    opsin.inverse_matrix = inverse_matrix.to_flat_f32()
+    OutputColorInfo { luminances, intensity_target, opsin, tf }
+}
+
+/// Precomputed per-frame constants for XYB conversion.
+pub struct XybParams {
+    pub mat: [f32; 9],
+    pub bias_cbrt: [f32; 3],
+    pub scaled_bias: [f32; 3],
+    pub intensity_scale: f32,
+}
+
+pub fn XybParams.new(opsin: OpsinInverseMatrix, intensity_target: f32) -> XybParams {
+    let intensity_scale: f32 = 255.0 / intensity_target
+    XybParams {
+        mat: opsin.inverse_matrix,
+        bias_cbrt: [
+            std.f32.cbrt(opsin.opsin_biases[0]),
+            std.f32.cbrt(opsin.opsin_biases[1]),
+            std.f32.cbrt(opsin.opsin_biases[2]),
+        ],
+        scaled_bias: [
+            opsin.opsin_biases[0] * intensity_scale,
+            opsin.opsin_biases[1] * intensity_scale,
+            opsin.opsin_biases[2] * intensity_scale,
+        ],
+        intensity_scale,
+    }
+}
+
+/// Converts one XYB pixel to linear RGB using the opsin inverse matrix.
+pub fn xyb_to_linear_rgb(p: XybParams, x: f32, y: f32, b: f32) -> [f32; 3] {
+    let l0: f32 = y + x - p.bias_cbrt[0]
+    let m0: f32 = y - x - p.bias_cbrt[1]
+    let s0: f32 = b - p.bias_cbrt[2]
+
+    let l2: f32 = l0 * l0
+    let m2: f32 = m0 * m0
+    let s2: f32 = s0 * s0
+    let scaled_l: f32 = l0 * p.intensity_scale
+    let scaled_m: f32 = m0 * p.intensity_scale
+    let scaled_s: f32 = s0 * p.intensity_scale
+    let l: f32 = std.f32.fma(l2, scaled_l, p.scaled_bias[0])
+    let m: f32 = std.f32.fma(m2, scaled_m, p.scaled_bias[1])
+    let s: f32 = std.f32.fma(s2, scaled_s, p.scaled_bias[2])
+
+    let r: f32 = std.f32.fma(p.mat[0], l, std.f32.fma(p.mat[1], m, p.mat[2] * s))
+    let g: f32 = std.f32.fma(p.mat[3], l, std.f32.fma(p.mat[4], m, p.mat[5] * s))
+    let b2: f32 = std.f32.fma(p.mat[6], l, std.f32.fma(p.mat[7], m, p.mat[8] * s))
+    [r, g, b2]
+}
+
+/// Converts channels 0..3 from XYB to RGB (applying the transfer function) in place.
+pub fn xyb_color_convert(mut channels: Vec<ImageF32>, info: OutputColorInfo) -> () fails { Error } {
+    if channels.len() < 3 { fail Error.Other }
+    let w: u64 = channels[0].width
+    let h: u64 = channels[0].height
+    let params: XybParams = XybParams.new(info.opsin, info.intensity_target)
+    for y in 0..h {
+        for x in 0..w {
+            let idx: u64 = y * w + x
+            let xv: f32 = channels[0].data[idx]
+            let yv: f32 = channels[1].data[idx]
+            let bv: f32 = channels[2].data[idx]
+            let lin: [f32; 3] = xyb_to_linear_rgb(params, xv, yv, bv)
+            let out: [f32; 3] = tf_apply(info.tf, lin[0], lin[1], lin[2])
+            channels[0].data[idx] = out[0]
+            channels[1].data[idx] = out[1]
+            channels[2].data[idx] = out[2]
+        }
+    }
+}
