@@ -193,7 +193,7 @@ fallback; `perf` is not installed):
 - [ ] Rename `jxl.JxlFile` → `jxl.File` (namespace stutter) — assigned to CLI/wrapper subagent
 - [ ] Rename `jxl.Dct32.continuous_idct_fast` → drop the `_fast` suffix — assigned to codec-layers subagent
 - [ ] Rename `jxl.read_u32` → `read_u32_coder` (it reads a U32Coder from a BitReader; no byte order) — assigned to support-layers subagent
-- [ ] Replace the catch-all `jxl.Error.Other` with named failure kinds where feasible
+- [x] Removed the catch-all `jxl.Error` variant; every failure is a named variant
 - [ ] Rewrite Rust/C++-style carried-over code to Blood idioms: receiver dot calls
       (`x.abs()` instead of `std.f32.abs(x)`), `for x in mut xs`, comprehensions, `if x is .V`
       instead of one-arm `match`, slices/views instead of copies, no redundant type annotations,

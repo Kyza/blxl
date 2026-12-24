@@ -169,7 +169,7 @@ priv fn decode_quant_encoding(
         let qtable_den: f32 = std.f16.from_bits(br.read(16)?.to_u16()).to_f32()
         if qtable_den < QW_ALMOST_ZERO {
             // qtable[] values are already checked for <= 0 so the denominator may not be negative.
-            fail Error.Other
+            fail Error.InvalidQuantEncoding
         }
         let qtable: Vec<i32> = decode_quant_table(index, frame_header, size_x, size_y, global_tree, mut br)?
         return QuantEncoding.Raw { qtable, qtable_den }
@@ -430,12 +430,12 @@ priv fn get_quant_weights(rows: u64, cols: u64, distance_bands: DctQuantWeightPa
         let bands: [f32; 17] = [0.0; 17]
         bands[0] = distance_bands.params[c][0]
         if bands[0] < QW_ALMOST_ZERO {
-            fail Error.Other
+            fail Error.HfQuantFactorTooSmall
         }
         for i in 1..distance_bands.num_bands {
             bands[i] = bands[i - 1] * mult(distance_bands.params[c][i])
             if bands[i] < QW_ALMOST_ZERO {
-                fail Error.Other
+                fail Error.HfQuantFactorTooSmall
             }
         }
         let scale: f32 = (distance_bands.num_bands - 1).to_f32() / (QW_SQRT_2 + 1e-6)
@@ -541,7 +541,7 @@ priv fn compute_table(encoding: QuantEncoding, table_idx: u64) -> Vec<f32> fails
         },
         .Raw { qtable, qtable_den } => {
             if qtable.len() != 3 * num {
-                fail Error.Other
+                fail Error.InvalidQuantEncoding
             }
             for i in 0..(3 * num) {
                 weights[i] = 1.0 / (qtable_den * qtable[i].to_f32())
@@ -564,12 +564,12 @@ priv fn compute_table(encoding: QuantEncoding, table_idx: u64) -> Vec<f32> fails
                 let bands: [f32; 4] = [0.0; 4]
                 bands[0] = afv_weights[c][5]
                 if bands[0] < QW_ALMOST_ZERO {
-                    fail Error.Other
+                    fail Error.HfQuantFactorTooSmall
                 }
                 for i in 1..4 {
                     bands[i] = bands[i - 1] * mult(afv_weights[c][i + 5])
                     if bands[i] < QW_ALMOST_ZERO {
-                        fail Error.Other
+                        fail Error.HfQuantFactorTooSmall
                     }
                 }
 
@@ -617,7 +617,7 @@ priv fn compute_table(encoding: QuantEncoding, table_idx: u64) -> Vec<f32> fails
     // Convert weights in place to the final table format (1.0 / weight)
     for weight in mut weights {
         if !(weight >= QW_ALMOST_ZERO && weight <= 1.0 / QW_ALMOST_ZERO) {
-            fail Error.Other
+            fail Error.InvalidQuantEncoding
         }
         weight = 1.0 / weight
     }
