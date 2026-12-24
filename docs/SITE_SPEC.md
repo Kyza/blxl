@@ -1389,10 +1389,12 @@ verified in a real browser, not only by a DOM mock.
 
 ## Open questions for kyza
 
-1. Should the showcase keep the 1024 × 1024 encode limit, or raise it after the worker split?
-   This spec keeps `1024 × 1024` as the current showcase limit.
-2. Should `has_permutation.jxl` (2143 × 1050, 2295 B) also be a bundled sample button to make
-   the worker's `converting…` state easy to see, or stay an optional manual test?
-3. Should the hero's build block use the exact four-line build/serve sequence above, or show
-   only `blood run site.main` and leave the wasm builds to the docs?
+Decisions (resolved by the parent, 2026-12-24):
+
+1. Keep the `1024 × 1024` encode limit for now.
+2. Yes — include `testdata/jxl-rs/has_permutation.jxl` (2143 × 1050, 2295 B) as a fourth
+   bundled sample button, since it is tiny and makes the worker's `converting…` state visible.
+   (Section 5.5/A6 therefore lists four samples.)
+3. The hero build block shows the full exact build + serve command sequence (all lines), not
+   just `blood run site.main`.
 4. Confirmed deferred: GitHub Pages deployment / `gh-pages` automation (kyza deferred it).
