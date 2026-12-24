@@ -1,0 +1,118 @@
+namespace bench
+
+// Benchmark harness: compares the Blood decoder with libjxl (djxl) and jxl-rs (jxl_cli).
+//
+// usage: bench FILE.jxl [--djxl PATH] [--jxl-cli PATH] [--reps N]
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let args: Vec<str> = std.os.args()
+    if args.len() < 1 {
+        std.sys.Stdio.eprintln("usage: bench FILE.jxl [--djxl PATH] [--jxl-cli PATH] [--reps N]")
+        return 1
+    }
+    let file: str = args[0]
+    let djxl_path: str = "djxl"
+    let jxl_cli_path: str = "jxl_cli"
+    let reps: u64 = 3
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--djxl" && i + 1 < args.len() {
+            djxl_path = args[i + 1]
+            i += 2
+        } else if args[i] == "--jxl-cli" && i + 1 < args.len() {
+            jxl_cli_path = args[i + 1]
+            i += 2
+        } else if args[i] == "--reps" && i + 1 < args.len() {
+            reps = std.num.parse_u64(args[i + 1]) catch { _ => 3 }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    let data: Vec<u8> = try { std.sys.Fs.read(file)? } catch { e => {
+        std.sys.Stdio.eprintln("error: cannot read ${file}")
+        return 1
+    } }
+    let jf: jxl.JxlFile = try { jxl.parse_jxl_file(data.view_of())? } catch { e => {
+        std.sys.Stdio.eprintln("error: ${jxl.Error.message(e)}")
+        return 1
+    } }
+
+    // Measure our decoder.
+    let ours_ns: u64 = 0
+    let megapixels: f64 = 0.0
+    for rep in 0..reps {
+        let t0: u64 = std.perf.now_ns()
+        let img: jxl.DecodedImageF32 = try { jxl.decode_codestream_f32(jf.codestream.view_of())? } catch { e => {
+            std.sys.Stdio.eprintln("error: ${jxl.Error.message(e)}")
+            return 1
+        } }
+        let t1: u64 = std.perf.now_ns()
+        ours_ns += (t1 - t0)
+        megapixels = img.width.to_f64() * img.height.to_f64() * 1e-6
+    }
+    let ours_avg: f64 = ours_ns.to_f64() / reps.to_f64()
+    let ours_mps: f64 = if ours_avg > 0.0 { megapixels / (ours_avg * 1e-9) } else { 0.0 }
+
+    let djxl_ns: u64 = time_command(djxl_path, file, "/tmp/bench_djxl.npy", reps)
+    let djxl_mps: f64 = if djxl_ns > 0 { megapixels / (djxl_ns.to_f64() / reps.to_f64() * 1e-9) } else { 0.0 }
+
+    let jc_ns: u64 = time_command(jxl_cli_path, file, "/tmp/bench_jc.npy", reps)
+    let jc_mps: f64 = if jc_ns > 0 { megapixels / (jc_ns.to_f64() / reps.to_f64() * 1e-9) } else { 0.0 }
+
+    std.sys.Stdio.eprintln("file: ${file}")
+    std.sys.Stdio.eprintln("image: ${megapixels} MP, reps: ${reps}")
+    std.sys.Stdio.eprintln("decoder          time (ms)      speed (MP/s)   ratio vs blxl")
+    std.sys.Stdio.eprintln("blxl (Blood)   ${fmt_f2(ours_avg / 1e6)}         ${fmt_f3(ours_mps)}          1.00x")
+    if djxl_ns > 0 {
+        std.sys.Stdio.eprintln("libjxl (djxl)  ${fmt_f2(djxl_ns.to_f64() / reps.to_f64() / 1e6)}         ${fmt_f3(djxl_mps)}          ${fmt_f3(djxl_mps / ours_mps)}x")
+    } else {
+        std.sys.Stdio.eprintln("libjxl (djxl)  failed")
+    }
+    if jc_ns > 0 {
+        std.sys.Stdio.eprintln("jxl-rs (jxl_cli)  ${fmt_f2(jc_ns.to_f64() / reps.to_f64() / 1e6)}      ${fmt_f3(jc_mps)}          ${fmt_f3(jc_mps / ours_mps)}x")
+    } else {
+        std.sys.Stdio.eprintln("jxl-rs (jxl_cli)  failed")
+    }
+    0
+}
+
+pub fn fmt_f2(v: f64) -> str {
+    let av: f64 = if v < 0.0 { -v } else { v }
+    let scaled: u64 = (av * 100.0 + 0.5).to_u64()
+    let ip: u64 = scaled / 100
+    let frac: u64 = scaled % 100
+    let fs: str = std.text.show(frac)
+    let pad: str = if frac < 10 { "0" } else { "" }
+    "${ip}.${pad}${fs}"
+}
+
+pub fn fmt_f3(v: f64) -> str {
+    let av: f64 = if v < 0.0 { -v } else { v }
+    let scaled: u64 = (av * 1000.0 + 0.5).to_u64()
+    let ip: u64 = scaled / 1000
+    let frac: u64 = scaled % 1000
+    let fs: str = std.text.show(frac)
+    let pad: str = ""
+    if frac < 10 {
+        pad = "00"
+    } else if frac < 100 {
+        pad = "0"
+    }
+    "${ip}.${pad}${fs}"
+}
+
+priv fn time_command(program: str, file: str, out_path: str, reps: u64) -> u64 needs { std.sys.Process } {
+    let total: u64 = 0
+    for _ in 0..reps {
+        let cmd: std.sys.Command = std.sys.command(program)
+        std.sys.arg(mut cmd, file)
+        std.sys.arg(mut cmd, out_path)
+        let t0: u64 = std.perf.now_ns()
+        try { std.sys.Process.run(cmd)? } catch { _ => return 0 }
+        let t1: u64 = std.perf.now_ns()
+        total += (t1 - t0)
+    }
+    total
+}
