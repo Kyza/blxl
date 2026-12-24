@@ -586,8 +586,8 @@ interaction is, and what data/source it uses.
     - `site: no size limits are imposed by the page: the converter accepts any image the
       browser can decode and the wasm memory can hold (this is a test — to see how far the
       codec can be pushed); preview size is bounded by browser memory; the site is rebuilt
-      and deployed automatically by the `.github/workflows/site.yml` GitHub Action on every
-      push to trunk.`
+      automatically by the `.github/workflows/site.yml` GitHub Action on every push to trunk
+      (GitHub Pages deploy runs only once the repository is public).`
   - Roadmap (ordered):
     1. `optimize the decoder: parallelise independent groups/LF groups, SIMD hot loops, remove
        LoopTrap checks from hot loops (25 findings), cut allocation churn (169.4k heap allocs,
@@ -782,7 +782,7 @@ message, but a simple drop-anywhere surface is enough.
 | `site/site.js` | Main-thread glue: captures the Blood host, polls actions, handles file input/drag-drop, posts bytes to worker, handles worker messages, draws preview canvas, creates PNG/JXL download blob, calls Blood model exports. No codec calls. |
 | `site/codec-worker.js` | Web Worker: lazily fetches/instantiates `codec.wasm`, runs `blxl_decode` / `blxl_encode`, measures codec time with `performance.now()`, handles image decode for PNG/JPEG/WebP input, returns buffers. |
 | `site/site_tests.blood` | Blood unit tests for pure helpers and model transitions (picked up by `blood test`). |
-| `.github/workflows/site.yml` | GitHub Action: rebuilds `codec.wasm`, `surface.wasm` and `site/dist` on every push to `trunk` (and `workflow_dispatch`), uploads the site artifact, and deploys `site/dist` to GitHub Pages. |
+| `.github/workflows/site.yml` | GitHub Action: rebuilds `codec.wasm`, `surface.wasm` and `site/dist` on every push to `trunk` (and `workflow_dispatch`), uploads the `site-dist` artifact, and deploys `site/dist` to GitHub Pages once the repository is public. |
 | `jxl_wasm/main.blood` | Existing wasm ABI (`blxl_decode`, `blxl_encode`); do not change its ABI. |
 | `testdata/` | Source of the bundled `.jxl` samples. |
 | `bin/surface.wasm` | Built UI-only wasm (generated; not committed). |
@@ -1228,7 +1228,7 @@ jobs:
 
   deploy:
     needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/trunk'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/trunk' && github.event.repository.private == false
     runs-on: ubuntu-latest
     permissions:
       pages: write
@@ -1246,14 +1246,14 @@ jobs:
 ```
 
 - The `build` job always produces the `site-dist` artifact (the rebuilt `site/dist`). The
-  `deploy` job deploys `site/dist` to GitHub Pages on `trunk` pushes. GitHub Pages must be
-  enabled for the repository with Source = GitHub Actions in the repository settings
-  (Settings → Pages → Build and deployment → Source: GitHub Actions); `GITHUB_TOKEN`
-  cannot enable Pages itself, so the workflow does not try to. `Kyza/blxl` is currently a
-  private repository and GitHub Pages for private repositories requires GitHub Pro, Team or
-  Enterprise. If Pages is not enabled, the `build` job and the `site-dist` artifact still
-  succeed and only the `deploy` job fails. The local server workflow in 6.3 remains
-  supported.
+  `deploy` job is skipped while the repository is private (`github.event.repository.private
+  == false`): `Kyza/blxl` is intentionally private and there is no deploy until it becomes
+  public. Once public, `deploy` publishes `site/dist` to GitHub Pages on every `trunk` push.
+  GitHub Pages must then be enabled for the repository with Source = GitHub Actions in the
+  repository settings (Settings → Pages → Build and deployment → Source: GitHub Actions);
+  `GITHUB_TOKEN` cannot enable Pages itself, so the workflow does not try to. If Pages is
+  not enabled, the `build` job and the `site-dist` artifact still succeed and only the
+  `deploy` job fails. The local server workflow in 6.3 remains supported.
 - `BLOOD_WASM_LD: /usr/bin/wasm-ld` is the `wasm-ld` installed by Ubuntu's `lld` package (the
   local equivalent is `$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/wasm-ld`).
 
@@ -1359,9 +1359,9 @@ Examples:
 - No file upload, backend, server-side conversion, cookies, analytics, or telemetry. The
   file never leaves the browser.
 - The GitHub Action (`.github/workflows/site.yml`, Section 6.9) rebuilds the site on every
-  push to `trunk` and deploys `site/dist` to GitHub Pages; the local server workflow
-  (`docs/DEPLOY.md`) remains supported. Deployment requires GitHub Pages to be enabled with
-  Source = GitHub Actions.
+  push to `trunk`; its GitHub Pages deploy job runs only once the repository is public (the
+  repository is intentionally private) and Pages is enabled with Source = GitHub Actions. The
+  local server workflow (`docs/DEPLOY.md`) remains supported.
 - No fake or extrapolated benchmarks; no speed claims beyond the measured table; no
   "faster than libjxl" claim.
 - No VarDCT lossy encoder claims, no quality slider, no "lossy encode" label. The converter
@@ -1405,8 +1405,8 @@ verified in a real browser, not only by a DOM mock.
       `trunk` and `workflow_dispatch`; installs Blood 0.0.22; installs `clang` and `lld`;
       builds `bin/codec.wasm` and `bin/surface.wasm` with `BLOOD_WASM_LD: /usr/bin/wasm-ld`;
       runs the site generator; uploads the `site-dist` artifact and the Pages artifact; the
-      `deploy` job (on `trunk` pushes) calls `actions/configure-pages@v5` and
-      `actions/deploy-pages@v4`. The YAML parses (e.g.
+      `deploy` job (on `trunk` pushes when the repository is public, `github.event.repository.private == false`)
+      calls `actions/configure-pages@v5` and `actions/deploy-pages@v4`. The YAML parses (e.g.
       `python3 -c 'import yaml; yaml.safe_load(open(".github/workflows/site.yml"))'`). `docs/DEPLOY.md`
       documents the workflow and how to enable Pages (Source = GitHub Actions).
 
@@ -1506,7 +1506,7 @@ verified in a real browser, not only by a DOM mock.
 6. Choose `testdata/jxl-rs/has_permutation.jxl`: confirm C10; check DevTools Sources/Network
    for C9/C11/C14.
 7. Press Tab through the page: confirm B5; switch the three interface tabs; open footer links.
-8. Verify A1–A6 from the command line.
+8. Verify A1–A7 from the command line.
 
 ---
 
@@ -1523,4 +1523,7 @@ Decisions (resolved by the parent, 2026-12-24):
    (Section 5.5/A6 therefore lists four samples.)
 3. The hero build block shows the full exact build + serve command sequence (all lines), not
    just `blood run site.main`.
-4. Confirmed deferred: GitHub Pages deployment / `gh-pages` automation (kyza deferred it).
+4. The repository is intentionally private (`Kyza/blxl`); there is no deploy until it becomes
+   public. The workflow's `deploy` job is skipped while
+   `github.event.repository.private == true` and deploys to GitHub Pages on `trunk` pushes
+   once the repository is public and Pages is enabled with Source = GitHub Actions.
