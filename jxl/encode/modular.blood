@@ -4,16 +4,16 @@ namespace jxl
 // Copyright (c) the JPEG XL Project Authors). This is the encoder counterpart of the
 // Blood decoder in jxl/headers/, jxl/entropy/ and jxl/modular/.
 
-/// Alphabet size for the tree structure histogram: max symbol is predictor 5.
-priv const TREE_ALPHABET_SIZE: u32 = 8
+/// Alphabet size for the tree structure histogram: must cover property ids (0 = leaf)
+/// and predictor ids 0..=13.
+priv const TREE_ALPHABET_SIZE: u32 = 16
 
-/// Alphabet size for the leaf (residual) histogram with 8-bit samples:
-/// residual in [-510, 510] -> u <= 1020 -> token <= 39.
-priv const LEAF_ALPHABET_SIZE_8BIT: u32 = 64
+/// Maximum number of palette colors (jxl-rs allowably caps the default palette at 256).
+priv const MAX_PALETTE_COLORS: u64 = 256
 
-/// Alphabet size for the leaf (residual) histogram with 9..16-bit samples:
-/// residual in [-131070, 131070] -> u <= 262140 -> token <= 71.
-priv const LEAF_ALPHABET_SIZE_16BIT: u32 = 128
+/// Simple predictors tried by the encoder: 1..=13 excluding 6 (Weighted), which needs the
+/// decoder's adaptive error state.
+priv const SIMPLE_PREDICTORS: [u32; 12] = [1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13]
 
 /// Maximum supported integer bit depth (`jxl/headers/bit_depth.blood` handles up to 31).
 pub const MAX_BITS_PER_SAMPLE: u32 = 16
@@ -58,6 +58,23 @@ priv fn write_varint16(mut w: BitWriter, value: u32) {
 /// consumes zero bits (its table entry has bits = 0).
 priv fn write_huffman_codes_single(mut w: BitWriter, alphabet_size: u32) {
     write_varint16(mut w, alphabet_size - 1)
+    write_huffman_table_body(mut w, alphabet_size)
+}
+
+/// Writes multiple Huffman table headers: all alphabet sizes first, then each table body.
+/// The code-length code has a single symbol ([L] = 1), so the code-length sequence
+/// consumes zero bits (its table entry has bits = 0).
+priv fn write_huffman_codes_multi(mut w: BitWriter, alphabet_sizes: [u32]) {
+    for alphabet_size in alphabet_sizes {
+        write_varint16(mut w, alphabet_size - 1)
+    }
+    for alphabet_size in alphabet_sizes {
+        write_huffman_table_body(mut w, alphabet_size)
+    }
+}
+
+/// The full code-length format body of one Huffman table (`Table::decode`).
+priv fn write_huffman_table_body(mut w: BitWriter, alphabet_size: u32) {
     if alphabet_size <= 1 { return }
     let l: u32 = ceil_log2_u32(alphabet_size)
     w.write(0, 2) // simple_code_or_skip = 0 -> full code-length format
@@ -82,14 +99,53 @@ priv fn write_huffman_symbol(mut w: BitWriter, alphabet_size: u32, symbol: u32) 
     w.write(bit_reverse(symbol, l).to_u64(), l)
 }
 
-/// Leaf histogram alphabet: 64 symbols for 8-bit samples, 128 for wider samples.
-priv fn leaf_alphabet_size(bits_per_sample: u32) -> u32 {
-    if bits_per_sample <= 8 { LEAF_ALPHABET_SIZE_8BIT } else { LEAF_ALPHABET_SIZE_16BIT }
+/// One node of the encoder's MA tree plan, in decoder (BFS) order.
+@derive(Copy)
+priv enum PlanNode {
+    Split { val: i32 },
+    Leaf { leaf: u64 },
+}
+
+/// The planned MA tree: nodes in decoder emission order plus the leaf->channel map.
+priv struct TreePlan {
+    nodes: Vec<PlanNode>,
+    /// leaf id -> coded channel index
+    leaf_channels: Vec<u64>,
+}
+
+/// Plans a tree with one leaf per coded channel, splitting on property 0 (channel index)
+/// with the chain `channel > lo` so leaf order is stable and every split value is valid.
+priv fn build_tree_plan(num_planes: u64) -> TreePlan {
+    let nodes: Vec<PlanNode> = Vec.new()
+    let leaf_channels: Vec<u64> = Vec.new()
+    let q_lo: Vec<u64> = Vec.new()
+    let q_hi: Vec<u64> = Vec.new()
+    q_lo.push(0)
+    q_hi.push(num_planes - 1)
+    let head: u64 = 0
+    while head < q_lo.len() {
+        let lo: u64 = q_lo[head]
+        let hi: u64 = q_hi[head]
+        head += 1
+        if lo == hi {
+            let leaf: u64 = leaf_channels.len()
+            leaf_channels.push(lo)
+            nodes.push(PlanNode.Leaf { leaf })
+        } else {
+            nodes.push(PlanNode.Split { val: lo.to_i32() })
+            // left child = channels lo+1..hi, right child = channel lo
+            q_lo.push(lo + 1)
+            q_hi.push(hi)
+            q_lo.push(lo)
+            q_hi.push(lo)
+        }
+    }
+    TreePlan { nodes, leaf_channels }
 }
 
 /// Writes the MA tree: tree structure histogram (6 contexts, all mapped to histogram 0),
-/// a single leaf (predictor Gradient), then the leaf histograms (1 context).
-priv fn write_tree(mut w: BitWriter, leaf_alphabet_size: u32) {
+/// the planned splits/leaves with their predictors, then one leaf histogram per leaf.
+priv fn write_tree(mut w: BitWriter, plan: TreePlan, layout: Layout) {
     // tree structure histograms: 6 contexts
     w.write(0, 1) // lz77 disabled
     w.write(1, 1) // context map: simple
@@ -99,19 +155,44 @@ priv fn write_tree(mut w: BitWriter, leaf_alphabet_size: u32) {
     w.write(2, 3) // msb_in_token = 2
     w.write(0, 2) // lsb_in_token = 0
     write_huffman_codes_single(mut w, TREE_ALPHABET_SIZE)
-    // single leaf: property = 0, predictor = Gradient (5), offset = 0, mul_log = 0, mul_bits = 0
-    write_huffman_symbol(mut w, TREE_ALPHABET_SIZE, 0)
-    write_huffman_symbol(mut w, TREE_ALPHABET_SIZE, 5)
-    write_huffman_symbol(mut w, TREE_ALPHABET_SIZE, 0)
-    write_huffman_symbol(mut w, TREE_ALPHABET_SIZE, 0)
-    write_huffman_symbol(mut w, TREE_ALPHABET_SIZE, 0)
-    // leaf histograms: 1 context
+    for node in plan.nodes {
+        match node {
+            .Split { val } => {
+                write_huffman_symbol(mut w, TREE_ALPHABET_SIZE, 1) // split on property 0
+                encode_residual(mut w, val, TREE_ALPHABET_SIZE)
+            },
+            .Leaf { leaf } => {
+                let channel: u64 = plan.leaf_channels[leaf]
+                write_huffman_symbol(mut w, TREE_ALPHABET_SIZE, 0) // leaf
+                write_huffman_symbol(mut w, TREE_ALPHABET_SIZE, layout.predictors[channel])
+                encode_residual(mut w, 0, TREE_ALPHABET_SIZE) // offset = 0
+                encode_residual(mut w, 0, TREE_ALPHABET_SIZE) // mul_log = 0
+                encode_residual(mut w, 0, TREE_ALPHABET_SIZE) // mul_bits = 0
+            },
+        }
+    }
+    // leaf histograms: one context per leaf
+    let num_leaves: u64 = plan.leaf_channels.len()
     w.write(0, 1) // lz77 disabled
+    if num_leaves > 1 {
+        w.write(1, 1) // context map: simple
+        let bits_per_entry: u32 = if num_leaves <= 2 { 1 } else { 2 }
+        w.write(bits_per_entry.to_u64(), 2)
+        for i in 0..num_leaves {
+            w.write(i, bits_per_entry)
+        }
+    }
     w.write(1, 1) // use_prefix_code
-    w.write(4, 4) // split_exponent = 4
-    w.write(2, 3) // msb_in_token = 2
-    w.write(0, 2) // lsb_in_token = 0
-    write_huffman_codes_single(mut w, leaf_alphabet_size)
+    for _ in 0..num_leaves {
+        w.write(4, 4) // split_exponent = 4
+        w.write(2, 3) // msb_in_token = 2
+        w.write(0, 2) // lsb_in_token = 0
+    }
+    let leaf_alphabets: Vec<u32> = Vec.with_capacity(num_leaves)
+    for leaf in 0..num_leaves {
+        leaf_alphabets.push(layout.alphabets[plan.leaf_channels[leaf]])
+    }
+    write_huffman_codes_multi(mut w, leaf_alphabets.view_of())
 }
 
 /// Writes the SizeHeader (ISO/IEC 18181-1 Annex A.2) with AspectRatio Unknown.
@@ -160,7 +241,7 @@ priv fn write_bit_depth(mut w: BitWriter, bits_per_sample: u32) {
 }
 
 /// Writes the ImageMetadata: integer samples of `bits_per_sample` bits, sRGB (or Gray),
-/// optional alpha.
+/// optional alpha (channels 2 = gray+alpha, 4 = RGBA).
 priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u32) {
     w.write(0, 1) // all_default = 0
     w.write(0, 1) // extra_fields = 0
@@ -168,7 +249,8 @@ priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u
     // modular_16bit_sufficient: the RCT-coded channels fit in int16 only for 8-bit input
     // (libjxl also writes 0 for 16-bit, 1 for 8-bit).
     w.write(if bits_per_sample <= 8 { 1 } else { 0 }, 1)
-    if channels == 4 {
+    let has_alpha: bool = channels == 2 || channels == 4
+    if has_alpha {
         w.write(1, 2) // extra channel count selector 1 -> 1
         // ExtraChannelInfo: alpha, same bit depth, dim_shift 0, empty name, not associated
         w.write(0, 1) // all_default = 0
@@ -184,13 +266,14 @@ priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u
     // color_encoding
     w.write(0, 1) // all_default = 0
     w.write(0, 1) // want_icc = 0
-    if channels == 1 {
+    let is_gray: bool = channels == 1 || channels == 2
+    if is_gray {
         w.write(1, 2) // color_space = Gray (1)
     } else {
         w.write(0, 2) // color_space = RGB (0)
     }
     w.write(1, 2) // white_point = D65 (1)
-    if channels != 1 {
+    if !is_gray {
         w.write(1, 2) // primaries = sRGB (1)
     }
     w.write(0, 1) // have_gamma = 0
@@ -228,14 +311,15 @@ priv fn write_frame_header(mut w: BitWriter, width: u64, height: u64, channels: 
     w.write(0, 2) // flags varint = 0
     w.write(0, 1) // do_ycbcr = 0
     w.write(0, 2) // upsampling selector 0 -> 1
-    if channels == 4 {
+    let has_alpha: bool = channels == 2 || channels == 4
+    if has_alpha {
         w.write(0, 2) // ec_upsampling[0] selector 0 -> 1
     }
     w.write(group_size_shift_for(width, height).to_u64(), 2) // group_size_shift
     w.write(0, 2) // passes: num_passes selector 0 -> 1
     w.write(0, 1) // have_crop = 0
     w.write(0, 2) // blending_info mode selector 0 -> Replace
-    if channels == 4 {
+    if has_alpha {
         w.write(0, 2) // ec_blending_info[0] mode selector 0 -> Replace
     }
     w.write(1, 1) // is_last = 1
@@ -275,12 +359,46 @@ priv fn write_toc(mut w: BitWriter, section_lens: [u64]) {
     w.zero_pad_to_byte()
 }
 
+/// Writes the palette `num_colors` field, mirroring `read_transforms`:
+/// selector 0 = Bits(8), 1 = Bits(10) + 256, 2 = Bits(12) + 1280, 3 = Bits(16) + 5376.
+priv fn write_palette_num_colors(mut w: BitWriter, num_colors: u32) {
+    if num_colors < 256 {
+        w.write(0, 2)
+        w.write(num_colors.to_u64(), 8)
+    } else if num_colors < 1280 {
+        w.write(1, 2)
+        w.write((num_colors - 256).to_u64(), 10)
+    } else if num_colors < 5376 {
+        w.write(2, 2)
+        w.write((num_colors - 1280).to_u64(), 12)
+    } else {
+        w.write(3, 2)
+        w.write((num_colors - 5376).to_u64(), 16)
+    }
+}
+
 /// Writes the modular GroupHeader (`read_group_header`): global tree in use, default
-/// weighted predictor, and an optional RCT transform on the first three channels.
-priv fn write_group_header(mut w: BitWriter, use_rct: bool) {
+/// weighted predictor, and one transform: the palette when `palette` is set, otherwise
+/// RCT on the first three channels for color images.
+priv fn write_group_header(mut w: BitWriter, palette: bool, num_channels: u32, num_colors: u32) {
     w.write(1, 1) // use_global_tree = 1
     w.write(1, 1) // wp_header all_default = 1
-    if use_rct {
+    if palette {
+        w.write(1, 2) // transforms count selector 1 -> 1 transform
+        w.write(1, 2) // transform id 1 -> Palette
+        w.write(0, 2) // begin_channel selector 0 -> Bits(3)
+        w.write(0, 3) // begin_channel = 0
+        if num_channels == 1 {
+            w.write(0, 2) // num_channels = 1
+        } else if num_channels == 3 {
+            w.write(1, 2) // num_channels = 3
+        } else {
+            w.write(2, 2) // num_channels = 4
+        }
+        write_palette_num_colors(mut w, num_colors)
+        w.write(0, 2) // num_deltas = 0
+        w.write(0, 4) // predictor_id = 0 (unused without deltas)
+    } else if num_channels >= 3 {
         w.write(1, 2) // transforms count selector 1 -> 1 transform
         w.write(0, 2) // transform id 0 -> Rct
         w.write(0, 2) // begin_channel selector 0 -> Bits(3)
@@ -291,20 +409,81 @@ priv fn write_group_header(mut w: BitWriter, use_rct: bool) {
     }
 }
 
-/// Encodes one signed residual with the (4, 2, 0) HybridUint config, Huffman-coded.
-priv fn encode_residual(mut w: BitWriter, residual: i32, alphabet_size: u32) {
+/// Maps a signed residual to the HybridUint symbol value (`unpack_signed` inverse).
+priv fn residual_u(residual: i32) -> u32 {
     let u: i64 = if residual >= 0 { residual.to_i64() * 2 } else { -residual.to_i64() * 2 - 1 }
-    let uu: u32 = u.to_u32()
-    if uu < 16 {
-        write_huffman_symbol(mut w, alphabet_size, uu)
-        return
-    }
+    u.to_u32()
+}
+
+/// HybridUint token for a symbol value with config (split_exponent=4, msb=2, lsb=0).
+priv fn token_for_u(uu: u32) -> u32 {
+    if uu < 16 { return uu }
     let nbits: u32 = floor_log2_u32(uu) - 2
     let hi: u32 = uu >> nbits
-    let token: u32 = 16 + ((nbits - 2) << 2) + (hi - 4)
+    16 + ((nbits - 2) << 2) + (hi - 4)
+}
+
+/// Decoder-side prediction inputs for pixel (x, y) of a tile starting at (ox, oy) with
+/// width `tw` inside the full plane. Prediction restarts at tile borders.
+priv fn region_prediction_data(plane: [i32], plane_width: u64, ox: u64, oy: u64, tw: u64, x: u64, y: u64) -> PredictionData {
+    let base: u64 = (oy + y) * plane_width + ox + x
+    let left: i32 = if x > 0 {
+        plane[base - 1]
+    } else if y > 0 {
+        plane[base - plane_width]
+    } else {
+        0
+    }
+    let top: i32 = if y > 0 { plane[base - plane_width] } else { left }
+    let topleft: i32 = if x > 0 && y > 0 { plane[base - plane_width - 1] } else { left }
+    let topright: i32 = if x + 1 < tw && y > 0 { plane[base - plane_width + 1] } else { top }
+    let leftleft: i32 = if x > 1 { plane[base - 2] } else { left }
+    let toptop: i32 = if y > 1 { plane[base - 2 * plane_width] } else { top }
+    let toprightright: i32 = if x + 2 < tw && y > 0 { plane[base - plane_width + 2] } else { topright }
+    PredictionData { left, top, toptop, topleft, topright, leftleft, toprightright }
+}
+
+/// The 12 simple predictors in the order of `SIMPLE_PREDICTORS`.
+priv fn predictor_candidates() -> [Predictor; 12] {
+    [
+        Predictor.West,
+        Predictor.North,
+        Predictor.AverageWestAndNorth,
+        Predictor.Select,
+        Predictor.Gradient,
+        Predictor.NorthEast,
+        Predictor.NorthWest,
+        Predictor.WestWest,
+        Predictor.AverageWestAndNorthWest,
+        Predictor.AverageNorthAndNorthWest,
+        Predictor.AverageNorthAndNorthEast,
+        Predictor.AverageAll,
+    ]
+}
+
+/// Encodes one signed residual with the (4, 2, 0) HybridUint config, Huffman-coded.
+priv fn encode_residual(mut w: BitWriter, residual: i32, alphabet_size: u32) {
+    let uu: u32 = residual_u(residual)
+    let token: u32 = token_for_u(uu)
     write_huffman_symbol(mut w, alphabet_size, token)
-    let extra: u32 = uu & ((1u32 << nbits) - 1)
-    w.write(extra.to_u64(), nbits)
+    if uu >= 16 {
+        let nbits: u32 = floor_log2_u32(uu) - 2
+        let extra: u32 = uu & ((1u32 << nbits) - 1)
+        w.write(extra.to_u64(), nbits)
+    }
+}
+
+/// One modular plane (full image, or a palette channel when `is_meta`).
+priv fn new_plane(width: u64, height: u64, is_meta: bool) -> ModularChannel {
+    ModularChannel {
+        width,
+        height,
+        data: Vec.with_capacity(width * height),
+        hshift: 0,
+        vshift: 0,
+        is_meta,
+        bit_depth: 8,
+    }
 }
 
 /// One coded sample of `channel` at `(x, y)`: the forward RCT value for the first three
@@ -326,91 +505,288 @@ priv fn coded_sample(samples: [u32], width: u64, channels: u64, x: u64, y: u64, 
     samples[base + channel].to_i32()
 }
 
-/// Builds the tile of one coded channel: `w` x `h` samples starting at `(ox, oy)`.
-priv fn build_plane(samples: [u32], width: u64, channels: u64, ox: u64, oy: u64, w: u64, h: u64, channel: u64, use_rct: bool) -> Vec<i32> {
-    let plane: Vec<i32> = Vec.with_capacity(w * h)
-    for y in 0..h {
-        for x in 0..w {
-            plane.push(coded_sample(samples, width, channels, ox + x, oy + y, channel, use_rct))
+/// Builds one full-image plane for `channel`.
+priv fn build_plane(samples: [u32], width: u64, height: u64, channels: u64, channel: u64, use_rct: bool) -> ModularChannel {
+    let plane: ModularChannel = new_plane(width, height, false)
+    for y in 0..height {
+        for x in 0..width {
+            plane.data.push(coded_sample(samples, width, channels, x, y, channel, use_rct))
         }
     }
     plane
 }
 
-/// Encodes one channel tile: Gradient prediction in raster order, residual per pixel.
-/// Mirrors `jxl.decode_modular_channel` with a single-leaf Gradient tree; prediction is
-/// local to the tile, so each group restarts from zero on its top and left borders.
-priv fn encode_plane(mut w: BitWriter, plane: [i32], width: u64, height: u64, alphabet_size: u32) {
+/// Builds all image planes (after RCT when `use_rct`).
+priv fn build_image_planes(samples: [u32], width: u64, height: u64, channels: u64, use_rct: bool) -> Vec<ModularChannel> {
+    let planes: Vec<ModularChannel> = Vec.with_capacity(channels)
+    for c in 0..channels {
+        planes.push(build_plane(samples, width, height, channels, c, use_rct))
+    }
+    planes
+}
+
+/// Evaluates every simple predictor over `planes`, returning (best predictor id, estimated
+/// bit cost). The cost includes the equal-length Huffman code for the smallest power-of-two
+/// alphabet covering the maximum token, plus the HybridUint extra bits.
+priv fn evaluate_planes(planes: [ModularChannel]) -> (u32, u64) {
+    let preds: [Predictor; 12] = predictor_candidates()
+    let extra: [u64; 12] = [0; 12]
+    let max_u: [u32; 12] = [0; 12]
+    let total: u64 = 0
+    for i in 0..planes.len() {
+        let pw: u64 = planes[i].width
+        let ph: u64 = planes[i].height
+        let data: [i32] = planes[i].data.view_of()
+        total += pw * ph
+        for y in 0..ph {
+            for x in 0..pw {
+                let pd: PredictionData = region_prediction_data(data, pw, 0, 0, pw, x, y)
+                let sample: i64 = data[y * pw + x].to_i64()
+                for k in 0..12 {
+                    let pred: i64 = preds[k].predict_one(pd, 0)
+                    let uu: u32 = residual_u((sample - pred).to_i32())
+                    if uu > max_u[k] { max_u[k] = uu }
+                    if uu >= 16 { extra[k] += (floor_log2_u32(uu) - 2).to_u64() }
+                }
+            }
+        }
+    }
+    let best_idx: u64 = 0
+    let best_cost: u64 = 0
+    for k in 0..12 {
+        let alphabet: u32 = next_power_of_two_u64(token_for_u(max_u[k]).to_u64() + 1).to_u32()
+        let code_bits: u32 = ceil_log2_u32(alphabet)
+        let cost: u64 = total * code_bits.to_u64() + extra[k]
+        if k == 0 || cost < best_cost {
+            best_cost = cost
+            best_idx = k
+        }
+    }
+    (SIMPLE_PREDICTORS[best_idx], best_cost)
+}
+
+priv struct PalettePlanes {
+    num_colors: u32,
+    planes: Vec<ModularChannel>,
+}
+
+/// Packs one pixel's samples into a 64-bit palette key (channels * bits <= 64).
+priv fn pack_color(samples: [u32], base: u64, channels: u64, bits: u32) -> u64 {
+    let key: u64 = 0
+    for c in 0..channels {
+        key = (key << bits) | samples[base + c].to_u64()
+    }
+    key
+}
+
+/// Builds a palette + index plane when the image has at most 256 distinct colors.
+/// Returns None as soon as a 257th color is found.
+priv fn try_build_palette(width: u64, height: u64, channels: u64, samples: [u32], bits: u32) -> Option<PalettePlanes> {
+    let map: Map<u64, u32> = Map.new()
+    let entries: Vec<u32> = Vec.with_capacity(MAX_PALETTE_COLORS * channels)
+    let indices: Vec<i32> = Vec.with_capacity(width * height)
     for y in 0..height {
         for x in 0..width {
-            let sample: i32 = plane[y * width + x]
-            let left: i32 = if x > 0 {
-                plane[y * width + x - 1]
-            } else if y > 0 {
-                plane[(y - 1) * width]
+            let base: u64 = (y * width + x) * channels
+            let key: u64 = pack_color(samples, base, channels, bits)
+            if map.lookup(key) is .Some(idx) {
+                indices.push(idx.to_i32())
             } else {
-                0
+                if map.len() >= MAX_PALETTE_COLORS {
+                    return .None
+                }
+                let idx: u32 = map.len().to_u32()
+                map.insert(key, idx)
+                for c in 0..channels {
+                    entries.push(samples[base + c])
+                }
+                indices.push(idx.to_i32())
             }
-            let top: i32 = if y > 0 {
-                plane[(y - 1) * width + x]
-            } else {
-                left
+        }
+    }
+    let num_colors: u32 = map.len().to_u32()
+    if num_colors == 0 { return .None }
+    // Palette channel: width = num_colors, height = channels; row c holds channel c.
+    let pal: ModularChannel = new_plane(num_colors.to_u64(), channels, true)
+    for c in 0..channels {
+        for i in 0..num_colors.to_u64() {
+            pal.data.push(entries[i * channels + c].to_i32())
+        }
+    }
+    let index_plane: ModularChannel = new_plane(width, height, false)
+    for v in indices {
+        index_plane.data.push(v)
+    }
+    let planes: Vec<ModularChannel> = Vec.with_capacity(2)
+    planes.push(pal)
+    planes.push(index_plane)
+    .Some(PalettePlanes { num_colors, planes })
+}
+
+/// The chosen channel layout: either the plain (optionally RCT) planes or a palette
+/// channel followed by the index plane. `predictors`/`alphabets` are indexed by plane.
+priv struct Layout {
+    palette: bool,
+    num_colors: u32,
+    planes: Vec<ModularChannel>,
+    predictors: Vec<u32>,
+    alphabets: Vec<u32>,
+}
+
+/// Picks between the plain planes and the palette layout by estimated bit cost.
+/// Non-palette layouts choose a predictor per channel; palette layouts use one leaf
+/// (the palette and index planes share it, which keeps multi-group palette decoding
+/// consistent: meta and HF channels both have channel property 0 in their sub-bitstreams).
+priv fn build_layout(width: u64, height: u64, channels: u64, samples: [u32], bits: u32) -> Layout {
+    let base_planes: Vec<ModularChannel> = build_image_planes(samples, width, height, channels, channels >= 3)
+    let base_predictors: Vec<u32> = Vec.with_capacity(base_planes.len())
+    let base_cost: u64 = 0
+    for i in 0..base_planes.len() {
+        let one: [ModularChannel] = base_planes.items.slice_mut(i, i + 1)
+        let (pred, cost) = evaluate_planes(one)
+        base_predictors.push(pred)
+        base_cost += cost
+    }
+    if channels != 2 {
+        if try_build_palette(width, height, channels, samples, bits) is .Some(pal) {
+            let (pal_pred, pal_cost) = evaluate_planes(pal.planes.view_of())
+            if pal_cost < base_cost {
+                let preds: Vec<u32> = Vec.with_capacity(2)
+                preds.push(pal_pred)
+                preds.push(pal_pred)
+                return Layout { palette: true, num_colors: pal.num_colors, planes: pal.planes, predictors: preds, alphabets: Vec.new() }
             }
-            let topleft: i32 = if x > 0 && y > 0 {
-                plane[(y - 1) * width + x - 1]
-            } else {
-                left
-            }
-            let pred: i32 = clamped_gradient(left.to_i64(), top.to_i64(), topleft.to_i64()).to_i32()
-            encode_residual(mut w, sample - pred, alphabet_size)
+        }
+    }
+    Layout { palette: false, num_colors: 0, planes: base_planes, predictors: base_predictors, alphabets: Vec.new() }
+}
+
+/// Maximum HybridUint token in one region of a plane.
+priv fn max_token_region(plane: ModularChannel, ox: u64, oy: u64, tw: u64, th: u64, predictor: Predictor) -> u32 {
+    let data: [i32] = plane.data.view_of()
+    let max_token: u32 = 0
+    for y in 0..th {
+        for x in 0..tw {
+            let pd: PredictionData = region_prediction_data(data, plane.width, ox, oy, tw, x, y)
+            let pred: i64 = predictor.predict_one(pd, 0)
+            let sample: i64 = data[(oy + y) * plane.width + ox + x].to_i64()
+            let token: u32 = token_for_u(residual_u((sample - pred).to_i32()))
+            if token > max_token { max_token = token }
+        }
+    }
+    max_token
+}
+
+/// True when a coded channel belongs to section 0 (meta or small channels), matching
+/// `build_modular_image`.
+priv fn plane_is_section0(plane: ModularChannel, group_dim: u64) -> bool {
+    plane.is_meta || (plane.width <= group_dim && plane.height <= group_dim)
+}
+
+/// Maximum HybridUint token for a plane over all of its coded regions.
+priv fn max_token_plane(plane: ModularChannel, width: u64, height: u64, group_dim: u64, num_groups: u64, groups_x: u64, predictor: Predictor) -> u32 {
+    if num_groups == 1 || plane_is_section0(plane, group_dim) {
+        return max_token_region(plane, 0, 0, plane.width, plane.height, predictor)
+    }
+    let max_token: u32 = 0
+    for g in 0..num_groups {
+        let gx: u64 = g % groups_x
+        let gy: u64 = g / groups_x
+        let ox: u64 = gx * group_dim
+        let oy: u64 = gy * group_dim
+        let rem_w: u64 = width - ox
+        let rem_h: u64 = height - oy
+        let tw: u64 = if rem_w < group_dim { rem_w } else { group_dim }
+        let th: u64 = if rem_h < group_dim { rem_h } else { group_dim }
+        let t: u32 = max_token_region(plane, ox, oy, tw, th, predictor)
+        if t > max_token { max_token = t }
+    }
+    max_token
+}
+
+/// Smallest power-of-two leaf alphabet per plane covering every token in every coded tile.
+priv fn compute_alphabets(layout: Layout, width: u64, height: u64, group_dim: u64, num_groups: u64, groups_x: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(layout.planes.len())
+    if layout.palette {
+        // Both palette planes share one leaf/histogram.
+        let predictor: Predictor = predictor_from_u32(layout.predictors[0]) ?? Predictor.Gradient
+        let max_token: u32 = 0
+        for i in 0..layout.planes.len() {
+            let t: u32 = max_token_plane(layout.planes[i], width, height, group_dim, num_groups, groups_x, predictor)
+            if t > max_token { max_token = t }
+        }
+        let alphabet: u32 = next_power_of_two_u64(max_token.to_u64() + 1).to_u32()
+        for _ in 0..layout.planes.len() {
+            out.push(alphabet)
+        }
+        return out
+    }
+    for i in 0..layout.planes.len() {
+        let predictor: Predictor = predictor_from_u32(layout.predictors[i]) ?? Predictor.Gradient
+        let max_token: u32 = max_token_plane(layout.planes[i], width, height, group_dim, num_groups, groups_x, predictor)
+        out.push(next_power_of_two_u64(max_token.to_u64() + 1).to_u32())
+    }
+    out
+}
+
+/// Encodes one region of a plane with prediction local to the tile.
+priv fn encode_region(mut w: BitWriter, plane: ModularChannel, ox: u64, oy: u64, tw: u64, th: u64, predictor: Predictor, alphabet_size: u32) {
+    let data: [i32] = plane.data.view_of()
+    for y in 0..th {
+        for x in 0..tw {
+            let pd: PredictionData = region_prediction_data(data, plane.width, ox, oy, tw, x, y)
+            let pred: i64 = predictor.predict_one(pd, 0)
+            let sample: i64 = data[(oy + y) * plane.width + ox + x].to_i64()
+            encode_residual(mut w, (sample - pred).to_i32(), alphabet_size)
         }
     }
 }
 
-/// The single section of a single-group frame: LfQuantFactors default, global MA tree,
-/// GroupHeader, and the channel residuals.
-priv fn write_single_section(width: u64, height: u64, channels: u64, samples: [u32], bits_per_sample: u32) -> Vec<u8> {
-    let alphabet: u32 = leaf_alphabet_size(bits_per_sample)
-    let use_rct: bool = channels >= 3
-    let w: BitWriter = BitWriter.new()
+/// LfQuantFactors default, global MA tree and modular GroupHeader shared by the
+/// single-section and LfGlobal sections.
+priv fn write_section_prologue(mut w: BitWriter, channels: u64, layout: Layout, plan: TreePlan) {
     w.write(1, 1) // LfQuantFactors: all_default
     w.write(1, 1) // global tree present
-    write_tree(mut w, alphabet)
-    write_group_header(mut w, use_rct)
-    for c in 0..channels {
-        let plane: Vec<i32> = build_plane(samples, width, channels, 0, 0, width, height, c, use_rct)
-        encode_plane(mut w, plane.view_of(), width, height, alphabet)
+    write_tree(mut w, plan, layout)
+    write_group_header(mut w, layout.palette, channels.to_u32(), layout.num_colors)
+}
+
+/// The single section of a single-group frame: prologue and every coded channel
+/// (palette then index, or the image channels).
+priv fn write_single_section(channels: u64, layout: Layout, plan: TreePlan) -> Vec<u8> {
+    let w: BitWriter = BitWriter.new()
+    write_section_prologue(mut w, channels, layout, plan)
+    for i in 0..layout.planes.len() {
+        let predictor: Predictor = predictor_from_u32(layout.predictors[i]) ?? Predictor.Gradient
+        encode_region(mut w, layout.planes[i], 0, 0, layout.planes[i].width, layout.planes[i].height, predictor, layout.alphabets[i])
     }
     w.bytes()
 }
 
-/// The LfGlobal section of a multi-group frame: LfQuantFactors default, global MA tree and
-/// the modular GroupHeader. There are no section-0 channels: every full-size channel is
-/// larger than the group dimension.
-priv fn write_lf_global_section(channels: u64, bits_per_sample: u32) -> Vec<u8> {
-    let alphabet: u32 = leaf_alphabet_size(bits_per_sample)
+/// The LfGlobal section of a multi-group frame: prologue and the section-0 channels
+/// (meta or small). With a palette the palette channel lives here; otherwise there are none.
+priv fn write_lf_global_section(channels: u64, layout: Layout, plan: TreePlan, group_dim: u64) -> Vec<u8> {
     let w: BitWriter = BitWriter.new()
-    w.write(1, 1) // LfQuantFactors: all_default
-    w.write(1, 1) // global tree present
-    write_tree(mut w, alphabet)
-    write_group_header(mut w, channels >= 3)
+    write_section_prologue(mut w, channels, layout, plan)
+    for i in 0..layout.planes.len() {
+        if plane_is_section0(layout.planes[i], group_dim) {
+            let predictor: Predictor = predictor_from_u32(layout.predictors[i]) ?? Predictor.Gradient
+            encode_region(mut w, layout.planes[i], 0, 0, layout.planes[i].width, layout.planes[i].height, predictor, layout.alphabets[i])
+        }
+    }
     w.bytes()
 }
 
 /// One HF group section: its own GroupHeader (using the global tree, no local transforms)
-/// followed by the residuals of every coded channel over the group's tile.
+/// followed by the residuals of every HF coded channel over the group's tile.
 priv fn write_group_section(
     width: u64,
     height: u64,
-    channels: u64,
-    samples: [u32],
-    bits_per_sample: u32,
+    layout: Layout,
     group: u64,
     group_dim: u64,
     groups_x: u64,
 ) -> Vec<u8> {
-    let alphabet: u32 = leaf_alphabet_size(bits_per_sample)
-    let use_rct: bool = channels >= 3
     let gx: u64 = group % groups_x
     let gy: u64 = group / groups_x
     let ox: u64 = gx * group_dim
@@ -423,9 +799,11 @@ priv fn write_group_section(
     w.write(1, 1) // use_global_tree = 1
     w.write(1, 1) // wp_header all_default = 1
     w.write(0, 2) // no local transforms
-    for c in 0..channels {
-        let plane: Vec<i32> = build_plane(samples, width, channels, ox, oy, w_px, h_px, c, use_rct)
-        encode_plane(mut w, plane.view_of(), w_px, h_px, alphabet)
+    for i in 0..layout.planes.len() {
+        if !plane_is_section0(layout.planes[i], group_dim) {
+            let predictor: Predictor = predictor_from_u32(layout.predictors[i]) ?? Predictor.Gradient
+            encode_region(mut w, layout.planes[i], ox, oy, w_px, h_px, predictor, layout.alphabets[i])
+        }
     }
     w.bytes()
 }
@@ -448,11 +826,16 @@ priv fn encode_codestream(width: u64, height: u64, channels: u64, samples: [u32]
     let groups_y: u64 = (height + group_dim - 1) / group_dim
     let num_groups: u64 = groups_x * groups_y
 
+    let layout: Layout = build_layout(width, height, channels, samples, bits_per_sample)
+    layout.alphabets = compute_alphabets(layout, width, height, group_dim, num_groups, groups_x)
+    let num_leaves: u64 = if layout.palette { 1 } else { layout.planes.len() }
+    let plan: TreePlan = build_tree_plan(num_leaves)
+
     let sections: Vec<Vec<u8>> = Vec.new()
     if num_groups == 1 {
-        sections.push(write_single_section(width, height, channels, samples, bits_per_sample))
+        sections.push(write_single_section(channels, layout, plan))
     } else {
-        sections.push(write_lf_global_section(channels, bits_per_sample))
+        sections.push(write_lf_global_section(channels, layout, plan, group_dim))
         let num_lf_groups: u64 = num_lf_groups_for(width, height, group_dim)
         // LF group sections carry only channels with a large squeeze shift; none here.
         for _ in 0..num_lf_groups {
@@ -461,7 +844,7 @@ priv fn encode_codestream(width: u64, height: u64, channels: u64, samples: [u32]
         // HfGlobal carries no modular data (HF groups hold the tiles).
         sections.push(Vec.new())
         for g in 0..num_groups {
-            sections.push(write_group_section(width, height, channels, samples, bits_per_sample, g, group_dim, groups_x))
+            sections.push(write_group_section(width, height, layout, g, group_dim, groups_x))
         }
     }
 
@@ -513,8 +896,9 @@ pub fn wrap_jxl_container(codestream: [u8]) -> Vec<u8> {
 }
 
 /// Encodes interleaved 8-bit samples (channels 1 = gray, 3 = RGB, 4 = RGBA) as a
-/// single-frame modular lossless JPEG XL bare codestream. RCT (YCoCg, type 6) is applied
-/// for 3+ channels; images above 1024x1024 are split into 256x256 groups.
+/// single-frame modular lossless JPEG XL bare codestream. The palette transform is used
+/// when it is cheaper, RCT (YCoCg, type 6) for other 3+ channel images, the best simple
+/// predictor per image, and images above 1024x1024 are split into 256x256 groups.
 pub fn encode_modular_lossless(width: u64, height: u64, channels: u64, samples: [u8]) -> Vec<u8> fails { Error } {
     let wide: Vec<u32> = Vec.with_capacity(samples.len())
     for s in samples {
@@ -525,8 +909,8 @@ pub fn encode_modular_lossless(width: u64, height: u64, channels: u64, samples: 
 
 /// Encodes interleaved integer samples of `bits_per_sample` (1..16) bits as a
 /// single-frame modular lossless JPEG XL bare codestream (channels 1 = gray,
-/// 3 = RGB, 4 = RGBA). Images of any size are supported: up to 1024x1024 is a single
-/// group, larger images are split into 256x256 groups.
+/// 2 = gray+alpha, 3 = RGB, 4 = RGBA). Images of any size are supported: up to
+/// 1024x1024 is a single group, larger images are split into 256x256 groups.
 pub fn encode_modular_lossless_samples(width: u64, height: u64, channels: u64, samples: [u32], bits_per_sample: u32) -> Vec<u8> fails { Error } {
     encode_modular_lossless_container(width, height, channels, samples, bits_per_sample, false)?
 }
@@ -544,7 +928,7 @@ pub fn encode_modular_lossless_container(
     if width == 0 || height == 0 || width > (1u64 << 30) || height > (1u64 << 30) {
         fail Error.Unsupported
     }
-    if channels != 1 && channels != 3 && channels != 4 {
+    if channels != 1 && channels != 2 && channels != 3 && channels != 4 {
         fail Error.Unsupported
     }
     if bits_per_sample == 0 || bits_per_sample > MAX_BITS_PER_SAMPLE {
