@@ -1,0 +1,100 @@
+namespace jxl
+
+// Port of jxl-rs `jxl/src/render/stages/upsample.rs`
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+// Scalar replacement for the SIMD 2x/4x/8x upsampling stage.
+//
+// For output pixel (x * N + ox, y * N + oy) the value is the weighted sum over the
+// 5x5 input neighborhood around input pixel (x, y), mirror-reflected at the image borders,
+// clamped to the min/max of that neighborhood.
+
+priv fn kernel_index(f: u64, oy: u64, ty: u64, tx: u64, ox: u64) -> u64 {
+    ((oy * 5 + ty) * 5 + tx) * f + ox
+}
+
+/// Builds the flattened `[oy][ty][tx][ox]` upsampling kernels for a factor of 2, 4 or 8.
+/// `weights` must have 15 entries for 2x, 55 for 4x and 210 for 8x.
+pub fn build_upsample_kernels(factor: u32, weights: [f32]) -> Vec<f32> {
+    let f: u64 = factor.to_u64()
+    let n: u64 = f / 2
+    let nn: i64 = n.to_i64()
+    let size: u64 = f * 5 * 5 * f
+    let kernels: Vec<f32> = Vec.with_capacity(size)
+    for _ in 0..size { kernels.push(0.0) }
+    for i in 0..(5 * n) {
+        for j in 0..(5 * n) {
+            let y: i64 = if i < j { i.to_i64() } else { j.to_i64() }
+            let x: i64 = if i < j { j.to_i64() } else { i.to_i64() }
+            let index: i64 = 5 * nn * y - y * (y - 1) / 2 + x - y
+            let w: f32 = weights[index.to_u64()]
+            let oy: u64 = j / 5
+            let ox: u64 = i / 5
+            let ty: u64 = j % 5
+            let tx: u64 = i % 5
+            let mirror_oy: u64 = 2 * n - 1 - oy
+            let mirror_ox: u64 = 2 * n - 1 - ox
+            let mirror_ty: u64 = 4 - ty
+            let mirror_tx: u64 = 4 - tx
+            // Filling in the top left corner from the weights.
+            kernels[kernel_index(f, oy, ty, tx, ox)] = w
+            // Mirroring to get the rest of the kernel.
+            kernels[kernel_index(f, mirror_oy, mirror_ty, tx, ox)] = w
+            kernels[kernel_index(f, oy, ty, mirror_tx, mirror_ox)] = w
+            kernels[kernel_index(f, mirror_oy, mirror_ty, mirror_tx, mirror_ox)] = w
+        }
+    }
+    kernels
+}
+
+/// Upsamples `channels[channel]` in place by `factor` (2, 4 or 8), using the matching
+/// weights from `transform_data`. The upsampled image is `factor` times larger in each dimension.
+pub fn upsample_channel(mut channels: Vec<ImageF32>, channel: u64, factor: u32, transform_data: CustomTransformData) -> () fails { Error } {
+    if factor != 2 && factor != 4 && factor != 8 { fail Error.Other }
+    if channel >= channels.len() { fail Error.Other }
+    let kernels: Vec<f32> = match factor {
+        2 => build_upsample_kernels(factor, transform_data.weights2),
+        4 => build_upsample_kernels(factor, transform_data.weights4),
+        8 => build_upsample_kernels(factor, transform_data.weights8),
+        _ => fail Error.Other,
+    }
+    let src_w: u64 = channels[channel].width
+    let src_h: u64 = channels[channel].height
+    let f: u64 = factor.to_u64()
+    let out_w: u64 = src_w * f
+    let out_h: u64 = src_h * f
+    let output: ImageF32 = ImageF32.new(out_w, out_h)
+    for y in 0..src_h {
+        for x in 0..src_w {
+            let neighborhood: [f32; 25] = [0.0; 25]
+            for ty in 0..5 {
+                let sy: u64 = mirror_index(y.to_i64() + ty.to_i64() - 2, src_h)
+                for tx in 0..5 {
+                    let sx: u64 = mirror_index(x.to_i64() + tx.to_i64() - 2, src_w)
+                    neighborhood[ty * 5 + tx] = channels[channel].data[sy * src_w + sx]
+                }
+            }
+            let first: f32 = neighborhood[0]
+            let minval: f32 = first
+            let maxval: f32 = first
+            for k in 1..25 {
+                let v: f32 = neighborhood[k]
+                minval = std.f32.min(minval, v)
+                maxval = std.f32.max(maxval, v)
+            }
+            for oy in 0..f {
+                for ox in 0..f {
+                    let acc: f32 = first * kernels[kernel_index(f, oy, 0, 0, ox)]
+                    for ty in 0..5 {
+                        for tx in 0..5 {
+                            if ty == 0 && tx == 0 { continue }
+                            acc = std.f32.fma(neighborhood[ty * 5 + tx], kernels[kernel_index(f, oy, ty, tx, ox)], acc)
+                        }
+                    }
+                    // Clamp like the Rust code: `acc.max(minval).min(maxval)`.
+                    output.data[(y * f + oy) * out_w + x * f + ox] = std.f32.min(std.f32.max(acc, minval), maxval)
+                }
+            }
+        }
+    }
+    channels[channel] = output
+}
