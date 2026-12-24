@@ -4,7 +4,7 @@ namespace jxl
 // (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
 
 /// 3x3 matrix, row-major: `m[r * 3 + c]`.
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct Matrix3x3 {
     pub m: [f64; 9],
 }
@@ -115,7 +115,7 @@ pub fn inv_3x3_matrix(m: Matrix3x3) -> Matrix3x3 fails { Error } {
         + m.m[1] * cofactor_matrix.m[1]
         + m.m[2] * cofactor_matrix.m[2]
 
-    if std.f64.abs(det) < INV_3X3_EPSILON {
+    if det.abs() < INV_3X3_EPSILON {
         fail Error.Other
     }
 
@@ -132,7 +132,7 @@ pub fn inv_3x3_matrix(m: Matrix3x3) -> Matrix3x3 fails { Error } {
 /// CIE XYZ from CIE xy white point coordinates, Y normalised to 1.0.
 /// jxl-rs reports `Error::IccInvalidWhitePointY` when |wy| < 1e-12.
 pub fn cie_xyz_from_white_cie_xy(wx: f32, wy: f32) -> [f32; 3] fails { Error } {
-    if std.f32.abs(wy) < 1e-12 {
+    if wy.abs() < 1e-12 {
         fail Error.Other
     }
     let factor: f32 = 1.0 / wy
@@ -159,7 +159,7 @@ pub fn adapt_to_xyz_d50(wx: f32, wy: f32) -> Matrix3x3 fails { Error } {
     let z_over_y: f64 = (1.0 - wx.to_f64() - wy.to_f64()) / wy.to_f64()
 
     // 1.0 / tiny float can overflow.
-    if !std.f64.is_finite(x_over_y) || !std.f64.is_finite(z_over_y) {
+    if !x_over_y.is_finite() || !z_over_y.is_finite() {
         fail Error.Other
     }
     let w: [f64; 3] = [x_over_y, 1.0, z_over_y]
@@ -171,8 +171,8 @@ pub fn adapt_to_xyz_d50(wx: f32, wy: f32) -> Matrix3x3 fails { Error } {
     let lms_source: [f64; 3] = mul_3x3_vector(bradford, w)
     let lms_d50: [f64; 3] = mul_3x3_vector(bradford, w50)
 
-    for i in 0..3 {
-        if lms_source[i] == 0.0 {
+    for v in lms_source {
+        if v == 0.0 {
             fail Error.Other
         }
     }
@@ -181,7 +181,7 @@ pub fn adapt_to_xyz_d50(wx: f32, wy: f32) -> Matrix3x3 fails { Error } {
     let a_diag_matrix: Matrix3x3 = zero_matrix()
     for i in 0..3 {
         let ratio: f64 = lms_d50[i] / lms_source[i]
-        if !std.f64.is_finite(ratio) {
+        if !ratio.is_finite() {
             fail Error.Other
         }
         a_diag_matrix.m[i * 3 + i] = ratio
@@ -219,7 +219,7 @@ pub fn primaries_to_xyz(
     let x_over_y_wp: f64 = wx.to_f64() / wy.to_f64()
     let z_over_y_wp: f64 = (1.0 - wx.to_f64() - wy.to_f64()) / wy.to_f64()
 
-    if !std.f64.is_finite(x_over_y_wp) || !std.f64.is_finite(z_over_y_wp) {
+    if !x_over_y_wp.is_finite() || !z_over_y_wp.is_finite() {
         fail Error.Other
     }
     let white_point_xyz_vec: [f64; 3] = [x_over_y_wp, 1.0, z_over_y_wp]
@@ -300,15 +300,15 @@ pub fn validate_color_encoding(enc: ColorEncoding) -> () fails { Error } {
         if enc.color_space is .Gray {
             // Grayscale profiles only carry the white point.
             let xyz: [f32; 3] = cie_xyz_from_white_cie_xy(wx, wy)?
-            for i in 0..3 {
-                if !is_s15_fixed_16(xyz[i]) {
+            for v in xyz {
+                if !is_s15_fixed_16(v) {
                     fail Error.Other
                 }
             }
         } else if enc.color_space is .RGB {
             let chad: Matrix3x3 = adapt_to_xyz_d50(wx, wy)?
-            for i in 0..9 {
-                if !is_s15_fixed_16(chad.m[i].to_f32()) {
+            for v in chad.m {
+                if !is_s15_fixed_16(v.to_f32()) {
                     fail Error.Other
                 }
             }
@@ -319,9 +319,9 @@ pub fn validate_color_encoding(enc: ColorEncoding) -> () fails { Error } {
                 prims[2].0, prims[2].1,
                 wx, wy,
             )?
-            for i in 0..9 {
+            for v in m.m {
                 // jxl-rs converts the D50-adapted matrix to f32 before the range check.
-                if !is_s15_fixed_16(m.m[i].to_f32()) {
+                if !is_s15_fixed_16(v.to_f32()) {
                     fail Error.Other
                 }
             }

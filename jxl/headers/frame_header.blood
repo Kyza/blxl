@@ -233,12 +233,12 @@ pub fn read_restoration_filter(mut br: BitReader, encoding: Encoding) -> Restora
     let epf_border_sad_mul: f32 = if epf_sigma_custom { read_f32(mut br)? } else { 2.0 / 3.0 }
     let epf_sigma_for_modular: f32 = if epf_iters > 0 && encoding is .Modular { read_f32(mut br)? } else { 1.0 }
     read_extensions(mut br)?
-    if std.f32.abs(1.0 + (gab_x_weight1 + gab_x_weight2) * 4.0) < 1e-6
-        || std.f32.abs(1.0 + (gab_y_weight1 + gab_y_weight2) * 4.0) < 1e-6
-        || std.f32.abs(1.0 + (gab_b_weight1 + gab_b_weight2) * 4.0) < 1e-6 {
+    if (1.0 + (gab_x_weight1 + gab_x_weight2) * 4.0).abs() < 1e-6
+        || (1.0 + (gab_y_weight1 + gab_y_weight2) * 4.0).abs() < 1e-6
+        || (1.0 + (gab_b_weight1 + gab_b_weight2) * 4.0).abs() < 1e-6 {
         fail Error.FloatNaNOrInf
     }
-    if !std.f32.is_finite(epf_sigma_for_modular) || epf_sigma_for_modular <= 0.0 {
+    if !epf_sigma_for_modular.is_finite() || epf_sigma_for_modular <= 0.0 {
         fail Error.FloatNaNOrInf
     }
     RestorationFilter {
@@ -319,8 +319,8 @@ pub const V_SHIFT: [u64; 4] = [0, 1, 0, 1]
 
 pub fn compute_jpeg_shift(jpeg_upsampling: [u32; 3], shift_table: [u64; 4]) -> u32 {
     let m: u64 = 0
-    for i in 0..3 {
-        let s: u64 = shift_table[jpeg_upsampling[i].to_u64()]
+    for v in jpeg_upsampling {
+        let s: u64 = shift_table[v.to_u64()]
         if s > m { m = s }
     }
     m.to_u32()
@@ -493,8 +493,7 @@ pub fn check_frame_header(fh: FrameHeader, ctx: FrameHeaderContext) -> () fails 
     if fh.num_extra_channels > 0 && fh.blending_info.mode.uses_alpha() && fh.blending_info.alpha_channel >= fh.num_extra_channels {
         fail Error.InvalidBlendingAlphaChannel
     }
-    for i in 0..fh.ec_blending_info.len() {
-        let info: BlendingInfo = fh.ec_blending_info[i]
+    for info in fh.ec_blending_info {
         if fh.num_extra_channels > 0 && info.mode.uses_alpha() && info.alpha_channel >= fh.num_extra_channels {
             fail Error.InvalidBlendingAlphaChannel
         }
@@ -515,8 +514,8 @@ pub fn check_frame_header(fh: FrameHeader, ctx: FrameHeaderContext) -> () fails 
             fail Error.PassesLastPassNonIncreasing
         }
     }
-    for i in 0..fh.passes.last_pass.len() {
-        if fh.passes.last_pass[i] >= fh.passes.num_passes {
+    for v in fh.passes.last_pass {
+        if v >= fh.passes.num_passes {
             fail Error.PassesLastPassTooLarge
         }
     }
@@ -527,8 +526,8 @@ pub fn check_frame_header(fh: FrameHeader, ctx: FrameHeaderContext) -> () fails 
         let bad: bool = !(fh.frame_type is .RegularFrame) || fh.lf_level != 0 || fh.have_crop
             || !(fh.blending_info.mode is .Replace) || fh.save_as_reference != 0
         if bad { fail Error.InvalidPreviewFrame }
-        for i in 0..fh.ec_blending_info.len() {
-            if !(fh.ec_blending_info[i].mode is .Replace) { fail Error.InvalidPreviewFrame }
+        for info in fh.ec_blending_info {
+            if !(info.mode is .Replace) { fail Error.InvalidPreviewFrame }
         }
     }
 }
@@ -704,8 +703,8 @@ pub fn FrameHeader.lf_group_rect(fh: FrameHeader, group: u64) -> Rect {
 pub fn FrameHeader.needs_blending(fh: FrameHeader) -> bool {
     if !(fh.frame_type is .RegularFrame || fh.frame_type is .SkipProgressive) { return false }
     let replace_all: bool = (fh.blending_info.mode is .Replace)
-    for i in 0..fh.ec_blending_info.len() {
-        if !(fh.ec_blending_info[i].mode is .Replace) { replace_all = false }
+    for info in fh.ec_blending_info {
+        if !(info.mode is .Replace) { replace_all = false }
     }
     fh.have_crop || !replace_all
 }
