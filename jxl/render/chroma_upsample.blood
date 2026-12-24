@@ -1,0 +1,47 @@
+namespace jxl
+
+// Port of jxl-rs `jxl/src/render/stages/chroma_upsample.rs`
+// (HorizontalChromaUpsample, VerticalChromaUpsample).
+// BSD-3-Clause, Copyright (c) the JPEG XL Project Authors.
+
+/// Doubles the width of `channels[channel]` by linear interpolation.
+pub fn horizontal_chroma_upsample(mut channels: Vec<ImageF32>, channel: u64) -> () fails { Error } {
+    if channel >= channels.len() { fail Error.Other }
+    let width: u64 = channels[channel].width
+    let height: u64 = channels[channel].height
+    let out: ImageF32 = ImageF32.new(width * 2, height)
+    for y in 0..height {
+        for x in 0..width {
+            let prev: f32 = channels[channel].data[y * width + mirror_index(x.to_i64() - 1, width)]
+            let cur: f32 = channels[channel].data[y * width + x]
+            let next: f32 = channels[channel].data[y * width + mirror_index(x.to_i64() + 1, width)]
+            let left: f32 = std.f32.fma(prev, 0.25, cur * 0.75)
+            let right: f32 = std.f32.fma(next, 0.25, cur * 0.75)
+            out.data[y * width * 2 + x * 2] = left
+            out.data[y * width * 2 + x * 2 + 1] = right
+        }
+    }
+    channels[channel] = out
+}
+
+/// Doubles the height of `channels[channel]` by linear interpolation.
+pub fn vertical_chroma_upsample(mut channels: Vec<ImageF32>, channel: u64) -> () fails { Error } {
+    if channel >= channels.len() { fail Error.Other }
+    let width: u64 = channels[channel].width
+    let height: u64 = channels[channel].height
+    let out: ImageF32 = ImageF32.new(width, height * 2)
+    for y in 0..height {
+        let y_prev: u64 = mirror_index(y.to_i64() - 1, height)
+        let y_next: u64 = mirror_index(y.to_i64() + 1, height)
+        for x in 0..width {
+            let prev: f32 = channels[channel].data[y_prev * width + x]
+            let cur: f32 = channels[channel].data[y * width + x]
+            let next: f32 = channels[channel].data[y_next * width + x]
+            let up: f32 = std.f32.fma(prev, 0.25, cur * 0.75)
+            let down: f32 = std.f32.fma(next, 0.25, cur * 0.75)
+            out.data[y * 2 * width + x] = up
+            out.data[(y * 2 + 1) * width + x] = down
+        }
+    }
+    channels[channel] = out
+}

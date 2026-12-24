@@ -1,0 +1,45 @@
+namespace jxl
+
+// Port of jxl-rs `jxl/src/render/stages/gaborish.rs` (GaborishStage).
+// BSD-3-Clause, Copyright (c) the JPEG XL Project Authors.
+
+/// Apply the 3x3 Gabor-ish filter to XYB channels 0..3 in place.
+pub fn gaborish(mut channels: Vec<ImageF32>, weight1: [f32; 3], weight2: [f32; 3]) -> () fails { Error } {
+    if channels.len() < 3 { fail Error.Other }
+    let width: u64 = channels[0].width
+    let height: u64 = channels[0].height
+    for c in 1..3 {
+        if channels[c].width != width || channels[c].height != height { fail Error.Other }
+    }
+
+    for c in 0..3 {
+        let weight_total: f32 = 1.0 + weight1[c] * 4.0 + weight2[c] * 4.0
+        let w0: f32 = 1.0 / weight_total
+        let w1: f32 = weight1[c] / weight_total
+        let w2: f32 = weight2[c] / weight_total
+        let out: ImageF32 = ImageF32.new(width, height)
+        for y in 0..height {
+            let y_up: u64 = mirror_index(y.to_i64() - 1, height)
+            let y_dn: u64 = mirror_index(y.to_i64() + 1, height)
+            for x in 0..width {
+                let x_l: u64 = mirror_index(x.to_i64() - 1, width)
+                let x_r: u64 = mirror_index(x.to_i64() + 1, width)
+                let p00: f32 = channels[c].data[y_up * width + x_l]
+                let p01: f32 = channels[c].data[y_up * width + x]
+                let p02: f32 = channels[c].data[y_up * width + x_r]
+                let p10: f32 = channels[c].data[y * width + x_l]
+                let p11: f32 = channels[c].data[y * width + x]
+                let p12: f32 = channels[c].data[y * width + x_r]
+                let p20: f32 = channels[c].data[y_dn * width + x_l]
+                let p21: f32 = channels[c].data[y_dn * width + x]
+                let p22: f32 = channels[c].data[y_dn * width + x_r]
+
+                let sum: f32 = p11 * w0
+                let sum: f32 = std.f32.fma(p01 + p10 + p21 + p12, w1, sum)
+                let sum: f32 = std.f32.fma(p00 + p02 + p20 + p22, w2, sum)
+                out.data[y * width + x] = sum
+            }
+        }
+        channels[c] = out
+    }
+}
