@@ -53,7 +53,7 @@ test "bit writer handles a 56-bit write" {
     assert br.read(56)? == 0x00ff_ffff_ffff_ff01
 }
 
-// ── Round-trips ────────────────────────────────────────────────────────────────────────────────
+// ── Test helpers ──────────────────────────────────────────────────────────────────────────────
 
 priv fn rgb_gradient(width: u64, height: u64) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(width * height * 3)
@@ -66,6 +66,154 @@ priv fn rgb_gradient(width: u64, height: u64) -> Vec<u8> {
     }
     out
 }
+
+/// Deterministic pseudo-random pattern in `[0, 2^bits - 1]` for `width` x `height`.
+priv fn pattern_samples(width: u64, height: u64, channels: u64, bits: u32, seed: u32) -> Vec<u32> {
+    let maxv: u64 = (1u64 << bits) - 1
+    let out: Vec<u32> = Vec.with_capacity(width * height * channels)
+    for y in 0..height {
+        for x in 0..width {
+            for c in 0..channels {
+                let v: u64 = (x * 37 + y * 53 + c * 89 + seed.to_u64()) % (maxv + 1)
+                out.push(v.to_u32())
+            }
+        }
+    }
+    out
+}
+
+/// True when the float decoder output matches the integer samples within rounding error.
+priv fn samples_match_data(data: [f32], samples: [u32], bits: u32) -> bool {
+    if data.len() != samples.len() { return false }
+    let scale: f32 = ((1u64 << bits) - 1).to_f32()
+    for i in 0..samples.len() {
+        let actual: f32 = data[i] * scale
+        let expected: f32 = samples[i].to_f32()
+        if (actual - expected).abs() > 0.05 { return false }
+    }
+    true
+}
+
+/// Interleaved float output of the test-only multi-group decoder above.
+priv struct TestImage {
+    width: u64,
+    height: u64,
+    channels: u64,
+    bit_depth: u32,
+    data: Vec<f32>,
+}
+
+/// Decodes a multi-group modular frame by assembling the per-group bitstreams with the
+/// decoder's modular primitives (`decode_modular_subbitstream`). The one-shot
+/// `decode_codestream_f32` path only accepts single-section modular frames.
+priv fn decode_multigroup_modular(codestream: [u8]) -> TestImage fails { Error } {
+    let br: BitReader = BitReader.new(codestream)
+    let file: FileHeader = read_file_header(mut br)?
+    if file.image_metadata.have_preview { fail Error.Unsupported }
+    let ctx: FrameHeaderContext = frame_header_context(file, false)
+    let fh: FrameHeader = read_frame_header(mut br, ctx)?
+    postprocess_frame_header(mut fh, ctx)
+    if !(fh.encoding is .Modular) { fail Error.Unsupported }
+
+    let spans: Vec<SectionSpan> = read_frame_sections(codestream, mut br, fh)?
+    let s0: [u8] = codestream[spans[0].start..spans[0].start + spans[0].len]
+    let b0: BitReader = BitReader.new(s0)
+    // Frames emitted by the encoder have no patches/splines/noise, so read_frame_features
+    // reads nothing; skip it to only depend on the modular decoder API.
+    let _lf_quant: LfQuantFactors = read_lf_quant_factors(mut b0)?
+    let is_gray: bool = file.image_metadata.color_encoding.color_space is .Gray
+    let color_channels: u64 = if is_gray { 1 } else { 3 }
+    let global_tree: Option<Tree> = if b0.read(1)? == 1 {
+        let channels: u64 = color_channels + file.image_metadata.extra_channel_info.len()
+        let area: u64 = fh.width.to_u64() * fh.height.to_u64()
+        let lim: u64 = 1024 + area * channels / 16
+        let size_limit: u64 = if lim < (1u64 << 22) { lim } else { 1u64 << 22 }
+        let lz77: Vec<u32> = Vec.new()
+        .Some(read_tree(mut b0, size_limit, true, mut lz77)?)
+    } else {
+        .None
+    }
+
+    let img: ModularImage = read_modular_image(mut b0, fh, file.image_metadata, color_channels)?
+    build_modular_image(mut img)?
+    decode_modular_section0(mut img, global_tree, mut b0)?
+
+    let (groups_x, groups_y) = fh.size_groups()
+    let group_dim: u64 = fh.group_dim()
+    let num_lf_groups: u64 = fh.num_lf_groups()
+    let num_channels: u64 = img.slots.len()
+    for y in 0..groups_y {
+        for x in 0..groups_x {
+            let g: u64 = y * groups_x + x
+            let ox: u64 = x * group_dim
+            let oy: u64 = y * group_dim
+            let rem_w: u64 = fh.width.to_u64() - ox
+            let rem_h: u64 = fh.height.to_u64() - oy
+            let w: u64 = if rem_w < group_dim { rem_w } else { group_dim }
+            let h: u64 = if rem_h < group_dim { rem_h } else { group_dim }
+            let span: SectionSpan = spans[2 + num_lf_groups + g]
+            let sec: [u8] = codestream[span.start..span.start + span.len]
+            let gbr: BitReader = BitReader.new(sec)
+            let tmp: Vec<ModularChannel> = Vec.with_capacity(num_channels)
+            let ids: Vec<u64> = Vec.with_capacity(num_channels)
+            for c in 0..num_channels {
+                tmp.push(ModularChannel.new(w, h))
+                ids.push(c)
+            }
+            let stream_id: u64 = 1 + num_lf_groups * 3 + NUM_QUANT_TABLES + g
+            let tmp_slice: [ModularChannel] = tmp.items.slice_mut(0, num_channels)
+            decode_modular_subbitstream(mut tmp_slice, ids.view_of(), stream_id, GroupHeader.default(), false, global_tree, mut gbr)?
+            for c in 0..num_channels {
+                let bid: u64 = img.slots[c].buffer_id
+                for yy in 0..h {
+                    for xx in 0..w {
+                        img.buffers[bid].data[(oy + yy) * fh.width.to_u64() + ox + xx] = tmp[c].data[yy * w + xx]
+                    }
+                }
+            }
+        }
+    }
+    finish_modular_image(mut img)
+
+    // Convert the output channels to interleaved floats like the decoder's render path
+    // (no upsampling, noise, splines or colour transform for these frames).
+    let metadata: ImageMetadata = file.image_metadata
+    let extra: u64 = metadata.extra_channel_info.len()
+    let width: u64 = fh.width.to_u64()
+    let height: u64 = fh.height.to_u64()
+    let bits: u32 = metadata.bit_depth.bits_per_sample
+    let color_scale: f32 = 1.0 / ((1u64 << bits) - 1).to_f32()
+    let data: Vec<f32> = Vec.with_capacity(width * height * (color_channels + extra))
+    for y in 0..height {
+        for x in 0..width {
+            for c in 0..color_channels {
+                let bid: u64 = img.output_buffers[c]
+                data.push(img.buffers[bid].data[y * width + x].to_f32() * color_scale)
+            }
+            for e in 0..extra {
+                let bid: u64 = img.output_buffers[3 + e]
+                let bd: u32 = metadata.extra_channel_info[e].bit_depth.bits_per_sample
+                let scale: f32 = 1.0 / ((1u64 << bd) - 1).to_f32()
+                data.push(img.buffers[bid].data[y * width + x].to_f32() * scale)
+            }
+        }
+    }
+    TestImage { width, height, channels: color_channels + extra, bit_depth: bits, data }
+}
+
+/// Decodes any encoder output: single-group frames through the one-shot decoder, frames
+/// above 1024x1024 through the per-group assembler.
+priv fn decode_test_image(codestream: [u8], width: u64, height: u64) -> TestImage fails { Error } {
+    let maxdim: u64 = if width > height { width } else { height }
+    if maxdim <= 1024 {
+        let img: DecodedImageF32 = decode_codestream_f32(codestream)?
+        TestImage { width: img.width, height: img.height, channels: img.channels, bit_depth: img.bit_depth, data: img.data }
+    } else {
+        decode_multigroup_modular(codestream)?
+    }
+}
+
+// ── Round-trips ────────────────────────────────────────────────────────────────────────────────
 
 priv fn check_roundtrip(width: u64, height: u64, channels: u64, samples: Vec<u8>) -> () fails { Error } {
     let encoded: Vec<u8> = encode_modular_lossless(width, height, channels, samples.view_of())?
@@ -131,13 +279,133 @@ test "encode 64x48 rgb matches f32 samples" {
     }
 }
 
-test "encode rejects sizes over 1024" {
-    let samples: Vec<u8> = Vec.new()
-    let ok: bool = try {
-        let _ = encode_modular_lossless(1025, 1, 3, samples.view_of())?
+test "encode 16-bit rgb round-trips" {
+    let width: u64 = 32
+    let height: u64 = 24
+    let samples: Vec<u32> = pattern_samples(width, height, 3, 16, 7)
+    let encoded: Vec<u8> = encode_modular_lossless_samples(width, height, 3, samples.view_of(), 16)?
+    let img: DecodedImageF32 = decode_codestream_f32(encoded.view_of())?
+    assert img.width == width && img.height == height
+    assert img.channels == 3
+    assert img.bit_depth == 16
+    assert samples_match_data(img.data.view_of(), samples.view_of(), 16)
+}
+
+test "encode 10-bit rgba round-trips" {
+    let width: u64 = 17
+    let height: u64 = 9
+    let samples: Vec<u32> = pattern_samples(width, height, 4, 10, 3)
+    let encoded: Vec<u8> = encode_modular_lossless_samples(width, height, 4, samples.view_of(), 10)?
+    let img: DecodedImageF32 = decode_codestream_f32(encoded.view_of())?
+    assert img.width == width && img.height == height
+    assert img.channels == 4
+    assert img.bit_depth == 10
+    assert samples_match_data(img.data.view_of(), samples.view_of(), 10)
+}
+
+test "encode 1-bit gray round-trips" {
+    let width: u64 = 9
+    let height: u64 = 7
+    let samples: Vec<u32> = pattern_samples(width, height, 1, 1, 1)
+    let encoded: Vec<u8> = encode_modular_lossless_samples(width, height, 1, samples.view_of(), 1)?
+    let img: DecodedImageF32 = decode_codestream_f32(encoded.view_of())?
+    assert img.width == width && img.height == height
+    assert img.channels == 1
+    assert img.bit_depth == 1
+    assert samples_match_data(img.data.view_of(), samples.view_of(), 1)
+}
+
+test "encode writes rct type 6 for color" {
+    let samples: Vec<u8> = rgb_gradient(8, 8)
+    let encoded: Vec<u8> = encode_modular_lossless(8, 8, 3, samples.view_of())?
+    let desc: str = describe_modular_header(encoded.view_of())?
+    assert desc.contains("transforms=1")
+    assert desc.contains("Rct begin=0 rct_type=6")
+    let gray: Vec<u8> = encode_modular_lossless(8, 8, 1, samples.view_of())?
+    let gray_desc: str = describe_modular_header(gray.view_of())?
+    assert gray_desc.contains("transforms=0")
+}
+
+test "encode multi-group rgb round-trips" {
+    let width: u64 = 1500
+    let height: u64 = 1200
+    let samples: Vec<u8> = rgb_gradient(width, height)
+    let encoded: Vec<u8> = encode_modular_lossless(width, height, 3, samples.view_of())?
+    let img: TestImage = decode_multigroup_modular(encoded.view_of())?
+    assert img.width == width && img.height == height
+    assert img.channels == 3
+    assert img.bit_depth == 8
+    let wide: Vec<u32> = Vec.with_capacity(samples.len())
+    for s in samples { wide.push(s.to_u32()) }
+    assert samples_match_data(img.data.view_of(), wide.view_of(), 8)
+}
+
+test "encode multi-group 16-bit gray round-trips" {
+    let width: u64 = 1030
+    let height: u64 = 1030
+    let samples: Vec<u32> = pattern_samples(width, height, 1, 16, 11)
+    let encoded: Vec<u8> = encode_modular_lossless_samples(width, height, 1, samples.view_of(), 16)?
+    let img: TestImage = decode_multigroup_modular(encoded.view_of())?
+    assert img.width == width && img.height == height
+    assert img.channels == 1
+    assert img.bit_depth == 16
+    assert samples_match_data(img.data.view_of(), samples.view_of(), 16)
+}
+
+test "encode accepts sizes over 1024" {
+    let width: u64 = 1025
+    let height: u64 = 3
+    let samples: Vec<u32> = pattern_samples(width, height, 3, 8, 5)
+    let encoded: Vec<u8> = encode_modular_lossless_samples(width, height, 3, samples.view_of(), 8)?
+    let img: TestImage = decode_multigroup_modular(encoded.view_of())?
+    assert img.width == width && img.height == height
+    assert samples_match_data(img.data.view_of(), samples.view_of(), 8)
+}
+
+test "encode container wraps codestream" {
+    let width: u64 = 8
+    let height: u64 = 8
+    let samples: Vec<u8> = rgb_gradient(width, height)
+    let wide: Vec<u32> = Vec.with_capacity(samples.len())
+    for s in samples { wide.push(s.to_u32()) }
+    let bare: Vec<u8> = encode_modular_lossless(width, height, 3, samples.view_of())?
+    let bare_again: Vec<u8> = encode_modular_lossless_container(width, height, 3, wide.view_of(), 8, false)?
+    let wrapped: Vec<u8> = encode_modular_lossless_container(width, height, 3, wide.view_of(), 8, true)?
+    assert bare_again.len() == bare.len()
+    for i in 0..bare.len() { assert bare_again[i] == bare[i] }
+    assert wrapped.len() == bare.len() + 40
+    assert is_container(wrapped.view_of())
+    assert !is_container(bare.view_of())
+    let file: File = parse_jxl_file(wrapped.view_of())?
+    assert file.is_container
+    assert file.codestream.len() == bare.len()
+    for i in 0..bare.len() { assert file.codestream[i] == bare[i] }
+    let img: DecodedImageF32 = decode_codestream_f32(file.codestream.view_of())?
+    assert samples_match_data(img.data.view_of(), wide.view_of(), 8)
+}
+
+test "encode rejects invalid bit depths and samples" {
+    let samples: Vec<u32> = [0u32, 1, 2]
+    let bits_zero: bool = try {
+        let _ = encode_modular_lossless_samples(1, 1, 3, samples.view_of(), 0)?
+        false
+    } catch { Error.InvalidBitsPerSample { .. } => true, e => fail e }
+    assert bits_zero
+    let bits_high: bool = try {
+        let _ = encode_modular_lossless_samples(1, 1, 3, samples.view_of(), 17)?
+        false
+    } catch { Error.InvalidBitsPerSample { .. } => true, e => fail e }
+    assert bits_high
+    let too_large: bool = try {
+        let _ = encode_modular_lossless_samples(1, 1, 3, samples.view_of(), 1)?
+        false
+    } catch { Error.IntegerTooLarge => true, e => fail e }
+    assert too_large
+    let short_samples: bool = try {
+        let _ = encode_modular_lossless_samples(4, 4, 3, samples.view_of(), 8)?
         false
     } catch { Error.Unsupported => true, e => fail e }
-    assert ok
+    assert short_samples
 }
 
 priv fn encode_decode_matches(width: u64, height: u64, channels: u64, samples: [u8]) -> bool fails { Error } {
@@ -163,5 +431,24 @@ test "encode round-trips random images" {
             samples.push(t.draw<u8>())
         }
         encode_decode_matches(width, height, channels, samples.view_of()) ?? false
+    }
+}
+
+test "encode round-trips random sizes and bit depths" {
+    verify.property(name: "encode_modular_roundtrip_sizes", seed: 0x424a584c_454e43u64, trials: 32u64, shrink_replays: 64u64) { mut t =>
+        let channels: u64 = [1u64, 3u64, 4u64][t.pick(3u64)]
+        let bits: u32 = [1u32, 8u32, 10u32, 12u32, 16u32][t.pick(5u64)]
+        let big_w: bool = t.draw<bool>()
+        let big_h: bool = if big_w { false } else { t.draw<bool>() }
+        let width: u64 = if big_w { t.uint_span(1025u64, 1056u64) } else { t.uint_span(1u64, 16u64) }
+        let height: u64 = if big_h { t.uint_span(1025u64, 1056u64) } else { t.uint_span(1u64, 16u64) }
+        let seed: u32 = t.draw<u32>()
+        let samples: Vec<u32> = pattern_samples(width, height, channels, bits, seed)
+        let encoded: Vec<u8> = encode_modular_lossless_samples(width, height, channels, samples.view_of(), bits)?
+        let img: TestImage = decode_test_image(encoded.view_of(), width, height)?
+        if img.width != width || img.height != height || img.channels != channels || img.bit_depth != bits {
+            return false
+        }
+        samples_match_data(img.data.view_of(), samples.view_of(), bits)
     }
 }
