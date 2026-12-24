@@ -141,7 +141,7 @@ pub fn npy_bytes_f32(xsize: u64, ysize: u64, num_channels: u64, num_frames: u64,
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hdr.len() + data.len() * 4)
     b.push_bytes(hdr.view_of())
     for v in data {
-        b.push_u32_le(std.f32.to_bits(v))
+        b.push_u32_le(v.to_bits())
     }
     b.into_vec()
 }
@@ -151,7 +151,7 @@ pub fn npy_bytes_f32(xsize: u64, ysize: u64, num_channels: u64, num_frames: u64,
 test "ppm header and payload" {
     let rgb: [u8] = [1, 2, 3, 4, 5, 6]
     let out: Vec<u8> = ppm_bytes(2, 1, rgb)
-    let text: str = try { std.bytes.to_str(out.view_of())? } catch { std.Malformed { .. } => "" }
+    let text: str = std.bytes.to_str(out.view_of())?
     assert text.starts_with("P6\n2 1\n255\n")
     assert out.len() == 11 + 6
     assert out[11] == 1
@@ -180,7 +180,7 @@ test "png signature, IHDR and chunk CRCs" {
 
 test "npy header matches libjxl shape text" {
     let h: Vec<u8> = npy_header(64, 48, 3, 1)
-    let text: str = try { std.bytes.to_str(h[10..h.len()])? } catch { std.Malformed { .. } => "" }
+    let text: str = std.bytes.to_str(h[10..h.len()])?
     assert h[0] == 0x93 && h[1] == 'N' && h[2] == 'U' && h[3] == 'M' && h[4] == 'P' && h[5] == 'Y' && h[6] == 1 && h[7] == 0
     assert text.contains("{'descr': '<f4', 'fortran_order': False, 'shape': (1, 48, 64, 3), }\n")
 }
@@ -236,9 +236,9 @@ pub fn to_u8_dithered(img: jxl.DecodedImageF32) -> Vec<u8> {
 pub fn to_u16_be(img: jxl.DecodedImageF32, maxval: u32) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(img.data.len() * 2)
     let m: f32 = maxval.to_f32()
-    for i in 0..img.data.len() {
-        let v: f32 = std.f32.clamp(img.data[i], 0.0, 1.0)
-        let s: u32 = std.f32.round_ties_even(v * m).to_u32()
+    for pixel in img.data {
+        let v: f32 = pixel.clamp(0.0, 1.0)
+        let s: u32 = (v * m).round_ties_even().to_u32()
         out.push((s >> 8).to_u8())
         out.push(s.to_u8())
     }
@@ -254,6 +254,6 @@ test "16-bit PNG has bit depth 16 in IHDR" {
 test "pam header" {
     let data: [u8] = [1, 2]
     let out: Vec<u8> = pam_bytes(1, 1, 2, 255, "GRAYSCALE_ALPHA", data)
-    let text: str = try { std.bytes.to_str(out.view_of())? } catch { std.Malformed { .. } => "" }
+    let text: str = std.bytes.to_str(out.view_of())?
     assert text.starts_with("P7\nWIDTH 1\nHEIGHT 1\nDEPTH 2\nMAXVAL 255\nTUPLTYPE GRAYSCALE_ALPHA\nENDHDR\n")
 }
