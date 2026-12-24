@@ -1,0 +1,515 @@
+namespace jxl
+
+// Tests ported from jxl-rs jxl/src/features/spline.rs and jxl/src/render/stages/splines.rs
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+priv fn spline_assert_close(actual: f32, expected: f32, eps: f32) {
+    assert std.f32.abs(actual - expected) <= eps
+}
+
+priv fn spline_assert_close_rel(actual: f32, expected: f32, abs_eps: f32, rel_eps: f32) {
+    let a: f64 = actual.to_f64()
+    let b: f64 = expected.to_f64()
+    let diff: f64 = std.f64.abs(a - b)
+    let abs_ok: bool = diff <= abs_eps.to_f64()
+    let rel: f64 = 2.0 * diff / (std.f64.abs(a) + std.f64.abs(b) + 1e-16)
+    let rel_ok: bool = rel <= rel_eps.to_f64()
+    assert abs_ok && rel_ok
+}
+
+priv fn dequantize_q0() -> QuantizedSpline {
+    let q: QuantizedSpline = QuantizedSpline.default()
+    q.control_points.push(ControlPointDelta { dx: 109, dy: 105 })
+    q.control_points.push(ControlPointDelta { dx: -247, dy: -261 })
+    q.control_points.push(ControlPointDelta { dx: 168, dy: 427 })
+    q.control_points.push(ControlPointDelta { dx: -46, dy: -360 })
+    q.control_points.push(ControlPointDelta { dx: -61, dy: 181 })
+    q.color_dct = [[12223, 9452, 5524, 16071, 1048, 17024, 14833, 7690, 21952, 2405, 2571, 2190, 1452, 2500, 18833, 1667, 5857, 21619, 1310, 20000, 10429, 11667, 7976, 18786, 12976, 18548, 14786, 12238, 8667, 3405, 19929, 8429], [177, 712, 127, 999, 969, 356, 105, 12, 1132, 309, 353, 415, 1213, 156, 988, 524, 316, 1100, 64, 36, 816, 1285, 183, 889, 839, 1099, 79, 1316, 287, 105, 689, 841], [780, -201, -38, -695, -563, -293, -88, 1400, -357, 520, 979, 431, -118, 590, -971, -127, 157, 206, 1266, 204, -320, -223, 704, -687, -276, -716, 787, -1121, 40, 292, 249, -10]]
+    q.sigma_dct = [139, 65, 133, 5, 137, 272, 88, 178, 71, 256, 254, 82, 126, 252, 152, 53, 281, 15, 8, 209, 285, 156, 73, 56, 36, 287, 86, 244, 270, 94, 224, 156]
+    q
+}
+
+priv fn dequantize_want0() -> Spline {
+    let s: Spline = Spline.default()
+    s.control_points.push(Point { x: 109.0, y: 54.0 })
+    s.control_points.push(Point { x: 218.0, y: 159.0 })
+    s.control_points.push(Point { x: 80.0, y: 3.0 })
+    s.control_points.push(Point { x: 110.0, y: 274.0 })
+    s.control_points.push(Point { x: 94.0, y: 185.0 })
+    s.control_points.push(Point { x: 17.0, y: 277.0 })
+    s.color_dct = [Dct32 { coeffs: [36.300457, 39.69839859, 23.20079994, 67.49819946, 4.401599884, 71.50080109, 62.29859924, 32.29800034, 92.19839478, 10.10099983, 10.79819965, 9.197999954, 6.098399639, 10.5, 79.09859467, 7.001399517, 24.59939957, 90.79979706, 5.501999855, 84.0, 43.80179977, 49.00139999, 33.49919891, 78.90119934, 54.49919891, 77.90159607, 62.10119629, 51.39959717, 36.40139771, 14.30099964, 83.70179749, 35.40179825] }, Dct32 { coeffs: [9.386842728, 53.40000153, 9.525000572, 74.92500305, 72.67500305, 26.70000076, 7.875000477, 0.9000000358, 84.90000153, 23.17500114, 26.47500038, 31.12500191, 90.9750061, 11.70000076, 74.1000061, 39.30000305, 23.70000076, 82.5, 4.800000191, 2.700000048, 61.20000076, 96.37500763, 13.72500038, 66.67500305, 62.92500305, 82.42500305, 5.925000191, 98.70000458, 21.52500153, 7.875000477, 51.67500305, 63.07500076] }, Dct32 { coeffs: [47.99487305, 39.33000183, 6.865000725, 26.27500153, 33.2650032, 6.190000534, 1.715000629, 98.90000153, 59.91000366, 59.57500458, 95.00499725, 61.29500198, 82.71500397, 53.0, 6.130004883, 30.41000366, 34.69000244, 96.91999817, 93.4200058, 16.97999954, 38.80000305, 80.76500702, 63.00499725, 18.5850029, 43.60500336, 32.30500412, 61.01499939, 20.23000336, 24.32500076, 28.31500053, 69.10500336, 62.375] }]
+    s.sigma_dct = Dct32 { coeffs: [32.75933838, 21.66449928, 44.32889938, 1.666499972, 45.66209793, 90.6576004, 29.33039856, 59.32740021, 23.66429901, 85.32479858, 84.6581955, 27.33059883, 41.99580002, 83.99160004, 50.66159821, 17.66489983, 93.65729523, 4.999499798, 2.666399956, 69.65969849, 94.9905014, 51.99480057, 24.33090019, 18.66479874, 11.99880028, 95.65709686, 28.66379929, 81.32519531, 89.99099731, 31.3302002, 74.65919495, 51.99480057] }
+    s.estimated_area_reached = 19843491681
+    s
+}
+
+priv fn dequantize_q1() -> QuantizedSpline {
+    let q: QuantizedSpline = QuantizedSpline.default()
+    q.control_points.push(ControlPointDelta { dx: 24, dy: -32 })
+    q.control_points.push(ControlPointDelta { dx: -178, dy: -7 })
+    q.control_points.push(ControlPointDelta { dx: 226, dy: 151 })
+    q.control_points.push(ControlPointDelta { dx: 121, dy: -172 })
+    q.control_points.push(ControlPointDelta { dx: -184, dy: 39 })
+    q.control_points.push(ControlPointDelta { dx: -201, dy: -182 })
+    q.control_points.push(ControlPointDelta { dx: 301, dy: 404 })
+    q.color_dct = [[5051, 6881, 5238, 1571, 9952, 19762, 2048, 13524, 16405, 2310, 1286, 4714, 16857, 21429, 12500, 15524, 1857, 5595, 6286, 17190, 15405, 20738, 310, 16071, 10952, 16286, 15571, 8452, 6929, 3095, 9905, 5690], [899, 1059, 836, 388, 1291, 247, 235, 203, 1073, 747, 1283, 799, 356, 1281, 1231, 561, 477, 720, 309, 733, 1013, 477, 779, 1183, 32, 1041, 1275, 367, 88, 1047, 321, 931], [-78, 244, -883, 943, -682, 752, 107, 262, -75, 557, -202, -575, -231, -731, -605, 732, 682, 650, 592, -14, -1035, 913, -188, -95, 286, -574, -509, 67, 86, -1056, 592, 380]]
+    q.sigma_dct = [308, 8, 125, 7, 119, 237, 209, 60, 277, 215, 126, 186, 90, 148, 211, 136, 188, 142, 140, 124, 272, 140, 274, 165, 24, 209, 76, 254, 185, 83, 11, 141]
+    q
+}
+
+priv fn dequantize_want1() -> Spline {
+    let s: Spline = Spline.default()
+    s.control_points.push(Point { x: 172.0, y: 309.0 })
+    s.control_points.push(Point { x: 196.0, y: 277.0 })
+    s.control_points.push(Point { x: 42.0, y: 238.0 })
+    s.control_points.push(Point { x: 114.0, y: 350.0 })
+    s.control_points.push(Point { x: 307.0, y: 290.0 })
+    s.control_points.push(Point { x: 316.0, y: 269.0 })
+    s.control_points.push(Point { x: 124.0, y: 66.0 })
+    s.control_points.push(Point { x: 233.0, y: 267.0 })
+    s.color_dct = [Dct32 { coeffs: [15.00070381, 28.90019989, 21.99959946, 6.598199844, 41.79839706, 83.00039673, 8.601599693, 56.80079651, 68.90100098, 9.701999664, 5.401199818, 19.79879951, 70.79940033, 90.00180054, 52.5, 65.20079803, 7.799399853, 23.49899864, 26.40119934, 72.19799805, 64.7009964, 87.09959412, 1.301999927, 67.49819946, 45.99839783, 68.40119934, 65.39820099, 35.49839783, 29.10179901, 12.9989996, 41.60099792, 23.89799881] }, Dct32 { coeffs: [47.67667389, 79.42500305, 62.70000076, 29.10000038, 96.82500458, 18.52500153, 17.625, 15.22500038, 80.4750061, 56.02500153, 96.2250061, 59.92500305, 26.70000076, 96.07500458, 92.32500458, 42.07500076, 35.77500153, 54.00000381, 23.17500114, 54.97500229, 75.9750061, 35.77500153, 58.42500305, 88.7250061, 2.400000095, 78.07500458, 95.625, 27.52500153, 6.600000381, 78.52500153, 24.07500076, 69.82500458] }, Dct32 { coeffs: [43.81587219, 96.50500488, 0.8899993896, 95.11000061, 49.0850029, 71.16500092, 25.11499977, 33.56500244, 75.2250061, 95.01499939, 82.08500671, 19.67500305, 10.53000069, 44.90500259, 49.9750061, 93.31500244, 83.51499939, 99.5, 64.61499786, 53.99500275, 3.525009155, 99.68499756, 45.2650032, 82.07500458, 22.42000008, 37.89500427, 59.99499893, 32.21500015, 12.62000084, 4.605003357, 65.51499939, 96.42500305] }]
+    s.sigma_dct = Dct32 { coeffs: [72.58903503, 2.666399956, 41.66249847, 2.333099842, 39.66270065, 78.99209595, 69.65969849, 19.99799919, 92.32409668, 71.65950012, 41.99580002, 61.9937973, 29.99699974, 49.32839966, 70.32630157, 45.3288002, 62.66040039, 47.32859802, 46.66199875, 41.32920074, 90.6576004, 46.66199875, 91.32419586, 54.99449921, 7.999199867, 69.65969849, 25.3307991, 84.6581955, 61.66049957, 27.66390038, 3.66629982, 46.99530029] }
+    s.estimated_area_reached = 25829781306
+    s
+}
+
+priv fn dequantize_q2() -> QuantizedSpline {
+    let q: QuantizedSpline = QuantizedSpline.default()
+    q.control_points.push(ControlPointDelta { dx: 157, dy: -89 })
+    q.control_points.push(ControlPointDelta { dx: -244, dy: 41 })
+    q.control_points.push(ControlPointDelta { dx: -58, dy: 168 })
+    q.control_points.push(ControlPointDelta { dx: 429, dy: -185 })
+    q.control_points.push(ControlPointDelta { dx: -361, dy: 198 })
+    q.control_points.push(ControlPointDelta { dx: 230, dy: -269 })
+    q.control_points.push(ControlPointDelta { dx: -416, dy: 203 })
+    q.control_points.push(ControlPointDelta { dx: 167, dy: 65 })
+    q.control_points.push(ControlPointDelta { dx: 460, dy: -344 })
+    q.color_dct = [[5691, 15429, 1000, 2524, 5595, 4048, 18881, 1357, 14381, 3952, 22595, 15167, 20857, 2500, 905, 14548, 5452, 19500, 19143, 9643, 10929, 6048, 9476, 7143, 11952, 21524, 6643, 22310, 15500, 11476, 5310, 10452], [470, 880, 47, 1203, 1295, 211, 475, 8, 907, 528, 325, 1145, 769, 1035, 633, 905, 57, 72, 1216, 780, 1, 696, 47, 637, 843, 580, 1144, 477, 669, 479, 256, 643], [1169, -301, 1041, -725, -43, -22, 774, 134, -822, 499, 456, -287, -713, -776, 76, 449, 750, 580, -207, -643, 956, -426, 377, -64, 101, -250, -164, 259, 169, -240, 430, -22]]
+    q.sigma_dct = [354, 5, 75, 56, 140, 226, 84, 187, 151, 70, 257, 288, 137, 99, 100, 159, 79, 176, 59, 210, 278, 68, 171, 65, 230, 263, 69, 199, 107, 107, 170, 202]
+    q
+}
+
+priv fn dequantize_want2() -> Spline {
+    let s: Spline = Spline.default()
+    s.control_points.push(Point { x: 100.0, y: 186.0 })
+    s.control_points.push(Point { x: 257.0, y: 97.0 })
+    s.control_points.push(Point { x: 170.0, y: 49.0 })
+    s.control_points.push(Point { x: 25.0, y: 169.0 })
+    s.control_points.push(Point { x: 309.0, y: 104.0 })
+    s.control_points.push(Point { x: 232.0, y: 237.0 })
+    s.control_points.push(Point { x: 385.0, y: 101.0 })
+    s.control_points.push(Point { x: 122.0, y: 168.0 })
+    s.control_points.push(Point { x: 26.0, y: 300.0 })
+    s.control_points.push(Point { x: 390.0, y: 88.0 })
+    s.color_dct = [Dct32 { coeffs: [16.90140724, 64.80179596, 4.199999809, 10.60079956, 23.49899864, 17.00160027, 79.30019379, 5.699399948, 60.40019608, 16.59840012, 94.89899445, 63.70139694, 87.59939575, 10.5, 3.80099988, 61.10159683, 22.89839935, 81.8999939, 80.40059662, 40.50059891, 45.90179825, 25.40159988, 39.79919815, 30.00059891, 50.19839859, 90.40079498, 27.90059853, 93.70199585, 65.09999847, 48.19919968, 22.30200005, 43.89839935] }, Dct32 { coeffs: [24.92551422, 66.0, 3.525000095, 90.2250061, 97.12500763, 15.82500076, 35.625, 0.6000000238, 68.02500153, 39.60000229, 24.37500191, 85.875, 57.67500305, 77.625, 47.47500229, 67.875, 4.275000095, 5.400000095, 91.20000458, 58.50000381, 0.07500000298, 52.20000076, 3.525000095, 47.77500153, 63.22500229, 43.5, 85.80000305, 35.77500153, 50.17500305, 35.92500305, 19.20000076, 48.22500229] }, Dct32 { coeffs: [82.78805542, 44.93000031, 76.39500427, 39.4750061, 94.11500549, 14.2850008, 89.80500031, 9.980000496, 10.48500061, 74.52999878, 56.29500198, 65.78500366, 7.765003204, 23.30500031, 52.79500198, 99.30500031, 56.77500153, 46.0, 76.71000671, 13.49000549, 66.99499512, 22.38000107, 29.91499901, 43.29500198, 70.2950058, 26.0, 74.31999969, 53.90499878, 62.00500488, 19.12500381, 49.30000305, 46.68500137] }]
+    s.sigma_dct = Dct32 { coeffs: [83.43025208, 1.666499972, 24.99749947, 18.66479874, 46.66199875, 75.32579803, 27.99720001, 62.32709885, 50.32830048, 23.33099937, 85.65809631, 95.99040222, 45.66209793, 32.99670029, 33.32999802, 52.99469757, 26.33069992, 58.66079712, 19.66469955, 69.99299622, 92.65740204, 22.6644001, 56.99430084, 21.66449928, 76.65899658, 87.65789795, 22.99769974, 66.3266983, 35.6631012, 35.6631012, 56.6609993, 67.32659912] }
+    s.estimated_area_reached = 47263284396
+    s
+}
+
+priv fn check_dequantize(q: QuantizedSpline, want: Spline) -> () fails { Error } {
+    let got: Spline = q.dequantize(
+        want.control_points[0],
+        0,
+        0.0,
+        1.0,
+        area_limit(2147483648, false),
+        false,
+    )?
+    assert got.control_points.len() == want.control_points.len()
+    for i in 0..got.control_points.len() {
+        spline_assert_close(got.control_points[i].x, want.control_points[i].x, 1e-6)
+        spline_assert_close(got.control_points[i].y, want.control_points[i].y, 1e-6)
+    }
+    for c in 0..3u64 {
+        for i in 0..32u64 {
+            spline_assert_close(got.color_dct[c].coeffs[i], want.color_dct[c].coeffs[i], 1e-4)
+        }
+    }
+    for i in 0..32u64 {
+        spline_assert_close(got.sigma_dct.coeffs[i], want.sigma_dct.coeffs[i], 1e-4)
+    }
+    assert got.estimated_area_reached == want.estimated_area_reached
+}
+
+test "dequantize" {
+    check_dequantize(dequantize_q0(), dequantize_want0())?
+    check_dequantize(dequantize_q1(), dequantize_want1())?
+    check_dequantize(dequantize_q2(), dequantize_want2())?
+}
+
+priv fn verify_segment_almost_equal(seg1: SplineSegment, seg2: SplineSegment) {
+    spline_assert_close_rel(seg1.center_x, seg2.center_x, 1e-2, 1e-4)
+    spline_assert_close_rel(seg1.center_y, seg2.center_y, 1e-2, 1e-4)
+    for c in 0..3u64 {
+        spline_assert_close_rel(seg1.color[c], seg2.color[c], 1e-2, 1e-4)
+    }
+    spline_assert_close_rel(seg1.inv_sigma, seg2.inv_sigma, 1e-2, 1e-4)
+    spline_assert_close_rel(seg1.maximum_distance, seg2.maximum_distance, 1e-2, 1e-4)
+    spline_assert_close_rel(seg1.sigma_over_4_times_intensity, seg2.sigma_over_4_times_intensity, 1e-2, 1e-4)
+}
+
+priv fn default_uncorrelated_params() -> ColorCorrelationParams {
+    ColorCorrelationParams { color_factor: 1, base_correlation_x: 0.0, base_correlation_b: 0.0, ytox_lf: 0, ytob_lf: 0 }
+}
+
+priv fn make_init_splines() -> Splines {
+    let splines_vec: Vec<QuantizedSpline> = Vec.new()
+    splines_vec.push(dequantize_q0())
+    splines_vec.push(dequantize_q1())
+    let starting: Vec<Point> = Vec.new()
+    starting.push(Point { x: 10.0, y: 20.0 })
+    starting.push(Point { x: 5.0, y: 40.0 })
+    Splines.create(0, move splines_vec, move starting)
+}
+
+priv fn sample_segment(index: u64) -> SplineSegment {
+    match index {
+        22 => SplineSegment { center_x: 25.77652359, center_y: 35.33295059, color: [-524.996582, -509.9048462, 43.3883667], inv_sigma: -0.00197347207, maximum_distance: 3021.377197, sigma_over_4_times_intensity: -126.6802902 },
+        474 => SplineSegment { center_x: -16.45600891, center_y: 78.81845856, color: [-117.6707535, -133.5515594, 343.5632629], inv_sigma: -0.002631845651, maximum_distance: 2238.376221, sigma_over_4_times_intensity: -94.9903717 },
+        835 => SplineSegment { center_x: -71.93701172, center_y: 230.0635529, color: [44.79507446, 298.9411621, -395.3574524], inv_sigma: 0.01869126037, maximum_distance: 316.4499207, sigma_over_4_times_intensity: 13.3752346 },
+        1066 => SplineSegment { center_x: -126.2593002, center_y: -22.97857094, color: [-136.4196625, 194.757019, -98.18778992], inv_sigma: 0.007531851064, maximum_distance: 769.2540283, sigma_over_4_times_intensity: 33.19237137 },
+        1328 => SplineSegment { center_x: 73.70871735, center_y: 56.31413269, color: [-13.44394779, 162.6139221, 93.78419495], inv_sigma: 0.003664178308, maximum_distance: 1572.710327, sigma_over_4_times_intensity: 68.2281189 },
+        1545 => SplineSegment { center_x: 77.48892975, center_y: -92.33877563, color: [-220.6807556, 66.13040924, -32.26184082], inv_sigma: 0.03166157752, maximum_distance: 183.6748352, sigma_over_4_times_intensity: 7.89600563 },
+        1774 => SplineSegment { center_x: -16.43594933, center_y: -144.8626556, color: [57.31535339, -46.36843109, 92.14952087], inv_sigma: -0.01524505392, maximum_distance: 371.4827271, sigma_over_4_times_intensity: -16.39876175 },
+        1929 => SplineSegment { center_x: 61.19338608, center_y: -10.70717049, color: [-69.78807068, 300.6082458, -476.5135803], inv_sigma: 0.003229281865, maximum_distance: 1841.37854, sigma_over_4_times_intensity: 77.41659546 },
+        _ => SplineSegment.default(),
+    }
+}
+priv const SAMPLE_INDICES: [u64; 8] = [22, 474, 835, 1066, 1328, 1545, 1774, 1929]
+
+test "init_draw_cache" {
+    let splines: Splines = make_init_splines()
+    let is_level_limit: bool = try {
+        splines.initialize_draw_cache(
+            32768,
+            32768,
+            default_uncorrelated_params(),
+            true,
+            true,
+            0,
+        )?
+        false
+    } catch {
+        Error.Other => true,
+        _ => ?,
+    }
+    assert is_level_limit
+    splines.initialize_draw_cache(
+        32768,
+        32768,
+        default_uncorrelated_params(),
+        true,
+        false,
+        0,
+    )?
+    assert splines.segments.len() == 1940
+    for k in 0..8u64 {
+        let index: u64 = SAMPLE_INDICES[k]
+        verify_segment_almost_equal(sample_segment(index), splines.segments[index])
+    }
+}
+
+test "centripetal_catmull_rom_spline" {
+    let control_points: Vec<Point> = Vec.new()
+    control_points.push(Point { x: 1.0, y: 2.0 })
+    control_points.push(Point { x: 4.0, y: 3.0 })
+    let want_x: [f32; 17] = [
+        1.0,
+        1.187500119,
+        1.375,
+        1.562499881,
+        1.750000119,
+        1.9375,
+        2.125,
+        2.312500238,
+        2.500000238,
+        2.6875,
+        2.875000477,
+        3.062499762,
+        3.25,
+        3.4375,
+        3.624999762,
+        3.812500238,
+        4.0,
+    ]
+    let got: Vec<Point> = draw_centripetal_catmull_rom_spline(control_points)?
+    assert got.len() == 17
+    for i in 0..17u64 {
+        spline_assert_close(got[i].x, want_x[i], 1e-10)
+    }
+}
+
+test "equally spaced points" {
+    let desired_rendering_distance: f32 = 10.0
+    let segments: Vec<Point> = Vec.new()
+    segments.push(Point { x: 0.0, y: 0.0 })
+    segments.push(Point { x: 5.0, y: 0.0 })
+    segments.push(Point { x: 35.0, y: 0.0 })
+    segments.push(Point { x: 35.0, y: 10.0 })
+    let want_x: [f32; 6] = [0.0, 10.0, 20.0, 30.0, 35.0, 35.0]
+    let want_y: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 5.0, 10.0]
+    let want_d: [f32; 6] = [
+        desired_rendering_distance,
+        desired_rendering_distance,
+        desired_rendering_distance,
+        desired_rendering_distance,
+        desired_rendering_distance,
+        5.0,
+    ]
+    let got: Vec<DrawPoint> = equally_spaced_points(segments, desired_rendering_distance)
+    assert got.len() == 6
+    for i in 0..6u64 {
+        spline_assert_close(got[i].point.x, want_x[i], 1e-9)
+        spline_assert_close(got[i].point.y, want_y[i], 1e-9)
+        spline_assert_close(got[i].multiplier, want_d[i], 1e-9)
+    }
+}
+
+test "dct32" {
+    let dct: Dct32 = Dct32.default()
+    for i in 0..32u64 {
+        dct.coeffs[i] = 0.05 * i.to_f32()
+    }
+    // Golden numbers come from libjxl.
+    let want_out: [f32; 32] = [
+        16.7353153229,
+        -18.6041717529,
+        7.9931735992,
+        -7.1250801086,
+        4.6699867249,
+        -4.3367614746,
+        3.2450540066,
+        -3.0694460869,
+        2.4446771145,
+        -2.3350939751,
+        1.9243829250,
+        -1.8484034538,
+        1.5531382561,
+        -1.4964176416,
+        1.2701368332,
+        -1.2254891396,
+        1.0434474945,
+        -1.0067725182,
+        0.8544843197,
+        -0.8232427835,
+        0.6916543841,
+        -0.6642799377,
+        0.5473306179,
+        -0.5226536393,
+        0.4161090851,
+        -0.3933961987,
+        0.2940555215,
+        -0.2726306915,
+        0.1781132221,
+        -0.1574717760,
+        0.0656886101,
+        -0.0454511642,
+    ]
+    for t in 0..32u64 {
+        let got: f32 = dct.continuous_idct(t.to_f32())
+        spline_assert_close(got, want_out[t], 1e-4)
+    }
+}
+
+test "dct32_fast_matches_original" {
+    let dct: Dct32 = Dct32.default()
+    for i in 0..32u64 {
+        dct.coeffs[i] = 0.05 * i.to_f32()
+    }
+    for t in 0..32u64 {
+        let t_val: f32 = t.to_f32()
+        let original: f32 = dct.continuous_idct(t_val)
+        let precomputed: PrecomputedCosines = PrecomputedCosines.new(t_val)
+        let fast: f32 = dct.continuous_idct_fast(precomputed)
+        spline_assert_close(fast, original, 1e-5)
+    }
+}
+
+test "spline_segments_add_segment" {
+    let splines: Splines = Splines.default()
+    let segments_by_y: Vec<SegmentByY> = Vec.new()
+    splines.add_segment(
+        Point { x: 10.0, y: 20.0 },
+        0.5,
+        [0.5, 0.6, 0.7],
+        0.8,
+        true,
+        mut segments_by_y,
+    )
+    // Golden numbers come from libjxl.
+    let want_segment: SplineSegment = SplineSegment {
+        center_x: 10.0,
+        center_y: 20.0,
+        color: [0.5, 0.6, 0.7],
+        inv_sigma: 1.25,
+        maximum_distance: 3.65961,
+        sigma_over_4_times_intensity: 0.1,
+    }
+    assert splines.segments.len() == 1
+    verify_segment_almost_equal(splines.segments[0], want_segment)
+    assert segments_by_y.len() == 9
+    for i in 0..9u64 {
+        assert segments_by_y[i].y == 16 + i
+        assert segments_by_y[i].index == 0
+    }
+}
+
+test "spline_segments_add_segments_from_points" {
+    let splines: Splines = Splines.default()
+    let segments_by_y: Vec<SegmentByY> = Vec.new()
+    let spline: Spline = Spline.default()
+    for channel_index in 0..3u64 {
+        for coeff_index in 0..32u64 {
+            spline.color_dct[channel_index].coeffs[coeff_index] =
+                0.1 * channel_index.to_f32() + 0.05 * coeff_index.to_f32()
+        }
+    }
+    for coeff_index in 0..32u64 {
+        spline.sigma_dct.coeffs[coeff_index] = 0.06 * coeff_index.to_f32()
+    }
+    let points_to_draw: Vec<DrawPoint> = Vec.new()
+    points_to_draw.push(DrawPoint { point: Point { x: 10.0, y: 20.0 }, multiplier: 1.0 })
+    points_to_draw.push(DrawPoint { point: Point { x: 11.0, y: 21.0 }, multiplier: 1.0 })
+    points_to_draw.push(DrawPoint { point: Point { x: 12.0, y: 21.0 }, multiplier: 1.0 })
+    splines.add_segments_from_points(
+        spline,
+        points_to_draw,
+        2.414213562373095,
+        DESIRED_RENDERING_DISTANCE,
+        true,
+        mut segments_by_y,
+    )
+    // Golden numbers come from libjxl.
+    let want0: SplineSegment = SplineSegment {
+        center_x: 10.0,
+        center_y: 20.0,
+        color: [16.73531532, 19.68646049, 22.63760757],
+        inv_sigma: 0.04979490861,
+        maximum_distance: 108.6400299,
+        sigma_over_4_times_intensity: 5.020593643,
+    }
+    let want1: SplineSegment = SplineSegment {
+        center_x: 11.0,
+        center_y: 21.0,
+        color: [-0.8199231625, -0.7960500717, -0.7721766233],
+        inv_sigma: -1.016355753,
+        maximum_distance: 4.680418015,
+        sigma_over_4_times_intensity: -0.2459768653,
+    }
+    let want2: SplineSegment = SplineSegment {
+        center_x: 12.0,
+        center_y: 21.0,
+        color: [-0.7767754197, -0.7544237971, -0.7320720553],
+        inv_sigma: -1.072811365,
+        maximum_distance: 4.423510075,
+        sigma_over_4_times_intensity: -0.2330325693,
+    }
+    assert splines.segments.len() == 3
+    verify_segment_almost_equal(splines.segments[0], want0)
+    verify_segment_almost_equal(splines.segments[1], want1)
+    verify_segment_almost_equal(splines.segments[2], want2)
+    assert segments_by_y.len() == 150
+    for c in 0..130u64 {
+        assert segments_by_y[c].y == c
+        assert segments_by_y[c].index == 0
+    }
+    for k in 0..11u64 {
+        assert segments_by_y[130 + k].y == 16 + k
+        assert segments_by_y[130 + k].index == 1
+    }
+    for k in 0..9u64 {
+        assert segments_by_y[141 + k].y == 17 + k
+        assert segments_by_y[141 + k].index == 2
+    }
+}
+
+test "draw adds a segment into the three channels" {
+    let splines: Splines = Splines.default()
+    splines.splines.push(QuantizedSpline.default())
+    splines.segments.push(SplineSegment {
+        center_x: 2.0,
+        center_y: 1.0,
+        maximum_distance: 10.0,
+        inv_sigma: 1.0,
+        sigma_over_4_times_intensity: 0.25,
+        color: [1.0, 0.5, -0.25],
+    })
+    splines.segment_indices = Vec.filled(3, 0)
+    splines.segment_y_start = Vec.filled(4, 0)
+    for y in 0..3u64 {
+        splines.segment_y_start[y + 1] = y + 1
+    }
+    let channels: Vec<ImageF32> = Vec.new()
+    for _ in 0..3u64 {
+        channels.push(ImageF32.new(5, 3))
+    }
+    splines.draw(mut channels)?
+    let center: u64 = 1 * 5 + 2
+    assert channels[0].data[center] > 0.0
+    spline_assert_close(channels[0].data[center], 0.14694468, 1e-6)
+    spline_assert_close(channels[1].data[center], 0.5 * channels[0].data[center], 1e-7)
+    spline_assert_close(channels[2].data[center], -0.25 * channels[0].data[center], 1e-7)
+    for i in 0..15u64 {
+        assert std.f32.is_finite(channels[0].data[i])
+        assert std.f32.is_finite(channels[1].data[i])
+        assert std.f32.is_finite(channels[2].data[i])
+    }
+}
+
+test "draw on default splines is a no-op" {
+    let splines: Splines = Splines.default()
+    let channels: Vec<ImageF32> = Vec.new()
+    for _ in 0..3u64 {
+        channels.push(ImageF32.new_with_value(4, 4, 0.25))
+    }
+    splines.draw(mut channels)?
+    for i in 0..16u64 {
+        assert channels[0].data[i] == 0.25
+    }
+}
+
+test "full spline draw produces finite non-zero pixels" {
+    let splines_vec: Vec<QuantizedSpline> = Vec.new()
+    let q: QuantizedSpline = QuantizedSpline.default()
+    q.control_points.push(ControlPointDelta { dx: 109, dy: 105 })
+    q.control_points.push(ControlPointDelta { dx: -130, dy: -261 })
+    q.control_points.push(ControlPointDelta { dx: -66, dy: 193 })
+    q.control_points.push(ControlPointDelta { dx: 227, dy: -52 })
+    q.control_points.push(ControlPointDelta { dx: -170, dy: 290 })
+    q.color_dct[0][0] = 168
+    q.color_dct[0][1] = 119
+    q.color_dct[1][0] = 9
+    q.color_dct[1][2] = 7
+    q.color_dct[2][0] = -10
+    q.color_dct[2][1] = 7
+    q.sigma_dct[0] = 4
+    q.sigma_dct[7] = 2
+    splines_vec.push(q)
+    let starting: Vec<Point> = Vec.new()
+    starting.push(Point { x: 9.0, y: 54.0 })
+    let splines: Splines = Splines.create(0, move splines_vec, move starting)
+    splines.initialize_draw_cache(
+        500,
+        500,
+        ColorCorrelationParams.default(),
+        false,
+        true,
+        0,
+    )?
+    let channels: Vec<ImageF32> = Vec.new()
+    for _ in 0..3u64 {
+        channels.push(ImageF32.new(500, 500))
+    }
+    splines.draw(mut channels)?
+    let nonzero: u64 = 0
+    for i in 0..(500u64 * 500u64) {
+        if channels[0].data[i] != 0.0 || channels[1].data[i] != 0.0 || channels[2].data[i] != 0.0 {
+            nonzero += 1
+        }
+        assert std.f32.is_finite(channels[0].data[i])
+        assert std.f32.is_finite(channels[1].data[i])
+        assert std.f32.is_finite(channels[2].data[i])
+    }
+    assert nonzero > 0
+}
