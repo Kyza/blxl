@@ -89,7 +89,13 @@ blood build jxl_tools.main -o ./jxl_tools
 ./jxl_tools dump image.jxl
 ./jxl_tools compare image.jxl
 ./jxl_tools encode image.ppm image.jxl
+./jxl_tools corpus fetch      # download, sha256-verify and extract testdata/corpus (gitignored)
+./jxl_tools corpus verify
+./jxl_tools corpus status
 ```
+
+The corpus is the imazen/codec-corpus v1.1.0 release; see [docs/CORPUS.md](docs/CORPUS.md)
+for suites, licenses, checksums and CI caching.
 
 ## Benchmarks
 
@@ -105,7 +111,9 @@ Single-threaded Blood decoder vs the multithreaded libjxl v0.13.0 `djxl` and jxl
 
 The Blood decoder is single-threaded and does not use SIMD; the reference timings include
 process startup.
-`bench/` re-runs these.
+`bench/` re-runs these. For the whole test corpus, `./bin/bench --corpus [DIR]` (default
+`testdata/corpus/jxl`) benchmarks every `.jxl` file with the Blood decoder and prints a
+per-file line plus a summary.
 
 ## Output parity
 

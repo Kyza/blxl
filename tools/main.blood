@@ -2,7 +2,7 @@ namespace jxl_tools
 
 // Development tools: `dump` (header info) and `compare` (decode with blxl and djxl, diff pixels).
 
-pub const HELP: str = "usage: jxl_tools <command> [ARGS]\n\nCommands:\n  dump FILE.jxl                    print codestream and frame header information\n  compare FILE.jxl [--djxl PATH]  decode with blxl and djxl and compare pixels\n"
+pub const HELP: str = "usage: jxl_tools <command> [ARGS]\n\nCommands:\n  dump FILE.jxl                    print codestream and frame header information\n  compare FILE.jxl [--djxl PATH]  decode with blxl and djxl and compare pixels\n  encode IN.ppm OUT.jxl            encode a PPM/PGM as a lossless modular codestream\n  corpus fetch [--cache DIR] [--suite NAME]   download, sha256-verify and extract the test corpus\n  corpus verify [--cache DIR]                 verify corpus markers, archives and extracted files\n  corpus status [--cache DIR]                 show corpus suites and cache state\n"
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let args: Vec<str> = std.os.args()
@@ -32,6 +32,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Proc
         }
         let djxl_path: str = if args.len() >= 4 && args[2] == "--djxl" { args[3] } else { "djxl" }
         return compare_command(args[1], djxl_path)
+    }
+    if cmd == "corpus" {
+        return corpus_command(args)
     }
     std.sys.Stdio.eprintln(HELP)
     1
@@ -250,4 +253,379 @@ pub fn encode_command(input: str, output: str) -> u8 needs { std.sys.Stdio, std.
         return 1
     } }
     0
+}
+
+// --- Test image corpus (imazen/codec-corpus) ---
+
+pub const CORPUS_MANIFEST: str = "testdata/corpus.json"
+pub const CORPUS_ENV: str = "BLXL_CORPUS_DIR"
+pub const CORPUS_USER_AGENT: str = "blxl-corpus-fetch/0.1"
+
+@derive(std.Json)
+pub struct CorpusManifest {
+    pub source: str,
+    pub release: str,
+    pub base_url: str,
+    pub cache_dir: str,
+    pub total_archive_bytes: u64,
+    pub suites: Vec<CorpusSuite>,
+}
+
+@derive(std.Json)
+pub struct CorpusSuite {
+    pub name: str,
+    pub archive: str,
+    pub url: str,
+    pub bytes: u64,
+    pub sha256: str,
+    pub extracted_bytes: u64,
+    pub files: u64,
+    pub images: u64,
+    pub license: str,
+    pub license_url: str,
+    pub description: str,
+}
+
+@derive(Copy)
+pub struct DirStats {
+    pub files: u64,
+    pub bytes: u64,
+}
+
+/// Runs `jxl_tools corpus <fetch|verify|status> [--cache DIR] [--suite NAME]`.
+pub fn corpus_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: jxl_tools corpus <fetch|verify|status> [--cache DIR] [--suite NAME]")
+        return 1
+    }
+    let sub: str = args[1]
+    let cache_override: str = ""
+    let suite_filter: str = ""
+    let i: u64 = 2
+    while i < args.len() {
+        if args[i] == "--cache" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: --cache needs a directory")
+                return 1
+            }
+            cache_override = args[i + 1]
+            i += 2
+        } else if args[i] == "--suite" {
+            if i + 1 >= args.len() {
+                std.sys.Stdio.eprintln("error: --suite needs a name")
+                return 1
+            }
+            suite_filter = args[i + 1]
+            i += 2
+        } else {
+            std.sys.Stdio.eprintln("error: unknown corpus argument '${args[i]}'")
+            return 1
+        }
+    }
+    let manifest: CorpusManifest = match load_corpus_manifest(CORPUS_MANIFEST) {
+        .Some(m) => m,
+        .None => return 1,
+    }
+    let cache: str = resolve_corpus_cache(manifest, cache_override)
+    if sub == "fetch" { return corpus_fetch(manifest, cache, suite_filter) }
+    if sub == "verify" { return corpus_verify(manifest, cache) }
+    if sub == "status" { return corpus_status(manifest, cache) }
+    std.sys.Stdio.eprintln("error: unknown corpus subcommand '${sub}'")
+    std.sys.Stdio.eprintln("usage: jxl_tools corpus <fetch|verify|status> [--cache DIR] [--suite NAME]")
+    1
+}
+
+/// Cache precedence: `--cache DIR`, then `BLXL_CORPUS_DIR`, then the manifest's `cache_dir`.
+pub fn resolve_corpus_cache(manifest: CorpusManifest, override_dir: str) -> str needs { std.sys.Env } {
+    if override_dir.len() > 0 { return override_dir.clone() }
+    let env_dir: Option<str> = std.sys.Env.var(CORPUS_ENV)
+    if env_dir is .Some(v) {
+        if v.len() > 0 { return v }
+    }
+    manifest.cache_dir.clone()
+}
+
+pub fn load_corpus_manifest(path: str) -> Option<CorpusManifest> needs { std.sys.Stdio, std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: cannot read corpus manifest ${path} (run from the repository root)")
+            return .None
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: corpus manifest ${path} is not valid UTF-8")
+            return .None
+        }
+    }
+    let manifest: CorpusManifest = try { std.json.decode<CorpusManifest>(text)? } catch { e => {
+        std.sys.Stdio.eprintln("error: invalid corpus manifest ${path}: ${std.json.Bad.format(e)}")
+        return .None
+    } }
+    if manifest.suites.len() == 0 {
+        std.sys.Stdio.eprintln("error: corpus manifest ${path} has no suites")
+        return .None
+    }
+    .Some(manifest)
+}
+
+pub fn corpus_fetch(manifest: CorpusManifest, cache: str, suite_filter: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let n_suites: u64 = 0
+    let total_files: u64 = 0
+    let total_bytes: u64 = 0
+    for i in 0..manifest.suites.len() {
+        let suite: CorpusSuite = manifest.suites[i].clone()
+        if suite_filter.len() > 0 && suite.name != suite_filter { continue }
+        let suite_dir: str = std.path.join(cache, suite.name)
+        let marker: str = std.path.join(suite_dir, ".complete")
+        if path_exists(marker) {
+            std.sys.Stdio.eprintln("cached ${suite.name} (${suite.images} ${image_kind(suite.name)} files)")
+            n_suites += 1
+            total_files += suite.files
+            total_bytes += suite.extracted_bytes
+            continue
+        }
+        let code: u8 = fetch_suite(suite, cache)
+        if code != 0 { return code }
+        n_suites += 1
+        total_files += suite.files
+        total_bytes += suite.extracted_bytes
+    }
+    if suite_filter.len() > 0 && n_suites == 0 {
+        std.sys.Stdio.eprintln("error: unknown suite '${suite_filter}' (available: jxl, gb82, gb82-sc)")
+        return 1
+    }
+    std.sys.Stdio.eprintln("corpus ready: ${n_suites} suites, ${total_files} files, ${total_bytes} bytes")
+    0
+}
+
+priv fn fetch_suite(suite: CorpusSuite, cache: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let archives_dir: str = std.path.join(cache, "archives")
+    let suite_dir: str = std.path.join(cache, suite.name)
+    let archive_path: str = std.path.join(archives_dir, suite.archive)
+    let part_path: str = "${archive_path}.part"
+    try { std.sys.Fs.make_dir_all(archives_dir)? } catch { std.sys.IoError { kind, path } => {
+        std.sys.Stdio.eprintln("error: cannot create ${archives_dir}: ${std.sys.IoKind.message(kind)}")
+        return 1
+    } }
+    try { std.sys.Fs.make_dir_all(suite_dir)? } catch { std.sys.IoError { kind, path } => {
+        std.sys.Stdio.eprintln("error: cannot create ${suite_dir}: ${std.sys.IoKind.message(kind)}")
+        return 1
+    } }
+
+    std.sys.Stdio.eprintln("fetching ${suite.archive} (${suite.bytes} bytes) from ${suite.url}")
+    let curl_args: Vec<str> = Vec.new()
+    curl_args.push("-fsSL")
+    curl_args.push("--retry")
+    curl_args.push("3")
+    curl_args.push("-A")
+    curl_args.push(CORPUS_USER_AGENT.clone())
+    curl_args.push("-o")
+    curl_args.push(part_path.clone())
+    curl_args.push(suite.url.clone())
+    let curl_out: std.sys.Output = match run_tool("curl", curl_args) {
+        .Some(o) => o,
+        .None => return 1,
+    }
+    if exit_code(curl_out.status) != 0 {
+        std.sys.Stdio.eprintln("error: curl failed for ${suite.url} (${curl_out.status})")
+        if curl_out.stderr.len() > 0 { std.sys.Stdio.eprintln(curl_out.stderr.trim()) }
+        try_remove(part_path)
+        return 1
+    }
+
+    let downloaded: Vec<u8> = try { std.sys.Fs.read(part_path)? } catch { std.sys.IoError { kind, path } => {
+        std.sys.Stdio.eprintln("error: cannot read downloaded archive ${part_path}: ${std.sys.IoKind.message(kind)}")
+        return 1
+    } }
+    let actual: str = hex_of(std.crypto.sha256(downloaded.view_of()))
+    if actual != suite.sha256 {
+        try_remove(part_path)
+        std.sys.Stdio.eprintln("error: sha256 mismatch for ${suite.archive}: expected ${suite.sha256}, got ${actual}")
+        return 1
+    }
+    try { std.sys.Fs.rename(part_path, archive_path)? } catch { std.sys.IoError { kind, path } => {
+        std.sys.Stdio.eprintln("error: cannot store archive ${archive_path}: ${std.sys.IoKind.message(kind)}")
+        return 1
+    } }
+
+    let tar_args: Vec<str> = Vec.new()
+    tar_args.push("-xzf")
+    tar_args.push(archive_path.clone())
+    tar_args.push("-C")
+    tar_args.push(cache.clone())
+    let tar_out: std.sys.Output = match run_tool("tar", tar_args) {
+        .Some(o) => o,
+        .None => return 1,
+    }
+    if exit_code(tar_out.status) != 0 {
+        std.sys.Stdio.eprintln("error: tar failed to extract ${suite.archive} (${tar_out.status})")
+        if tar_out.stderr.len() > 0 { std.sys.Stdio.eprintln(tar_out.stderr.trim()) }
+        return 1
+    }
+
+    let stats: DirStats = dir_stats(suite_dir)
+    if stats.files != suite.files || stats.bytes != suite.extracted_bytes {
+        std.sys.Stdio.eprintln("error: extracted ${suite.name} has ${stats.files} files / ${stats.bytes} bytes, expected ${suite.files} / ${suite.extracted_bytes}")
+        return 1
+    }
+    let marker: str = std.path.join(suite_dir, ".complete")
+    let marker_text: str = "suite=${suite.name}\narchive=${suite.archive}\nsha256=${suite.sha256}\nextracted_bytes=${stats.bytes}\nfiles=${stats.files}\n"
+    try { std.sys.write_text(marker, marker_text)? } catch { std.sys.IoError { kind, path } => {
+        std.sys.Stdio.eprintln("error: cannot write marker ${marker}: ${std.sys.IoKind.message(kind)}")
+        return 1
+    } }
+    std.sys.Stdio.eprintln("fetched ${suite.archive} ${suite.bytes} bytes sha256 ok")
+    std.sys.Stdio.eprintln("extracted ${suite.name}: ${stats.files} files, ${stats.bytes} bytes")
+    0
+}
+
+pub fn corpus_verify(manifest: CorpusManifest, cache: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let ok: bool = true
+    for i in 0..manifest.suites.len() {
+        let suite: CorpusSuite = manifest.suites[i].clone()
+        let suite_dir: str = std.path.join(cache, suite.name)
+        let marker: str = std.path.join(suite_dir, ".complete")
+        if !path_exists(marker) {
+            std.sys.Stdio.eprintln("not fetched: ${suite.name}")
+            ok = false
+            continue
+        }
+        let marker_text: str = try { std.sys.Fs.read_text(marker)? } catch { std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: cannot read marker ${marker}")
+            ok = false
+            continue
+        }, std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("error: marker is not valid UTF-8: ${marker}")
+            ok = false
+            continue
+        } }
+        if !marker_text.contains("sha256=${suite.sha256}") || !marker_text.contains("extracted_bytes=${suite.extracted_bytes}") {
+            std.sys.Stdio.eprintln("error: marker does not match manifest for ${suite.name}: ${marker}")
+            ok = false
+            continue
+        }
+        let archive_path: str = std.path.join(std.path.join(cache, "archives"), suite.archive)
+        if !path_exists(archive_path) {
+            std.sys.Stdio.eprintln("error: archive missing for ${suite.name}: ${archive_path}")
+            ok = false
+            continue
+        }
+        let archive: Vec<u8> = try { std.sys.Fs.read(archive_path)? } catch { std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: cannot read archive ${archive_path}")
+            ok = false
+            continue
+        } }
+        let actual: str = hex_of(std.crypto.sha256(archive.view_of()))
+        if actual != suite.sha256 {
+            std.sys.Stdio.eprintln("error: sha256 mismatch for ${suite.archive}: expected ${suite.sha256}, got ${actual}")
+            ok = false
+            continue
+        }
+        if !path_exists(suite_dir) {
+            std.sys.Stdio.eprintln("error: extracted directory missing for ${suite.name}: ${suite_dir}")
+            ok = false
+            continue
+        }
+        let stats: DirStats = dir_stats(suite_dir)
+        if stats.files != suite.files || stats.bytes != suite.extracted_bytes {
+            std.sys.Stdio.eprintln("error: ${suite.name} has ${stats.files} files / ${stats.bytes} bytes, expected ${suite.files} / ${suite.extracted_bytes}")
+            ok = false
+            continue
+        }
+        std.sys.Stdio.eprintln("ok ${suite.name} ${stats.files} files")
+    }
+    if ok {
+        std.sys.Stdio.eprintln("corpus verify: ok")
+        return 0
+    }
+    std.sys.Stdio.eprintln("corpus verify: failed")
+    1
+}
+
+pub fn corpus_status(manifest: CorpusManifest, cache: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    std.sys.Stdio.eprintln("corpus: ${manifest.source} ${manifest.release}")
+    std.sys.Stdio.eprintln("cache: ${cache}")
+    std.sys.Stdio.eprintln("suite   fetched  files  bytes      license      path")
+    for i in 0..manifest.suites.len() {
+        let suite: CorpusSuite = manifest.suites[i].clone()
+        let suite_dir: str = std.path.join(cache, suite.name)
+        let marker: str = std.path.join(suite_dir, ".complete")
+        let fetched: bool = path_exists(marker)
+        if fetched {
+            std.sys.Stdio.eprintln("${suite.name}  yes  ${suite.files}  ${suite.extracted_bytes}  ${suite.license}  ${suite_dir}")
+        } else {
+            std.sys.Stdio.eprintln("${suite.name}  no  0  0  ${suite.license}  ${suite_dir}")
+        }
+    }
+    0
+}
+
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    let present: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    present
+}
+
+pub fn dir_stats(root: str) -> DirStats needs { std.sys.Fs } {
+    let files: u64 = 0
+    let bytes: u64 = 0
+    let stack: Vec<str> = Vec.new()
+    stack.push(root.clone())
+    while stack.len() > 0 {
+        let dir: str = stack.pop() ?? ""
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => {
+            continue
+        } }
+        for e in entries {
+            if e.name == ".complete" { continue }
+            let p: str = std.path.join(dir, e.name)
+            if e.kind is .Dir {
+                stack.push(p)
+            } else if e.kind is .File {
+                let st: std.sys.Stat = try { std.sys.Fs.stat(p)? } catch { std.sys.IoError { .. } => {
+                    continue
+                } }
+                files += 1
+                bytes += st.len
+            }
+        }
+    }
+    DirStats { files, bytes }
+}
+
+priv fn image_kind(suite_name: str) -> str {
+    if suite_name == "jxl" { "jxl" } else { "png" }
+}
+
+priv fn hex_of(bytes: [u8]) -> str {
+    let out: str = std.text.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        out.push(std.text.fmt_hex_u64(bytes[i].to_u64(), 2))
+    }
+    out
+}
+
+priv fn exit_code(status: std.sys.Exit) -> u64 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_u64(),
+        std.sys.Exit.Signal { .. } => 128,
+        std.sys.Exit.Unknown => 255,
+    }
+}
+
+priv fn run_tool(program: str, args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process, std.sys.Stdio } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch {
+        std.sys.IoError { kind, path } => {
+            let where_s: str = if path.len() > 0 { " (${path})" } else { "" }
+            std.sys.Stdio.eprintln("error: cannot run ${program}: ${std.sys.IoKind.message(kind)}${where_s}")
+            .None
+        }
+    }
+    out
+}
+
+priv fn try_remove(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("warning: cannot remove ${path}")
+    } }
 }
