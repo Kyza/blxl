@@ -1,0 +1,624 @@
+namespace jxl
+
+// Entropy decoding: LZ77, histograms and symbol reading (ISO/IEC 18181-1 4.1 / Annex B).
+// Port of jxl-rs `jxl/src/entropy_coding/decode.rs`
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+pub fn decode_varint16(mut br: BitReader) -> u16 fails { Error } {
+    if br.read(1)? != 0 {
+        let nbits: u32 = br.read(4)?.to_u32()
+        if nbits == 0 { return 1 }
+        return ((1u32 << nbits) + br.read(nbits)?.to_u32()).to_u16()
+    }
+    0
+}
+
+@derive(Copy, Eq)
+pub struct Lz77Params {
+    pub enabled: bool,
+    pub min_symbol: u32,
+    pub min_length: u32,
+}
+
+priv fn default_uint() -> HybridUint {
+    HybridUint { split_token: 1, split_exponent: 0, msb_in_token: 0, lsb_in_token: 0 }
+}
+
+priv fn decode_lz77_params(mut br: BitReader) -> Lz77Params fails { Error } {
+    let enabled: bool = read_bool(mut br)?
+    if !enabled {
+        return Lz77Params { enabled: false, min_symbol: 0, min_length: 0 }
+    }
+    let min_symbol: u32 = read_u32_select(mut br,
+        U32Coder.constant(224),
+        U32Coder.constant(512),
+        U32Coder.constant(4096),
+        U32Coder.bits_offset(15, 8))?
+    let min_length: u32 = read_u32_select(mut br,
+        U32Coder.constant(3),
+        U32Coder.constant(4),
+        U32Coder.bits_offset(2, 5),
+        U32Coder.bits_offset(8, 9))?
+    Lz77Params { enabled: true, min_symbol, min_length }
+}
+
+pub enum Codes {
+    Huffman(HuffmanCodes),
+    Ans(AnsCodes),
+}
+
+priv fn codes_kind_of(codes: Codes) -> u32 {
+    match codes {
+        .Huffman(_) => 0,
+        .Ans(_) => 1,
+    }
+}
+
+priv fn codes_single_symbol(codes: Codes, ctx: u64) -> Option<u32> {
+    match codes {
+        .Huffman(hc) => hc.single_symbol(ctx),
+        .Ans(ans) => ans.single_symbol(ctx),
+    }
+}
+
+priv fn codes_max_symbol_for_cluster(codes: Codes, cluster: u64) -> u32 {
+    match codes {
+        .Huffman(hc) => hc.max_symbol_for_cluster(cluster),
+        .Ans(ans) => ans.max_symbol_for_cluster(cluster),
+    }
+}
+
+pub struct Histograms {
+    pub lz77_params: Lz77Params,
+    pub lz77_length_uint: Option<HybridUint>,
+    pub context_map: Vec<u8>,
+    pub lz_dist_cluster: u8,
+    pub lz_dist_cluster_only: bool,
+    pub log_alpha_size: u32,
+    pub uint_configs: Vec<HybridUint>,
+    pub codes: Codes,
+}
+
+pub struct Lz77State {
+    pub min_symbol: u32,
+    pub min_length: u32,
+    pub dist_multiplier: u32,
+    pub window: Vec<u32>,
+    pub num_to_copy: u32,
+    pub copy_pos: u32,
+    pub num_decoded: u32,
+}
+
+pub const LZ77_LOG_WINDOW_SIZE: u32 = 20
+pub const LZ77_WINDOW_SIZE: u64 = 1048576
+pub const LZ77_WINDOW_MASK: u32 = 0xFFFFF
+
+priv const SPECIAL_DISTANCES_OFFSET: [i32; 120] = [0, 1, 1, -1, 0, 2, 1, -1, 2, -2, 2, -2, 0, 3, 1, -1, 3, -3, 2, -2, 3, -3, 0, 4, 1, -1, 4, -4, 3, -3, 2, -2, 4, -4, 0, 3, -3, 4, -4, 5, 1, -1, 5, -5, 2, -2, 5, -5, 4, -4, 3, -3, 5, -5, 0, 6, 1, -1, 6, -6, 2, -2, 6, -6, 4, -4, 5, -5, 3, -3, 6, -6, 0, 7, 1, -1, 5, -5, 7, -7, 4, -4, 6, -6, 2, -2, 7, -7, 3, -3, 7, -7, 5, -5, 6, -6, 8, 4, -4, 7, -7, 8, 8, 6, -6, 8, 5, -5, 7, -7, 8, 6, -6, 7, -7, 8, 7, -7, 8, 8]
+priv const SPECIAL_DISTANCES_DIST: [u32; 120] = [1, 0, 1, 1, 2, 0, 2, 2, 1, 1, 2, 2, 3, 0, 3, 3, 1, 1, 3, 3, 2, 2, 4, 0, 4, 4, 1, 1, 3, 3, 4, 4, 2, 2, 5, 4, 4, 3, 3, 0, 5, 5, 1, 1, 5, 5, 2, 2, 4, 4, 5, 5, 3, 3, 6, 0, 6, 6, 1, 1, 6, 6, 2, 2, 5, 5, 4, 4, 6, 6, 3, 3, 7, 0, 7, 7, 5, 5, 1, 1, 6, 6, 4, 4, 7, 7, 2, 2, 7, 7, 3, 3, 6, 6, 5, 5, 0, 7, 7, 4, 4, 1, 2, 6, 6, 3, 7, 7, 5, 5, 4, 7, 7, 6, 6, 5, 7, 7, 6, 7]
+
+pub fn Lz77State.default_state() -> Lz77State {
+    Lz77State {
+        min_symbol: 0,
+        min_length: 0,
+        dist_multiplier: 0,
+        window: Vec.new(),
+        num_to_copy: 0,
+        copy_pos: 0,
+        num_decoded: 0,
+    }
+}
+
+@overflow(wrap)
+pub fn Lz77State.apply_copy(mut s: Lz77State, distance_sym: u32, num_to_copy: u32) {
+    let distance_sub_1: u32 = 0
+    if s.dist_multiplier == 0 {
+        distance_sub_1 = distance_sym
+    } else if distance_sym >= 120 {
+        distance_sub_1 = distance_sym - 120
+    } else {
+        let offset: i32 = SPECIAL_DISTANCES_OFFSET[distance_sym.to_u64()]
+        let dist: u32 = SPECIAL_DISTANCES_DIST[distance_sym.to_u64()]
+        let product: u64 = s.dist_multiplier.to_u64() * dist.to_u64()
+        let signed: i64 = product.to_i64() + offset.to_i64() - 1
+        if product > 4294967295u64 || signed < 0 || signed > 4294967295i64 {
+            distance_sub_1 = 0
+        } else {
+            distance_sub_1 = signed.to_u32()
+        }
+    }
+    let capped: u32 = if distance_sub_1 < 1048575 { distance_sub_1 } else { 1048575 }
+    let distance: u32 = if capped + 1 < s.num_decoded { capped + 1 } else { s.num_decoded }
+    s.copy_pos = s.num_decoded - distance
+    s.num_to_copy = num_to_copy
+}
+
+pub fn Lz77State.push_decoded_symbol(mut s: Lz77State, token: u32) {
+    let offset: u64 = (s.num_decoded & LZ77_WINDOW_MASK).to_u64()
+    if offset < s.window.len() {
+        s.window[offset] = token
+    } else if offset == s.window.len() {
+        s.window.push(token)
+    } else {
+        while s.window.len() < offset { s.window.push(0) }
+        s.window.push(token)
+    }
+    s.num_decoded = s.num_decoded.wrapping_add(1)
+}
+
+pub fn Lz77State.push_decoded_symbol_run(mut s: Lz77State, token: u32, count: u64) {
+    let start: u64 = if count < LZ77_WINDOW_SIZE { (s.num_decoded & LZ77_WINDOW_MASK).to_u64() } else { 0 }
+    let end: u64 = start + count
+    let clamped_end: u64 = if end < LZ77_WINDOW_SIZE { end } else { LZ77_WINDOW_SIZE }
+    if s.window.len() < clamped_end {
+        let cur_len: u64 = s.window.len()
+        if start < cur_len {
+            for i in start..cur_len { s.window[i] = token }
+        }
+        while s.window.len() < clamped_end { s.window.push(token) }
+    } else if start < clamped_end {
+        for i in start..clamped_end { s.window[i] = token }
+    }
+    if end > LZ77_WINDOW_SIZE && count < LZ77_WINDOW_SIZE {
+        for i in 0..(end - LZ77_WINDOW_SIZE) { s.window[i] = token }
+    }
+    s.copy_pos = s.copy_pos.wrapping_add(count.to_u32())
+    s.num_decoded = s.num_decoded.wrapping_add(count.to_u32())
+    s.num_to_copy = s.num_to_copy.saturating_sub(count.to_u32())
+}
+
+pub fn Lz77State.pull_symbol(mut s: Lz77State) -> Option<u32> {
+    if s.num_to_copy == 0 { return .None }
+    let idx: u64 = (s.copy_pos & LZ77_WINDOW_MASK).to_u64()
+    if idx >= s.window.len() { return .None }
+    let sym: u32 = s.window[idx]
+    s.copy_pos = s.copy_pos.wrapping_add(1)
+    s.num_to_copy -= 1
+    .Some(sym)
+}
+
+pub struct SymbolReader {
+    pub lz77_enabled: bool,
+    pub lz77: Lz77State,
+    pub ans_reader: AnsReader,
+    pub arithmetic_overflow: bool,
+}
+
+priv fn read_token(mut r: SymbolReader, h: Histograms, mut br: BitReader, cluster: u64) -> u32 fails { Error } {
+    match h.codes {
+        .Huffman(hc) => hc.read(mut br, cluster)?,
+        .Ans(ans) => r.ans_reader.read(ans, mut br, cluster)?,
+    }
+}
+
+priv fn uint_for(h: Histograms, cluster: u64) -> HybridUint {
+    if cluster >= h.uint_configs.len() { return default_uint() }
+    h.uint_configs[cluster]
+}
+
+pub fn SymbolReader.new(
+    h: Histograms,
+    mut br: BitReader,
+    image_width: Option<u64>,
+    mut lz77_scratch: Vec<u32>,
+) -> SymbolReader fails { Error } {
+    let ans_reader: AnsReader = if h.codes_kind() == 1 {
+        AnsReader.init(mut br)?
+    } else {
+        AnsReader.new_unused()
+    }
+    let state: Lz77State = if h.lz77_params.enabled {
+        let width: u32 = if image_width is .Some(w) { w.to_u32() } else { 0 }
+        lz77_scratch.clear()
+        Lz77State {
+            min_symbol: h.lz77_params.min_symbol,
+            min_length: h.lz77_params.min_length,
+            dist_multiplier: width,
+            window: Vec.new(),
+            num_to_copy: 0,
+            copy_pos: 0,
+            num_decoded: 0,
+        }
+    } else {
+        Lz77State.default_state()
+    }
+    SymbolReader { lz77_enabled: h.lz77_params.enabled, lz77: state, ans_reader, arithmetic_overflow: false }
+}
+
+pub fn SymbolReader.has_lz77(r: SymbolReader) -> bool {
+    r.lz77_enabled
+}
+
+pub fn SymbolReader.reclaim_lz77_scratch(mut r: SymbolReader, mut lz77_scratch: Vec<u32>) -> () {
+    if r.lz77_enabled {
+        r.lz77.window.clear()
+        lz77_scratch.clear()
+    }
+}
+
+pub fn SymbolReader.read_unsigned_clustered_inline(
+    mut r: SymbolReader,
+    h: Histograms,
+    mut br: BitReader,
+    cluster: u64,
+) -> u32 fails { Error } {
+    if !r.lz77_enabled {
+        let token: u32 = read_token(mut r, h, mut br, cluster)?
+        let uint: HybridUint = uint_for(h, cluster)
+        return uint.read(token, mut br)?
+    }
+    if r.lz77.pull_symbol() is .Some(sym) {
+        r.lz77.push_decoded_symbol(sym)
+        return sym
+    }
+    let token: u32 = read_token(mut r, h, mut br, cluster)?
+    if token < r.lz77.min_symbol {
+        let uint: HybridUint = uint_for(h, cluster)
+        let sym: u32 = uint.read(token, mut br)?
+        r.lz77.push_decoded_symbol(sym)
+        return sym
+    }
+    let lz77_token: u32 = token - r.lz77.min_symbol
+    let len_uint: HybridUint = h.lz77_length_uint ?? default_uint()
+    let length_part: u32 = len_uint.read(lz77_token, mut br)?
+    let total: u64 = length_part.to_u64() + r.lz77.min_length.to_u64()
+    if total > 4294967295 {
+        r.arithmetic_overflow = true
+        return 0
+    }
+    let num_to_copy: u32 = total.to_u32()
+    let lz_dist_cluster: u64 = h.lz_dist_cluster.to_u64()
+    let raw_distance: u32 = read_token(mut r, h, mut br, lz_dist_cluster)?
+    let dist_uint: HybridUint = uint_for(h, lz_dist_cluster)
+    let distance_sym: u32 = dist_uint.read(raw_distance, mut br)?
+    if r.lz77.num_decoded == 0 {
+        r.lz77.push_decoded_symbol(0)
+        r.lz77.copy_pos = 0
+        r.lz77.num_to_copy = if num_to_copy > 0 { num_to_copy - 1 } else { 0 }
+        return 0
+    }
+    r.lz77.apply_copy(distance_sym, num_to_copy)
+    if r.lz77.pull_symbol() is .Some(sym) {
+        r.lz77.push_decoded_symbol(sym)
+        return sym
+    }
+    0
+}
+
+pub fn SymbolReader.read_unsigned_clustered(
+    mut r: SymbolReader,
+    h: Histograms,
+    mut br: BitReader,
+    cluster: u64,
+) -> u32 fails { Error } {
+    r.read_unsigned_clustered_inline(h, mut br, cluster)?
+}
+
+pub fn SymbolReader.read_signed_clustered(
+    mut r: SymbolReader,
+    h: Histograms,
+    mut br: BitReader,
+    cluster: u64,
+) -> i32 fails { Error } {
+    let u: u32 = r.read_unsigned_clustered_inline(h, mut br, cluster)?
+    unpack_signed(u)
+}
+
+pub fn SymbolReader.read_unsigned(
+    mut r: SymbolReader,
+    h: Histograms,
+    mut br: BitReader,
+    context: u64,
+) -> u32 fails { Error } {
+    let cluster: u64 = h.map_context_to_cluster(context)
+    r.read_unsigned_clustered_inline(h, mut br, cluster)?
+}
+
+pub fn SymbolReader.read_unsigned_inline(
+    mut r: SymbolReader,
+    h: Histograms,
+    mut br: BitReader,
+    context: u64,
+) -> u32 fails { Error } {
+    let cluster: u64 = h.map_context_to_cluster(context)
+    r.read_unsigned_clustered_inline(h, mut br, cluster)?
+}
+
+pub fn SymbolReader.read_signed(
+    mut r: SymbolReader,
+    h: Histograms,
+    mut br: BitReader,
+    context: u64,
+) -> i32 fails { Error } {
+    let u: u32 = r.read_unsigned_inline(h, mut br, context)?
+    unpack_signed(u)
+}
+
+pub fn SymbolReader.read_signed_inline(
+    mut r: SymbolReader,
+    h: Histograms,
+    mut br: BitReader,
+    context: u64,
+) -> i32 fails { Error } {
+    let u: u32 = r.read_unsigned_inline(h, mut br, context)?
+    unpack_signed(u)
+}
+
+pub fn SymbolReader.read_unsigned_clustered_config_420(
+    mut r: SymbolReader,
+    h: Histograms,
+    mut br: BitReader,
+    cluster: u64,
+) -> u32 fails { Error } {
+    let token: u32 = read_token(mut r, h, mut br, cluster)?
+    hybrid_read_config_420(token, mut br)?
+}
+
+pub fn SymbolReader.read_signed_clustered_config_420(
+    mut r: SymbolReader,
+    h: Histograms,
+    mut br: BitReader,
+    cluster: u64,
+) -> i32 fails { Error } {
+    let u: u32 = r.read_unsigned_clustered_config_420(h, mut br, cluster)?
+    unpack_signed(u)
+}
+
+pub fn SymbolReader.read_signed_clustered_row(
+    mut r: SymbolReader,
+    h: Histograms,
+    mut br: BitReader,
+    cluster: u64,
+    mut row: [i32],
+) -> () fails { Error } {
+    let uint_config: HybridUint = uint_for(h, cluster)
+    if !r.lz77_enabled {
+        let use_420: bool = uint_config.is_config_420()
+        for i in 0..row.len() {
+            let token: u32 = read_token(mut r, h, mut br, cluster)?
+            let sym: u32 = if use_420 {
+                hybrid_read_config_420(token, mut br)?
+            } else {
+                uint_config.read(token, mut br)?
+            }
+            row[i] = unpack_signed(sym)
+        }
+        return
+    }
+    let lz_dist_cluster: u64 = h.lz_dist_cluster.to_u64()
+    let lz_dist_uint: HybridUint = uint_for(h, lz_dist_cluster)
+    let lz_len_uint: HybridUint = h.lz77_length_uint ?? default_uint()
+    let x: u64 = 0
+    while x < row.len() {
+        if r.lz77.num_to_copy > 0 {
+            let remaining: u64 = row.len() - x
+            let count: u64 = if r.lz77.num_to_copy.to_u64() < remaining { r.lz77.num_to_copy.to_u64() } else { remaining }
+            if r.lz77.copy_pos.wrapping_add(1) == r.lz77.num_decoded {
+                let idx: u64 = (r.lz77.copy_pos & LZ77_WINDOW_MASK).to_u64()
+                if idx >= r.lz77.window.len() { fail Error.InvalidHuffman }
+                let sym: u32 = r.lz77.window[idx]
+                let val: i32 = unpack_signed(sym)
+                for i in 0..count { row[x + i] = val }
+                r.lz77.push_decoded_symbol_run(sym, count)
+            } else {
+                let dist: u64 = r.lz77.num_decoded.wrapping_sub(r.lz77.copy_pos).to_u64()
+                let done: u64 = 0
+                while done < count {
+                    let src: u64 = (r.lz77.copy_pos & LZ77_WINDOW_MASK).to_u64()
+                    let dst: u64 = (r.lz77.num_decoded & LZ77_WINDOW_MASK).to_u64()
+                    let chunk: u64 = count - done
+                    if dist < chunk { chunk = dist }
+                    if LZ77_WINDOW_SIZE - src < chunk { chunk = LZ77_WINDOW_SIZE - src }
+                    if LZ77_WINDOW_SIZE - dst < chunk { chunk = LZ77_WINDOW_SIZE - dst }
+                    if chunk == 0 { fail Error.InvalidHuffman }
+                    if r.lz77.window.len() < LZ77_WINDOW_SIZE {
+                        for k in 0..chunk {
+                            let v: u32 = r.lz77.window[src + k]
+                            r.lz77.window.push(v)
+                        }
+                    } else if src != dst {
+                        for k in 0..chunk {
+                            r.lz77.window[dst + k] = r.lz77.window[src + k]
+                        }
+                    }
+                    for k in 0..chunk {
+                        row[x + done + k] = unpack_signed(r.lz77.window[dst + k])
+                    }
+                    r.lz77.copy_pos = r.lz77.copy_pos.wrapping_add(chunk.to_u32())
+                    r.lz77.num_decoded = r.lz77.num_decoded.wrapping_add(chunk.to_u32())
+                    done += chunk
+                }
+                r.lz77.num_to_copy = r.lz77.num_to_copy.saturating_sub(count.to_u32())
+            }
+            x += count
+            if x == row.len() { break }
+        }
+        let token: u32 = read_token(mut r, h, mut br, cluster)?
+        if token < r.lz77.min_symbol {
+            let sym: u32 = uint_config.read(token, mut br)?
+            r.lz77.push_decoded_symbol(sym)
+            row[x] = unpack_signed(sym)
+            x += 1
+            continue
+        }
+        let lz77_token: u32 = token - r.lz77.min_symbol
+        let length_part: u32 = lz_len_uint.read(lz77_token, mut br)?
+        let total: u64 = length_part.to_u64() + r.lz77.min_length.to_u64()
+        if total > 4294967295 {
+            r.arithmetic_overflow = true
+            row[x] = 0
+            x += 1
+            continue
+        }
+        let num_to_copy: u32 = total.to_u32()
+        let raw_distance: u32 = read_token(mut r, h, mut br, lz_dist_cluster)?
+        let distance_sym: u32 = lz_dist_uint.read(raw_distance, mut br)?
+        if r.lz77.num_decoded == 0 {
+            r.lz77.push_decoded_symbol(0)
+            r.lz77.copy_pos = 0
+            r.lz77.num_to_copy = if num_to_copy > 0 { num_to_copy - 1 } else { 0 }
+            row[x] = 0
+            x += 1
+            continue
+        }
+        r.lz77.apply_copy(distance_sym, num_to_copy)
+    }
+}
+
+pub fn SymbolReader.check_for_error(r: SymbolReader) -> () fails { Error } {
+    if r.arithmetic_overflow { fail Error.ArithmeticOverflow }
+}
+
+pub fn SymbolReader.check_final_state(r: SymbolReader, h: Histograms, mut br: BitReader) -> () fails { Error } {
+    r.check_for_error()?
+    if h.codes_kind() == 1 {
+        r.ans_reader.check_final_state()?
+    }
+}
+
+pub fn Histograms.decode(
+    num_contexts: u64,
+    mut br: BitReader,
+    allow_lz77: bool,
+    mut lz77_scratch: Vec<u32>,
+) -> Histograms fails { Error } {
+    let lz77_params: Lz77Params = decode_lz77_params(mut br)?
+    if !allow_lz77 && lz77_params.enabled { fail Error.Lz77Disallowed }
+    let num_hist_contexts: u64 = num_contexts
+    let lz77_length_uint: Option<HybridUint> = .None
+    if lz77_params.enabled {
+        num_hist_contexts += 1
+        lz77_length_uint = .Some(HybridUint.decode(mut br, 8)?)
+    }
+    let context_map: Vec<u8> = if num_hist_contexts > 1 {
+        decode_context_map(num_hist_contexts, mut br, mut lz77_scratch)?
+    } else {
+        let m: Vec<u8> = Vec.new()
+        m.push(0)
+        m
+    }
+    let lz_dist_cluster: u8 = 0
+    let lz_dist_cluster_only: bool = false
+    if lz77_params.enabled {
+        if context_map.len() == 0 { fail Error.InvalidContextMap }
+        let dist_cluster: u8 = context_map[context_map.len() - 1]
+        let dist_only: bool = true
+        for i in 0..context_map.len() - 1 {
+            if context_map[i] == dist_cluster {
+                dist_only = false
+                break
+            }
+        }
+        lz_dist_cluster = dist_cluster
+        lz_dist_cluster_only = dist_only
+    }
+    let use_prefix_code: bool = br.read(1)? != 0
+    let log_alpha_size: u32 = if use_prefix_code { HUFFMAN_MAX_BITS } else { br.read(2)?.to_u32() + 5 }
+    let num_histograms: u64 = if context_map.len() == 0 {
+        0
+    } else {
+        let max_val: u8 = 0
+        for v in context_map { if v > max_val { max_val = v } }
+        max_val.to_u64() + 1
+    }
+    let uint_configs: Vec<HybridUint> = Vec.with_capacity(num_histograms)
+    for _ in 0..num_histograms {
+        uint_configs.push(HybridUint.decode(mut br, log_alpha_size)?)
+    }
+    let codes: Codes = if use_prefix_code {
+        Codes.Huffman(HuffmanCodes.decode(num_histograms, mut br)?)
+    } else {
+        Codes.Ans(AnsCodes.decode(num_histograms, log_alpha_size, mut br)?)
+    }
+    Histograms {
+        lz77_params,
+        lz77_length_uint,
+        context_map,
+        lz_dist_cluster,
+        lz_dist_cluster_only,
+        log_alpha_size,
+        uint_configs,
+        codes,
+    }
+}
+
+pub fn Histograms.map_context_to_cluster(h: Histograms, context: u64) -> u64 {
+    if context >= h.context_map.len() { return 0 }
+    h.context_map[context].to_u64()
+}
+
+pub fn Histograms.num_histograms(h: Histograms) -> u64 {
+    if h.context_map.len() == 0 { return 0 }
+    let max_val: u8 = 0
+    for v in h.context_map { if v > max_val { max_val = v } }
+    max_val.to_u64() + 1
+}
+
+pub fn Histograms.resize(mut h: Histograms, num_contexts: u64) {
+    if num_contexts < h.context_map.len() {
+        h.context_map.truncate(num_contexts)
+        return
+    }
+    while h.context_map.len() < num_contexts {
+        h.context_map.push(0)
+    }
+}
+
+pub fn Histograms.max_num_bits(h: Histograms) -> u64 {
+    let max_bits: u32 = 0
+    let lz_min_sym: u32 = if h.lz77_params.enabled { h.lz77_params.min_symbol } else { 0xFFFFFFFF }
+    for cluster in 0..h.uint_configs.len() {
+        if h.lz_dist_cluster_only && cluster == h.lz_dist_cluster.to_u64() {
+            continue
+        }
+        let uint: HybridUint = h.uint_configs[cluster]
+        let max_symbol: u32 = codes_max_symbol_for_cluster(h.codes, cluster)
+        let max_symbol: u32 = if h.lz77_params.enabled {
+            let limit: u32 = lz_min_sym.saturating_sub(1)
+            if max_symbol < limit { max_symbol } else { limit }
+        } else {
+            max_symbol
+        }
+        let b: u32 = uint.max_bits_for_symbol(max_symbol)
+        if b > max_bits { max_bits = b }
+    }
+    max_bits.to_u64()
+}
+
+pub fn Histograms.single_symbol(h: Histograms, ctx: u64) -> Option<u32> {
+    codes_single_symbol(h.codes, ctx)
+}
+
+pub fn Histograms.cluster_code_single(h: Histograms, cluster: u64) -> Option<u32> {
+    codes_single_symbol(h.codes, cluster)
+}
+
+pub fn Histograms.codes_kind(h: Histograms) -> u32 {
+    codes_kind_of(h.codes)
+}
+
+pub fn Histograms.is_rle(h: Histograms) -> bool {
+    if !h.lz77_params.enabled { return false }
+    let lz_dist_cluster: u64 = h.lz_dist_cluster.to_u64()
+    let lz_conf: HybridUint = uint_for(h, lz_dist_cluster)
+    codes_single_symbol(h.codes, lz_dist_cluster) is .Some(1) && lz_conf.is_split_exponent_zero()
+}
+
+pub fn Histograms.lz77_params(h: Histograms) -> Lz77Params {
+    h.lz77_params
+}
+
+pub fn Histograms.lz77_length_uint(h: Histograms) -> HybridUint {
+    h.lz77_length_uint ?? default_uint()
+}
+
+pub fn Histograms.uint(h: Histograms, cluster: u64) -> HybridUint {
+    uint_for(h, cluster)
+}
+
+pub fn Histograms.can_use_config_420_fast_path(h: Histograms) -> bool {
+    if h.lz77_params.enabled { return false }
+    for i in 0..h.uint_configs.len() {
+        if !h.uint_configs[i].is_config_420() { return false }
+    }
+    true
+}

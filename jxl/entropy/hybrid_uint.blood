@@ -1,0 +1,105 @@
+namespace jxl
+
+// HybridUint config and symbol decoding (ISO/IEC 18181-1 4.1.1).
+// Port of jxl-rs `jxl/src/entropy_coding/hybrid_uint.rs`
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+/// Split/msb/lsb token configuration for HybridUint decoding.
+@derive(Copy, Eq)
+pub struct HybridUint {
+    pub split_token: u32,
+    pub split_exponent: u32,
+    pub msb_in_token: u32,
+    pub lsb_in_token: u32,
+}
+
+@overflow(wrap)
+pub fn HybridUint.new(split_exponent: u32, msb_in_token: u32, lsb_in_token: u32) -> HybridUint {
+    HybridUint {
+        split_token: 1u32 << split_exponent,
+        split_exponent,
+        msb_in_token,
+        lsb_in_token,
+    }
+}
+
+pub fn HybridUint.is_split_exponent_zero(h: HybridUint) -> bool {
+    h.split_exponent == 0
+}
+
+@overflow(wrap)
+pub fn HybridUint.decode(mut br: BitReader, log_alpha_size: u32) -> HybridUint fails { Error } {
+    let split_exponent: u32 = br.read(ceil_log2_u32(log_alpha_size + 1))?.to_u32()
+    let split_token: u32 = 1u32 << split_exponent
+    let msb_in_token: u32 = 0
+    let lsb_in_token: u32 = 0
+    if split_exponent != log_alpha_size {
+        let nbits: u32 = ceil_log2_u32(split_exponent + 1)
+        msb_in_token = br.read(nbits)?.to_u32()
+        if msb_in_token > split_exponent { fail Error.InvalidUintConfig }
+        let nbits_lsb: u32 = ceil_log2_u32(split_exponent - msb_in_token + 1)
+        lsb_in_token = br.read(nbits_lsb)?.to_u32()
+    }
+    if lsb_in_token + msb_in_token > split_exponent { fail Error.InvalidUintConfig }
+    HybridUint { split_token, split_exponent, msb_in_token, lsb_in_token }
+}
+
+/// True if this config matches the 420 pattern: split_exponent=4, msb_in_token=2, lsb_in_token=0.
+pub fn HybridUint.is_config_420(h: HybridUint) -> bool {
+    h.split_exponent == 4 && h.split_token == 16 && h.msb_in_token == 2 && h.lsb_in_token == 0
+}
+
+/// True if this config matches `(split_exponent, 0, 0)`.
+pub fn HybridUint.is_config_n00(h: HybridUint, split_exponent: u32) -> bool {
+    h.split_exponent == split_exponent
+        && h.split_token == (1u32 << split_exponent)
+        && h.msb_in_token == 0
+        && h.lsb_in_token == 0
+}
+
+/// Specialized fast path for the 420 config: split_exponent=4, msb_in_token=2, lsb_in_token=0.
+@overflow(wrap)
+pub fn hybrid_read_config_420(symbol: u32, mut br: BitReader) -> u32 fails { Error } {
+    if symbol < 16 { return symbol }
+    let nbits: u32 = ((symbol >> 2) - 2) & 31
+    let bits: u32 = br.read(nbits)?.to_u32()
+    let hi: u32 = (symbol & 3) | 4
+    (hi << nbits) | bits
+}
+
+/// Specialized fast path for `(split_exponent, 0, 0)`.
+@overflow(wrap)
+pub fn hybrid_read_config_n00(split_exponent: u32, symbol: u32, mut br: BitReader) -> u32 fails { Error } {
+    let split_token: u32 = 1u32 << split_exponent
+    if symbol < split_token { return symbol }
+    let nbits: u32 = ((symbol - split_token) + split_exponent) & 31
+    let bits: u32 = br.read(nbits)?.to_u32()
+    (1u32 << nbits) | bits
+}
+
+/// Decodes one symbol using the generic HybridUint formula.
+@overflow(wrap)
+pub fn HybridUint.read(h: HybridUint, symbol: u32, mut br: BitReader) -> u32 fails { Error } {
+    if symbol < h.split_token { return symbol }
+    let bits_in_token: u32 = h.lsb_in_token + h.msb_in_token
+    let nbits: u32 = h.split_exponent - bits_in_token + ((symbol - h.split_token) >> bits_in_token)
+    // The bitstream is invalid if nbits >= 32; mask like jxl-rs does.
+    let nbits: u32 = nbits & 31
+    let low: u32 = symbol & ((1u32 << h.lsb_in_token) - 1)
+    let symbol_nolow: u32 = symbol >> h.lsb_in_token
+    let bits: u32 = br.read(nbits)?.to_u32()
+    let hi: u32 = (symbol_nolow & ((1u32 << h.msb_in_token) - 1)) | (1u32 << h.msb_in_token)
+    (((hi << nbits) | bits) << h.lsb_in_token) | low
+}
+
+pub fn HybridUint.max_bits_for_symbol(h: HybridUint, symbol: u32) -> u32 {
+    if symbol < h.split_token {
+        if symbol == 0 { return 0 }
+        return floor_log2_u32(symbol) + 1
+    }
+    let bits_in_token: u32 = h.lsb_in_token + h.msb_in_token
+    let token_offset: u32 = (symbol - h.split_token) >> bits_in_token
+    let nbits: u32 = h.split_exponent - bits_in_token + token_offset
+    if nbits >= 32 { return 32 }
+    h.split_exponent + token_offset + 1
+}

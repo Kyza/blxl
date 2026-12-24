@@ -1,0 +1,79 @@
+namespace jxl
+
+// Context map decoding (ISO/IEC 18181-1 4.1.4).
+// Port of jxl-rs `jxl/src/entropy_coding/context_map.rs`
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+priv fn move_to_front(mut v: Vec<u8>, index: u8) {
+    let idx: u64 = index.to_u64()
+    if idx >= v.len() { return }
+    let value: u8 = v[idx]
+    let i: u64 = idx
+    while i >= 1 {
+        v[i] = v[i - 1]
+        i -= 1
+    }
+    v[0] = value
+}
+
+priv fn inverse_move_to_front(mut v: Vec<u8>) {
+    let mtf: Vec<u8> = Vec.with_capacity(256)
+    for i in 0..256 { mtf.push(i.to_u8()) }
+    for i in 0..v.len() {
+        let index: u8 = v[i]
+        v[i] = mtf[index.to_u64()]
+        if index != 0 { move_to_front(mut mtf, index) }
+    }
+}
+
+priv fn verify_context_map(ctx_map: [u8]) -> () fails { Error } {
+    if ctx_map.len() == 0 { return }
+    let max_val: u8 = 0
+    for v in ctx_map {
+        if v > max_val { max_val = v }
+    }
+    let num_histograms: u32 = max_val.to_u32() + 1
+    let seen: Vec<bool> = Vec.with_capacity(256)
+    for _ in 0..256 { seen.push(false) }
+    let distinct: u32 = 0
+    for v in ctx_map {
+        let idx: u64 = v.to_u64()
+        if !seen[idx] {
+            seen[idx] = true
+            distinct += 1
+        }
+    }
+    if distinct != num_histograms { fail Error.InvalidContextMapHole }
+}
+
+pub fn decode_context_map(num_contexts: u64, mut br: BitReader, mut lz77_scratch: Vec<u32>) -> Vec<u8> fails { Error } {
+    let is_simple: bool = br.read(1)? != 0
+    if is_simple {
+        let bits_per_entry: u32 = br.read(2)?.to_u32()
+        let map: Vec<u8> = Vec.with_capacity(num_contexts)
+        if bits_per_entry != 0 {
+            for _ in 0..num_contexts {
+                map.push(br.read(bits_per_entry)?.to_u8())
+            }
+        } else {
+            for _ in 0..num_contexts { map.push(0) }
+        }
+        verify_context_map(map.view_of())?
+        return map
+    }
+    let use_mtf: bool = br.read(1)? != 0
+    let allow_lz77: bool = num_contexts > 2
+    let histograms: Histograms = Histograms.decode(1, mut br, allow_lz77, mut lz77_scratch)?
+    let reader: SymbolReader = SymbolReader.new(histograms, mut br, .None, mut lz77_scratch)?
+    let ctx_map: Vec<u8> = Vec.with_capacity(num_contexts)
+    for _ in 0..num_contexts {
+        let mv: u32 = reader.read_unsigned(histograms, mut br, 0)?
+        if mv > 255 { fail Error.InvalidContextMap }
+        ctx_map.push(mv.to_u8())
+    }
+    reader.reclaim_lz77_scratch(mut lz77_scratch)
+    reader.check_final_state(histograms, mut br)?
+    if use_mtf { inverse_move_to_front(mut ctx_map) }
+    verify_context_map(ctx_map.view_of())?
+    ctx_map
+}
