@@ -90,8 +90,8 @@ pub fn IccStream.read_exact(mut s: IccStream, mut buf: [u8]) -> () fails { Error
     if buf.len() > s.remaining_bytes() {
         fail Error.IccEndOfStream
     }
-    for i in 0..buf.len() {
-        buf[i] = s.read_one()?
+    for b in mut buf {
+        b = s.read_one()?
     }
 }
 
@@ -293,10 +293,7 @@ priv fn icc_read_header(mut data_stream: IccStream, output_size: u64) -> Vec<u8>
 }
 
 priv fn icc_push_u32_be(mut v: Vec<u8>, x: u32) {
-    v.push(((x >> 24) & 0xff).to_u8())
-    v.push(((x >> 16) & 0xff).to_u8())
-    v.push(((x >> 8) & 0xff).to_u8())
-    v.push((x & 0xff).to_u8())
+    v.push_u32_be(x)
 }
 
 priv fn icc_push_tag(mut v: Vec<u8>, tag: [u8; 4]) {
@@ -456,9 +453,7 @@ priv fn icc_read_single_command_4(
     mut commands_stream: IccStream,
     mut decoded_profile: Vec<u8>,
 ) -> () fails { Error } {
-    let flags: u8 = try {
-        commands_stream.read_one()?
-    } catch {
+    let flags: u8 = commands_stream.read_one() catch {
         _ => fail Error.InvalidIccStream
     }
     let width: u64 = ((flags & 3) + 1).to_u64()
@@ -543,9 +538,7 @@ priv fn icc_read_single_command(
         } else {
             icc_shuffle_w4(raw.view_of())
         }
-        for b in bytes {
-            decoded_profile.push(b)
-        }
+        decoded_profile.push_bytes(bytes.view_of())
     } else if command == 4 {
         icc_read_single_command_4(mut data_stream, mut commands_stream, mut decoded_profile)?
     } else if command == 10 {
@@ -554,9 +547,7 @@ priv fn icc_read_single_command(
         for _ in 0..4 {
             decoded_profile.push(0)
         }
-        for b in tail {
-            decoded_profile.push(b)
-        }
+        decoded_profile.push_bytes(tail.view_of())
     } else if command >= 16 && command <= 23 {
         let data: [u8; 4] = ICC_COMMON_DATA[command - 16]
         icc_push_tag(mut decoded_profile, data)

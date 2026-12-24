@@ -139,6 +139,7 @@ pub fn Lz77State.push_decoded_symbol(mut s: Lz77State, token: u32) {
     } else if offset == s.window.len() {
         s.window.push(token)
     } else {
+        s.window.reserve(offset - s.window.len() + 1)
         while s.window.len() < offset { s.window.push(0) }
         s.window.push(token)
     }
@@ -154,6 +155,7 @@ pub fn Lz77State.push_decoded_symbol_run(mut s: Lz77State, token: u32, count: u6
         if start < cur_len {
             for i in start..cur_len { s.window[i] = token }
         }
+        s.window.reserve(clamped_end - cur_len)
         while s.window.len() < clamped_end { s.window.push(token) }
     } else if start < clamped_end {
         for i in start..clamped_end { s.window[i] = token }
@@ -373,14 +375,14 @@ pub fn SymbolReader.read_signed_clustered_row(
     let uint_config: HybridUint = uint_for(h, cluster)
     if !r.lz77_enabled {
         let use_420: bool = uint_config.is_config_420()
-        for i in 0..row.len() {
+        for cell in mut row {
             let token: u32 = read_token(mut r, h, mut br, cluster)?
             let sym: u32 = if use_420 {
                 hybrid_read_config_420(token, mut br)?
             } else {
                 uint_config.read(token, mut br)?
             }
-            row[i] = unpack_signed(sym)
+            cell = unpack_signed(sym)
         }
         return
     }
@@ -501,12 +503,10 @@ pub fn Histograms.decode(
     if lz77_params.enabled {
         if context_map.len() == 0 { fail Error.InvalidContextMap }
         let dist_cluster: u8 = context_map[context_map.len() - 1]
-        let dist_only: bool = true
-        for i in 0..context_map.len() - 1 {
-            if context_map[i] == dist_cluster {
-                dist_only = false
-                break
-            }
+        let dist_only: bool = for i in 0..context_map.len() - 1 {
+            if context_map[i] == dist_cluster { break false }
+        } else {
+            true
         }
         lz_dist_cluster = dist_cluster
         lz_dist_cluster_only = dist_only
@@ -558,8 +558,8 @@ pub fn Histograms.resize(mut h: Histograms, num_contexts: u64) {
         h.context_map.truncate(num_contexts)
         return
     }
-    while h.context_map.len() < num_contexts {
-        h.context_map.push(0)
+    if num_contexts > h.context_map.len() {
+        h.context_map.resize_u8(num_contexts, 0)
     }
 }
 
@@ -617,8 +617,8 @@ pub fn Histograms.uint(h: Histograms, cluster: u64) -> HybridUint {
 
 pub fn Histograms.can_use_config_420_fast_path(h: Histograms) -> bool {
     if h.lz77_params.enabled { return false }
-    for i in 0..h.uint_configs.len() {
-        if !h.uint_configs[i].is_config_420() { return false }
+    for u in h.uint_configs {
+        if !u.is_config_420() { return false }
     }
     true
 }
