@@ -353,20 +353,22 @@ pub fn HuffmanTable.decode(al_size: u64, mut br: BitReader) -> HuffmanTable fail
     HuffmanTable { entries }
 }
 
+@inline(always)
 pub fn HuffmanTable.read(t: HuffmanTable, mut br: BitReader) -> u32 fails { Error } {
     let pos: u64 = br.peek(TABLE_BITS)
     if pos >= t.entries.len() { fail Error.InvalidHuffman }
-    let n_bits: u32 = t.entries[pos].bits.to_u32()
-    let final_pos: u64 = pos
+    let e0: TableEntry = t.entries[pos]
+    let n_bits: u32 = e0.bits.to_u32()
     if n_bits > TABLE_BITS {
         br.consume(TABLE_BITS)?
-        final_pos += t.entries[pos].value.to_u64()
-        final_pos += br.peek(n_bits - TABLE_BITS)
+        let final_pos: u64 = pos + e0.value.to_u64() + br.peek(n_bits - TABLE_BITS)
+        if final_pos >= t.entries.len() { fail Error.InvalidHuffman }
+        let entry: TableEntry = t.entries[final_pos]
+        br.consume(entry.bits.to_u32())?
+        return entry.value.to_u32()
     }
-    if final_pos >= t.entries.len() { fail Error.InvalidHuffman }
-    let entry: TableEntry = t.entries[final_pos]
-    br.consume(entry.bits.to_u32())?
-    entry.value.to_u32()
+    br.consume(n_bits)?
+    e0.value.to_u32()
 }
 
 pub struct HuffmanCodes {
@@ -391,6 +393,7 @@ pub fn HuffmanCodes.decode(num: u64, mut br: BitReader) -> HuffmanCodes fails { 
     HuffmanCodes { tables, alphabet_sizes }
 }
 
+@inline(always)
 pub fn HuffmanCodes.read(c: HuffmanCodes, mut br: BitReader, ctx: u64) -> u32 fails { Error } {
     if ctx >= c.tables.len() { fail Error.InvalidHuffman }
     c.tables[ctx].read(mut br)?

@@ -25,6 +25,62 @@ pub struct Tree {
     pub nodes: Vec<TreeNode>,
     pub histograms: Histograms,
     pub num_properties: u64,
+    /// Flattened BFS form of `nodes` for `Tree.walk`: each entry stores up to three split
+    /// conditions (itself and both children) so one loop iteration resolves two tree levels.
+    pub flat_properties: Vec<[u8; 3]>,
+    pub flat_splitvals: Vec<[i32; 3]>,
+    /// For a split: index of the first of its four child entries; high bit set means a leaf
+    /// and the low bits are the index into `nodes`.
+    pub flat_targets: Vec<u32>,
+}
+
+/// Builds the flattened BFS traversal arrays for `Tree.walk` (jxl-rs `flat_tree.rs`).
+/// A split node stores its own condition plus its children's conditions; leaf children are
+/// queued twice so both child slots resolve to the leaf.
+pub fn build_flat_tree(tree: [TreeNode]) -> (Vec<[u8; 3]>, Vec<[i32; 3]>, Vec<u32>) {
+    let properties: Vec<[u8; 3]> = Vec.with_capacity(tree.len())
+    let splitvals: Vec<[i32; 3]> = Vec.with_capacity(tree.len())
+    let targets: Vec<u32> = Vec.with_capacity(tree.len())
+    let queue: Vec<u32> = Vec.with_capacity(tree.len())
+    if tree.len() == 0 { return (properties, splitvals, targets) }
+    queue.push(0)
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur: u64 = queue[head].to_u64()
+        head += 1
+        match tree[cur] {
+            .Leaf { .. } => {
+                properties.push([0u8, 0u8, 0u8])
+                splitvals.push([0, 0, 0])
+                targets.push(0x8000_0000u32 | cur.to_u32())
+            },
+            .Split { property, val, left, right } => {
+                let child_id: u32 = (properties.len() + (queue.len() - head) + 1).to_u32()
+                let props: [u8; 3] = [property, 0u8, 0u8]
+                let vals: [i32; 3] = [val, 0, 0]
+                let children: [u32; 2] = [left, right]
+                for ci in 0..2u64 {
+                    let child: u64 = children[ci].to_u64()
+                    match tree[child] {
+                        .Leaf { .. } => {
+                            queue.push(children[ci])
+                            queue.push(children[ci])
+                        },
+                        .Split { property: cp, val: cv, left: cl, right: cr } => {
+                            props[ci + 1] = cp
+                            vals[ci + 1] = cv
+                            queue.push(cl)
+                            queue.push(cr)
+                        },
+                    }
+                }
+                properties.push(props)
+                splitvals.push(vals)
+                targets.push(child_id)
+            },
+        }
+    }
+    (properties, splitvals, targets)
 }
 
 /// A leaf or split plus the weighted predictor's prediction.
@@ -39,19 +95,26 @@ pub fn TreeNode.default() -> TreeNode {
     TreeNode.Leaf { predictor: Predictor.Zero, offset: 0, multiplier: 1, id: 0 }
 }
 
+@inline(always)
 pub fn Tree.walk(t: Tree, properties: [i32]) -> TreeNode {
+    let props: [[u8; 3]] = t.flat_properties.view_of()
+    let vals: [[i32; 3]] = t.flat_splitvals.view_of()
+    let targets: [u32] = t.flat_targets.view_of()
     let idx: u64 = 0
     loop {
-        let node: TreeNode = t.nodes[idx]
-        match node {
-            .Split { property, val, left, right } => {
-                if properties[property.to_u64()] > val {
-                    idx = left.to_u64()
-                } else {
-                    idx = right.to_u64()
-                }
-            },
-            .Leaf { .. } => return node,
+        let target: u32 = targets[idx]
+        if (target & 0x8000_0000u32) != 0 {
+            return t.nodes[(target & 0x7fff_ffffu32).to_u64()]
+        }
+        let p: [u8; 3] = props[idx]
+        let sv: [i32; 3] = vals[idx]
+        let p0: bool = properties[p[0].to_u64()] > sv[0]
+        let p1: bool = properties[p[1].to_u64()] > sv[1]
+        let p2: bool = properties[p[2].to_u64()] > sv[2]
+        if p0 {
+            idx = (target + (if p1 { 0u32 } else { 1u32 })).to_u64()
+        } else {
+            idx = (target + 2u32 + (if p2 { 0u32 } else { 1u32 })).to_u64()
         }
     }
 }
@@ -201,13 +264,29 @@ pub fn read_tree(mut br: BitReader, size_limit: u64, level5_limits: bool, mut lz
     let num_properties: u64 = max_property + 1
     validate_tree(tree.view_of(), num_properties, level5_limits)?
     let histograms: Histograms = Histograms.decode((tree.len() + 1) / 2, mut br, true, mut lz77_scratch)?
-    Tree { nodes: tree, histograms, num_properties }
+    let (flat_properties, flat_splitvals, flat_targets) = build_flat_tree(tree.view_of())
+    Tree { nodes: tree, histograms, num_properties, flat_properties, flat_splitvals, flat_targets }
+}
+
+pub fn tree_needs_weighted_predictor(t: Tree) -> bool {
+    for node in t.nodes {
+        match node {
+            .Split { property, .. } => {
+                if property == 15u8 { return true }
+            },
+            .Leaf { predictor, .. } => {
+                if predictor is .Weighted { return true }
+            },
+        }
+    }
+    false
 }
 
 /// Computes the tree properties for a pixel.
 ///
 /// `property_buffer` has 256 entries: [0] channel, [1] stream, [2] y, [3] x, [4..16] neighbours and
 /// gradients, [16..] reference properties.
+@inline(always)
 pub fn compute_properties(data: PredictionData, mut wp_state: WeightedPredictorState, has_wp: bool, x: u64, y: u64, references: [i32], num_ref_props: u64, mut property_buffer: [i32; 256]) -> i64 {
     property_buffer[2] = y.to_i32()
     property_buffer[3] = x.to_i32()
@@ -237,6 +316,7 @@ pub fn compute_properties(data: PredictionData, mut wp_state: WeightedPredictorS
 }
 
 /// Predicts one pixel via the tree; returns guess/multiplier/context.
+@inline(always)
 pub fn tree_predict(tree: Tree, data: PredictionData, mut wp_state: WeightedPredictorState, has_wp: bool, x: u64, y: u64, references: [i32], num_ref_props: u64, mut property_buffer: [i32; 256]) -> PredictionResult {
     let wp_pred: i64 = compute_properties(data, mut wp_state, has_wp, x, y, references, num_ref_props, mut property_buffer)
     let leaf: TreeNode = tree.walk(property_buffer[0..256])

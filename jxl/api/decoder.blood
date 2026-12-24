@@ -518,10 +518,30 @@ priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes,
         save_pre_ct_reference(mut st, slot, planes.color, planes.extra)?
     }
 
-    apply_frame_color_transform(mut planes.color, file, fh)?
-
     let visible: bool = fh.is_visible()
     let save_after_ct: bool = fh.can_be_referenced && !fh.save_before_ct
+    // Fused XYB conversion + interleave: identity orientation, 3 colour channels, no extra
+    // channels, no blending and no after-CT reference to keep.
+    if visible && !save_after_ct && !fh.needs_blending() && !fh.do_ycbcr && file.image_metadata.xyb_encoded
+        && planes.color.len() == 3 && planes.extra.len() == 0
+        && metadata.orientation is .Identity
+        && !(metadata.color_encoding.color_space is .Gray) {
+        let info: OutputColorInfo = output_color_info_from_header(file)?
+        let frame_img: DecodedImageF32 = xyb_to_interleaved_rgb(planes.color, info, metadata.bit_depth.bits_per_sample)?
+        if st.data.len() == 0 {
+            st.data = std.mem.replace(mut frame_img.data, Vec.new())
+        } else {
+            st.data.append_copy(frame_img.data)
+        }
+        st.num_frames += 1
+        st.width = frame_img.width
+        st.height = frame_img.height
+        st.channels = frame_img.channels
+        return
+    }
+
+    apply_frame_color_transform(mut planes.color, file, fh)?
+
     if visible || save_after_ct {
         let (canvas_color, canvas_extra) = if fh.needs_blending() {
             blend_frame_onto_canvas(planes.color, planes.extra, fh, metadata, file.size.xsize.to_u64(), file.size.ysize.to_u64(), st.refs)?

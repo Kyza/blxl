@@ -146,13 +146,38 @@ pub fn npy_bytes_f32(xsize: u64, ysize: u64, num_channels: u64, num_frames: u64,
     b.into_vec()
 }
 
+/// Writes `data[start..start+n]` as little-endian float32 bytes into `dst[0..n*4]` using
+/// 8-wide bit casts; returns `n * 4`.
+@overflow(wrap)
+pub fn f32_to_le_bytes_into(mut dst: [u8], data: [f32], start: u64, n: u64) -> u64 {
+    let i: u64 = 0
+    while i + 8 <= n {
+        let v = std.simd.f32x8.load_slice(data, start + i)
+        let a: [f32; 8] = std.simd.f32x8.to_array(v)
+        let u: simd<u32, 8> = std.simd.u32x8.from_array([
+            a[0].to_bits(), a[1].to_bits(), a[2].to_bits(), a[3].to_bits(),
+            a[4].to_bits(), a[5].to_bits(), a[6].to_bits(), a[7].to_bits(),
+        ])
+        std.simd.u32x8.store(u, mut dst, i * 4)
+        i += 8
+    }
+    while i < n {
+        let bits: u32 = data[start + i].to_bits()
+        let o: u64 = i * 4
+        dst[o] = bits.to_u8()
+        dst[o + 1] = (bits >> 8).to_u8()
+        dst[o + 2] = (bits >> 16).to_u8()
+        dst[o + 3] = (bits >> 24).to_u8()
+        i += 1
+    }
+    n * 4
+}
+
 /// Little-endian float32 bytes for a run of samples.
 pub fn npy_samples_bytes(data: [f32]) -> Vec<u8> {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len() * 4)
-    for v in data {
-        b.push_u32_le(v.to_bits())
-    }
-    b.into_vec()
+    let out: Vec<u8> = Vec.filled(data.len() * 4, 0)
+    let _ = f32_to_le_bytes_into(mut out.view_of_mut(), data, 0, data.len())
+    out
 }
 
 /// Writes a NumPy float32 4D array to `path` in bounded chunks, so the whole `.npy`
@@ -162,12 +187,13 @@ pub fn write_npy_f32(path: str, xsize: u64, ysize: u64, num_channels: u64, num_f
     let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
     defer std.sys.close_quiet(move fd)
     std.sys.Fs.write_all(fd, hdr.view_of())?
-    let chunk_floats: u64 = 65536
+    let chunk_floats: u64 = 262144
+    let chunk: Vec<u8> = Vec.filled(chunk_floats * 4, 0)
     let i: u64 = 0
     while i < data.len() {
         let n: u64 = if data.len() - i < chunk_floats { data.len() - i } else { chunk_floats }
-        let chunk: Vec<u8> = npy_samples_bytes(data[i..i + n])
-        std.sys.Fs.write_all(fd, chunk.view_of())?
+        let written: u64 = f32_to_le_bytes_into(mut chunk.view_of_mut(), data, i, n)
+        std.sys.Fs.write_all(fd, chunk[0..written])?
         i += n
     }
 }
