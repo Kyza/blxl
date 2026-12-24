@@ -21,7 +21,7 @@ pub fn png_chunk(mut out: std.bytes.Bytes, ty: str, data: [u8]) {
     push_u32_be(mut out, crc)
 }
 
-priv fn png_bytes_typed(width: u64, height: u64, color_type: u8, pixel_bytes: [u8], bytes_per_pixel: u64) -> Vec<u8> {
+priv fn png_bytes_typed(width: u64, height: u64, bit_depth: u8, color_type: u8, pixel_bytes: [u8], bytes_per_pixel: u64) -> Vec<u8> {
     let raw: Vec<u8> = Vec.with_capacity((width * bytes_per_pixel + 1) * height)
     for y in 0..height {
         raw.push(0)
@@ -34,7 +34,7 @@ priv fn png_bytes_typed(width: u64, height: u64, color_type: u8, pixel_bytes: [u
     let ihdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(13)
     push_u32_be(mut ihdr, width.to_u32())
     push_u32_be(mut ihdr, height.to_u32())
-    ihdr.push_byte(8)
+    ihdr.push_byte(bit_depth)
     ihdr.push_byte(color_type)
     ihdr.push_byte(0)
     ihdr.push_byte(0)
@@ -47,12 +47,32 @@ priv fn png_bytes_typed(width: u64, height: u64, color_type: u8, pixel_bytes: [u
 
 /// 8-bit RGBA PNG.
 pub fn png_bytes(width: u64, height: u64, rgba: [u8]) -> Vec<u8> {
-    png_bytes_typed(width, height, 6, rgba, 4)
+    png_bytes_typed(width, height, 8, 6, rgba, 4)
 }
 
 /// 8-bit RGB PNG.
 pub fn png_bytes_rgb(width: u64, height: u64, rgb: [u8]) -> Vec<u8> {
-    png_bytes_typed(width, height, 2, rgb, 3)
+    png_bytes_typed(width, height, 8, 2, rgb, 3)
+}
+
+/// 16-bit RGBA PNG (big-endian samples).
+pub fn png_bytes_rgba16(width: u64, height: u64, rgba: [u8]) -> Vec<u8> {
+    png_bytes_typed(width, height, 16, 6, rgba, 8)
+}
+
+/// 16-bit RGB PNG (big-endian samples).
+pub fn png_bytes_rgb16(width: u64, height: u64, rgb: [u8]) -> Vec<u8> {
+    png_bytes_typed(width, height, 16, 2, rgb, 6)
+}
+
+/// 16-bit grayscale PNG (big-endian samples).
+pub fn png_bytes_gray16(width: u64, height: u64, gray: [u8]) -> Vec<u8> {
+    png_bytes_typed(width, height, 16, 0, gray, 2)
+}
+
+/// 16-bit grayscale + alpha PNG (big-endian samples).
+pub fn png_bytes_gray_alpha16(width: u64, height: u64, ga: [u8]) -> Vec<u8> {
+    png_bytes_typed(width, height, 16, 4, ga, 4)
 }
 
 /// 8-bit grayscale PGM (P5).
@@ -84,12 +104,12 @@ pub fn ppm_bytes_16(width: u64, height: u64, rgb: [u16]) -> Vec<u8> {
 
 /// 8-bit grayscale PNG.
 pub fn png_bytes_gray(width: u64, height: u64, gray: [u8]) -> Vec<u8> {
-    png_bytes_typed(width, height, 0, gray, 1)
+    png_bytes_typed(width, height, 8, 0, gray, 1)
 }
 
 /// 8-bit grayscale + alpha PNG.
 pub fn png_bytes_gray_alpha(width: u64, height: u64, ga: [u8]) -> Vec<u8> {
-    png_bytes_typed(width, height, 4, ga, 2)
+    png_bytes_typed(width, height, 8, 4, ga, 2)
 }
 
 /// Grayscale+alpha byte stream to tightly packed gray.
@@ -202,4 +222,78 @@ test "rgb_from_rgba drops alpha" {
     let rgb: Vec<u8> = rgb_from_rgba(rgba)
     assert rgb.len() == 6
     assert rgb[0] == 1 && rgb[2] == 3 && rgb[3] == 5 && rgb[5] == 7
+}
+
+/// 16-bit grayscale PGM (P5, big-endian samples).
+pub fn pgm_bytes_16(width: u64, height: u64, gray: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32 + gray.len())
+    b.push_str("P5\n${width} ${height}\n65535\n")
+    b.push_bytes(gray)
+    b.into_vec()
+}
+
+/// Generic PNM (P5 for 1 channel, P6 for 3 channels) with 8-bit samples.
+pub fn pnm_bytes_8(width: u64, height: u64, channels: u64, maxval: u64, data: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32 + data.len())
+    let magic: str = if channels == 1 { "P5" } else { "P6" }
+    b.push_str("${magic}\n${width} ${height}\n${maxval}\n")
+    b.push_bytes(data)
+    b.into_vec()
+}
+
+/// Generic PNM (P5 for 1 channel, P6 for 3 channels) with 16-bit big-endian samples.
+pub fn pnm_bytes_16(width: u64, height: u64, channels: u64, maxval: u64, data_be: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32 + data_be.len())
+    let magic: str = if channels == 1 { "P5" } else { "P6" }
+    b.push_str("${magic}\n${width} ${height}\n${maxval}\n")
+    b.push_bytes(data_be)
+    b.into_vec()
+}
+
+/// PAM (P7) writer.
+pub fn pam_bytes(width: u64, height: u64, depth: u64, maxval: u64, tupltype: str, data: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128 + data.len())
+    b.push_str("P7\nWIDTH ${width}\nHEIGHT ${height}\nDEPTH ${depth}\nMAXVAL ${maxval}\nTUPLTYPE ${tupltype}\nENDHDR\n")
+    b.push_bytes(data)
+    b.into_vec()
+}
+
+/// Converts float samples to 8-bit using the blue-noise dither (same as jxl.decoded_f32_to_u8).
+pub fn to_u8_dithered(img: jxl.DecodedImageF32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(img.data.len())
+    for y in 0..img.height {
+        for x in 0..img.width {
+            for c in 0..img.channels {
+                let v: f32 = img.data[(y * img.width + x) * img.channels + c]
+                out.push(jxl.float_to_u8(v, x, y, c))
+            }
+        }
+    }
+    out
+}
+
+/// Converts float samples to big-endian u16 samples at `maxval` (round ties even, clamped).
+pub fn to_u16_be(img: jxl.DecodedImageF32, maxval: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(img.data.len() * 2)
+    let m: f32 = maxval.to_f32()
+    for i in 0..img.data.len() {
+        let v: f32 = std.f32.clamp(img.data[i], 0.0, 1.0)
+        let s: u32 = std.f32.round_ties_even(v * m).to_u32()
+        out.push((s >> 8).to_u8())
+        out.push(s.to_u8())
+    }
+    out
+}
+
+test "16-bit PNG has bit depth 16 in IHDR" {
+    let rgba: [u8] = [0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0, 9, 0, 10, 0, 11, 0, 12, 0, 13, 0, 14, 0, 15, 0, 16]
+    let out: Vec<u8> = png_bytes_rgba16(2, 2, rgba)
+    assert out[24] == 16 && out[25] == 6
+}
+
+test "pam header" {
+    let data: [u8] = [1, 2]
+    let out: Vec<u8> = pam_bytes(1, 1, 2, 255, "GRAYSCALE_ALPHA", data)
+    let text: str = try { std.bytes.to_str(out.view_of())? } catch { std.Malformed { .. } => "" }
+    assert text.starts_with("P7\nWIDTH 1\nHEIGHT 1\nDEPTH 2\nMAXVAL 255\nTUPLTYPE GRAYSCALE_ALPHA\nENDHDR\n")
 }
