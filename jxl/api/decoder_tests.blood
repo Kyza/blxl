@@ -60,3 +60,37 @@ test "decode default_squeeze_1xh matches jxl-rs golden floats" {
         }
     }
 }
+
+test "decoded f32 to u8 simd matches scalar" {
+    verify.property(name: "decoded_f32_to_u8_simd_matches_scalar", seed: 0x4438_5542u64, trials: 24u64) { mut t =>
+        let w: u64 = t.uint_span(1u64, 33u64)
+        let h: u64 = t.uint_span(1u64, 4u64)
+        let channels: u64 = [1u64, 3u64, 4u64][t.pick(3u64)]
+        let count: u64 = w * h * channels
+        let data: Vec<f32> = Vec.with_capacity(count)
+        for _ in 0..count {
+            let r: i32 = (t.draw<u32>() % 2401).to_i32() - 200
+            data.push(r.to_f32() / 2000.0)
+        }
+        let img: DecodedImageF32 = DecodedImageF32 {
+            width: w,
+            height: h,
+            channels,
+            num_frames: 1,
+            bit_depth: 8,
+            data,
+            icc: Vec.new(),
+        }
+        let out: DecodedImage = decoded_f32_to_u8(img)
+        if out.data.len() != count { return false }
+        for y in 0..h {
+            for x in 0..w {
+                for c in 0..channels {
+                    let idx: u64 = (y * w + x) * channels + c
+                    if out.data[idx] != float_to_u8(img.data[idx], x, y, c) { return false }
+                }
+            }
+        }
+        true
+    }
+}

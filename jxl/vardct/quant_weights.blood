@@ -408,13 +408,11 @@ priv fn mult(v: f32) -> f32 {
     }
 }
 
-priv fn interpolate_vec(scaled_pos: f32, array: [f32]) -> f32 {
-    let idxf32: f32 = scaled_pos.floor()
-    let frac: f32 = scaled_pos - idxf32
-    let idx: u64 = idxf32.to_u64()
+priv fn interpolate_vec(scaled_pos: f32, array: [f32], log_ratios: [f64]) -> f32 {
+    let idx: u64 = scaled_pos.to_u64()
+    let frac: f32 = scaled_pos - idx.to_f32()
     let a: f32 = array[idx]
-    let b: f32 = array[idx + 1]
-    (b / a).pow(frac) * a
+    (frac.to_f64() * log_ratios[idx]).exp2().to_f32() * a
 }
 
 priv fn interpolate(pos: f32, max: f32, array: [f32]) -> f32 {
@@ -425,39 +423,53 @@ priv fn interpolate(pos: f32, max: f32, array: [f32]) -> f32 {
     a * (b / a).pow(scaled_pos - idx.to_f32())
 }
 
+@overflow(wrap)
 priv fn get_quant_weights(rows: u64, cols: u64, distance_bands: DctQuantWeightParams, mut out: Vec<f32>) fails { Error } {
+    let num_bands: u64 = distance_bands.num_bands
+    let bands_all: [[f32; 17]; 3] = [[0.0; 17], [0.0; 17], [0.0; 17]]
+    let log_ratios_all: [[f64; 17]; 3] = [[0.0; 17], [0.0; 17], [0.0; 17]]
     for c in 0..3 {
-        let bands: [f32; 17] = [0.0; 17]
-        bands[0] = distance_bands.params[c][0]
-        if bands[0] < QW_ALMOST_ZERO {
+        bands_all[c][0] = distance_bands.params[c][0]
+        if bands_all[c][0] < QW_ALMOST_ZERO {
             fail Error.HfQuantFactorTooSmall
         }
-        for i in 1..distance_bands.num_bands {
-            bands[i] = bands[i - 1] * mult(distance_bands.params[c][i])
-            if bands[i] < QW_ALMOST_ZERO {
+        for i in 1..num_bands {
+            bands_all[c][i] = bands_all[c][i - 1] * mult(distance_bands.params[c][i])
+            if bands_all[c][i] < QW_ALMOST_ZERO {
                 fail Error.HfQuantFactorTooSmall
             }
         }
-        let scale: f32 = (distance_bands.num_bands - 1).to_f32() / (QW_SQRT_2 + 1e-6)
-        let rcpcol: f32 = scale / (cols - 1).to_f32()
-        let rcprow: f32 = scale / (rows - 1).to_f32()
-        for y in 0..rows {
-            let dy: f32 = y.to_f32() * rcprow
-            let dy2: f32 = dy * dy
-            for x in 0..cols {
-                let dx: f32 = x.to_f32() * rcpcol
-                let scaled_distance: f32 = (dx * dx + dy2).sqrt()
-                let weight: f32 = if distance_bands.num_bands == 1 {
-                    bands[0]
+        // log2(band[i+1] / band[i]) hoisted out of the per-pixel interpolation (f64 keeps it
+        // bit-identical to f32 pow after rounding).
+        for i in 0..num_bands {
+            if i + 1 < num_bands {
+                log_ratios_all[c][i] = (bands_all[c][i + 1] / bands_all[c][i]).to_f64().log2()
+            }
+        }
+    }
+    let scale: f32 = (num_bands - 1).to_f32() / (QW_SQRT_2 + 1e-6)
+    let rcpcol: f32 = scale / (cols - 1).to_f32()
+    let rcprow: f32 = scale / (rows - 1).to_f32()
+    let plane: u64 = cols * rows
+    for y in 0..rows {
+        let dy: f32 = y.to_f32() * rcprow
+        let dy2: f32 = dy * dy
+        for x in 0..cols {
+            let dx: f32 = x.to_f32() * rcpcol
+            let scaled_distance: f32 = (dx * dx + dy2).sqrt()
+            for c in 0..3 {
+                let weight: f32 = if num_bands == 1 {
+                    bands_all[c][0]
                 } else {
-                    interpolate_vec(scaled_distance, bands)
+                    interpolate_vec(scaled_distance, bands_all[c], log_ratios_all[c])
                 }
-                out[c * cols * rows + y * cols + x] = weight
+                out[c * plane + y * cols + x] = weight
             }
         }
     }
 }
 
+@overflow(wrap)
 priv fn compute_table(encoding: QuantEncoding, table_idx: u64) -> Vec<f32> fails { Error } {
     let wrows: u64 = 8 * QUANT_REQUIRED_SIZE_X[table_idx]
     let wcols: u64 = 8 * QUANT_REQUIRED_SIZE_Y[table_idx]

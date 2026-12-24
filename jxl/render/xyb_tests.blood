@@ -38,3 +38,44 @@ test "xyb to rgb srgb primaries identity basis" {
     assert (channels[2].data[1] - 0.0).abs() < 1e-6
     assert (channels[2].data[2] - 1.0).abs() < 1e-6
 }
+
+test "xyb color convert simd matches scalar across widths" {
+    verify.property(name: "xyb_color_convert_simd_matches_scalar", seed: 0x5859_4230u64, trials: 20u64) { mut t =>
+        let w: u64 = t.uint_span(1u64, 24u64)
+        let h: u64 = t.uint_span(1u64, 4u64)
+        let info: OutputColorInfo = OutputColorInfo {
+            luminances: SRGB_LUMINANCES,
+            intensity_target: 255.0,
+            opsin: OpsinInverseMatrix.default(),
+            tf: Tf.Srgb,
+        }
+        let input: Vec<ImageF32> = Vec.with_capacity(3)
+        for _ in 0..3 {
+            let plane: ImageF32 = ImageF32.new(w, h)
+            for i in 0..w * h {
+                let r: i32 = (t.draw<u32>() % 2001).to_i32() - 1000
+                plane.data[i] = r.to_f32() / 1000.0
+            }
+            input.push(plane)
+        }
+        let params: XybParams = XybParams.new(info.opsin, info.intensity_target)
+        let expected: Vec<ImageF32> = Vec.with_capacity(3)
+        for _ in 0..3 { expected.push(ImageF32.new(w, h)) }
+        for i in 0..w * h {
+            let lin: [f32; 3] = xyb_to_linear_rgb(params, input[0].data[i], input[1].data[i], input[2].data[i])
+            let o: [f32; 3] = tf_apply(info.tf, lin[0], lin[1], lin[2])
+            expected[0].data[i] = o[0]
+            expected[1].data[i] = o[1]
+            expected[2].data[i] = o[2]
+        }
+        let actual: Vec<ImageF32> = Vec.with_capacity(3)
+        for c in 0..3 { actual.push(input[c].clone()) }
+        xyb_color_convert(mut actual, info)?
+        for c in 0..3 {
+            for i in 0..w * h {
+                if actual[c].data[i].to_bits() != expected[c].data[i].to_bits() { return false }
+            }
+        }
+        true
+    }
+}

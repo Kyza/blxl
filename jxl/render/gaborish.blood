@@ -3,7 +3,28 @@ namespace jxl
 // Port of jxl-rs `jxl/src/render/stages/gaborish.rs` (GaborishStage).
 // BSD-3-Clause, Copyright (c) the JPEG XL Project Authors.
 
+@overflow(wrap)
+@inline(always)
+priv fn gaborish_pixel(src: [f32], row_up: u64, row_mid: u64, row_dn: u64, x: u64, width: u64, w0: f32, w1: f32, w2: f32) -> f32 {
+    let x_l: u64 = mirror_index(x.to_i64() - 1, width)
+    let x_r: u64 = mirror_index(x.to_i64() + 1, width)
+    let p00: f32 = src[row_up + x_l]
+    let p01: f32 = src[row_up + x]
+    let p02: f32 = src[row_up + x_r]
+    let p10: f32 = src[row_mid + x_l]
+    let p11: f32 = src[row_mid + x]
+    let p12: f32 = src[row_mid + x_r]
+    let p20: f32 = src[row_dn + x_l]
+    let p21: f32 = src[row_dn + x]
+    let p22: f32 = src[row_dn + x_r]
+    let sum: f32 = p11 * w0
+    let sum: f32 = (p01 + p10 + p21 + p12).fma(w1, sum)
+    let sum: f32 = (p00 + p02 + p20 + p22).fma(w2, sum)
+    sum
+}
+
 /// Apply the 3x3 Gabor-ish filter to XYB channels 0..3 in place.
+@overflow(wrap)
 pub fn gaborish(mut channels: Vec<ImageF32>, weight1: [f32; 3], weight2: [f32; 3]) -> () fails { Error } {
 // bandage-ignore-next-line code-duplication -- stage validation mirrors jxl-rs stages
     if channels.len() < 3 { fail Error.InvalidChannelCount }
@@ -12,6 +33,7 @@ pub fn gaborish(mut channels: Vec<ImageF32>, weight1: [f32; 3], weight2: [f32; 3
     for c in 1..3 {
         if channels[c].width != width || channels[c].height != height { fail Error.ChannelSizeMismatch }
     }
+    if width == 0 || height == 0 { return }
 
     for c in 0..3 {
         let weight_total: f32 = 1.0 + weight1[c] * 4.0 + weight2[c] * 4.0
@@ -19,28 +41,92 @@ pub fn gaborish(mut channels: Vec<ImageF32>, weight1: [f32; 3], weight2: [f32; 3
         let w1: f32 = weight1[c] / weight_total
         let w2: f32 = weight2[c] / weight_total
         let out: ImageF32 = ImageF32.new(width, height)
+        let src: [f32] = channels[c].data
+        let w0v = std.simd.f32x8.splat(w0)
+        let w1v = std.simd.f32x8.splat(w1)
+        let w2v = std.simd.f32x8.splat(w2)
         for y in 0..height {
             let y_up: u64 = mirror_index(y.to_i64() - 1, height)
             let y_dn: u64 = mirror_index(y.to_i64() + 1, height)
-            for x in 0..width {
-                let x_l: u64 = mirror_index(x.to_i64() - 1, width)
-                let x_r: u64 = mirror_index(x.to_i64() + 1, width)
-                let p00: f32 = channels[c].data[y_up * width + x_l]
-                let p01: f32 = channels[c].data[y_up * width + x]
-                let p02: f32 = channels[c].data[y_up * width + x_r]
-                let p10: f32 = channels[c].data[y * width + x_l]
-                let p11: f32 = channels[c].data[y * width + x]
-                let p12: f32 = channels[c].data[y * width + x_r]
-                let p20: f32 = channels[c].data[y_dn * width + x_l]
-                let p21: f32 = channels[c].data[y_dn * width + x]
-                let p22: f32 = channels[c].data[y_dn * width + x_r]
+            let row_up: u64 = y_up * width
+            let row_mid: u64 = y * width
+            let row_dn: u64 = y_dn * width
 
-                let sum: f32 = p11 * w0
-                let sum: f32 = (p01 + p10 + p21 + p12).fma(w1, sum)
-                let sum: f32 = (p00 + p02 + p20 + p22).fma(w2, sum)
-                out.data[y * width + x] = sum
+            // Left border is x=0 (mirrored); interior 8-wide chunks; then the right border/tail.
+            let x: u64 = if width >= 10 { 1 } else { 0 }
+            if width >= 10 {
+                while x + 8 <= width - 1 {
+                    let p01 = std.simd.f32x8.load_slice(src, row_up + x)
+                    let p00 = std.simd.f32x8.load_slice(src, row_up + x - 1)
+                    let p02 = std.simd.f32x8.load_slice(src, row_up + x + 1)
+                    let p10 = std.simd.f32x8.load_slice(src, row_mid + x - 1)
+                    let p11 = std.simd.f32x8.load_slice(src, row_mid + x)
+                    let p12 = std.simd.f32x8.load_slice(src, row_mid + x + 1)
+                    let p20 = std.simd.f32x8.load_slice(src, row_dn + x - 1)
+                    let p21 = std.simd.f32x8.load_slice(src, row_dn + x)
+                    let p22 = std.simd.f32x8.load_slice(src, row_dn + x + 1)
+                    let s0 = p11 * w0v
+                    let sum1 = ((p01 + p10) + p21) + p12
+                    let s1 = std.simd.f32x8.fma(sum1, w1v, s0)
+                    let sum2 = ((p00 + p02) + p20) + p22
+                    let s2 = std.simd.f32x8.fma(sum2, w2v, s1)
+                    std.simd.f32x8.store_slice(s2, mut out.data, row_mid + x)
+                    x += 8
+                }
+            }
+            let scalar_start: u64 = if width >= 10 {
+                out.data[row_mid] = gaborish_pixel(src, row_up, row_mid, row_dn, 0, width, w0, w1, w2)
+                x
+            } else {
+                0
+            }
+            for xs in scalar_start..width {
+                out.data[row_mid + xs] = gaborish_pixel(src, row_up, row_mid, row_dn, xs, width, w0, w1, w2)
             }
         }
         channels[c] = out
+    }
+}
+
+test "gaborish simd matches scalar across widths" {
+    verify.property(name: "gaborish_simd_matches_scalar", seed: 0x4741_424fu64, trials: 24u64) { mut t =>
+        let w: u64 = t.uint_span(1u64, 24u64)
+        let h: u64 = t.uint_span(1u64, 6u64)
+        let weight1: [f32; 3] = [0.115169525, 0.115169525, 0.115169525]
+        let weight2: [f32; 3] = [0.061248592, 0.061248592, 0.061248592]
+        let input: Vec<ImageF32> = Vec.with_capacity(3)
+        for _ in 0..3 {
+            let plane: ImageF32 = ImageF32.new(w, h)
+            for i in 0..w * h {
+                let r: i32 = (t.draw<u32>() % 2001).to_i32() - 1000
+                plane.data[i] = r.to_f32() / 1000.0
+            }
+            input.push(plane)
+        }
+        let expected: Vec<ImageF32> = Vec.with_capacity(3)
+        for c in 0..3 {
+            let weight_total: f32 = 1.0 + weight1[c] * 4.0 + weight2[c] * 4.0
+            let w0: f32 = 1.0 / weight_total
+            let ww1: f32 = weight1[c] / weight_total
+            let ww2: f32 = weight2[c] / weight_total
+            let plane: ImageF32 = ImageF32.new(w, h)
+            for y in 0..h {
+                let y_up: u64 = mirror_index(y.to_i64() - 1, h)
+                let y_dn: u64 = mirror_index(y.to_i64() + 1, h)
+                for x in 0..w {
+                    plane.data[y * w + x] = gaborish_pixel(input[c].data, y_up * w, y * w, y_dn * w, x, w, w0, ww1, ww2)
+                }
+            }
+            expected.push(plane)
+        }
+        let actual: Vec<ImageF32> = Vec.with_capacity(3)
+        for c in 0..3 { actual.push(input[c].clone()) }
+        gaborish(mut actual, weight1, weight2)?
+        for c in 0..3 {
+            for i in 0..w * h {
+                if actual[c].data[i].to_bits() != expected[c].data[i].to_bits() { return false }
+            }
+        }
+        true
     }
 }
