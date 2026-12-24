@@ -439,22 +439,23 @@ priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes,
         } else {
             (ensure_three_color(planes.color), planes.extra.clone())
         }
+        if save_after_ct {
+            if slot >= 4 { fail Error.PatchesRefTooLarge }
+            st.refs[slot] = ReferenceFrame {
+                present: true,
+                saved_before_ct: false,
+                color: canvas_color.clone(),
+                extra: canvas_extra.clone(),
+            }
+        }
         if visible {
+            apply_spot_colors(mut canvas_color, canvas_extra, metadata)?
             let frame_img: DecodedImageF32 = interleave_frame(canvas_color, canvas_extra, metadata)?
             for v in frame_img.data { st.data.push(v) }
             st.num_frames += 1
             st.width = frame_img.width
             st.height = frame_img.height
             st.channels = frame_img.channels
-        }
-        if save_after_ct {
-            if slot >= 4 { fail Error.PatchesRefTooLarge }
-            st.refs[slot] = ReferenceFrame {
-                present: true,
-                saved_before_ct: false,
-                color: canvas_color,
-                extra: canvas_extra,
-            }
         }
     }
 }
@@ -679,8 +680,9 @@ pub fn describe_modular_header(codestream: [u8]) -> str fails { Error } {
 priv fn initial_lf_image(fh: FrameHeader, lf_frames: Vec<Vec<ImageF32>>) -> Vec<ImageF32> fails { Error } {
     let (bw, bh) = fh.size_blocks()
     if fh.has_lf_frame() {
-        if lf_frames.len() == 0 || lf_frames[0].len() < 3 { fail Error.Unsupported }
-        lf_frames[0].clone()
+        let idx: u64 = fh.lf_level.to_u64()
+        if idx >= lf_frames.len() || lf_frames[idx].len() < 3 { fail Error.Unsupported }
+        lf_frames[idx].clone()
     } else {
         [ImageF32.new(bw, bh) for _ in 0..3]
     }

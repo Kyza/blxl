@@ -128,22 +128,40 @@ pub fn display_pixel(o: Orientation, x: u64, y: u64, w: u64, h: u64) -> (u64, u6
     }
 }
 
-/// Interleaves f32 planes into a DecodedImageF32: color channels followed by the alpha channel,
+/// Applies jxl-rs `SpotColorStage` for every ExtraChannel::SpotColor on visible output.
+pub fn apply_spot_colors(mut color: Vec<ImageF32>, extra: Vec<ImageF32>, metadata: ImageMetadata) -> () fails { Error } {
+    for i in 0..metadata.extra_channel_info.len() {
+        let info: ExtraChannelInfo = metadata.extra_channel_info[i]
+        if !(info.ec_type is .SpotColor) { continue }
+        if i >= extra.len() { continue }
+        let spot: [f32; 4] = info.spot_color
+        if color.len() < 3 { continue }
+        if extra[i].width != color[0].width || extra[i].height != color[0].height { fail Error.ChannelSizeMismatch }
+        let n: u64 = color[0].width * color[0].height
+        for k in 0..n {
+            let mix: f32 = spot[3] * extra[i].data[k]
+            color[0].data[k] = mix * spot[0] + (1.0 - mix) * color[0].data[k]
+            color[1].data[k] = mix * spot[1] + (1.0 - mix) * color[1].data[k]
+            color[2].data[k] = mix * spot[2] + (1.0 - mix) * color[2].data[k]
+        }
+    }
+}
+
+/// Interleaves f32 planes into a DecodedImageF32: color channels followed by all extra channels,
 /// applying the image orientation.
 pub fn interleave_frame(color: Vec<ImageF32>, extra: Vec<ImageF32>, metadata: ImageMetadata) -> DecodedImageF32 fails { Error } {
     let w: u64 = color[0].width
     let h: u64 = color[0].height
     let is_gray: bool = metadata.color_encoding.color_space is .Gray
     let color_channels: u64 = if is_gray { 1 } else { color.len() }
-    let alpha_idx: i64 = alpha_channel_index(metadata)
-    let has_alpha: bool = alpha_idx >= 0 && extra.len() > alpha_idx.to_u64()
-    let out_channels: u64 = color_channels + if has_alpha { 1 } else { 0 }
+    let ec_count: u64 = extra.len()
+    let out_channels: u64 = color_channels + ec_count
 
     for channel in color {
         if channel.width != w || channel.height != h { fail Error.ChannelSizeMismatch }
     }
-    if has_alpha {
-        if extra[alpha_idx.to_u64()].width != w || extra[alpha_idx.to_u64()].height != h { fail Error.ChannelSizeMismatch }
+    for channel in extra {
+        if channel.width != w || channel.height != h { fail Error.ChannelSizeMismatch }
     }
 
     let transposing: bool = metadata.orientation.is_transposing()
@@ -158,8 +176,8 @@ pub fn interleave_frame(color: Vec<ImageF32>, extra: Vec<ImageF32>, metadata: Im
             for c in 0..color_channels {
                 data[dst + c] = color[c].data[src_idx]
             }
-            if has_alpha {
-                data[dst + color_channels] = extra[alpha_idx.to_u64()].data[src_idx]
+            for e in 0..ec_count {
+                data[dst + color_channels + e] = extra[e].data[src_idx]
             }
         }
     }
