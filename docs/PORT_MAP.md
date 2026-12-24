@@ -28,12 +28,14 @@ Reference copies (read-only, outside this repo):
 | `jxl/entropy_decode.blood` | `entropy_coding/decode.rs` (Histograms, SymbolReader, LZ77) | delegated (entropy subagent) |
 | `jxl/tf.blood` | `color/tf.rs` (scalar) | delegated (tf subagent) |
 | `jxl/transforms.blood` | `jxl_transforms` crate (`idct2d`, `reinterpreting_dct2d`, `transform.rs`, `transform_map.rs`) | delegated (transforms subagent) |
+| `jxl/modular_header.blood` | `headers/modular.rs` | done |
+| `jxl/modular_predict.blood` | `frame/modular/predict.rs` | done (golden test passes) |
+| `jxl/box.blood` | `api/box_parser.rs` (simplified full-buffer) | done (jxlc/jxlp/jbrd/Exif/xml/jumb/jxll) |
 | `jxl/quant_weights.blood` | `frame/quant_weights.rs` | pending |
 | `jxl/quantizer.blood` | `frame/quantizer.rs` | pending |
 | `jxl/coeff_order.blood` | `frame/coeff_order.rs` | pending |
 | `jxl/block_context_map.blood` | `frame/block_context_map.rs` | pending |
 | `jxl/color_correlation.blood` | `frame/color_correlation_map.rs` | pending |
-| `jxl/modular_header.blood` | `headers/modular.rs` (WeightedHeader, SqueezeParams, TransformId, Transform, GroupHeader) | pending |
 | `jxl/modular_tree.blood` | `frame/modular/tree.rs`, `flat_tree.rs` | pending |
 | `jxl/modular_predict.blood` | `frame/modular/predict.rs` | pending |
 | `jxl/modular_rct.blood` | `frame/modular/transforms/rct.rs` | pending |

@@ -1,0 +1,121 @@
+namespace jxl
+
+// ISO/IEC 18181-2 file format: box parsing.
+// Simplified full-buffer port of jxl-rs jxl/src/api/box_parser.rs
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+pub const CONTAINER_SIGNATURE: [u8; 12] = [0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a]
+
+/// Data extracted from a JPEG XL file (bare codestream or ISOBMFF container).
+pub struct JxlFile {
+    pub is_container: bool,
+    pub codestream: Vec<u8>,
+    pub jbrd: Vec<u8>,
+    pub exif: Vec<u8>,
+    pub xmp: Vec<u8>,
+    pub jumbf: Vec<u8>,
+    pub level: u32,
+}
+
+pub fn is_container(data: [u8]) -> bool {
+    if data.len() < 12 { return false }
+    for i in 0..12 {
+        if data[i] != CONTAINER_SIGNATURE[i] { return false }
+    }
+    true
+}
+
+pub fn is_bare_codestream(data: [u8]) -> bool {
+    data.len() >= 2 && data[0] == 0xff && data[1] == 0x0a
+}
+
+pub fn box_type_is(t: [u8; 4], name: str) -> bool {
+    if name.len() != 4 { return false }
+    t[0] == name.byte(0) && t[1] == name.byte(1) && t[2] == name.byte(2) && t[3] == name.byte(3)
+}
+
+priv fn be32(data: [u8], at: u64) -> u32 {
+    (data[at].to_u32() << 24) | (data[at + 1].to_u32() << 16) | (data[at + 2].to_u32() << 8) | data[at + 3].to_u32()
+}
+
+priv fn be64(data: [u8], at: u64) -> u64 {
+    (be32(data, at).to_u64() << 32) | be32(data, at + 4).to_u64()
+}
+
+/// Splits a JPEG XL file into its codestream and metadata boxes.
+pub fn parse_jxl_file(data: [u8]) -> JxlFile fails { Error } {
+    if is_bare_codestream(data) {
+        let cs: Vec<u8> = Vec.with_capacity(data.len())
+        for b in data { cs.push(b) }
+        return JxlFile { is_container: false, codestream: cs, jbrd: Vec.new(), exif: Vec.new(), xmp: Vec.new(), jumbf: Vec.new(), level: 0 }
+    }
+    if !is_container(data) { fail Error.InvalidSignature }
+
+    let codestream: Vec<u8> = Vec.new()
+    let jbrd: Vec<u8> = Vec.new()
+    let exif: Vec<u8> = Vec.new()
+    let xmp: Vec<u8> = Vec.new()
+    let jumbf: Vec<u8> = Vec.new()
+    let level: u32 = 0
+
+    let pos: u64 = 0
+    let saw_codestream: bool = false
+    while pos < data.len() {
+        if data.len() - pos < 8 { fail Error.InvalidBox }
+        let size32: u32 = be32(data, pos)
+        let ty: [u8; 4] = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]
+        let header_len: u64 = if size32 == 1 { 16 } else { 8 }
+        let size: u64 = if size32 == 0 {
+            data.len() - pos
+        } else if size32 == 1 {
+            if data.len() - pos < 16 { fail Error.InvalidBox }
+            be64(data, pos + 8)
+        } else {
+            size32.to_u64()
+        }
+        let payload_start: u64 = pos + header_len
+        if size < header_len { fail Error.InvalidBox }
+        let payload_len: u64 = size - header_len
+        if payload_start + payload_len > data.len() { fail Error.InvalidBox }
+
+        if box_type_is(ty, "jxlc") {
+            for i in payload_start..(payload_start + payload_len) { codestream.push(data[i]) }
+            saw_codestream = true
+        } else if box_type_is(ty, "jxlp") {
+            if payload_len < 4 { fail Error.InvalidBox }
+            let idx_raw: u32 = be32(data, payload_start)
+            let _idx: u32 = idx_raw & 0x7fff_ffff
+            for i in (payload_start + 4)..(payload_start + payload_len) { codestream.push(data[i]) }
+            if (idx_raw & 0x8000_0000) != 0 { saw_codestream = true }
+        } else if box_type_is(ty, "jbrd") {
+            for i in payload_start..(payload_start + payload_len) { jbrd.push(data[i]) }
+        } else if box_type_is(ty, "Exif") {
+            for i in payload_start..(payload_start + payload_len) { exif.push(data[i]) }
+        } else if box_type_is(ty, "xml ") {
+            for i in payload_start..(payload_start + payload_len) { xmp.push(data[i]) }
+        } else if box_type_is(ty, "jumb") {
+            for i in payload_start..(payload_start + payload_len) { jumbf.push(data[i]) }
+        } else if box_type_is(ty, "jxll") {
+            if payload_len == 1 { level = data[payload_start].to_u32() }
+        }
+        pos = payload_start + payload_len
+    }
+    if !saw_codestream && codestream.len() == 0 { fail Error.InvalidBox }
+    JxlFile { is_container: true, codestream, jbrd, exif, xmp, jumbf, level }
+}
+
+test "container signature detection" {
+    let sig: [u8; 12] = [0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a]
+    assert is_container(sig)
+    assert !is_bare_codestream(sig)
+    let bare: [u8; 4] = [0xff, 0x0a, 0xcb, 0x40]
+    assert is_bare_codestream(bare)
+    assert !is_container(bare)
+}
+
+test "parse bare codestream" {
+    let bare: [u8; 4] = [0xff, 0x0a, 0xcb, 0x40]
+    let f: JxlFile = parse_jxl_file(bare)?
+    assert !f.is_container
+    assert f.codestream.len() == 4
+}
