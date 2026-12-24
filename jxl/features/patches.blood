@@ -1,0 +1,640 @@
+namespace jxl
+
+// Patches: ISO/IEC 18181-1 C.4.5 and patch rendering.
+// Port of jxl-rs `jxl/src/features/patches.rs` and `jxl/src/render/stages/patches.rs`
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+// Simplified full-frame rendering: patches are drawn row by row with `perform_blending_row`.
+
+// Context numbers as specified in Section C.4.5, Listing C.2.
+pub const PATCH_CONTEXT_NUM_REF_PATCH: u64 = 0
+pub const PATCH_CONTEXT_REFERENCE_FRAME: u64 = 1
+pub const PATCH_CONTEXT_PATCH_SIZE: u64 = 2
+pub const PATCH_CONTEXT_PATCH_REFERENCE_POSITION: u64 = 3
+pub const PATCH_CONTEXT_PATCH_POSITION: u64 = 4
+pub const PATCH_CONTEXT_PATCH_BLEND_MODE: u64 = 5
+pub const PATCH_CONTEXT_PATCH_OFFSET: u64 = 6
+pub const PATCH_CONTEXT_PATCH_COUNT: u64 = 7
+pub const PATCH_CONTEXT_PATCH_ALPHA_CHANNEL: u64 = 8
+pub const PATCH_CONTEXT_PATCH_CLAMP: u64 = 9
+pub const PATCH_NUM_CONTEXTS: u64 = 10
+pub const MAX_STORED_FRAMES: u64 = 4
+pub const PATCH_NUM_BLEND_MODES: u32 = 8
+
+@derive(Copy, Eq)
+pub struct PatchPosition {
+    pub x: u64,
+    pub y: u64,
+    pub ref_pos_idx: u64,
+}
+
+@derive(Copy, Eq)
+pub struct PatchReferencePosition {
+    pub reference: u64,
+    pub x0: u64,
+    pub y0: u64,
+    pub xsize: u64,
+    pub ysize: u64,
+}
+
+@derive(Copy, Eq)
+pub struct PatchTreeNode {
+    pub left_child: i64,
+    pub right_child: i64,
+    pub y_center: u64,
+    pub start: u64,
+    pub num: u64,
+}
+
+@derive(Copy)
+priv struct PatchInterval {
+    idx: u64,
+    y0: u64,
+    y1: u64,
+}
+
+/// A saved reference frame as seen by patches.
+/// `present` is the counterpart of jxl-rs `Option<ReferenceFrame>`.
+pub struct ReferenceFrameInfo {
+    pub present: bool,
+    pub width: u64,
+    pub height: u64,
+    pub channels: Vec<ImageF32>,
+}
+
+pub struct PatchesDictionary {
+    pub positions: Vec<PatchPosition>,
+    pub ref_positions: Vec<PatchReferencePosition>,
+    pub blendings: Vec<PatchBlending>,
+    pub blendings_stride: u64,
+    pub shift: u64,
+    pub patch_tree: Vec<PatchTreeNode>,
+    pub num_patches: Vec<u64>,
+    pub sorted_patches_y0: Vec<(u64, u64)>,
+    pub sorted_patches_y1: Vec<(u64, u64)>,
+    /// Extra channel metadata used for blending.
+    /// `read_patches` has no metadata parameter, so it fills this with
+    /// `ExtraChannelInfo.default()` (Alpha, non-associated) per extra channel;
+    /// callers may overwrite entries before `draw`.
+    pub extra_channel_info: Vec<ExtraChannelInfo>,
+}
+
+pub fn PatchesDictionary.default(num_extra_channels: u64) -> PatchesDictionary {
+    let ec_info: Vec<ExtraChannelInfo> = Vec.with_capacity(num_extra_channels)
+    for _ in 0..num_extra_channels {
+        ec_info.push(ExtraChannelInfo.default())
+    }
+    PatchesDictionary {
+        positions: Vec.new(),
+        ref_positions: Vec.new(),
+        blendings: Vec.new(),
+        blendings_stride: num_extra_channels + 1,
+        shift: 0,
+        patch_tree: Vec.new(),
+        num_patches: Vec.new(),
+        sorted_patches_y0: Vec.new(),
+        sorted_patches_y1: Vec.new(),
+        extra_channel_info: ec_info,
+    }
+}
+
+// ── Blend mode helpers ───────────────────────────────────────────────────────────────────────
+
+priv fn patch_blend_mode_from_u32(v: u32) -> PatchBlendMode fails { Error } {
+    if v == 0 { return PatchBlendMode.None }
+    if v == 1 { return PatchBlendMode.Replace }
+    if v == 2 { return PatchBlendMode.Add }
+    if v == 3 { return PatchBlendMode.Mul }
+    if v == 4 { return PatchBlendMode.BlendAbove }
+    if v == 5 { return PatchBlendMode.BlendBelow }
+    if v == 6 { return PatchBlendMode.AlphaWeightedAddAbove }
+    if v == 7 { return PatchBlendMode.AlphaWeightedAddBelow }
+    fail Error.PatchesInvalidBlendMode
+}
+
+priv fn patch_blend_mode_uses_alpha(mode: PatchBlendMode) -> bool {
+    mode is .BlendAbove || mode is .BlendBelow || mode is .AlphaWeightedAddAbove || mode is .AlphaWeightedAddBelow
+}
+
+priv fn patch_blend_mode_uses_clamp(mode: PatchBlendMode) -> bool {
+    patch_blend_mode_uses_alpha(mode) || mode is .Mul
+}
+
+// ── Geometry helpers ─────────────────────────────────────────────────────────────────────────
+
+/// Nearest-grid alignment, with ties towards positive infinity.
+/// Port of jxl-rs `image/downsample.rs` `align_origin`.
+priv fn align_origin(origin: u64, shift: u64) -> u64 {
+    if shift == 0 { origin } else { (origin + (1u64 << (shift - 1).to_u32())) >> shift.to_u32() }
+}
+
+priv fn sort_intervals_by_y0(mut intervals: Vec<PatchInterval>, start: u64, end: u64) {
+    if end <= start + 1 { return }
+    let sub: Vec<PatchInterval> = intervals.slice(start, end)
+    sub.sort_by { a, b => a.y0.cmp(b.y0) }
+    for i in 0..sub.len() { intervals[start + i] = sub[i] }
+}
+
+priv fn sort_intervals_by_y1(mut intervals: Vec<PatchInterval>, start: u64, end: u64) {
+    if end <= start + 1 { return }
+    let sub: Vec<PatchInterval> = intervals.slice(start, end)
+    sub.sort_by { a, b => a.y1.cmp(b.y1) }
+    for i in 0..sub.len() { intervals[start + i] = sub[i] }
+}
+
+pub fn PatchesDictionary.area_limit(num_pixels: u64, level5_limits: bool) -> u64 {
+    let mult: u64 = if level5_limits { 8 } else { 1024 }
+    let prod: u64 = mult.saturating_mul(num_pixels)
+    let min_limit: u64 = 1048576
+    if prod > min_limit { prod } else { min_limit }
+}
+
+pub fn PatchesDictionary.apply_patch_delta(prev: u64, delta: i32, limit: u64) -> u64 fails { Error } {
+    if delta >= 0 {
+        let d: u64 = delta.to_u64()
+        if prev > std.u64.MAX - d {
+            fail Error.PatchesOutOfBounds
+        }
+        return prev + d
+    }
+    let magnitude: u64 = (-delta.to_i64()).to_u64()
+    if magnitude > prev {
+        fail Error.PatchesInvalidDelta
+    }
+    prev - magnitude
+}
+
+// ── Reading ───────────────────────────────────────────────────────────────────────────────────
+
+/// Port of jxl-rs `PatchesDictionary::read_internal`.
+/// `reference_frames` is one entry per saved reference frame (0..4).
+pub fn read_patches(
+    mut br: BitReader,
+    xsize: u64,
+    ysize: u64,
+    num_extra_channels: u64,
+    extra_channel_shift: u64,
+    reference_frames: Vec<ReferenceFrameInfo>,
+    level5_limits: bool,
+    mut lz77_scratch: Vec<u32>,
+) -> PatchesDictionary fails { Error } {
+    let blendings_stride: u64 = num_extra_channels + 1
+    let patches_histograms: Histograms = Histograms.decode(PATCH_NUM_CONTEXTS, mut br, true, mut lz77_scratch)?
+    let patches_reader: SymbolReader = SymbolReader.new(patches_histograms, mut br, .None, mut lz77_scratch)?
+    let num_ref_patch: u64 =
+        patches_reader.read_unsigned(patches_histograms, mut br, PATCH_CONTEXT_NUM_REF_PATCH)?.to_u64()
+    let num_pixels: u64 = xsize * ysize
+    let max_ref_patches: u64 = 1024 + num_pixels / 4
+    let max_patches: u64 = max_ref_patches * 4
+    let max_blending_infos: u64 = max_patches * 4
+    if num_ref_patch > max_ref_patches {
+        fail Error.PatchesTooMany
+    }
+    let total_patches: u64 = 0
+    let next_size: u64 = 1
+    let positions: Vec<PatchPosition> = Vec.new()
+    let blendings: Vec<PatchBlending> = Vec.new()
+    let ref_positions: Vec<PatchReferencePosition> = Vec.with_capacity(num_ref_patch)
+    let max_patch_area: u64 = PatchesDictionary.area_limit(num_pixels, level5_limits)
+    let total_patch_area: u64 = 0
+    for _ in 0..num_ref_patch {
+        let reference: u64 =
+            patches_reader.read_unsigned(patches_histograms, mut br, PATCH_CONTEXT_REFERENCE_FRAME)?.to_u64()
+        if reference >= MAX_STORED_FRAMES {
+            fail Error.PatchesRefTooLarge
+        }
+        let x0: u64 =
+            patches_reader.read_unsigned(patches_histograms, mut br, PATCH_CONTEXT_PATCH_REFERENCE_POSITION)?.to_u64()
+        let y0: u64 =
+            patches_reader.read_unsigned(patches_histograms, mut br, PATCH_CONTEXT_PATCH_REFERENCE_POSITION)?.to_u64()
+        let ref_pos_xsize: u64 =
+            patches_reader.read_unsigned(patches_histograms, mut br, PATCH_CONTEXT_PATCH_SIZE)?.to_u64().saturating_add(1)
+        let ref_pos_ysize: u64 =
+            patches_reader.read_unsigned(patches_histograms, mut br, PATCH_CONTEXT_PATCH_SIZE)?.to_u64().saturating_add(1)
+        if reference >= reference_frames.len() {
+            fail Error.PatchesInvalidReference
+        }
+        let reference_frame: ReferenceFrameInfo = reference_frames[reference]
+        if !reference_frame.present {
+            fail Error.PatchesInvalidReference
+        }
+        // shortcut: ReferenceFrameInfo does not carry saved_before_color_transform;
+        // a present reference frame is treated as saved before color transform.
+        if x0 > std.u64.MAX - ref_pos_xsize || x0 + ref_pos_xsize > reference_frame.width {
+            fail Error.PatchesInvalidPosition
+        }
+        if y0 > std.u64.MAX - ref_pos_ysize || y0 + ref_pos_ysize > reference_frame.height {
+            fail Error.PatchesInvalidPosition
+        }
+        let id_count: u64 =
+            patches_reader.read_unsigned(patches_histograms, mut br, PATCH_CONTEXT_PATCH_COUNT)?.to_u64().saturating_add(1)
+        if id_count > max_patches + 1 {
+            fail Error.PatchesTooMany
+        }
+        total_patches = total_patches.saturating_add(id_count)
+        let patch_area: u64 = id_count.saturating_mul(ref_pos_xsize.saturating_mul(ref_pos_ysize))
+        total_patch_area = total_patch_area.saturating_add(patch_area)
+        if total_patch_area > max_patch_area {
+            // jxl-rs reports Error::LevelLimitExceeded; Blood has no matching variant.
+            fail Error.Other
+        }
+        if total_patches > max_patches {
+            fail Error.PatchesTooMany
+        }
+        if next_size < total_patches {
+            next_size *= 2
+            if next_size > max_patches { next_size = max_patches }
+        }
+        if next_size.saturating_mul(blendings_stride) > max_blending_infos {
+            fail Error.PatchesTooMany
+        }
+        for i in 0..id_count {
+            let pos_x: u64 = 0
+            let pos_y: u64 = 0
+            if i == 0 {
+                pos_x = patches_reader.read_unsigned(patches_histograms, mut br, PATCH_CONTEXT_PATCH_POSITION)?.to_u64()
+                pos_y = patches_reader.read_unsigned(patches_histograms, mut br, PATCH_CONTEXT_PATCH_POSITION)?.to_u64()
+            } else {
+                let prev: PatchPosition = positions[positions.len() - 1]
+                let delta_x: i32 = patches_reader.read_signed(patches_histograms, mut br, PATCH_CONTEXT_PATCH_OFFSET)?
+                pos_x = PatchesDictionary.apply_patch_delta(prev.x, delta_x, xsize)?
+                let delta_y: i32 = patches_reader.read_signed(patches_histograms, mut br, PATCH_CONTEXT_PATCH_OFFSET)?
+                pos_y = PatchesDictionary.apply_patch_delta(prev.y, delta_y, ysize)?
+            }
+            if pos_x > std.u64.MAX - ref_pos_xsize || pos_x + ref_pos_xsize > xsize {
+                fail Error.PatchesOutOfBounds
+            }
+            if pos_y > std.u64.MAX - ref_pos_ysize || pos_y + ref_pos_ysize > ysize {
+                fail Error.PatchesOutOfBounds
+            }
+            for _j in 0..blendings_stride {
+                let alpha_channel: u32 = 0
+                let clamp: bool = false
+                let maybe_blend_mode: u32 =
+                    patches_reader.read_unsigned(patches_histograms, mut br, PATCH_CONTEXT_PATCH_BLEND_MODE)?
+                let blend_mode: PatchBlendMode = patch_blend_mode_from_u32(maybe_blend_mode)?
+                if patch_blend_mode_uses_alpha(blend_mode) && blendings_stride > 2 {
+                    alpha_channel =
+                        patches_reader.read_unsigned(patches_histograms, mut br, PATCH_CONTEXT_PATCH_ALPHA_CHANNEL)?
+                    if alpha_channel.to_u64() >= num_extra_channels {
+                        fail Error.PatchesInvalidAlphaChannel
+                    }
+                }
+                if patch_blend_mode_uses_clamp(blend_mode) {
+                    clamp = patches_reader.read_unsigned(patches_histograms, mut br, PATCH_CONTEXT_PATCH_CLAMP)? != 0
+                }
+                blendings.push(PatchBlending { mode: blend_mode, alpha_channel, clamp, factor: 0 })
+            }
+            positions.push(PatchPosition { x: pos_x, y: pos_y, ref_pos_idx: ref_positions.len() })
+        }
+        ref_positions.push(PatchReferencePosition {
+            reference,
+            x0,
+            y0,
+            xsize: ref_pos_xsize,
+            ysize: ref_pos_ysize,
+        })
+    }
+    patches_reader.reclaim_lz77_scratch(mut lz77_scratch)
+    patches_reader.check_final_state(patches_histograms, mut br)?
+    let ec_info: Vec<ExtraChannelInfo> = Vec.with_capacity(num_extra_channels)
+    for _ in 0..num_extra_channels {
+        ec_info.push(ExtraChannelInfo.default())
+    }
+    let patches_dict: PatchesDictionary = PatchesDictionary {
+        positions,
+        ref_positions,
+        blendings,
+        blendings_stride,
+        shift: extra_channel_shift,
+        patch_tree: Vec.new(),
+        num_patches: Vec.new(),
+        sorted_patches_y0: Vec.new(),
+        sorted_patches_y1: Vec.new(),
+        extra_channel_info: ec_info,
+    }
+    PatchesDictionary.compute_patch_tree(mut patches_dict)?
+    patches_dict
+}
+
+// ── Patch tree ──────────────────────────────────────────────────────────────────────────────
+
+/// Port of jxl-rs `PatchesDictionary::compute_patch_tree`.
+pub fn PatchesDictionary.compute_patch_tree(mut p: PatchesDictionary) -> () fails { Error } {
+    p.patch_tree.clear()
+    p.num_patches.clear()
+    p.sorted_patches_y0.clear()
+    p.sorted_patches_y1.clear()
+    if p.positions.len() == 0 { return }
+
+    let intervals: Vec<PatchInterval> = Vec.with_capacity(p.positions.len())
+    for i in 0..p.positions.len() {
+        let pos: PatchPosition = p.positions[i]
+        if pos.ref_pos_idx >= p.ref_positions.len() { fail Error.PatchesInvalidReference }
+        let ref_pos: PatchReferencePosition = p.ref_positions[pos.ref_pos_idx]
+        if ref_pos.xsize > 0 && ref_pos.ysize > 0 {
+            let y0: u64 = align_origin(pos.y, p.shift)
+            intervals.push(PatchInterval { idx: i, y0, y1: y0 + shrc(ref_pos.ysize, p.shift) })
+        }
+    }
+    let intervals_len: u64 = intervals.len()
+
+    sort_intervals_by_y1(mut intervals, 0, intervals_len)
+    let max_y1: u64 = if intervals_len > 0 { intervals[intervals_len - 1].y1 } else { 0 }
+    for _ in 0..max_y1 { p.num_patches.push(0) }
+    let diff: Vec<i64> = Vec.with_capacity(max_y1 + 1)
+    for _ in 0..(max_y1 + 1) { diff.push(0) }
+    for i in 0..intervals_len {
+        let iv: PatchInterval = intervals[i]
+        diff[iv.y0] += 1
+        diff[iv.y1] -= 1
+    }
+    let count: i64 = 0
+    for y in 0..max_y1 {
+        count += diff[y]
+        p.num_patches[y] = count.to_u64()
+    }
+
+    p.patch_tree.push(PatchTreeNode {
+        left_child: 0,
+        right_child: 0,
+        y_center: 0,
+        start: 0,
+        num: intervals_len,
+    })
+    let next: u64 = 0
+    while next < p.patch_tree.len() {
+        let start: u64 = p.patch_tree[next].start
+        let end: u64 = start + p.patch_tree[next].num
+
+        // Choose the y_center for this node to be the median of interval starts.
+        sort_intervals_by_y0(mut intervals, start, end)
+        let middle_idx: u64 = start + p.patch_tree[next].num / 2
+        let y_center: u64 = intervals[middle_idx].y0
+        p.patch_tree[next].y_center = y_center
+
+        // Divide the intervals in [start, end) into three groups.
+        let right_start: u64 = middle_idx
+        while right_start < end && intervals[right_start].y0 == y_center {
+            right_start += 1
+        }
+        sort_intervals_by_y1(mut intervals, start, right_start)
+        let left_end: u64 = right_start
+        while left_end > start && intervals[left_end - 1].y1 > y_center {
+            left_end -= 1
+        }
+
+        // Fill in sorted_patches_y0_ and sorted_patches_y1_ for the current node.
+        p.patch_tree[next].num = right_start - left_end
+        p.patch_tree[next].start = p.sorted_patches_y0.len()
+        for k in 0..(right_start - left_end) {
+            let i: u64 = right_start - 1 - k
+            p.sorted_patches_y1.push((intervals[i].y1, intervals[i].idx))
+        }
+        sort_intervals_by_y0(mut intervals, left_end, right_start)
+        for k in left_end..right_start {
+            p.sorted_patches_y0.push((intervals[k].y0, intervals[k].idx))
+        }
+
+        p.patch_tree[next].left_child = -1
+        p.patch_tree[next].right_child = -1
+        if left_end > start {
+            let left: PatchTreeNode = PatchTreeNode {
+                left_child: 0,
+                right_child: 0,
+                y_center: 0,
+                start: start,
+                num: left_end - start,
+            }
+            p.patch_tree[next].left_child = p.patch_tree.len().to_i64()
+            p.patch_tree.push(left)
+        }
+        if right_start < end {
+            let right: PatchTreeNode = PatchTreeNode {
+                left_child: 0,
+                right_child: 0,
+                y_center: 0,
+                start: right_start,
+                num: end - right_start,
+            }
+            p.patch_tree[next].right_child = p.patch_tree.len().to_i64()
+            p.patch_tree.push(right)
+        }
+        next += 1
+    }
+}
+
+/// Port of jxl-rs `PatchesDictionary::set_patches_for_row`.
+/// Clears `patches_for_row_result` then fills it with sorted patch indices for row `y`.
+pub fn PatchesDictionary.set_patches_for_row(
+    p: PatchesDictionary,
+    y: u64,
+    mut patches_for_row_result: Vec<u64>,
+) -> () {
+    patches_for_row_result.clear()
+    if p.num_patches.len() <= y || p.num_patches[y] == 0 { return }
+
+    let tree_idx: i64 = 0
+    while tree_idx != -1 {
+        if tree_idx < 0 || tree_idx.to_u64() >= p.patch_tree.len() { break }
+        let node: PatchTreeNode = p.patch_tree[tree_idx.to_u64()]
+        if y <= node.y_center {
+            for i in 0..node.num {
+                let pt: (u64, u64) = p.sorted_patches_y0[node.start + i]
+                if y < pt.0 { break }
+                patches_for_row_result.push(pt.1)
+            }
+            if y < node.y_center { tree_idx = node.left_child } else { tree_idx = -1 }
+        } else {
+            for i in 0..node.num {
+                let pt: (u64, u64) = p.sorted_patches_y1[node.start + i]
+                if y >= pt.0 { break }
+                patches_for_row_result.push(pt.1)
+            }
+            tree_idx = node.right_child
+        }
+    }
+    patches_for_row_result.sort()
+}
+
+// ── Drawing ────────────────────────────────────────────────────────────────────────────────
+
+priv fn sample_patch_value(
+    ref_frame: ReferenceFrameInfo,
+    channel: u64,
+    sx0: u64,
+    sx1: u64,
+    sy0: u64,
+    sy1: u64,
+    alpha_channel: Option<u64>,
+    clamp: bool,
+) -> f32 fails { Error } {
+    let img: ImageF32 = ref_frame.channels[channel]
+    if sx1 > img.width || sy1 > img.height {
+        fail Error.PatchesOutOfBounds
+    }
+    let sum: f32 = 0.0
+    let weight: f32 = 0.0
+    if alpha_channel is .Some(alpha_c) {
+        let alpha_img: ImageF32 = ref_frame.channels[alpha_c]
+        if sx1 > alpha_img.width || sy1 > alpha_img.height {
+            fail Error.PatchesOutOfBounds
+        }
+        for sy in sy0..sy1 {
+            for sx in sx0..sx1 {
+                let sample: f32 = img.data[sy * img.width + sx]
+                let a: f32 = alpha_img.data[sy * alpha_img.width + sx]
+                if clamp {
+                    a = std.f32.clamp(a, 0.0, 1.0)
+                } else {
+                    a = std.f32.max(a, 0.0)
+                }
+                sum += sample * a
+                weight += a
+            }
+        }
+    } else {
+        for sy in sy0..sy1 {
+            for sx in sx0..sx1 {
+                sum += img.data[sy * img.width + sx]
+                weight += 1.0
+            }
+        }
+    }
+    if weight > 0.0 { sum / weight } else { 0.0 }
+}
+
+priv fn draw_patch_row(
+    p: PatchesDictionary,
+    pos_idx: u64,
+    y: u64,
+    frame_w: u64,
+    mut channels: Vec<ImageF32>,
+    reference_frames: Vec<ReferenceFrameInfo>,
+) -> () fails { Error } {
+    let stride: u64 = p.blendings_stride
+    let num_ec: u64 = p.extra_channel_info.len()
+    let total: u64 = 3 + num_ec
+    if pos_idx >= p.positions.len() { fail Error.Other }
+    let pos: PatchPosition = p.positions[pos_idx]
+    if pos.ref_pos_idx >= p.ref_positions.len() { fail Error.PatchesInvalidReference }
+    let ref_pos: PatchReferencePosition = p.ref_positions[pos.ref_pos_idx]
+    if ref_pos.reference >= reference_frames.len() { fail Error.PatchesInvalidReference }
+    let ref_frame: ReferenceFrameInfo = reference_frames[ref_pos.reference]
+    if !ref_frame.present { fail Error.PatchesInvalidReference }
+    if ref_frame.channels.len() < total { fail Error.InvalidChannelCount }
+
+    let shift: u64 = p.shift
+    let block: u64 = 1u64 << shift.to_u32()
+    let x_start: u64 = align_origin(pos.x, shift)
+    let y_start: u64 = align_origin(pos.y, shift)
+    let patch_w: u64 = shrc(ref_pos.xsize, shift)
+    let patch_h: u64 = shrc(ref_pos.ysize, shift)
+    if y < y_start || y >= y_start + patch_h { return }
+    if x_start >= frame_w { return }
+    let x_end: u64 = if x_start + patch_w > frame_w { frame_w } else { x_start + patch_w }
+    if x_start >= x_end { return }
+    let width: u64 = x_end - x_start
+
+    let blending_idx: u64 = pos_idx * stride
+    if blending_idx + stride > p.blendings.len() { fail Error.Other }
+    let color_blending: PatchBlending = p.blendings[blending_idx]
+    let ec_blendings: Vec<PatchBlending> = Vec.with_capacity(num_ec)
+    for i in 0..num_ec {
+        ec_blendings.push(p.blendings[blending_idx + 1 + i])
+    }
+
+    let bg_row: Vec<Vec<f32>> = Vec.with_capacity(total)
+    let fg_row: Vec<Vec<f32>> = Vec.with_capacity(total)
+    for c in 0..total {
+        let channel_blending_idx: u64 = if c < 3 { blending_idx } else { blending_idx + c - 2 }
+        if channel_blending_idx >= p.blendings.len() { fail Error.Other }
+        let channel_blending: PatchBlending = p.blendings[channel_blending_idx]
+
+        let alpha_premultiplied: bool = false
+        if num_ec != 0
+            && (channel_blending.mode is .BlendAbove || channel_blending.mode is .BlendBelow) {
+            let alpha_ch: u64 = channel_blending.alpha_channel.to_u64()
+            if alpha_ch >= num_ec { fail Error.PatchesInvalidAlphaChannel }
+            alpha_premultiplied = p.extra_channel_info[alpha_ch].alpha_associated
+        }
+        let weight_by_alpha: bool = shift > 0
+            && num_ec != 0
+            && !alpha_premultiplied
+            && (channel_blending.mode is .BlendAbove
+                || channel_blending.mode is .BlendBelow
+                || channel_blending.mode is .AlphaWeightedAddAbove)
+            && c != 3 + channel_blending.alpha_channel.to_u64()
+
+        let b: Vec<f32> = Vec.with_capacity(width)
+        let f: Vec<f32> = Vec.with_capacity(width)
+        for x in 0..width {
+            let ox: u64 = x_start + x
+            if y >= channels[c].height || ox >= channels[c].width { fail Error.Other }
+            let bidx: u64 = y * channels[c].width + ox
+            if bidx >= channels[c].data.len() { fail Error.Other }
+            b.push(channels[c].data[bidx])
+
+            let sx0: u64 = ref_pos.x0 + (ox - x_start) * block
+            let sx_off: u64 = (ox - x_start + 1) * block
+            let capped_x: u64 = if sx_off < ref_pos.xsize { sx_off } else { ref_pos.xsize }
+            let sx1: u64 = ref_pos.x0 + capped_x
+            let sy0: u64 = ref_pos.y0 + (y - y_start) * block
+            let sy_off: u64 = (y - y_start + 1) * block
+            let capped_y: u64 = if sy_off < ref_pos.ysize { sy_off } else { ref_pos.ysize }
+            let sy1: u64 = ref_pos.y0 + capped_y
+
+            if weight_by_alpha {
+                let alpha_c: u64 = 3 + channel_blending.alpha_channel.to_u64()
+                if alpha_c >= ref_frame.channels.len() { fail Error.PatchesInvalidAlphaChannel }
+                f.push(sample_patch_value(
+                    ref_frame,
+                    c,
+                    sx0,
+                    sx1,
+                    sy0,
+                    sy1,
+                    .Some(alpha_c),
+                    channel_blending.clamp,
+                )?)
+            } else {
+                f.push(sample_patch_value(ref_frame, c, sx0, sx1, sy0, sy1, .None, false)?)
+            }
+        }
+        bg_row.push(b)
+        fg_row.push(f)
+    }
+
+    perform_blending_row(mut bg_row, fg_row, color_blending, ec_blendings, p.extra_channel_info)?
+    for c in 0..total {
+        for x in 0..width {
+            let bidx: u64 = y * channels[c].width + (x_start + x)
+            channels[c].data[bidx] = bg_row[c][x]
+        }
+    }
+}
+
+/// Draws all patches of the dictionary into the full-frame channel planes.
+/// `channels` holds 3 color planes followed by one plane per extra channel.
+pub fn PatchesDictionary.draw(
+    p: PatchesDictionary,
+    mut channels: Vec<ImageF32>,
+    reference_frames: Vec<ReferenceFrameInfo>,
+) -> () fails { Error } {
+    let num_ec: u64 = p.extra_channel_info.len()
+    let total: u64 = 3 + num_ec
+    if channels.len() < total { fail Error.InvalidChannelCount }
+    if p.blendings_stride != num_ec + 1 { fail Error.Other }
+    if p.positions.len() == 0 { return }
+    let frame_w: u64 = channels[0].width
+    let frame_h: u64 = channels[0].height
+    for c in 0..total {
+        if channels[c].width != frame_w || channels[c].height != frame_h { fail Error.Other }
+    }
+    for y in 0..frame_h {
+        let patch_indices: Vec<u64> = Vec.new()
+        p.set_patches_for_row(y, mut patch_indices)
+        for k in 0..patch_indices.len() {
+            draw_patch_row(p, patch_indices[k], y, frame_w, mut channels, reference_frames)?
+        }
+    }
+}

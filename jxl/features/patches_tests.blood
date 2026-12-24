@@ -1,0 +1,838 @@
+namespace jxl
+
+// Tests ported from jxl-rs `jxl/src/features/patches.rs` and
+// `jxl/src/render/stages/patches.rs`
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+priv const PATCHES_TEST_ABS_DELTA: f32 = 1e-6
+
+priv fn patches_test_assert_close(actual: f32, expected: f32) {
+    assert(std.f32.abs(actual - expected) <= PATCHES_TEST_ABS_DELTA)
+}
+
+priv fn patches_test_blank_ref(width: u64, height: u64, num_channels: u64) -> ReferenceFrameInfo {
+    let channels: Vec<ImageF32> = Vec.with_capacity(num_channels)
+    for _ in 0..num_channels {
+        channels.push(ImageF32.new(width, height))
+    }
+    ReferenceFrameInfo { present: true, width, height, channels }
+}
+
+priv fn patches_test_ref_frame_from_rows(channel_rows: Vec<Vec<f32>>) -> ReferenceFrameInfo {
+    let width: u64 = channel_rows[0].len()
+    let channels: Vec<ImageF32> = Vec.with_capacity(channel_rows.len())
+    for c in 0..channel_rows.len() {
+        let img: ImageF32 = ImageF32.new(width, 1)
+        for x in 0..width {
+            ImageF32.set(mut img, x, 0, channel_rows[c][x])
+        }
+        channels.push(img)
+    }
+    ReferenceFrameInfo { present: true, width, height: 1, channels }
+}
+
+priv fn patches_test_blending(mode: PatchBlendMode, alpha_channel: u32, clamp: bool) -> PatchBlending {
+    PatchBlending { mode, alpha_channel, clamp, factor: 0 }
+}
+
+priv fn patches_test_dict(
+    positions: Vec<PatchPosition>,
+    ref_positions: Vec<PatchReferencePosition>,
+    blendings: Vec<PatchBlending>,
+    num_extra_channels: u64,
+) -> PatchesDictionary fails { Error } {
+    let dict: PatchesDictionary = PatchesDictionary.default(num_extra_channels)
+    dict.positions = positions.clone()
+    dict.ref_positions = ref_positions.clone()
+    dict.blendings = blendings.clone()
+    PatchesDictionary.compute_patch_tree(mut dict)?
+    dict
+}
+
+priv fn patches_test_row_values(vals: Vec<f32>, width: u64) -> Vec<ImageF32> {
+    let channels: Vec<ImageF32> = Vec.with_capacity(vals.len())
+    for v in vals {
+        let img: ImageF32 = ImageF32.new(width, 1)
+        ImageF32.fill(mut img, v)
+        channels.push(img)
+    }
+    channels
+}
+
+// ── read_internal tests ──────────────────────────────────────────────────────────────────────
+
+test "read single patch dict" {
+    let data: [u8] = [0x12, 0x4a, 0x8c, 0x63, 0x13, 0x01, 0xa6, 0x53, 0x01]
+    let br = BitReader.new(data)
+    let refs: Vec<ReferenceFrameInfo> = Vec.new()
+    refs.push(patches_test_blank_ref(1024, 1024, 1))
+    let scratch: Vec<u32> = Vec.new()
+    let got: PatchesDictionary = read_patches(mut br, 1024, 1024, 0, 0, refs, true, mut scratch)?
+
+    assert(got.positions.len() == 1)
+    assert(got.positions[0].x == 10)
+    assert(got.positions[0].y == 20)
+    assert(got.positions[0].ref_pos_idx == 0)
+    assert(got.ref_positions.len() == 1)
+    assert(got.ref_positions[0].reference == 0)
+    assert(got.ref_positions[0].x0 == 0)
+    assert(got.ref_positions[0].y0 == 0)
+    assert(got.ref_positions[0].xsize == 1)
+    assert(got.ref_positions[0].ysize == 1)
+    assert(got.blendings.len() == 1)
+    assert(got.blendings[0].mode is .Add)
+    assert(got.blendings[0].alpha_channel == 0)
+    assert(!got.blendings[0].clamp)
+    assert(got.blendings[0].factor == 0)
+    assert(got.blendings_stride == 1)
+    assert(got.shift == 0)
+    assert(got.num_patches.len() == 21)
+    for i in 0..20 { assert(got.num_patches[i] == 0) }
+    assert(got.num_patches[20] == 1)
+    assert(got.patch_tree.len() == 1)
+    assert(got.patch_tree[0].left_child == -1)
+    assert(got.patch_tree[0].right_child == -1)
+    assert(got.patch_tree[0].y_center == 20)
+    assert(got.patch_tree[0].start == 0)
+    assert(got.patch_tree[0].num == 1)
+    assert(got.sorted_patches_y0.len() == 1)
+    assert(got.sorted_patches_y0[0].0 == 20 && got.sorted_patches_y0[0].1 == 0)
+    assert(got.sorted_patches_y1.len() == 1)
+    assert(got.sorted_patches_y1[0].0 == 21 && got.sorted_patches_y1[0].1 == 0)
+}
+
+test "read multi patch dict" {
+    let data: [u8] = [0x12, 0xc6, 0x26, 0x3f, 0x08, 0x4e, 0xb6, 0x0d, 0xf2, 0xde, 0xb6, 0x6d]
+    let br = BitReader.new(data)
+    let refs: Vec<ReferenceFrameInfo> = Vec.new()
+    refs.push(patches_test_blank_ref(1024, 1024, 1))
+    let scratch: Vec<u32> = Vec.new()
+    let got: PatchesDictionary = read_patches(mut br, 1024, 1024, 2, 0, refs, true, mut scratch)?
+
+    assert(got.positions.len() == 2)
+    assert(got.positions[0].x == 0 && got.positions[0].y == 0 && got.positions[0].ref_pos_idx == 0)
+    assert(got.positions[1].x == 5 && got.positions[1].y == 5 && got.positions[1].ref_pos_idx == 1)
+    assert(got.ref_positions.len() == 2)
+    assert(got.ref_positions[0].reference == 0 && got.ref_positions[0].x0 == 0 && got.ref_positions[0].y0 == 0)
+    assert(got.ref_positions[0].xsize == 2 && got.ref_positions[0].ysize == 1)
+    assert(got.ref_positions[1].reference == 0 && got.ref_positions[1].x0 == 0 && got.ref_positions[1].y0 == 0)
+    assert(got.ref_positions[1].xsize == 1 && got.ref_positions[1].ysize == 2)
+    assert(got.blendings.len() == 6)
+    assert(got.blendings[0].mode is .BlendAbove)
+    assert(got.blendings[0].alpha_channel == 1)
+    assert(!got.blendings[0].clamp)
+    for i in 1..6 {
+        assert(got.blendings[i].mode is .Mul)
+        assert(got.blendings[i].alpha_channel == 0)
+        assert(got.blendings[i].clamp)
+    }
+    assert(got.blendings_stride == 3)
+    assert(got.num_patches.len() == 7)
+    assert(got.num_patches[0] == 1)
+    assert(got.num_patches[1] == 0)
+    assert(got.num_patches[2] == 0)
+    assert(got.num_patches[3] == 0)
+    assert(got.num_patches[4] == 0)
+    assert(got.num_patches[5] == 1)
+    assert(got.num_patches[6] == 1)
+    assert(got.patch_tree.len() == 2)
+    assert(got.patch_tree[0].left_child == 1 && got.patch_tree[0].right_child == -1)
+    assert(got.patch_tree[0].y_center == 5 && got.patch_tree[0].start == 0 && got.patch_tree[0].num == 1)
+    assert(got.patch_tree[1].left_child == -1 && got.patch_tree[1].right_child == -1)
+    assert(got.patch_tree[1].y_center == 0 && got.patch_tree[1].start == 1 && got.patch_tree[1].num == 1)
+    assert(got.sorted_patches_y0.len() == 2)
+    assert(got.sorted_patches_y0[0].0 == 5 && got.sorted_patches_y0[0].1 == 1)
+    assert(got.sorted_patches_y0[1].0 == 0 && got.sorted_patches_y0[1].1 == 0)
+    assert(got.sorted_patches_y1.len() == 2)
+    assert(got.sorted_patches_y1[0].0 == 7 && got.sorted_patches_y1[0].1 == 1)
+    assert(got.sorted_patches_y1[1].0 == 1 && got.sorted_patches_y1[1].1 == 0)
+    assert(got.shift == 0)
+}
+
+test "read large patch dict" {
+    let data: [u8] = [0x12, 0x4e, 0x50, 0x76, 0xeb, 0x41, 0x0d, 0x7e, 0xe5, 0x8e, 0xd2, 0x5d, 0x01]
+    let br = BitReader.new(data)
+    let refs: Vec<ReferenceFrameInfo> = Vec.new()
+    refs.push(patches_test_blank_ref(1024, 1024, 1))
+    let scratch: Vec<u32> = Vec.new()
+    let got: PatchesDictionary = read_patches(mut br, 1024, 1024, 1, 0, refs, true, mut scratch)?
+
+    assert(got.positions.len() == 1)
+    assert(got.positions[0].x == 2 && got.positions[0].y == 3 && got.positions[0].ref_pos_idx == 0)
+    assert(got.ref_positions.len() == 1)
+    assert(got.ref_positions[0].reference == 0 && got.ref_positions[0].x0 == 0 && got.ref_positions[0].y0 == 0)
+    assert(got.ref_positions[0].xsize == 300 && got.ref_positions[0].ysize == 200)
+    assert(got.blendings.len() == 2)
+    assert(got.blendings[0].mode is .AlphaWeightedAddBelow)
+    assert(got.blendings[0].alpha_channel == 0 && !got.blendings[0].clamp)
+    assert(got.blendings[1].mode is .Mul)
+    assert(got.blendings[1].alpha_channel == 0 && !got.blendings[1].clamp)
+    assert(got.blendings_stride == 2)
+    assert(got.num_patches.len() == 203)
+    assert(got.num_patches[0] == 0 && got.num_patches[1] == 0 && got.num_patches[2] == 0)
+    for i in 3..203 { assert(got.num_patches[i] == 1) }
+    assert(got.patch_tree.len() == 1)
+    assert(got.patch_tree[0].left_child == -1 && got.patch_tree[0].right_child == -1)
+    assert(got.patch_tree[0].y_center == 3 && got.patch_tree[0].start == 0 && got.patch_tree[0].num == 1)
+    assert(got.sorted_patches_y0.len() == 1)
+    assert(got.sorted_patches_y0[0].0 == 3 && got.sorted_patches_y0[0].1 == 0)
+    assert(got.sorted_patches_y1.len() == 1)
+    assert(got.sorted_patches_y1[0].0 == 203 && got.sorted_patches_y1[0].1 == 0)
+    assert(got.shift == 0)
+}
+
+test "read clamped patch dict" {
+    let data: [u8] = [0x12, 0xc6, 0x26, 0x1f, 0x70, 0xce, 0x06]
+    let br = BitReader.new(data)
+    let refs: Vec<ReferenceFrameInfo> = Vec.new()
+    refs.push(patches_test_blank_ref(1024, 1024, 1))
+    let scratch: Vec<u32> = Vec.new()
+    let got: PatchesDictionary = read_patches(mut br, 1024, 1024, 0, 0, refs, true, mut scratch)?
+
+    assert(got.positions.len() == 1)
+    assert(got.positions[0].x == 4 && got.positions[0].y == 4 && got.positions[0].ref_pos_idx == 0)
+    assert(got.ref_positions.len() == 1)
+    assert(got.ref_positions[0].reference == 0 && got.ref_positions[0].x0 == 0 && got.ref_positions[0].y0 == 0)
+    assert(got.ref_positions[0].xsize == 1 && got.ref_positions[0].ysize == 1)
+    assert(got.blendings.len() == 1)
+    assert(got.blendings[0].mode is .Mul)
+    assert(got.blendings[0].alpha_channel == 0)
+    assert(got.blendings[0].clamp)
+    assert(got.blendings_stride == 1)
+    assert(got.num_patches.len() == 5)
+    for i in 0..4 { assert(got.num_patches[i] == 0) }
+    assert(got.num_patches[4] == 1)
+    assert(got.patch_tree.len() == 1)
+    assert(got.patch_tree[0].left_child == -1 && got.patch_tree[0].right_child == -1)
+    assert(got.patch_tree[0].y_center == 4 && got.patch_tree[0].start == 0 && got.patch_tree[0].num == 1)
+    assert(got.sorted_patches_y0[0].0 == 4 && got.sorted_patches_y0[0].1 == 0)
+    assert(got.sorted_patches_y1[0].0 == 5 && got.sorted_patches_y1[0].1 == 0)
+    assert(got.shift == 0)
+}
+
+test "read dup patch dict" {
+    let data: [u8] = [0x12, 0x0a, 0x8d, 0x88, 0x03, 0x31, 0xd7, 0x35]
+    let br = BitReader.new(data)
+    let refs: Vec<ReferenceFrameInfo> = Vec.new()
+    refs.push(patches_test_blank_ref(1024, 1024, 1))
+    let scratch: Vec<u32> = Vec.new()
+    let got: PatchesDictionary = read_patches(mut br, 1024, 1024, 0, 0, refs, true, mut scratch)?
+
+    assert(got.positions.len() == 2)
+    assert(got.positions[0].x == 0 && got.positions[0].y == 0 && got.positions[0].ref_pos_idx == 0)
+    assert(got.positions[1].x == 5 && got.positions[1].y == 5 && got.positions[1].ref_pos_idx == 0)
+    assert(got.ref_positions.len() == 1)
+    assert(got.ref_positions[0].reference == 0 && got.ref_positions[0].x0 == 0 && got.ref_positions[0].y0 == 0)
+    assert(got.ref_positions[0].xsize == 1 && got.ref_positions[0].ysize == 1)
+    assert(got.blendings.len() == 2)
+    assert(got.blendings[0].mode is .Add && !got.blendings[0].clamp)
+    assert(got.blendings[1].mode is .Add && !got.blendings[1].clamp)
+    assert(got.blendings_stride == 1)
+    assert(got.num_patches.len() == 6)
+    assert(got.num_patches[0] == 1)
+    assert(got.num_patches[1] == 0)
+    assert(got.num_patches[2] == 0)
+    assert(got.num_patches[3] == 0)
+    assert(got.num_patches[4] == 0)
+    assert(got.num_patches[5] == 1)
+    assert(got.patch_tree.len() == 2)
+    assert(got.patch_tree[0].left_child == 1 && got.patch_tree[0].right_child == -1)
+    assert(got.patch_tree[0].y_center == 5 && got.patch_tree[0].start == 0 && got.patch_tree[0].num == 1)
+    assert(got.patch_tree[1].left_child == -1 && got.patch_tree[1].right_child == -1)
+    assert(got.patch_tree[1].y_center == 0 && got.patch_tree[1].start == 1 && got.patch_tree[1].num == 1)
+    assert(got.sorted_patches_y0.len() == 2)
+    assert(got.sorted_patches_y0[0].0 == 5 && got.sorted_patches_y0[0].1 == 1)
+    assert(got.sorted_patches_y0[1].0 == 0 && got.sorted_patches_y0[1].1 == 0)
+    assert(got.sorted_patches_y1.len() == 2)
+    assert(got.sorted_patches_y1[0].0 == 6 && got.sorted_patches_y1[0].1 == 1)
+    assert(got.sorted_patches_y1[1].0 == 1 && got.sorted_patches_y1[1].1 == 0)
+    assert(got.shift == 0)
+}
+
+test "test patch area limit" {
+    assert(PatchesDictionary.area_limit(0, true) == 1048576)
+    assert(PatchesDictionary.area_limit(100, true) == 1048576)
+    assert(PatchesDictionary.area_limit(1048576, true) == 8 * 1048576)
+    assert(PatchesDictionary.area_limit(0, false) == 1048576)
+    assert(PatchesDictionary.area_limit(100, false) == 1048576)
+    assert(PatchesDictionary.area_limit(1048576, false) == 1024 * 1048576)
+}
+
+// ── set_patches_for_row tests ───────────────────────────────────────────────────────────────
+
+priv fn patches_test_ref_pos(xsize: u64, ysize: u64) -> PatchReferencePosition {
+    PatchReferencePosition { reference: 0, x0: 0, y0: 0, xsize, ysize }
+}
+
+test "set patches for row no patches" {
+    let positions: Vec<PatchPosition> = Vec.new()
+    let ref_positions: Vec<PatchReferencePosition> = Vec.new()
+    let blendings: Vec<PatchBlending> = Vec.new()
+    let dict: PatchesDictionary = patches_test_dict(positions, ref_positions, blendings, 0)?
+    let result: Vec<u64> = Vec.new()
+    dict.set_patches_for_row(0, mut result)
+    assert(result.len() == 0)
+    dict.set_patches_for_row(10, mut result)
+    assert(result.len() == 0)
+}
+
+test "set patches for row single patch hit" {
+    let ref_positions: Vec<PatchReferencePosition> = Vec.new()
+    ref_positions.push(patches_test_ref_pos(10, 5))
+    let positions: Vec<PatchPosition> = Vec.new()
+    positions.push(PatchPosition { x: 0, y: 10, ref_pos_idx: 0 })
+    let blendings: Vec<PatchBlending> = Vec.new()
+    let dict: PatchesDictionary = patches_test_dict(positions, ref_positions, blendings, 0)?
+    let result: Vec<u64> = Vec.new()
+    dict.set_patches_for_row(10, mut result)
+    assert(result.len() == 1 && result[0] == 0)
+    dict.set_patches_for_row(12, mut result)
+    assert(result.len() == 1 && result[0] == 0)
+    dict.set_patches_for_row(14, mut result)
+    assert(result.len() == 1 && result[0] == 0)
+}
+
+test "set patches for row single patch miss" {
+    let ref_positions: Vec<PatchReferencePosition> = Vec.new()
+    ref_positions.push(patches_test_ref_pos(10, 5))
+    let positions: Vec<PatchPosition> = Vec.new()
+    positions.push(PatchPosition { x: 0, y: 10, ref_pos_idx: 0 })
+    let blendings: Vec<PatchBlending> = Vec.new()
+    let dict: PatchesDictionary = patches_test_dict(positions, ref_positions, blendings, 0)?
+    let result: Vec<u64> = Vec.new()
+    dict.set_patches_for_row(9, mut result)
+    assert(result.len() == 0)
+    dict.set_patches_for_row(15, mut result)
+    assert(result.len() == 0)
+}
+
+test "set patches for row single patch height one" {
+    let ref_positions: Vec<PatchReferencePosition> = Vec.new()
+    ref_positions.push(patches_test_ref_pos(10, 1))
+    let positions: Vec<PatchPosition> = Vec.new()
+    positions.push(PatchPosition { x: 0, y: 5, ref_pos_idx: 0 })
+    let blendings: Vec<PatchBlending> = Vec.new()
+    let dict: PatchesDictionary = patches_test_dict(positions, ref_positions, blendings, 0)?
+    let result: Vec<u64> = Vec.new()
+    dict.set_patches_for_row(4, mut result)
+    assert(result.len() == 0)
+    dict.set_patches_for_row(5, mut result)
+    assert(result.len() == 1 && result[0] == 0)
+    dict.set_patches_for_row(6, mut result)
+    assert(result.len() == 0)
+}
+
+test "set patches for row multiple patches non overlapping" {
+    let ref_positions: Vec<PatchReferencePosition> = Vec.new()
+    ref_positions.push(patches_test_ref_pos(10, 3))
+    ref_positions.push(patches_test_ref_pos(10, 2))
+    let positions: Vec<PatchPosition> = Vec.new()
+    positions.push(PatchPosition { x: 0, y: 5, ref_pos_idx: 0 })
+    positions.push(PatchPosition { x: 0, y: 10, ref_pos_idx: 1 })
+    let blendings: Vec<PatchBlending> = Vec.new()
+    let dict: PatchesDictionary = patches_test_dict(positions, ref_positions, blendings, 0)?
+    let result: Vec<u64> = Vec.new()
+    dict.set_patches_for_row(4, mut result)
+    assert(result.len() == 0)
+    dict.set_patches_for_row(5, mut result)
+    assert(result.len() == 1 && result[0] == 0)
+    dict.set_patches_for_row(7, mut result)
+    assert(result.len() == 1 && result[0] == 0)
+    dict.set_patches_for_row(8, mut result)
+    assert(result.len() == 0)
+    dict.set_patches_for_row(9, mut result)
+    assert(result.len() == 0)
+    dict.set_patches_for_row(10, mut result)
+    assert(result.len() == 1 && result[0] == 1)
+    dict.set_patches_for_row(11, mut result)
+    assert(result.len() == 1 && result[0] == 1)
+    dict.set_patches_for_row(12, mut result)
+    assert(result.len() == 0)
+}
+
+test "set patches for row multiple patches overlapping" {
+    let ref_positions: Vec<PatchReferencePosition> = Vec.new()
+    ref_positions.push(patches_test_ref_pos(10, 5))
+    ref_positions.push(patches_test_ref_pos(10, 4))
+    let positions: Vec<PatchPosition> = Vec.new()
+    positions.push(PatchPosition { x: 0, y: 10, ref_pos_idx: 0 })
+    positions.push(PatchPosition { x: 0, y: 12, ref_pos_idx: 1 })
+    let blendings: Vec<PatchBlending> = Vec.new()
+    let dict: PatchesDictionary = patches_test_dict(positions, ref_positions, blendings, 0)?
+    let result: Vec<u64> = Vec.new()
+    dict.set_patches_for_row(10, mut result)
+    assert(result.len() == 1 && result[0] == 0)
+    dict.set_patches_for_row(11, mut result)
+    assert(result.len() == 1 && result[0] == 0)
+    dict.set_patches_for_row(12, mut result)
+    assert(result.len() == 2 && result[0] == 0 && result[1] == 1)
+    dict.set_patches_for_row(13, mut result)
+    assert(result.len() == 2 && result[0] == 0 && result[1] == 1)
+    dict.set_patches_for_row(14, mut result)
+    assert(result.len() == 2 && result[0] == 0 && result[1] == 1)
+    dict.set_patches_for_row(15, mut result)
+    assert(result.len() == 1 && result[0] == 1)
+    dict.set_patches_for_row(16, mut result)
+    assert(result.len() == 0)
+}
+
+test "set patches for row multiple patches adjacent" {
+    let ref_positions: Vec<PatchReferencePosition> = Vec.new()
+    ref_positions.push(patches_test_ref_pos(10, 2))
+    ref_positions.push(patches_test_ref_pos(10, 3))
+    let positions: Vec<PatchPosition> = Vec.new()
+    positions.push(PatchPosition { x: 0, y: 5, ref_pos_idx: 0 })
+    positions.push(PatchPosition { x: 0, y: 7, ref_pos_idx: 1 })
+    let blendings: Vec<PatchBlending> = Vec.new()
+    let dict: PatchesDictionary = patches_test_dict(positions, ref_positions, blendings, 0)?
+    let result: Vec<u64> = Vec.new()
+    dict.set_patches_for_row(4, mut result)
+    assert(result.len() == 0)
+    dict.set_patches_for_row(5, mut result)
+    assert(result.len() == 1 && result[0] == 0)
+    dict.set_patches_for_row(6, mut result)
+    assert(result.len() == 1 && result[0] == 0)
+    dict.set_patches_for_row(7, mut result)
+    assert(result.len() == 1 && result[0] == 1)
+    dict.set_patches_for_row(8, mut result)
+    assert(result.len() == 1 && result[0] == 1)
+    dict.set_patches_for_row(9, mut result)
+    assert(result.len() == 1 && result[0] == 1)
+    dict.set_patches_for_row(10, mut result)
+    assert(result.len() == 0)
+}
+
+test "set patches for row multiple patches same start different heights" {
+    let ref_positions: Vec<PatchReferencePosition> = Vec.new()
+    ref_positions.push(patches_test_ref_pos(10, 2))
+    ref_positions.push(patches_test_ref_pos(10, 4))
+    let positions: Vec<PatchPosition> = Vec.new()
+    positions.push(PatchPosition { x: 0, y: 3, ref_pos_idx: 0 })
+    positions.push(PatchPosition { x: 0, y: 3, ref_pos_idx: 1 })
+    let blendings: Vec<PatchBlending> = Vec.new()
+    let dict: PatchesDictionary = patches_test_dict(positions, ref_positions, blendings, 0)?
+    let result: Vec<u64> = Vec.new()
+    dict.set_patches_for_row(2, mut result)
+    assert(result.len() == 0)
+    dict.set_patches_for_row(3, mut result)
+    assert(result.len() == 2 && result[0] == 0 && result[1] == 1)
+    dict.set_patches_for_row(4, mut result)
+    assert(result.len() == 2 && result[0] == 0 && result[1] == 1)
+    dict.set_patches_for_row(5, mut result)
+    assert(result.len() == 1 && result[0] == 1)
+    dict.set_patches_for_row(6, mut result)
+    assert(result.len() == 1 && result[0] == 1)
+    dict.set_patches_for_row(7, mut result)
+    assert(result.len() == 0)
+}
+
+test "set patches for row out of order definition" {
+    let ref_positions: Vec<PatchReferencePosition> = Vec.new()
+    ref_positions.push(patches_test_ref_pos(5, 3))
+    ref_positions.push(patches_test_ref_pos(5, 3))
+    ref_positions.push(patches_test_ref_pos(5, 3))
+    let positions: Vec<PatchPosition> = Vec.new()
+    positions.push(PatchPosition { x: 0, y: 10, ref_pos_idx: 0 })
+    positions.push(PatchPosition { x: 0, y: 5, ref_pos_idx: 1 })
+    positions.push(PatchPosition { x: 0, y: 10, ref_pos_idx: 2 })
+    let blendings: Vec<PatchBlending> = Vec.new()
+    let dict: PatchesDictionary = patches_test_dict(positions, ref_positions, blendings, 0)?
+    let result: Vec<u64> = Vec.new()
+    dict.set_patches_for_row(4, mut result)
+    assert(result.len() == 0)
+    dict.set_patches_for_row(5, mut result)
+    assert(result.len() == 1 && result[0] == 1)
+    dict.set_patches_for_row(6, mut result)
+    assert(result.len() == 1 && result[0] == 1)
+    dict.set_patches_for_row(7, mut result)
+    assert(result.len() == 1 && result[0] == 1)
+    dict.set_patches_for_row(8, mut result)
+    assert(result.len() == 0)
+    dict.set_patches_for_row(9, mut result)
+    assert(result.len() == 0)
+    dict.set_patches_for_row(10, mut result)
+    assert(result.len() == 2 && result[0] == 0 && result[1] == 2)
+    dict.set_patches_for_row(11, mut result)
+    assert(result.len() == 2 && result[0] == 0 && result[1] == 2)
+    dict.set_patches_for_row(12, mut result)
+    assert(result.len() == 2 && result[0] == 0 && result[1] == 2)
+    dict.set_patches_for_row(13, mut result)
+    assert(result.len() == 0)
+}
+
+// ── Drawing tests (ported from add_one_row_tests) ──────────────────────────────────────────
+
+test "draw simple replace" {
+    let xsize: u64 = 10
+    let ref_rows: Vec<Vec<f32>> = Vec.new()
+    for _ in 0..3u64 {
+        let row: Vec<f32> = Vec.new()
+        for _ in 0..xsize { row.push(1.0) }
+        ref_rows.push(row)
+    }
+    let refs: Vec<ReferenceFrameInfo> = Vec.new()
+    refs.push(patches_test_ref_frame_from_rows(ref_rows))
+
+    let positions: Vec<PatchPosition> = Vec.new()
+    positions.push(PatchPosition { x: 2, y: 0, ref_pos_idx: 0 })
+    let ref_positions: Vec<PatchReferencePosition> = Vec.new()
+    ref_positions.push(PatchReferencePosition { reference: 0, x0: 2, y0: 0, xsize: 3, ysize: 1 })
+    let blendings: Vec<PatchBlending> = Vec.new()
+    blendings.push(patches_test_blending(PatchBlendMode.Replace, 0, false))
+    let dict: PatchesDictionary = patches_test_dict(positions, ref_positions, blendings, 0)?
+
+    let values: Vec<f32> = Vec.new()
+    for _ in 0..3u64 { values.push(0.0) }
+    let channels: Vec<ImageF32> = patches_test_row_values(values, xsize)
+    dict.draw(mut channels, refs)?
+
+    let expected: [f32; 10] = [0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for c in 0..3u64 {
+        for x in 0..xsize {
+            patches_test_assert_close(channels[c].data[x], expected[x])
+        }
+    }
+}
+
+test "draw simple add" {
+    let xsize: u64 = 10
+    let ref_rows: Vec<Vec<f32>> = Vec.new()
+    for _ in 0..3u64 {
+        let row: Vec<f32> = Vec.new()
+        for _ in 0..xsize { row.push(0.2) }
+        ref_rows.push(row)
+    }
+    let refs: Vec<ReferenceFrameInfo> = Vec.new()
+    refs.push(patches_test_ref_frame_from_rows(ref_rows))
+
+    let positions: Vec<PatchPosition> = Vec.new()
+    positions.push(PatchPosition { x: 2, y: 0, ref_pos_idx: 0 })
+    let ref_positions: Vec<PatchReferencePosition> = Vec.new()
+    ref_positions.push(PatchReferencePosition { reference: 0, x0: 2, y0: 0, xsize: 3, ysize: 1 })
+    let blendings: Vec<PatchBlending> = Vec.new()
+    blendings.push(patches_test_blending(PatchBlendMode.Add, 0, false))
+    let dict: PatchesDictionary = patches_test_dict(positions, ref_positions, blendings, 0)?
+
+    let values: Vec<f32> = Vec.new()
+    for _ in 0..3u64 { values.push(0.5) }
+    let channels: Vec<ImageF32> = patches_test_row_values(values, xsize)
+    dict.draw(mut channels, refs)?
+
+    for c in 0..3u64 {
+        for x in 0..xsize {
+            let expected: f32 = if x >= 2 && x < 5 { 0.7 } else { 0.5 }
+            patches_test_assert_close(channels[c].data[x], expected)
+        }
+    }
+}
+
+test "draw overlapping replace" {
+    let xsize: u64 = 10
+    let refs: Vec<ReferenceFrameInfo> = Vec.new()
+    let rows1: Vec<Vec<f32>> = Vec.new()
+    let rows2: Vec<Vec<f32>> = Vec.new()
+    for _ in 0..3u64 {
+        let r1: Vec<f32> = Vec.new()
+        let r2: Vec<f32> = Vec.new()
+        for _ in 0..xsize { r1.push(1.0); r2.push(2.0) }
+        rows1.push(r1)
+        rows2.push(r2)
+    }
+    refs.push(patches_test_ref_frame_from_rows(rows1))
+    refs.push(patches_test_ref_frame_from_rows(rows2))
+
+    let positions: Vec<PatchPosition> = Vec.new()
+    positions.push(PatchPosition { x: 2, y: 0, ref_pos_idx: 0 })
+    positions.push(PatchPosition { x: 4, y: 0, ref_pos_idx: 1 })
+    let ref_positions: Vec<PatchReferencePosition> = Vec.new()
+    ref_positions.push(PatchReferencePosition { reference: 0, x0: 0, y0: 0, xsize: 4, ysize: 1 })
+    ref_positions.push(PatchReferencePosition { reference: 1, x0: 0, y0: 0, xsize: 3, ysize: 1 })
+    let blendings: Vec<PatchBlending> = Vec.new()
+    blendings.push(patches_test_blending(PatchBlendMode.Replace, 0, false))
+    blendings.push(patches_test_blending(PatchBlendMode.Replace, 0, false))
+    let dict: PatchesDictionary = patches_test_dict(positions, ref_positions, blendings, 0)?
+
+    let values: Vec<f32> = Vec.new()
+    for _ in 0..3u64 { values.push(0.0) }
+    let channels: Vec<ImageF32> = patches_test_row_values(values, xsize)
+    dict.draw(mut channels, refs)?
+
+    let expected: [f32; 10] = [0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0, 0.0, 0.0, 0.0]
+    for c in 0..3u64 {
+        for x in 0..xsize {
+            patches_test_assert_close(channels[c].data[x], expected[x])
+        }
+    }
+}
+
+test "draw blend above ec alpha non associated" {
+    let xsize: u64 = 1
+    let initial_color_val: f32 = 0.1
+    let initial_ec0_alpha: f32 = 0.4
+    let ref_color_val: f32 = 0.8
+    let ref_ec0_alpha_val: f32 = 0.5
+
+    let ref_rows: Vec<Vec<f32>> = Vec.new()
+    for _ in 0..3u64 {
+        let row: Vec<f32> = Vec.new()
+        row.push(ref_color_val)
+        ref_rows.push(row)
+    }
+    let alpha_row: Vec<f32> = Vec.new()
+    alpha_row.push(ref_ec0_alpha_val)
+    ref_rows.push(alpha_row)
+    let refs: Vec<ReferenceFrameInfo> = Vec.new()
+    refs.push(patches_test_ref_frame_from_rows(ref_rows))
+
+    let positions: Vec<PatchPosition> = Vec.new()
+    positions.push(PatchPosition { x: 0, y: 0, ref_pos_idx: 0 })
+    let ref_positions: Vec<PatchReferencePosition> = Vec.new()
+    ref_positions.push(patches_test_ref_pos(1, 1))
+    let blendings: Vec<PatchBlending> = Vec.new()
+    blendings.push(patches_test_blending(PatchBlendMode.BlendAbove, 0, false))
+    blendings.push(patches_test_blending(PatchBlendMode.BlendAbove, 0, false))
+    let dict: PatchesDictionary = patches_test_dict(positions, ref_positions, blendings, 1)?
+
+    let values: Vec<f32> = Vec.new()
+    values.push(initial_color_val)
+    values.push(initial_color_val)
+    values.push(initial_color_val)
+    values.push(initial_ec0_alpha)
+    let channels: Vec<ImageF32> = patches_test_row_values(values, xsize)
+    dict.draw(mut channels, refs)?
+
+    let expected_ec0: f32 = initial_ec0_alpha + ref_ec0_alpha_val * (1.0 - initial_ec0_alpha)
+    let expected_color: f32 = (initial_color_val * initial_ec0_alpha * (1.0 - ref_ec0_alpha_val)
+        + ref_color_val * ref_ec0_alpha_val) / expected_ec0
+    patches_test_assert_close(channels[0].data[0], expected_color)
+    patches_test_assert_close(channels[1].data[0], expected_color)
+    patches_test_assert_close(channels[2].data[0], expected_color)
+    patches_test_assert_close(channels[3].data[0], expected_ec0)
+}
+
+test "draw blend above ec alpha associated" {
+    let xsize: u64 = 1
+    let initial_color_val: f32 = 0.1
+    let initial_ec0_alpha: f32 = 0.4
+    let ref_color_val: f32 = 0.8
+    let ref_ec0_alpha_val: f32 = 0.5
+
+    let ref_rows: Vec<Vec<f32>> = Vec.new()
+    for _ in 0..3u64 {
+        let row: Vec<f32> = Vec.new()
+        row.push(ref_color_val)
+        ref_rows.push(row)
+    }
+    let alpha_row: Vec<f32> = Vec.new()
+    alpha_row.push(ref_ec0_alpha_val)
+    ref_rows.push(alpha_row)
+    let refs: Vec<ReferenceFrameInfo> = Vec.new()
+    refs.push(patches_test_ref_frame_from_rows(ref_rows))
+
+    let positions: Vec<PatchPosition> = Vec.new()
+    positions.push(PatchPosition { x: 0, y: 0, ref_pos_idx: 0 })
+    let ref_positions: Vec<PatchReferencePosition> = Vec.new()
+    ref_positions.push(patches_test_ref_pos(1, 1))
+    let blendings: Vec<PatchBlending> = Vec.new()
+    blendings.push(patches_test_blending(PatchBlendMode.BlendAbove, 0, false))
+    blendings.push(patches_test_blending(PatchBlendMode.BlendAbove, 0, false))
+    let dict: PatchesDictionary = patches_test_dict(positions, ref_positions, blendings, 1)?
+    dict.extra_channel_info[0].alpha_associated = true
+
+    let values: Vec<f32> = Vec.new()
+    values.push(initial_color_val)
+    values.push(initial_color_val)
+    values.push(initial_color_val)
+    values.push(initial_ec0_alpha)
+    let channels: Vec<ImageF32> = patches_test_row_values(values, xsize)
+    dict.draw(mut channels, refs)?
+
+    let expected_ec0: f32 = ref_ec0_alpha_val + initial_ec0_alpha * (1.0 - ref_ec0_alpha_val)
+    let expected_color: f32 = ref_color_val + initial_color_val * (1.0 - ref_ec0_alpha_val)
+    patches_test_assert_close(channels[3].data[0], expected_ec0)
+    patches_test_assert_close(channels[0].data[0], expected_color)
+    patches_test_assert_close(channels[1].data[0], expected_color)
+    patches_test_assert_close(channels[2].data[0], expected_color)
+}
+
+test "draw mul blend" {
+    let xsize: u64 = 2
+    let ref_rows: Vec<Vec<f32>> = Vec.new()
+    for _ in 0..3u64 {
+        let row: Vec<f32> = Vec.new()
+        row.push(0.8)
+        row.push(0.7)
+        ref_rows.push(row)
+    }
+    let refs: Vec<ReferenceFrameInfo> = Vec.new()
+    refs.push(patches_test_ref_frame_from_rows(ref_rows))
+
+    let positions: Vec<PatchPosition> = Vec.new()
+    positions.push(PatchPosition { x: 0, y: 0, ref_pos_idx: 0 })
+    let ref_positions: Vec<PatchReferencePosition> = Vec.new()
+    ref_positions.push(patches_test_ref_pos(xsize, 1))
+    let blendings: Vec<PatchBlending> = Vec.new()
+    blendings.push(patches_test_blending(PatchBlendMode.Mul, 0, false))
+    let dict: PatchesDictionary = patches_test_dict(positions, ref_positions, blendings, 0)?
+
+    let values: Vec<f32> = Vec.new()
+    for _ in 0..3u64 { values.push(0.5) }
+    let channels: Vec<ImageF32> = patches_test_row_values(values, xsize)
+    for c in 0..3u64 {
+        channels[c].data[0] = 0.5
+        channels[c].data[1] = 2.0
+    }
+    dict.draw(mut channels, refs)?
+
+    for c in 0..3u64 {
+        patches_test_assert_close(channels[c].data[0], 0.4)
+        patches_test_assert_close(channels[c].data[1], 1.4)
+    }
+}
+
+test "draw none blend" {
+    let xsize: u64 = 5
+    let ref_rows: Vec<Vec<f32>> = Vec.new()
+    for _ in 0..3u64 {
+        let row: Vec<f32> = Vec.new()
+        for _ in 0..xsize { row.push(100.0) }
+        ref_rows.push(row)
+    }
+    let refs: Vec<ReferenceFrameInfo> = Vec.new()
+    refs.push(patches_test_ref_frame_from_rows(ref_rows))
+
+    let positions: Vec<PatchPosition> = Vec.new()
+    positions.push(PatchPosition { x: 1, y: 0, ref_pos_idx: 0 })
+    let ref_positions: Vec<PatchReferencePosition> = Vec.new()
+    ref_positions.push(PatchReferencePosition { reference: 0, x0: 0, y0: 0, xsize: 3, ysize: 1 })
+    let blendings: Vec<PatchBlending> = Vec.new()
+    blendings.push(patches_test_blending(PatchBlendMode.None, 0, false))
+    let dict: PatchesDictionary = patches_test_dict(positions, ref_positions, blendings, 0)?
+
+    let initial: Vec<f32> = Vec.new()
+    initial.push(0.05)
+    initial.push(0.15)
+    initial.push(0.25)
+    initial.push(0.35)
+    initial.push(0.45)
+    let channels: Vec<ImageF32> = Vec.with_capacity(3)
+    for _ in 0..3u64 {
+        let img: ImageF32 = ImageF32.new(xsize, 1)
+        for x in 0..xsize { ImageF32.set(mut img, x, 0, initial[x]) }
+        channels.push(img)
+    }
+    dict.draw(mut channels, refs)?
+
+    let expected: [f32; 5] = [0.05, 0.15, 0.25, 0.35, 0.45]
+    for c in 0..3u64 {
+        for x in 0..xsize {
+            patches_test_assert_close(channels[c].data[x], expected[x])
+        }
+    }
+}
+
+test "draw shift box averages patch and alpha" {
+    let initial: [f32; 4] = [0.1, 0.1, 0.1, 0.4]
+    let channels: Vec<ImageF32> = Vec.with_capacity(4)
+    for c in 0..4u64 {
+        let img: ImageF32 = ImageF32.new(1, 1)
+        ImageF32.set(mut img, 0, 0, initial[c])
+        channels.push(img)
+    }
+    let ref_channels: Vec<ImageF32> = Vec.with_capacity(4)
+    for c in 0..3u64 {
+        let img: ImageF32 = ImageF32.new(2, 2)
+        ImageF32.fill(mut img, 0.8)
+        ref_channels.push(img)
+    }
+    let ref_alpha: ImageF32 = ImageF32.new(2, 2)
+    ImageF32.set(mut ref_alpha, 0, 0, 0.2)
+    ImageF32.set(mut ref_alpha, 1, 0, 0.4)
+    ImageF32.set(mut ref_alpha, 0, 1, 0.6)
+    ImageF32.set(mut ref_alpha, 1, 1, 0.8)
+    ref_channels.push(ref_alpha)
+    let refs: Vec<ReferenceFrameInfo> = Vec.new()
+    refs.push(ReferenceFrameInfo { present: true, width: 2, height: 2, channels: ref_channels })
+
+    let positions: Vec<PatchPosition> = Vec.new()
+    positions.push(PatchPosition { x: 0, y: 0, ref_pos_idx: 0 })
+    let ref_positions: Vec<PatchReferencePosition> = Vec.new()
+    ref_positions.push(PatchReferencePosition { reference: 0, x0: 0, y0: 0, xsize: 2, ysize: 2 })
+    let blendings: Vec<PatchBlending> = Vec.new()
+    blendings.push(patches_test_blending(PatchBlendMode.BlendAbove, 0, false))
+    blendings.push(patches_test_blending(PatchBlendMode.BlendAbove, 0, false))
+    let dict: PatchesDictionary = patches_test_dict(positions, ref_positions, blendings, 1)?
+    dict.shift = 1
+
+    dict.draw(mut channels, refs)?
+
+    // foreground alpha = (0.2 + 0.4 + 0.6 + 0.8) / 4 = 0.5
+    // new alpha = 0.4 + 0.5 * (1 - 0.4) = 0.7
+    // new color = (0.1 * 0.4 * 0.5 + 0.8 * 0.5) / 0.7 = 0.6
+    patches_test_assert_close(channels[0].data[0], 0.6)
+    patches_test_assert_close(channels[1].data[0], 0.6)
+    patches_test_assert_close(channels[2].data[0], 0.6)
+    patches_test_assert_close(channels[3].data[0], 0.7)
+}
+
+test "read rejects missing reference frame" {
+    let data: [u8] = [0x12, 0x4a, 0x8c, 0x63, 0x13, 0x01, 0xa6, 0x53, 0x01]
+    let br = BitReader.new(data)
+    let refs: Vec<ReferenceFrameInfo> = Vec.new()
+    refs.push(patches_test_blank_ref(1024, 1024, 1))
+    refs[0].present = false
+    let scratch: Vec<u32> = Vec.new()
+    let failed: bool = try {
+        let _ = read_patches(mut br, 1024, 1024, 0, 0, refs, true, mut scratch)?
+        false
+    } catch {
+        Error.PatchesInvalidReference => true,
+        _ => false,
+    }
+    assert(failed)
+}
+
+test "apply patch delta bounds" {
+    assert(PatchesDictionary.apply_patch_delta(10, -4, 16)? == 6)
+    assert(PatchesDictionary.apply_patch_delta(10, 5, 16)? == 15)
+    let negative: bool = try {
+        let _ = PatchesDictionary.apply_patch_delta(0, -2147483648, 8)?
+        false
+    } catch {
+        Error.PatchesInvalidDelta => true,
+        _ => false,
+    }
+    assert(negative)
+    let overflow: bool = try {
+        let _ = PatchesDictionary.apply_patch_delta(std.u64.MAX, 1, 8)?
+        false
+    } catch {
+        Error.PatchesOutOfBounds => true,
+        _ => false,
+    }
+    assert(overflow)
+}
+
+test "draw rejects missing reference frame" {
+    let positions: Vec<PatchPosition> = Vec.new()
+    positions.push(PatchPosition { x: 0, y: 0, ref_pos_idx: 0 })
+    let ref_positions: Vec<PatchReferencePosition> = Vec.new()
+    ref_positions.push(PatchReferencePosition { reference: 0, x0: 0, y0: 0, xsize: 1, ysize: 1 })
+    let blendings: Vec<PatchBlending> = Vec.new()
+    blendings.push(patches_test_blending(PatchBlendMode.Replace, 0, false))
+    let dict: PatchesDictionary = patches_test_dict(positions, ref_positions, blendings, 0)?
+    let values: Vec<f32> = Vec.new()
+    for _ in 0..3u64 { values.push(0.0) }
+    let channels: Vec<ImageF32> = patches_test_row_values(values, 1)
+    let refs: Vec<ReferenceFrameInfo> = Vec.new()
+    refs.push(patches_test_blank_ref(1, 1, 3))
+    refs[0].present = false
+    let failed: bool = try {
+        dict.draw(mut channels, refs)?
+        false
+    } catch {
+        Error.PatchesInvalidReference => true,
+        _ => false,
+    }
+    assert(failed)
+}
