@@ -34,8 +34,10 @@ Reference copies (read-only, outside this repo):
 | `jxl/ans.blood` | `entropy_coding/ans.rs` | delegated (entropy subagent) |
 | `jxl/context_map.blood` | `entropy_coding/context_map.rs` | delegated (entropy subagent) |
 | `jxl/entropy_decode.blood` | `entropy_coding/decode.rs` (Histograms, SymbolReader, LZ77) | delegated (entropy subagent) |
-| `jxl/tf.blood` | `color/tf.rs` (scalar) | delegated (tf subagent) |
-| `jxl/transforms.blood` | `jxl_transforms` crate (`idct2d`, `reinterpreting_dct2d`, `transform.rs`, `transform_map.rs`) | delegated (transforms subagent) |
+| `jxl/color/tf.blood` | `color/tf.rs` (scalar) | done |
+| `jxl/vardct/transforms.blood` | `jxl_transforms` crate (`idct2d`, `reinterpreting_dct2d`, `transform.rs`, `transform_map.rs`) | delegated (transforms subagent) |
+| `jxl/color/color.blood` | `api/color.rs` (matrix/primaries/white point math), `util/linalg.rs` | delegated (color subagent) |
+| `blxl/output.blood` | output writers (PPM/PNG/PFM/npy) | done |
 | `jxl/headers/modular.blood` | `headers/modular.rs` | done |
 | `jxl/modular/predict.blood` | `frame/modular/predict.rs` | done (golden test passes) |
 | `jxl/api/box.blood` | `api/box_parser.rs` (simplified full-buffer) | done (jxlc/jxlp/jbrd/Exif/xml/jumb/jxll) |
