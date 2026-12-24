@@ -45,12 +45,51 @@ pub fn build_upsample_kernels(factor: u32, weights: [f32]) -> Vec<f32> {
     kernels
 }
 
+/// Upsamples one source row `y` into `band` (the output rows `y * f ..` clipped to `out_w` x
+/// `rows`), row-major.
+@overflow(wrap)
+priv fn upsample_row(mut band: [f32], src: [f32], src_w: u64, src_h: u64, y: u64, f: u64, out_w: u64, rows: u64, kernels: [f32]) {
+    for x in 0..src_w {
+        let neighborhood: [f32; 25] = [0.0; 25]
+        for ty in 0..5 {
+            let sy: u64 = mirror_index(y.to_i64() + ty.to_i64() - 2, src_h)
+            for tx in 0..5 {
+                let sx: u64 = mirror_index(x.to_i64() + tx.to_i64() - 2, src_w)
+                neighborhood[ty * 5 + tx] = src[sy * src_w + sx]
+            }
+        }
+        let first: f32 = neighborhood[0]
+        let minval: f32 = first
+        let maxval: f32 = first
+        for k in 1..25 {
+            let v: f32 = neighborhood[k]
+            minval = minval.min(v)
+            maxval = maxval.max(v)
+        }
+        for oy in 0..rows {
+            for ox in 0..f {
+                let dx: u64 = x * f + ox
+                if dx >= out_w { continue }
+                let acc: f32 = first * kernels[kernel_index(f, oy, 0, 0, ox)]
+                for ty in 0..5 {
+                    for tx in 0..5 {
+                        if ty == 0 && tx == 0 { continue }
+                        acc = neighborhood[ty * 5 + tx].fma(kernels[kernel_index(f, oy, ty, tx, ox)], acc)
+                    }
+                }
+                // Clamp like the Rust code: `acc.max(minval).min(maxval)`.
+                band[oy * out_w + dx] = acc.max(minval).min(maxval)
+            }
+        }
+    }
+}
+
 /// Upsamples `channels[channel]` in place by `factor` (2, 4 or 8), using the matching
 /// weights from `transform_data`.
 ///
 /// The output is clipped to `target_width` × `target_height` (the frame's upsampled size), so a
 /// factor that overshoots an odd frame dimension does not grow the image past the frame.
-pub fn upsample_channel(mut channels: Vec<ImageF32>, channel: u64, factor: u32, target_width: u64, target_height: u64, transform_data: CustomTransformData) -> () fails { Error } {
+pub fn upsample_channel(mut channels: Vec<ImageF32>, channel: u64, factor: u32, target_width: u64, target_height: u64, transform_data: CustomTransformData) -> () needs { std.tasks.Tasks } fails { Error } {
     if factor != 2 && factor != 4 && factor != 8 { fail Error.InvalidUpsampleFactor }
     if channel >= channels.len() { fail Error.InvalidChannelCount }
     let kernels: Vec<f32> = match factor {
@@ -67,41 +106,22 @@ pub fn upsample_channel(mut channels: Vec<ImageF32>, channel: u64, factor: u32, 
     let out_w: u64 = if target_width < full_w { target_width } else { full_w }
     let out_h: u64 = if target_height < full_h { target_height } else { full_h }
     let output: ImageF32 = ImageF32.new(out_w, out_h)
-    for y in 0..src_h {
-        for x in 0..src_w {
-            let neighborhood: [f32; 25] = [0.0; 25]
-            for ty in 0..5 {
-                let sy: u64 = mirror_index(y.to_i64() + ty.to_i64() - 2, src_h)
-                for tx in 0..5 {
-                    let sx: u64 = mirror_index(x.to_i64() + tx.to_i64() - 2, src_w)
-                    neighborhood[ty * 5 + tx] = channels[channel].data[sy * src_w + sx]
-                }
-            }
-            let first: f32 = neighborhood[0]
-            let minval: f32 = first
-            let maxval: f32 = first
-            for k in 1..25 {
-                let v: f32 = neighborhood[k]
-                minval = minval.min(v)
-                maxval = maxval.max(v)
-            }
-            for oy in 0..f {
-                let dy: u64 = y * f + oy
-                if dy >= out_h { continue }
-                for ox in 0..f {
-                    let dx: u64 = x * f + ox
-                    if dx >= out_w { continue }
-                    let acc: f32 = first * kernels[kernel_index(f, oy, 0, 0, ox)]
-                    for ty in 0..5 {
-                        for tx in 0..5 {
-                            if ty == 0 && tx == 0 { continue }
-                            acc = neighborhood[ty * 5 + tx].fma(kernels[kernel_index(f, oy, ty, tx, ox)], acc)
-                        }
-                    }
-                    // Clamp like the Rust code: `acc.max(minval).min(maxval)`.
-                    output.data[dy * out_w + dx] = acc.max(minval).min(maxval)
-                }
-            }
+    let src: [f32] = channels[channel].data
+    let workers: u64 = std.tasks.Tasks.width()
+    if out_w > 0 && src_h > 1 && out_w * out_h >= PARALLEL_MIN_SAMPLES && workers > 1 {
+        {
+            let dst: [f32] = output.data.view_of_mut()
+            std.tasks.par_for_chunks_mut<f32>(mut dst, out_w * f, |b: u64, mut band: [f32]| {
+                let rows: u64 = band.len() / out_w
+                upsample_row(mut band, src, src_w, src_h, b, f, out_w, rows, kernels)
+            })
+        }
+    } else {
+        for y in 0..src_h {
+            let dy0: u64 = y * f
+            if dy0 >= out_h { continue }
+            let rows: u64 = if dy0 + f <= out_h { f } else { out_h - dy0 }
+            upsample_row(mut output.data[dy0 * out_w..(dy0 + rows) * out_w], src, src_w, src_h, y, f, out_w, rows, kernels)
         }
     }
     channels[channel] = output
