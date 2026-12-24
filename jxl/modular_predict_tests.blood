@@ -1,0 +1,67 @@
+namespace jxl
+
+// Port of jxl-rs `frame/modular/predict.rs` tests (`predict_and_update_errors`), whose golden
+// numbers come from the libjxl predictor.
+
+priv fn rng_next(mut state: i64) -> i64 {
+    let out: i64 = state * 48271 % 0x7fffffff
+    state = out
+    out
+}
+
+test "weighted predictor matches libjxl golden numbers" {
+    let rng: i64 = 1
+    let header: WeightedHeader = WeightedHeader {
+        all_default: true,
+        p1c: (rng_next(mut rng) % 32).to_u32(),
+        p2c: (rng_next(mut rng) % 32).to_u32(),
+        p3ca: (rng_next(mut rng) % 32).to_u32(),
+        p3cb: (rng_next(mut rng) % 32).to_u32(),
+        p3cc: (rng_next(mut rng) % 32).to_u32(),
+        p3cd: (rng_next(mut rng) % 32).to_u32(),
+        p3ce: (rng_next(mut rng) % 32).to_u32(),
+        w0: (rng_next(mut rng) % 16).to_u32(),
+        w1: (rng_next(mut rng) % 16).to_u32(),
+        w2: (rng_next(mut rng) % 16).to_u32(),
+        w3: (rng_next(mut rng) % 16).to_u32(),
+    }
+    let xsize: u64 = 8
+    let ysize: u64 = 8
+    let state: WeightedPredictorState = WeightedPredictorState.new(header, xsize)
+    let expected: [i64; 4] = [135, 110, 165, 153]
+    let expected_prop: [i32; 4] = [0, -60, 0, -60]
+    for k in 0..4 {
+        let px: u64 = (rng_next(mut rng) % xsize.to_i64()).to_u64()
+        let py: u64 = (rng_next(mut rng) % ysize.to_i64()).to_u64()
+        let data: PredictionData = PredictionData {
+            top: (rng_next(mut rng) % 256).to_i32(),
+            left: (rng_next(mut rng) % 256).to_i32(),
+            topright: (rng_next(mut rng) % 256).to_i32(),
+            topleft: (rng_next(mut rng) % 256).to_i32(),
+            toptop: (rng_next(mut rng) % 256).to_i32(),
+            leftleft: 0,
+            toprightright: 0,
+        }
+        let (pred, prop) = state.predict_and_property(px, py, data)
+        state.update_errors((rng_next(mut rng) % 256).to_i32(), px, py)
+        assert pred == expected[k]
+        assert prop == expected_prop[k]
+    }
+}
+
+test "predictors basic" {
+    let d: PredictionData = PredictionData { left: 10, top: 20, toptop: 30, topleft: 5, topright: 40, leftleft: 7, toprightright: 9 }
+    assert Predictor.Zero.predict_one(d, 0) == 0
+    assert Predictor.West.predict_one(d, 0) == 10
+    assert Predictor.North.predict_one(d, 0) == 20
+    assert Predictor.AverageWestAndNorth.predict_one(d, 0) == 15
+    assert Predictor.Gradient.predict_one(d, 0) == 20
+    assert Predictor.Weighted.predict_one(d, 123) == 123
+    assert Predictor.WestWest.predict_one(d, 0) == 7
+    assert Predictor.NorthEast.predict_one(d, 0) == 40
+    assert Predictor.NorthWest.predict_one(d, 0) == 5
+    assert Predictor.AverageWestAndNorthWest.predict_one(d, 0) == 7
+    assert Predictor.AverageNorthAndNorthWest.predict_one(d, 0) == 12
+    assert Predictor.AverageNorthAndNorthEast.predict_one(d, 0) == 30
+    assert Predictor.AverageAll.predict_one(d, 0) == (6 * 20 - 2 * 30 + 7 * 10 + 7 + 9 + 3 * 40 + 8) / 16
+}

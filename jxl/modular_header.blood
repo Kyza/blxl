@@ -1,0 +1,156 @@
+namespace jxl
+
+// Modular headers: ISO/IEC 18181-1 Annex H (2024) modular headers / GroupHeader.
+// Port of jxl-rs jxl/src/headers/modular.rs
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+@derive(Copy, Eq)
+pub struct WeightedHeader {
+    pub all_default: bool,
+    pub p1c: u32,
+    pub p2c: u32,
+    pub p3ca: u32,
+    pub p3cb: u32,
+    pub p3cc: u32,
+    pub p3cd: u32,
+    pub p3ce: u32,
+    pub w0: u32,
+    pub w1: u32,
+    pub w2: u32,
+    pub w3: u32,
+}
+
+pub fn WeightedHeader.default() -> WeightedHeader {
+    WeightedHeader {
+        all_default: true,
+        p1c: 16,
+        p2c: 10,
+        p3ca: 7,
+        p3cb: 7,
+        p3cc: 7,
+        p3cd: 0,
+        p3ce: 0,
+        w0: 13,
+        w1: 12,
+        w2: 12,
+        w3: 12,
+    }
+}
+
+pub fn read_weighted_header(mut br: BitReader) -> WeightedHeader fails { Error } {
+    let all_default: bool = read_bool(mut br)?
+    if all_default { return WeightedHeader.default() }
+    WeightedHeader {
+        all_default: false,
+        p1c: br.read(5)?.to_u32(),
+        p2c: br.read(5)?.to_u32(),
+        p3ca: br.read(5)?.to_u32(),
+        p3cb: br.read(5)?.to_u32(),
+        p3cc: br.read(5)?.to_u32(),
+        p3cd: br.read(5)?.to_u32(),
+        p3ce: br.read(5)?.to_u32(),
+        w0: br.read(4)?.to_u32(),
+        w1: br.read(4)?.to_u32(),
+        w2: br.read(4)?.to_u32(),
+        w3: br.read(4)?.to_u32(),
+    }
+}
+
+@derive(Copy, Eq)
+pub struct SqueezeParams {
+    pub horizontal: bool,
+    pub in_place: bool,
+    pub begin_channel: u32,
+    pub num_channels: u32,
+}
+
+pub fn read_squeeze_params(mut br: BitReader) -> SqueezeParams fails { Error } {
+    let horizontal: bool = read_bool(mut br)?
+    let in_place: bool = read_bool(mut br)?
+    let begin_channel: u32 = read_u32_select(mut br, U32Coder.bits(3), U32Coder.bits_offset(6, 8), U32Coder.bits_offset(10, 72), U32Coder.bits_offset(13, 1096))?
+    let num_channels: u32 = read_u32_select(mut br, U32Coder.constant(1), U32Coder.constant(2), U32Coder.constant(3), U32Coder.bits_offset(4, 4))?
+    SqueezeParams { horizontal, in_place, begin_channel, num_channels }
+}
+
+@derive(Copy, Eq)
+pub enum TransformId { Rct, Palette, Squeeze, Invalid }
+
+@derive(Copy, Eq)
+pub struct Transform {
+    pub id: TransformId,
+    pub begin_channel: u32,
+    pub rct_type: u32,
+    pub num_channels: u32,
+    pub num_colors: u32,
+    pub num_deltas: u32,
+    pub predictor_id: u32,
+}
+
+pub struct GroupTransform {
+    pub transform: Transform,
+    pub squeezes: Vec<SqueezeParams>,
+}
+
+/// Reads the transforms list of a GroupHeader (squeeze params stored separately).
+pub fn read_transforms(mut br: BitReader) -> Vec<GroupTransform> fails { Error } {
+    let count: u32 = read_u32_select(mut br, U32Coder.constant(0), U32Coder.constant(1), U32Coder.bits_offset(4, 2), U32Coder.bits_offset(8, 18))?
+    let out: Vec<GroupTransform> = Vec.with_capacity(count.to_u64())
+    for _ in 0..count {
+        let id_v: u32 = br.read(2)?.to_u32()
+        if id_v == 3 { fail Error.InvalidEnum { value: id_v } }
+        let id: TransformId = if id_v == 0 { TransformId.Rct } else if id_v == 1 { TransformId.Palette } else { TransformId.Squeeze }
+        let begin_channel: u32 = if id is .Rct || id is .Palette {
+            read_u32_select(mut br, U32Coder.bits(3), U32Coder.bits_offset(6, 8), U32Coder.bits_offset(10, 72), U32Coder.bits_offset(13, 1096))?
+        } else {
+            0
+        }
+        let rct_type: u32 = if id is .Rct {
+            read_u32_select(mut br, U32Coder.constant(6), U32Coder.bits(2), U32Coder.bits_offset(4, 2), U32Coder.bits_offset(6, 10))?
+        } else {
+            6
+        }
+        let num_channels: u32 = if id is .Palette {
+            read_u32_select(mut br, U32Coder.constant(1), U32Coder.constant(3), U32Coder.constant(4), U32Coder.bits_offset(13, 1))?
+        } else {
+            3
+        }
+        let num_colors: u32 = if id is .Palette {
+            read_u32_select(mut br, U32Coder.bits(8), U32Coder.bits_offset(10, 256), U32Coder.bits_offset(12, 1280), U32Coder.bits_offset(16, 5376))?
+        } else {
+            256
+        }
+        let num_deltas: u32 = if id is .Palette {
+            read_u32_select(mut br, U32Coder.constant(0), U32Coder.bits_offset(8, 1), U32Coder.bits_offset(10, 257), U32Coder.bits_offset(16, 1281))?
+        } else {
+            0
+        }
+        let predictor_id: u32 = if id is .Palette { br.read(4)?.to_u32() } else { 0 }
+        let squeezes: Vec<SqueezeParams> = Vec.new()
+        if id is .Squeeze {
+            let n: u32 = read_u32_select(mut br, U32Coder.constant(0), U32Coder.bits_offset(4, 1), U32Coder.bits_offset(6, 9), U32Coder.bits_offset(8, 41))?
+            for _ in 0..n {
+                squeezes.push(read_squeeze_params(mut br)?)
+            }
+        }
+        if rct_type >= 42 { fail Error.InvalidEnum { value: rct_type } }
+        if predictor_id >= 14 { fail Error.InvalidPredictor { value: predictor_id } }
+        out.push(GroupTransform {
+            transform: Transform { id, begin_channel, rct_type, num_channels, num_colors, num_deltas, predictor_id },
+            squeezes,
+        })
+    }
+    out
+}
+
+pub struct GroupHeader {
+    pub use_global_tree: bool,
+    pub wp_header: WeightedHeader,
+    pub transforms: Vec<GroupTransform>,
+}
+
+pub fn read_group_header(mut br: BitReader) -> GroupHeader fails { Error } {
+    let use_global_tree: bool = read_bool(mut br)?
+    let wp_header: WeightedHeader = read_weighted_header(mut br)?
+    let transforms: Vec<GroupTransform> = read_transforms(mut br)?
+    GroupHeader { use_global_tree, wp_header, transforms }
+}

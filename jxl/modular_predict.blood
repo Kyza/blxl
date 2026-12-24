@@ -1,0 +1,351 @@
+namespace jxl
+
+// Modular predictors: ISO/IEC 18181-1 Annex H.3 (predictors) / Annex E (weighted predictor).
+// Port of jxl-rs jxl/src/frame/modular/predict.rs
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+@derive(Copy, Eq)
+pub enum Predictor {
+    Zero,
+    West,
+    North,
+    AverageWestAndNorth,
+    Select,
+    Gradient,
+    Weighted,
+    NorthEast,
+    NorthWest,
+    WestWest,
+    AverageWestAndNorthWest,
+    AverageNorthAndNorthWest,
+    AverageNorthAndNorthEast,
+    AverageAll,
+}
+
+pub const NUM_PREDICTORS: u32 = 14
+
+pub fn predictor_from_u32(v: u32) -> Predictor fails { Error } {
+    if v == 0 { return Predictor.Zero }
+    if v == 1 { return Predictor.West }
+    if v == 2 { return Predictor.North }
+    if v == 3 { return Predictor.AverageWestAndNorth }
+    if v == 4 { return Predictor.Select }
+    if v == 5 { return Predictor.Gradient }
+    if v == 6 { return Predictor.Weighted }
+    if v == 7 { return Predictor.NorthEast }
+    if v == 8 { return Predictor.NorthWest }
+    if v == 9 { return Predictor.WestWest }
+    if v == 10 { return Predictor.AverageWestAndNorthWest }
+    if v == 11 { return Predictor.AverageNorthAndNorthWest }
+    if v == 12 { return Predictor.AverageNorthAndNorthEast }
+    if v == 13 { return Predictor.AverageAll }
+    fail Error.InvalidPredictor { value: v }
+}
+
+pub fn Predictor.requires_full_row(p: Predictor) -> bool {
+    p is .Weighted || p is .NorthEast || p is .AverageNorthAndNorthEast || p is .AverageAll
+}
+
+pub fn clamped_gradient(left: i64, top: i64, topleft: i64) -> i64 {
+    let min: i64 = if left < top { left } else { top }
+    let max: i64 = if left > top { left } else { top }
+    let grad: i64 = left + top - topleft
+    let grad_clamp_max: i64 = if topleft < min { max } else { grad }
+    if topleft > max { min } else { grad_clamp_max }
+}
+
+@derive(Copy, Eq)
+pub struct PredictionData {
+    pub left: i32,
+    pub top: i32,
+    pub toptop: i32,
+    pub topleft: i32,
+    pub topright: i32,
+    pub leftleft: i32,
+    pub toprightright: i32,
+}
+
+pub fn PredictionData.default() -> PredictionData {
+    PredictionData { left: 0, top: 0, toptop: 0, topleft: 0, topright: 0, leftleft: 0, toprightright: 0 }
+}
+
+pub fn PredictionData.update_for_interior_row(d: PredictionData, cur: i32, toprightright: i32, toptop: i32) -> PredictionData {
+    PredictionData {
+        left: cur,
+        top: d.topright,
+        toptop,
+        topleft: d.top,
+        topright: d.toprightright,
+        leftleft: d.left,
+        toprightright,
+    }
+}
+
+pub fn PredictionData.get_rows(row: [i32], row_top: [i32], row_toptop: [i32], x: u64, y: u64) -> PredictionData {
+    let left: i32 = if x > 0 {
+        row[x - 1]
+    } else if y > 0 {
+        row_top[0]
+    } else {
+        0
+    }
+    let top: i32 = if y > 0 { row_top[x] } else { left }
+    let topleft: i32 = if x > 0 && y > 0 { row_top[x - 1] } else { left }
+    let topright: i32 = if x + 1 < row.len() && y > 0 { row_top[x + 1] } else { top }
+    let leftleft: i32 = if x > 1 { row[x - 2] } else { left }
+    let toptop: i32 = if y > 1 { row_toptop[x] } else { top }
+    let toprightright: i32 = if x + 2 < row.len() && y > 0 { row_top[x + 2] } else { topright }
+    PredictionData { left, top, toptop, topleft, topright, leftleft, toprightright }
+}
+
+pub fn Predictor.predict_one(p: Predictor, d: PredictionData, wp_pred: i64) -> i64 {
+    match p {
+        .Zero => 0,
+        .West => d.left.to_i64(),
+        .North => d.top.to_i64(),
+        .Select => predict_select(d.left.to_i64(), d.top.to_i64(), d.topleft.to_i64()),
+        .Gradient => clamped_gradient(d.left.to_i64(), d.top.to_i64(), d.topleft.to_i64()),
+        .Weighted => wp_pred,
+        .WestWest => d.leftleft.to_i64(),
+        .NorthEast => d.topright.to_i64(),
+        .NorthWest => d.topleft.to_i64(),
+        .AverageWestAndNorth => (d.top.to_i64() + d.left.to_i64()) / 2,
+        .AverageWestAndNorthWest => (d.left.to_i64() + d.topleft.to_i64()) / 2,
+        .AverageNorthAndNorthWest => (d.top.to_i64() + d.topleft.to_i64()) / 2,
+        .AverageNorthAndNorthEast => (d.top.to_i64() + d.topright.to_i64()) / 2,
+        .AverageAll => (6 * d.top.to_i64() - 2 * d.toptop.to_i64() + 7 * d.left.to_i64() + d.leftleft.to_i64() + d.toprightright.to_i64() + 3 * d.topright.to_i64() + 8) / 16,
+    }
+}
+
+pub fn predict_select(left: i64, top: i64, topleft: i64) -> i64 {
+    let p: i64 = left + top - topleft
+    let plt: i64 = abs_i64(p - left)
+    let ptt: i64 = abs_i64(p - top)
+    if plt < ptt { left } else { top }
+}
+
+pub fn abs_i64(x: i64) -> i64 {
+    if x < 0 { 0i64.wrapping_sub(x) } else { x }
+}
+
+pub fn abs_i32(x: i32) -> i32 {
+    if x < 0 { 0i32.wrapping_sub(x) } else { x }
+}
+
+pub fn unsigned_abs_i32(x: i32) -> u32 {
+    if x < 0 { 0u32.wrapping_sub(x.to_u32()) } else { x.to_u32() }
+}
+
+// ── Weighted predictor ────────────────────────────────────────────────────────────────────────
+
+pub const PRED_EXTRA_BITS: i64 = 3
+pub const PREDICTION_ROUND: i64 = ((1i64 << 3) >> 1) - 1
+
+pub const DIVLOOKUP: [u32; 64] = [
+    16777216, 8388608, 5592405, 4194304, 3355443, 2796202, 2396745, 2097152, 1864135, 1677721,
+    1525201, 1398101, 1290555, 1198372, 1118481, 1048576, 986895, 932067, 883011, 838860, 798915,
+    762600, 729444, 699050, 671088, 645277, 621378, 599186, 578524, 559240, 541200, 524288, 508400,
+    493447, 479349, 466033, 453438, 441505, 430185, 419430, 409200, 399457, 390167, 381300, 372827,
+    364722, 356962, 349525, 342392, 335544, 328965, 322638, 316551, 310689, 305040, 299593, 294337,
+    289262, 284359, 279620, 275036, 270600, 266305, 262144,
+]
+
+pub const WEIGHT_SUM_DIVLOOKUP: [u32; 32] = [
+    0, 16777216, 8388608, 5592405, 4194304, 3355443, 2796202, 2396745, 2097152, 1864135, 1677721,
+    1525201, 1398101, 1290555, 1198372, 1118481, 1048576, 986895, 932067, 883011, 838860, 798915,
+    762600, 729444, 699050, 671088, 645277, 621378, 599186, 578524, 559240, 541200,
+]
+
+@derive(Copy, Eq)
+pub struct WpRowEntry {
+    pub pred_errors: [u32; 4],
+    pub error: i32,
+}
+
+pub fn WpRowEntry.default() -> WpRowEntry {
+    WpRowEntry { pred_errors: [0, 0, 0, 0], error: 0 }
+}
+
+pub struct WeightedPredictorState {
+    pub prediction: [i64; 4],
+    pub pred: i64,
+    pub buffers: Vec<WpRowEntry>,
+    pub w: [u8; 4],
+    pub p1c: u8,
+    pub p2c: u8,
+    pub p3c: [u8; 5],
+}
+
+/// `ilog2_shifted::<SHIFT>(x)` from jxl-rs (non-aarch64 path): `ilog2((x >> SHIFT) | 1)`.
+pub fn ilog2_shifted(x: u64, shift: u32) -> u64 {
+    floor_log2_u64((x >> shift) | 1)
+}
+
+pub fn WeightedPredictorState.new(h: WeightedHeader, xsize: u64) -> WeightedPredictorState {
+    let row_len: u64 = xsize + 1
+    let buffers: Vec<WpRowEntry> = Vec.with_capacity(row_len * 2)
+    for i in 0..(row_len * 2) {
+        let _ = i
+        buffers.push(WpRowEntry.default())
+    }
+    WeightedPredictorState {
+        prediction: [0, 0, 0, 0],
+        pred: 0,
+        buffers,
+        w: [h.w0.to_u8(), h.w1.to_u8(), h.w2.to_u8(), h.w3.to_u8()],
+        p1c: h.p1c.to_u8(),
+        p2c: h.p2c.to_u8(),
+        p3c: [h.p3ca.to_u8(), h.p3cb.to_u8(), h.p3cc.to_u8(), h.p3cd.to_u8(), h.p3ce.to_u8()],
+    }
+}
+
+/// Entry `x`, row slot `slot` (0 or 1).
+pub fn WeightedPredictorState.entry(s: WeightedPredictorState, x: u64, slot: u64) -> WpRowEntry {
+    s.buffers[x * 2 + slot]
+}
+
+/// Returns (prediction, property).
+pub fn WeightedPredictorState.predict_and_property(mut s: WeightedPredictorState, x0: u64, y0: u64, data: PredictionData) -> (i64, i32) {
+    let x: u64 = x0 & 0x7fff_ffff_ffff_ffff
+    let xsize: u64 = s.buffers.len() / 2 - 1
+    let cur_row: u64 = (y0 & 1) ^ 1
+    let prev_row: u64 = y0 & 1
+
+    let err_nw: [u32; 4] = [0, 0, 0, 0]
+    let err_n: [u32; 4] = [0, 0, 0, 0]
+    let err_ne: [u32; 4] = [0, 0, 0, 0]
+    let te_w_i32: i32 = 0
+    let te_nw_i32: i32 = 0
+    let te_n_i32: i32 = 0
+    let te_ne_i32: i32 = 0
+
+    if x >= 1 && x + 1 < xsize {
+        let e_nw2: WpRowEntry = s.buffers[(x - 1) * 2 + prev_row]
+        let e_n2: WpRowEntry = s.buffers[x * 2 + prev_row]
+        let e_ne2: WpRowEntry = s.buffers[(x + 1) * 2 + prev_row]
+        let e_n3: WpRowEntry = s.buffers[(x + 2) * 2 + prev_row]
+        let e_w2: WpRowEntry = s.buffers[x * 2 + cur_row]
+        for i in 0..4 {
+            err_nw[i] = e_nw2.pred_errors[i]
+            err_n[i] = e_n2.pred_errors[i]
+            err_ne[i] = e_ne2.pred_errors[i]
+        }
+        te_w_i32 = e_w2.error
+        te_nw_i32 = e_n2.error
+        te_n_i32 = e_ne2.error
+        te_ne_i32 = e_n3.error
+    } else {
+        let pos_ne: u64 = if x + 1 < xsize - 1 { x + 1 } else { xsize - 1 }
+        let pos_nw: u64 = x.saturating_sub(1)
+        let e_nw2: WpRowEntry = s.buffers[pos_nw * 2 + prev_row]
+        let e_n2: WpRowEntry = s.buffers[x * 2 + prev_row]
+        let e_ne2: WpRowEntry = s.buffers[pos_ne * 2 + prev_row]
+        let e_w2: WpRowEntry = s.buffers[x * 2 + cur_row]
+        let e_nw3: WpRowEntry = s.buffers[(pos_nw + 1) * 2 + prev_row]
+        let e_n3: WpRowEntry = s.buffers[(x + 1) * 2 + prev_row]
+        let e_ne3: WpRowEntry = s.buffers[(pos_ne + 1) * 2 + prev_row]
+        for i in 0..4 {
+            err_nw[i] = e_nw2.pred_errors[i]
+            err_n[i] = e_n2.pred_errors[i]
+            err_ne[i] = e_ne2.pred_errors[i]
+        }
+        te_w_i32 = e_w2.error
+        te_nw_i32 = e_nw3.error
+        te_n_i32 = e_n3.error
+        te_ne_i32 = e_ne3.error
+    }
+
+    let err0: u32 = err_n[0].wrapping_add(err_ne[0]).wrapping_add(err_nw[0])
+    let err1: u32 = err_n[1].wrapping_add(err_ne[1]).wrapping_add(err_nw[1])
+    let err2: u32 = err_n[2].wrapping_add(err_ne[2]).wrapping_add(err_nw[2])
+    let err3: u32 = err_n[3].wrapping_add(err_ne[3]).wrapping_add(err_nw[3])
+
+    let shift0: u64 = ilog2_shifted(err0.to_u64() + 1, 5)
+    let shift1: u64 = ilog2_shifted(err1.to_u64() + 1, 5)
+    let shift2: u64 = ilog2_shifted(err2.to_u64() + 1, 5)
+    let shift3: u64 = ilog2_shifted(err3.to_u64() + 1, 5)
+
+    let div0: u32 = DIVLOOKUP[((err0.to_u64() >> shift0) & 63)]
+    let div1: u32 = DIVLOOKUP[((err1.to_u64() >> shift1) & 63)]
+    let div2: u32 = DIVLOOKUP[((err2.to_u64() >> shift2) & 63)]
+    let div3: u32 = DIVLOOKUP[((err3.to_u64() >> shift3) & 63)]
+
+    let w0: u64 = (4 + ((s.w[0].to_u32() * div0) >> shift0.to_u32())).to_u64()
+    let w1: u64 = (4 + ((s.w[1].to_u32() * div1) >> shift1.to_u32())).to_u64()
+    let w2: u64 = (4 + ((s.w[2].to_u32() * div2) >> shift2.to_u32())).to_u64()
+    let w3: u64 = (4 + ((s.w[3].to_u32() * div3) >> shift3.to_u32())).to_u64()
+
+    let p: i32 = te_w_i32
+    let p_abs: u32 = unsigned_abs_i32(p)
+    let a1: u32 = unsigned_abs_i32(te_n_i32)
+    if a1 > p_abs { p = te_n_i32; p_abs = a1 }
+    let a2: u32 = unsigned_abs_i32(te_nw_i32)
+    if a2 > p_abs { p = te_nw_i32; p_abs = a2 }
+    let a3: u32 = unsigned_abs_i32(te_ne_i32)
+    if a3 > p_abs { p = te_ne_i32; p_abs = a3 }
+
+    let te_w: i64 = te_w_i32.to_i64()
+    let te_n: i64 = te_n_i32.to_i64()
+    let te_nw: i64 = te_nw_i32.to_i64()
+    let sum_wn: i64 = te_n + te_w
+    let te_ne: i64 = te_ne_i32.to_i64()
+
+    let n: i64 = data.top.to_i64() << 3
+    let w: i64 = data.left.to_i64() << 3
+    let ne: i64 = data.topright.to_i64() << 3
+    let nw: i64 = data.topleft.to_i64() << 3
+    let nn: i64 = data.toptop.to_i64() << 3
+
+    let p0: i64 = w + ne - n
+    let p1: i64 = n - (((sum_wn + te_ne) * s.p1c.to_i64()) >> 5)
+    let p2: i64 = w - (((sum_wn + te_nw) * s.p2c.to_i64()) >> 5)
+    let p3: i64 = n - ((te_nw * s.p3c[0].to_i64() + te_n * s.p3c[1].to_i64() + te_ne * s.p3c[2].to_i64() + (nn - n) * s.p3c[3].to_i64() + (nw - w) * s.p3c[4].to_i64()) >> 5)
+
+    let log_weight_m4: u64 = ilog2_shifted(w0 + w1 + w2 + w3, 4)
+
+    let w0s: i64 = (w0 >> log_weight_m4.to_u32()).to_i64()
+    let w1s: i64 = (w1 >> log_weight_m4.to_u32()).to_i64()
+    let w2s: i64 = (w2 >> log_weight_m4.to_u32()).to_i64()
+    let w3s: i64 = (w3 >> log_weight_m4.to_u32()).to_i64()
+
+    let weight_sum: i64 = w0s + w1s + w2s + w3s
+
+    let sum: i64 = (weight_sum >> 1) - 1 + w0s * p0 + w1s * p1 + w2s * p2 + w3s * p3
+
+    let div_sum: i64 = WEIGHT_SUM_DIVLOOKUP[(weight_sum.to_u64() & 31)].to_i64()
+    let pred: i64 = (sum * div_sum) >> 24
+
+    if ((te_n ^ te_w) | (te_n ^ te_nw)) <= 0 {
+        let mx: i64 = if w > ne { if w > n { w } else { n } } else if ne > n { ne } else { n }
+        let mn: i64 = if w < ne { if w < n { w } else { n } } else if ne < n { ne } else { n }
+        let clamped: i64 = if pred > mx { mx } else if pred < mn { mn } else { pred }
+        pred = clamped
+    }
+    s.prediction[0] = p0
+    s.prediction[1] = p1
+    s.prediction[2] = p2
+    s.prediction[3] = p3
+    s.pred = pred
+    ((pred + PREDICTION_ROUND) >> PRED_EXTRA_BITS, p)
+}
+
+pub fn WeightedPredictorState.update_errors(mut s: WeightedPredictorState, correct_val: i32, x0: u64, y0: u64) -> () {
+    let x: u64 = x0 & 0x7fff_ffff_ffff_ffff
+    let cur_row: u64 = (y0 & 1) ^ 1
+    let prev_row: u64 = y0 & 1
+
+    let val: i64 = correct_val.to_i64() << 3
+    s.buffers[(x + 1) * 2 + cur_row].error = (s.pred - val).to_i32()
+
+    let err0: u32 = ((abs_i64(s.prediction[0] - val) + PREDICTION_ROUND) >> PRED_EXTRA_BITS).to_u32()
+    let err1: u32 = ((abs_i64(s.prediction[1] - val) + PREDICTION_ROUND) >> PRED_EXTRA_BITS).to_u32()
+    let err2: u32 = ((abs_i64(s.prediction[2] - val) + PREDICTION_ROUND) >> PRED_EXTRA_BITS).to_u32()
+    let err3: u32 = ((abs_i64(s.prediction[3] - val) + PREDICTION_ROUND) >> PRED_EXTRA_BITS).to_u32()
+
+    s.buffers[x * 2 + cur_row].pred_errors = [err0, err1, err2, err3]
+
+    s.buffers[(x + 1) * 2 + prev_row].pred_errors[0] = s.buffers[(x + 1) * 2 + prev_row].pred_errors[0].wrapping_add(err0)
+    s.buffers[(x + 1) * 2 + prev_row].pred_errors[1] = s.buffers[(x + 1) * 2 + prev_row].pred_errors[1].wrapping_add(err1)
+    s.buffers[(x + 1) * 2 + prev_row].pred_errors[2] = s.buffers[(x + 1) * 2 + prev_row].pred_errors[2].wrapping_add(err2)
+    s.buffers[(x + 1) * 2 + prev_row].pred_errors[3] = s.buffers[(x + 1) * 2 + prev_row].pred_errors[3].wrapping_add(err3)
+}
