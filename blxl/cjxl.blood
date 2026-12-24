@@ -4,8 +4,10 @@ namespace blxl
 // CLI structure, option list and messages follow libjxl tools/cjxl_main.cc + tools/cmdline.cc
 // (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
 //
-// Encoding currently uses the modular lossless encoder (jxl.encode_modular_lossless); the
-// VarDCT encoder is not implemented yet.
+// Encoding uses the modular lossless encoder (jxl.encode_modular_lossless_samples /
+// jxl.encode_modular_lossless): 8/16-bit input, images of any size (multi-group above
+// 1024x1024), RCT for color and optional ISOBMFF container output. The VarDCT encoder
+// is not implemented yet.
 
 pub const CJXL_VERSION: str = "v0.1.0 (blxl, Blood 0.0.22)"
 
@@ -305,8 +307,20 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     }
 
     // Encode (modular lossless).
+    let width: u64 = img.width
+    let height: u64 = img.height
+    let channels: u64 = img.channels
+    let bits: u32 = img.bits
+    let use_container: bool = options.container == 1
+    let samples32: Vec<u32> = if bits > 8 {
+        img.samples16
+    } else {
+        let wide: Vec<u32> = Vec.with_capacity(img.samples.len())
+        for s in img.samples { wide.push(s.to_u32()) }
+        wide
+    }
     let t0: u64 = std.perf.now_ns()
-    let encoded: Vec<u8> = try { jxl.encode_modular_lossless(img.width, img.height, img.channels, img.samples.view_of())? } catch { e => {
+    let encoded: Vec<u8> = try { jxl.encode_modular_lossless_container(width, height, channels, samples32.view_of(), bits, use_container)? } catch { e => {
         std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
         return 1
     } }
@@ -321,7 +335,7 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
 
     if !options.quiet {
         let compressed_size: u64 = encoded.len()
-        let pixels: u64 = img.width * img.height
+        let pixels: u64 = width * height
         if compressed_size < 100000 {
             std.sys.Stdio.eprintln("Compressed to ${compressed_size} bytes (${fmt_f3(compressed_size.to_f64() * 8.0 / pixels.to_f64())} bpp).")
         } else {
@@ -329,9 +343,9 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         }
         let threads: u64 = 1
         if t1 > t0 {
-            let mp: f64 = img.width.to_f64() * img.height.to_f64() * 1e-6
+            let mp: f64 = width.to_f64() * height.to_f64() * 1e-6
             let mps: f64 = mp / ((t1 - t0).to_f64() * 1e-9)
-            std.sys.Stdio.eprintln("${img.width} x ${img.height}, ${fmt_f3(mps)} MP/s, ${threads} threads.")
+            std.sys.Stdio.eprintln("${width} x ${height}, ${fmt_f3(mps)} MP/s, ${threads} threads.")
         }
     }
     0

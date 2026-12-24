@@ -7,8 +7,10 @@ pub struct InputImage {
     pub height: u64,
     /// 1 = gray, 2 = gray+alpha, 3 = RGB, 4 = RGBA
     pub channels: u64,
-    /// Interleaved 8-bit samples.
+    /// Interleaved 8-bit samples (empty when `bits` > 8).
     pub samples: Vec<u8>,
+    /// Interleaved 16-bit samples (empty when `bits` == 8).
+    pub samples16: Vec<u32>,
     /// Bit depth of the source file.
     pub bits: u32,
 }
@@ -51,7 +53,8 @@ priv fn pnm_token(data: [u8], mut pos: u64) -> Option<str> {
     try { .Some(std.bytes.to_str(data[start..pos])?) } catch { std.Malformed { .. } => .None }
 }
 
-/// Reads a binary PPM (P6) or PGM (P5) image.
+/// Reads a binary PPM (P6) or PGM (P5) image. 8-bit samples go to `samples`; images with
+/// maxval > 255 go to `samples16` as 16-bit samples scaled from maxval to 65535.
 pub fn read_pnm(data: [u8]) -> InputImage fails { jxl.Error } {
     let pos: u64 = 0
     let magic: str = match pnm_token(data, mut pos) { .Some(s) => s, .None => fail jxl.Error.InvalidSignature }
@@ -64,20 +67,34 @@ pub fn read_pnm(data: [u8]) -> InputImage fails { jxl.Error } {
     if maxval == 0 || maxval > 65535 { fail jxl.Error.InvalidSignature }
     let channels: u64 = if magic == "P5" { 1 } else { 3 }
     let data_start: u64 = pos + 1
-    if maxval > 255 { fail jxl.Error.Unsupported }
     let n: u64 = width * height * channels
-    if data_start + n > data.len() { fail jxl.Error.SectionTooShort }
-    let samples: Vec<u8> = Vec.with_capacity(n)
-    if maxval == 255 {
-        for b in data[data_start..data_start + n] { samples.push(b) }
-    } else {
-        let mv: u64 = maxval
-        for b in data[data_start..data_start + n] {
-            let v: u64 = b.to_u64()
-            samples.push(((v * 255 + mv / 2) / mv).to_u8())
+    if maxval <= 255 {
+        if data_start + n > data.len() { fail jxl.Error.SectionTooShort }
+        let samples: Vec<u8> = Vec.with_capacity(n)
+        if maxval == 255 {
+            for b in data[data_start..data_start + n] { samples.push(b) }
+        } else {
+            let mv: u64 = maxval
+            for b in data[data_start..data_start + n] {
+                let v: u64 = b.to_u64()
+                samples.push(((v * 255 + mv / 2) / mv).to_u8())
+            }
+        }
+        return InputImage { width, height, channels, samples, samples16: Vec.new(), bits: 8 }
+    }
+    // 16-bit PNM: two bytes per sample, big-endian, scaled from maxval to 65535.
+    if data_start + n * 2 > data.len() { fail jxl.Error.SectionTooShort }
+    let samples16: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let at: u64 = data_start + i * 2
+        let v: u64 = data[at].to_u64() * 256 + data[at + 1].to_u64()
+        if maxval == 65535 {
+            samples16.push(v.to_u32())
+        } else {
+            samples16.push(((v * 65535 + maxval / 2) / maxval).to_u32())
         }
     }
-    InputImage { width, height, channels, samples, bits: 8 }
+    InputImage { width, height, channels, samples: Vec.new(), samples16, bits: 16 }
 }
 
 // ── PNG ───────────────────────────────────────────────────────────────────────────────────────
@@ -191,9 +208,9 @@ pub fn read_png(data: [u8]) -> InputImage fails { jxl.Error } {
             samples.push(palette[idx * 3 + 1])
             samples.push(palette[idx * 3 + 2])
         }
-        return InputImage { width, height, channels: 3, samples, bits: 8 }
+        return InputImage { width, height, channels: 3, samples, samples16: Vec.new(), bits: 8 }
     }
-    InputImage { width, height, channels, samples: out, bits: 8 }
+    InputImage { width, height, channels, samples: out, samples16: Vec.new(), bits: 8 }
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────────────────────
@@ -213,4 +230,24 @@ test "read pnm gray scaled maxval" {
     assert img.channels == 1
     assert img.samples[0] == 128
     assert img.samples[1] == 255
+}
+
+test "read pnm 16-bit rgb" {
+    // P6 2x1 maxval 65535, then 6 big-endian samples:
+    // (0,1) (0,2) (255,254) (0,0) (1,0) (2,0)
+    let data: [u8] = [
+        80, 54, 10, 50, 32, 49, 10, 54, 53, 53, 51, 53, 10,
+        0, 1, 0, 2, 255, 254, 0, 0, 1, 0, 2, 0,
+    ]
+    let img: InputImage = read_pnm(data)?
+    assert img.width == 2 && img.height == 1 && img.channels == 3
+    assert img.bits == 16
+    assert img.samples.len() == 0
+    assert img.samples16.len() == 6
+    assert img.samples16[0] == 1
+    assert img.samples16[1] == 2
+    assert img.samples16[2] == 65534
+    assert img.samples16[3] == 0
+    assert img.samples16[4] == 256
+    assert img.samples16[5] == 512
 }
