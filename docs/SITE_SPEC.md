@@ -1239,19 +1239,21 @@ jobs:
     steps:
       - name: Configure Pages
         uses: actions/configure-pages@v5
-        with:
-          enablement: true
 
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
 ```
 
-- The `build` job always produces the `site-dist` artifact (the rebuilt `site/dist`) even if
-  Pages deployment is not available. The `deploy` job deploys `site/dist` to GitHub Pages on
-  `trunk` pushes; GitHub Pages must be enabled for the repository with Source = GitHub Actions
-  (`actions/configure-pages@v5` is called with `enablement: true`). The local server workflow
-  in 6.3 remains supported.
+- The `build` job always produces the `site-dist` artifact (the rebuilt `site/dist`). The
+  `deploy` job deploys `site/dist` to GitHub Pages on `trunk` pushes. GitHub Pages must be
+  enabled for the repository with Source = GitHub Actions in the repository settings
+  (Settings → Pages → Build and deployment → Source: GitHub Actions); `GITHUB_TOKEN`
+  cannot enable Pages itself, so the workflow does not try to. `Kyza/blxl` is currently a
+  private repository and GitHub Pages for private repositories requires GitHub Pro, Team or
+  Enterprise. If Pages is not enabled, the `build` job and the `site-dist` artifact still
+  succeed and only the `deploy` job fails. The local server workflow in 6.3 remains
+  supported.
 - `BLOOD_WASM_LD: /usr/bin/wasm-ld` is the `wasm-ld` installed by Ubuntu's `lld` package (the
   local equivalent is `$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/wasm-ld`).
 
@@ -1403,8 +1405,8 @@ verified in a real browser, not only by a DOM mock.
       `trunk` and `workflow_dispatch`; installs Blood 0.0.22; installs `clang` and `lld`;
       builds `bin/codec.wasm` and `bin/surface.wasm` with `BLOOD_WASM_LD: /usr/bin/wasm-ld`;
       runs the site generator; uploads the `site-dist` artifact and the Pages artifact; the
-      `deploy` job (on `trunk` pushes) calls `actions/configure-pages@v5` with
-      `enablement: true` and `actions/deploy-pages@v4`. The YAML parses (e.g.
+      `deploy` job (on `trunk` pushes) calls `actions/configure-pages@v5` and
+      `actions/deploy-pages@v4`. The YAML parses (e.g.
       `python3 -c 'import yaml; yaml.safe_load(open(".github/workflows/site.yml"))'`). `docs/DEPLOY.md`
       documents the workflow and how to enable Pages (Source = GitHub Actions).
 
