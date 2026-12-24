@@ -123,19 +123,24 @@ unexpected failure fails the test. Remove an entry from the list once the decode
 
 ## Benchmarks
 
-`bench/main.blood` benchmarks the corpus in a directory:
+`bench/main.blood` has two modes. The fair cross-decoder comparison for one file
+(`./bin/bench FILE.jxl`, hyperfine-based, all three tools run as whole processes with the
+same input and `.npy` output) is documented in the
+[README](../README.md#benchmarks). Corpus mode times every file in a directory with the
+Blood decoder only (in-process, no `djxl`/`jxl_cli`, no hyperfine):
 
 ```sh
 blood build bench.main -o ./bin/bench
 ./bin/bench --corpus                      # default testdata/corpus/jxl
-./bin/bench --corpus /tmp/blxl-corpus/jxl --reps 1
-./bin/bench testdata/corpus/jxl --reps 1  # a directory also works without --corpus
+./bin/bench --corpus /tmp/blxl-corpus/jxl --runs 1
+./bin/bench testdata/corpus/jxl --runs 1  # a directory also works without --corpus
 ```
 
-Directory mode needs only the Blood decoder (no `djxl`/`jxl_cli`) and prints one line per
-file plus a summary:
+`--runs N` (default 10) is the number of repetitions per file; `--reps N` is kept as an alias.
+Directory mode prints the blxl-only mode line, one line per file, plus a summary:
 
 ```
+mode: blxl in-process (Blood decoder only), reps: N
 <file>  <ms> ms  <MP/s> MP/s  <MP> MP
 files: N  total: <ms> ms  mean: <ms> ms  median: <ms> ms  total MP: <MP>  mean speed: <MP/s> MP/s
 ```
@@ -143,8 +148,7 @@ files: N  total: <ms> ms  mean: <ms> ms  median: <ms> ms  total MP: <MP>  mean s
 If the directory is missing it prints
 `error: corpus not fetched: run ./jxl_tools corpus fetch` and exits 1. Files that fail to
 decode print `error: <file>: <message>` and are excluded from the summary (the command still
-exits 0 when at least one file was benchmarked). The single-file output format
-(`./bin/bench FILE.jxl [--djxl PATH] [--jxl-cli PATH] [--reps N]`) is unchanged.
+exits 0 when at least one file was benchmarked).
 
 ## CI caching
 

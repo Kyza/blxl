@@ -99,21 +99,60 @@ for suites, licenses, checksums and CI caching.
 
 ## Benchmarks
 
-Single-threaded Blood decoder vs the multithreaded libjxl v0.13.0 `djxl` and jxl-rs `jxl_cli`
-(`./bench FILE.jxl --reps 3`, wall time including process startup for the reference binaries):
+`bench/` compares the Blood decoder (`blxl`) with libjxl v0.13.0 (`djxl`) and jxl-rs
+(`jxl_cli`) through [hyperfine](https://github.com/sharkdp/hyperfine) (`sudo pacman -S hyperfine`).
+All three decoders run as whole processes (`hyperfine --shell=default`, warmup + repeated runs),
+reading the same input file and writing float32 `.npy` output, so process startup and file I/O
+are included for every tool.
+
+```sh
+blood build bench.main -o ./bin/bench
+blood build blxl.main -o ./bin/blxl
+./bin/bench FILE.jxl [--runs N] [--warmup N] [--threads 1|max]
+                      [--blxl PATH] [--djxl PATH] [--jxl-cli PATH] [--hyperfine PATH]
+```
+
+- `--runs N` defaults to `10`; `--warmup N` defaults to `3`; `--reps N` is an alias for `--runs`.
+- `--threads 1` (default) matches all three at one thread:
+  `BLOOD_THREADS=1 blxl decode IN OUT.npy`, `djxl --num_threads=1 IN OUT.npy`, and
+  `jxl_cli --num-threads 1 IN OUT.npy`.
+- `--threads max` omits the thread overrides so each tool uses its machine default:
+  `blxl decode IN OUT.npy`, `djxl IN OUT.npy`, and `jxl_cli IN OUT.npy`.
+- Defaults for the binaries are `--blxl ./bin/blxl`, `--djxl djxl`, `--jxl-cli jxl_cli`,
+  `--hyperfine hyperfine`. A missing decoder prints `error: ... not found` and is excluded
+  from the table; if no decoder remains the command exits 1. Missing hyperfine prints the
+  install hint and exits 1; a nonzero hyperfine exit prints hyperfine's error and exits 1.
+- The table reports hyperfine's `summary.time_wall_clock` mean/stddev/min/max/median in ms,
+  speed in MP/s (`width*height/1e6 / mean_seconds`), and ratio vs blxl (`tool speed / blxl
+  speed`; greater than 1 means faster than blxl).
+
+Measured with hyperfine 2.0.0 on 2026-12-24 (`runs: 10, warmup: 3`); numbers are mean ms
+and MP/s for each decoder, with the speed ratio vs blxl in parentheses. `jxl_cli` was supplied
+as `~/Projects/.reference/jxl-rs/target/release/jxl_cli`.
+
+`--threads 1` (matched single-thread):
 
 | File | blxl (Blood) | libjxl (djxl) | jxl-rs (jxl_cli) |
 |---|---:|---:|---:|
-| `zoltan_tasi_unsplash.jxl` (896×1080, 20 groups) | 84.2 ms · 11.50 MP/s | 29.7 ms · 32.57 MP/s | 13.4 ms · 72.51 MP/s |
-| `green_queen_vardct_e3.jxl` (438×589, 6 groups) | 61.7 ms · 4.18 MP/s | 14.9 ms · 17.31 MP/s | 7.4 ms · 34.83 MP/s |
-| `gradient_lossy.jxl` (64×48) | 10.2 ms · 0.30 MP/s | 7.9 ms · 0.39 MP/s | 2.9 ms · 1.04 MP/s |
-| `gradient_lossless.jxl` (64×48) | 0.40 ms · 7.69 MP/s | 4.6 ms · 0.67 MP/s | 2.3 ms · 1.35 MP/s |
+| `zoltan_tasi_unsplash.jxl` (896×1080) | 50.17 ms · 19.287 MP/s | 43.39 ms · 22.300 MP/s (1.16x) | 33.82 ms · 28.612 MP/s (1.48x) |
+| `green_queen_vardct_e3.jxl` (438×589) | 16.28 ms · 15.845 MP/s | 13.01 ms · 19.832 MP/s (1.25x) | 9.84 ms · 26.230 MP/s (1.66x) |
+| `gradient_lossy.jxl` (64×48) | 6.00 ms · 0.512 MP/s | 2.48 ms · 1.240 MP/s (2.42x) | 1.26 ms · 2.447 MP/s (4.78x) |
+| `gradient_lossless.jxl` (64×48) | 2.29 ms · 1.339 MP/s | 2.76 ms · 1.115 MP/s (0.83x) | 1.32 ms · 2.334 MP/s (1.74x) |
 
-The Blood decoder is single-threaded and does not use SIMD; the reference timings include
-process startup.
-`bench/` re-runs these. For the whole test corpus, `./bin/bench --corpus [DIR]` (default
-`testdata/corpus/jxl`) benchmarks every `.jxl` file with the Blood decoder and prints a
-per-file line plus a summary.
+`--threads max` (machine default for each tool):
+
+| File | blxl (Blood) | libjxl (djxl) | jxl-rs (jxl_cli) |
+|---|---:|---:|---:|
+| `zoltan_tasi_unsplash.jxl` (896×1080) | 49.75 ms · 19.452 MP/s | 24.05 ms · 40.241 MP/s (2.07x) | 16.12 ms · 60.019 MP/s (3.09x) |
+| `green_queen_vardct_e3.jxl` (438×589) | 17.16 ms · 15.032 MP/s | 8.61 ms · 29.950 MP/s (1.99x) | 7.23 ms · 35.688 MP/s (2.37x) |
+| `gradient_lossy.jxl` (64×48) | 4.98 ms · 0.617 MP/s | 3.59 ms · 0.855 MP/s (1.39x) | 1.90 ms · 1.613 MP/s (2.61x) |
+| `gradient_lossless.jxl` (64×48) | 2.15 ms · 1.431 MP/s | 3.37 ms · 0.912 MP/s (0.64x) | 1.81 ms · 1.694 MP/s (1.18x) |
+
+The Blood decoder is scalar; `--threads max` still omits the thread overrides for every tool
+(until blxl parallel decode lands its own default is one thread). For the whole test corpus,
+`./bin/bench --corpus [DIR]` (default `testdata/corpus/jxl`) times every `.jxl` file with the
+Blood decoder only, in-process, and prints a per-file line plus a summary; see
+[docs/CORPUS.md](docs/CORPUS.md#benchmarks).
 
 ## Output parity
 
