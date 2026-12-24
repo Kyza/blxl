@@ -175,7 +175,7 @@ than `jxl_cli`'s.
 - [x] Corpus benchmark mode: `./bin/bench --corpus [DIR]` (default `testdata/corpus/jxl`) times
       every `.jxl` file with the Blood decoder and prints per-file lines plus a summary
 - [x] Decode benchmark numbers recorded (see below)
-- [ ] Single-thread comparison flags built into the harness
+- [x] Matched thread modes in the hyperfine harness: `--threads 1` (default) and `--threads max`
 - [ ] Encode benchmarks (size / quality vs `cjxl`) once the VarDCT encoder exists
 - [ ] Conformance report script (decode every conformance testcase, diff against reference images)
 
@@ -190,32 +190,35 @@ than `jxl_cli`'s.
       `compute_table` 84, `decode_vardct_lf_group` 42, `decode_vardct_group` 41, `apply_palette` 34,
       `idct_32` 33, `reinterpreting_dct_32` 33, `afv_transform_to_pixels` 32, `epf_stage` 32)
 - [ ] Cut allocation churn (profile: 169.4k heap allocs, 81.0k buffer copies per 1 MP decode)
-- [ ] Re-run `./bin/bench` and record the new numbers
+- [x] Re-run `./bin/bench` (hyperfine) and record the new numbers
 
 ### SIMD / speed diagnosis (saved per kyza's request)
 
 The decoder is **scalar and single-threaded**: it does not use `std.simd.*` and does not use
 `std.tasks` workers. That is the main reason benchmarks look slow.
 
-Benchmark harness (`./bin/bench FILE.jxl --reps 3`; blxl timed in-process, refs include
-process startup + npy write):
+Benchmark harness (`./bin/bench FILE.jxl [--runs N] [--warmup N] [--threads 1|max]`; hyperfine
+2.0.0 runs blxl, libjxl `djxl` and jxl-rs `jxl_cli` as whole processes with identical input and
+`.npy` output; numbers below are mean ms / MP/s with ratio vs blxl in parentheses, `runs: 10,
+warmup: 3`):
+
+`--threads 1` (matched single-thread):
 
 | File | blxl (Blood) | libjxl `djxl` | jxl-rs `jxl_cli` |
 |---|---:|---:|---:|
-| `zoltan_tasi_unsplash.jxl` (896×1080, 20 groups) | 84.2 ms · 11.50 MP/s | 29.7 ms · 32.57 MP/s (2.83x) | 13.4 ms · 72.51 MP/s (6.31x) |
-| `green_queen_vardct_e3.jxl` (438×589, 6 groups) | 61.7 ms · 4.18 MP/s | 14.9 ms · 17.31 MP/s (4.14x) | 7.4 ms · 34.83 MP/s (8.33x) |
-| `gradient_lossy.jxl` (64×48) | 10.2 ms · 0.30 MP/s | 7.9 ms · 0.39 MP/s (1.29x) | 2.9 ms · 1.04 MP/s (3.46x) |
-| `gradient_lossless.jxl` (64×48) | 0.40 ms · 7.69 MP/s | 4.6 ms · 0.67 MP/s (0.09x) | 2.3 ms · 1.35 MP/s (0.18x) |
+| `zoltan_tasi_unsplash.jxl` (896×1080) | 50.17 ms · 19.287 MP/s | 43.39 ms · 22.300 MP/s (1.16x) | 33.82 ms · 28.612 MP/s (1.48x) |
+| `green_queen_vardct_e3.jxl` (438×589) | 16.28 ms · 15.845 MP/s | 13.01 ms · 19.832 MP/s (1.25x) | 9.84 ms · 26.230 MP/s (1.66x) |
+| `gradient_lossy.jxl` (64×48) | 6.00 ms · 0.512 MP/s | 2.48 ms · 1.240 MP/s (2.42x) | 1.26 ms · 2.447 MP/s (4.78x) |
+| `gradient_lossless.jxl` (64×48) | 2.29 ms · 1.339 MP/s | 2.76 ms · 1.115 MP/s (0.83x) | 1.32 ms · 2.334 MP/s (1.74x) |
 
-Fair single-thread comparison on `zoltan_tasi_unsplash.jxl` (process wall incl. npy write, median of 5):
+`--threads max` (machine default per tool):
 
-| Command | Median |
-|---|---:|
-| `blxl decode` | 100.2 ms |
-| `djxl --num_threads=1` | 44.1 ms (2.3x faster) |
-| `djxl` default (24 threads) | 27.0 ms (3.7x faster) |
-| `jxl_cli --num-threads 1` | 27.3 ms (3.7x faster) |
-| `jxl_cli` default | 11.2 ms (9.0x faster) |
+| File | blxl (Blood) | libjxl `djxl` | jxl-rs `jxl_cli` |
+|---|---:|---:|---:|
+| `zoltan_tasi_unsplash.jxl` (896×1080) | 49.75 ms · 19.452 MP/s | 24.05 ms · 40.241 MP/s (2.07x) | 16.12 ms · 60.019 MP/s (3.09x) |
+| `green_queen_vardct_e3.jxl` (438×589) | 17.16 ms · 15.032 MP/s | 8.61 ms · 29.950 MP/s (1.99x) | 7.23 ms · 35.688 MP/s (2.37x) |
+| `gradient_lossy.jxl` (64×48) | 4.98 ms · 0.617 MP/s | 3.59 ms · 0.855 MP/s (1.39x) | 1.90 ms · 1.613 MP/s (2.61x) |
+| `gradient_lossless.jxl` (64×48) | 2.15 ms · 1.431 MP/s | 3.37 ms · 0.912 MP/s (0.64x) | 1.81 ms · 1.694 MP/s (1.18x) |
 
 Profile (`blood profile blxl.main --release -- decode zoltan_tasi_unsplash.jxl out.ppm`, SIGPROF
 fallback; `perf` is not installed):
