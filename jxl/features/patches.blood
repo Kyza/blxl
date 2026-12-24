@@ -239,8 +239,7 @@ pub fn read_patches(
         let patch_area: u64 = id_count.saturating_mul(ref_pos_xsize.saturating_mul(ref_pos_ysize))
         total_patch_area = total_patch_area.saturating_add(patch_area)
         if total_patch_area > max_patch_area {
-            // jxl-rs reports Error::LevelLimitExceeded; Blood has no matching variant.
-            fail Error.Other
+            fail Error.LevelLimitExceeded
         }
         if total_patches > max_patches {
             fail Error.PatchesTooMany
@@ -515,7 +514,7 @@ priv fn draw_patch_row(
     let stride: u64 = p.blendings_stride
     let num_ec: u64 = p.extra_channel_info.len()
     let total: u64 = 3 + num_ec
-    if pos_idx >= p.positions.len() { fail Error.Other }
+    if pos_idx >= p.positions.len() { fail Error.PatchesInvalidPosition }
     let pos: PatchPosition = p.positions[pos_idx]
     if pos.ref_pos_idx >= p.ref_positions.len() { fail Error.PatchesInvalidReference }
     let ref_pos: PatchReferencePosition = p.ref_positions[pos.ref_pos_idx]
@@ -537,7 +536,7 @@ priv fn draw_patch_row(
     let width: u64 = x_end - x_start
 
     let blending_idx: u64 = pos_idx * stride
-    if blending_idx + stride > p.blendings.len() { fail Error.Other }
+    if blending_idx + stride > p.blendings.len() { fail Error.PatchesInvalidBlendMode }
     let color_blending: PatchBlending = p.blendings[blending_idx]
     let ec_blendings: Vec<PatchBlending> = Vec.with_capacity(num_ec)
     for i in 0..num_ec {
@@ -548,7 +547,7 @@ priv fn draw_patch_row(
     let fg_row: Vec<Vec<f32>> = Vec.with_capacity(total)
     for c in 0..total {
         let channel_blending_idx: u64 = if c < 3 { blending_idx } else { blending_idx + c - 2 }
-        if channel_blending_idx >= p.blendings.len() { fail Error.Other }
+        if channel_blending_idx >= p.blendings.len() { fail Error.PatchesInvalidBlendMode }
         let channel_blending: PatchBlending = p.blendings[channel_blending_idx]
 
         let alpha_premultiplied: bool = false
@@ -570,9 +569,9 @@ priv fn draw_patch_row(
         let f: Vec<f32> = Vec.with_capacity(width)
         for x in 0..width {
             let ox: u64 = x_start + x
-            if y >= channels[c].height || ox >= channels[c].width { fail Error.Other }
+            if y >= channels[c].height || ox >= channels[c].width { fail Error.PatchesOutOfBounds }
             let bidx: u64 = y * channels[c].width + ox
-            if bidx >= channels[c].data.len() { fail Error.Other }
+            if bidx >= channels[c].data.len() { fail Error.PatchesOutOfBounds }
             b.push(channels[c].data[bidx])
 
             let sx0: u64 = ref_pos.x0 + (ox - x_start) * block
@@ -624,12 +623,12 @@ pub fn PatchesDictionary.draw(
     let num_ec: u64 = p.extra_channel_info.len()
     let total: u64 = 3 + num_ec
     if channels.len() < total { fail Error.InvalidChannelCount }
-    if p.blendings_stride != num_ec + 1 { fail Error.Other }
+    if p.blendings_stride != num_ec + 1 { fail Error.PatchesInvalidBlendMode }
     if p.positions.len() == 0 { return }
     let frame_w: u64 = channels[0].width
     let frame_h: u64 = channels[0].height
     for c in 0..total {
-        if channels[c].width != frame_w || channels[c].height != frame_h { fail Error.Other }
+        if channels[c].width != frame_w || channels[c].height != frame_h { fail Error.ChannelSizeMismatch }
     }
     for y in 0..frame_h {
         let patch_indices: Vec<u64> = Vec.new()

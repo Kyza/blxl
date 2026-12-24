@@ -101,7 +101,7 @@ priv fn calculate_cofactor(m: Matrix3x3, r: u64, c: u64) -> f64 {
     }
 }
 
-/// Inverse of a 3x3 matrix. Fails with `Error.Other` when singular (|det| < 1e-12);
+/// Inverse of a 3x3 matrix. Fails with `Error.MatrixInversionFailed` when singular (|det| < 1e-12);
 /// jxl-rs reports `Error::MatrixInversionFailed(det.abs())`.
 pub fn inv_3x3_matrix(m: Matrix3x3) -> Matrix3x3 fails { Error } {
     let cofactor_matrix: Matrix3x3 = zero_matrix()
@@ -116,7 +116,7 @@ pub fn inv_3x3_matrix(m: Matrix3x3) -> Matrix3x3 fails { Error } {
         + m.m[2] * cofactor_matrix.m[2]
 
     if det.abs() < INV_3X3_EPSILON {
-        fail Error.Other
+        fail Error.MatrixInversionFailed
     }
 
     let inv_det: f64 = 1.0 / det
@@ -133,7 +133,7 @@ pub fn inv_3x3_matrix(m: Matrix3x3) -> Matrix3x3 fails { Error } {
 /// jxl-rs reports `Error::IccInvalidWhitePointY` when |wy| < 1e-12.
 pub fn cie_xyz_from_white_cie_xy(wx: f32, wy: f32) -> [f32; 3] fails { Error } {
     if wy.abs() < 1e-12 {
-        fail Error.Other
+        fail Error.IccInvalidWhitePointY
     }
     let factor: f32 = 1.0 / wy
     let x_val: f32 = wx * factor
@@ -151,7 +151,7 @@ priv fn valid_white_point(wx: f32, wy: f32) -> bool {
 /// jxl-rs reports `Error::IccInvalidWhitePoint` for all failure modes here.
 pub fn adapt_to_xyz_d50(wx: f32, wy: f32) -> Matrix3x3 fails { Error } {
     if !valid_white_point(wx, wy) {
-        fail Error.Other
+        fail Error.IccInvalidWhitePoint
     }
 
     // Convert the white point to XYZ with Y=1.
@@ -160,7 +160,7 @@ pub fn adapt_to_xyz_d50(wx: f32, wy: f32) -> Matrix3x3 fails { Error } {
 
     // 1.0 / tiny float can overflow.
     if !x_over_y.is_finite() || !z_over_y.is_finite() {
-        fail Error.Other
+        fail Error.IccInvalidWhitePoint
     }
     let w: [f64; 3] = [x_over_y, 1.0, z_over_y]
 
@@ -173,7 +173,7 @@ pub fn adapt_to_xyz_d50(wx: f32, wy: f32) -> Matrix3x3 fails { Error } {
 
     for v in lms_source {
         if v == 0.0 {
-            fail Error.Other
+            fail Error.IccInvalidWhitePoint
         }
     }
 
@@ -182,7 +182,7 @@ pub fn adapt_to_xyz_d50(wx: f32, wy: f32) -> Matrix3x3 fails { Error } {
     for i in 0..3 {
         let ratio: f64 = lms_d50[i] / lms_source[i]
         if !ratio.is_finite() {
-            fail Error.Other
+            fail Error.IccInvalidWhitePoint
         }
         a_diag_matrix.m[i * 3 + i] = ratio
     }
@@ -200,7 +200,7 @@ pub fn primaries_to_xyz(
     wx: f32, wy: f32,
 ) -> Matrix3x3 fails { Error } {
     if !valid_white_point(wx, wy) {
-        fail Error.Other
+        fail Error.IccInvalidWhitePoint
     }
 
     // Columns are the XYZ coordinates of the R, G, B primaries (z = 1 - x - y).
@@ -220,7 +220,7 @@ pub fn primaries_to_xyz(
     let z_over_y_wp: f64 = (1.0 - wx.to_f64() - wy.to_f64()) / wy.to_f64()
 
     if !x_over_y_wp.is_finite() || !z_over_y_wp.is_finite() {
-        fail Error.Other
+        fail Error.IccInvalidWhitePoint
     }
     let white_point_xyz_vec: [f64; 3] = [x_over_y_wp, 1.0, z_over_y_wp]
 
@@ -302,14 +302,14 @@ pub fn validate_color_encoding(enc: ColorEncoding) -> () fails { Error } {
             let xyz: [f32; 3] = cie_xyz_from_white_cie_xy(wx, wy)?
             for v in xyz {
                 if !is_s15_fixed_16(v) {
-                    fail Error.Other
+                    fail Error.IccValueOutOfRangeS15Fixed16
                 }
             }
         } else if enc.color_space is .RGB {
             let chad: Matrix3x3 = adapt_to_xyz_d50(wx, wy)?
             for v in chad.m {
                 if !is_s15_fixed_16(v.to_f32()) {
-                    fail Error.Other
+                    fail Error.IccValueOutOfRangeS15Fixed16
                 }
             }
             let prims: [(f32, f32); 3] = primaries_xy(enc.primaries, enc.custom_primaries)
@@ -322,7 +322,7 @@ pub fn validate_color_encoding(enc: ColorEncoding) -> () fails { Error } {
             for v in m.m {
                 // jxl-rs converts the D50-adapted matrix to f32 before the range check.
                 if !is_s15_fixed_16(v.to_f32()) {
-                    fail Error.Other
+                    fail Error.IccValueOutOfRangeS15Fixed16
                 }
             }
         }
