@@ -1,0 +1,47 @@
+namespace jxl
+
+/// LSB-first bit writer matching `jxl.BitReader` (ISO/IEC 18181-1 9.2.1 `u(n)`):
+/// the first written bit is the LSB of the first byte.
+pub struct BitWriter {
+    bytes: Vec<u8>,
+    bit_buf: u64,
+    bits_in_buf: u32,
+}
+
+pub fn BitWriter.new() -> BitWriter {
+    BitWriter { bytes: Vec.new(), bit_buf: 0, bits_in_buf: 0 }
+}
+
+/// Writes the low `n` bits of `bits`, LSB first. `n` must be <= 56 (like `BitReader.peek`).
+pub fn BitWriter.write(mut w: BitWriter, bits: u64, n: u32) -> () {
+    if n == 0 { return }
+    let mask: u64 = (1u64 << n) - 1
+    w.bit_buf |= (bits & mask) << w.bits_in_buf
+    w.bits_in_buf += n
+    while w.bits_in_buf >= 8 {
+        w.bytes.push((w.bit_buf & 0xff).to_u8())
+        w.bit_buf >>= 8
+        w.bits_in_buf -= 8
+    }
+}
+
+/// Writes zero bits until the bit position is a multiple of 8.
+pub fn BitWriter.zero_pad_to_byte(mut w: BitWriter) -> () {
+    if w.bits_in_buf > 0 {
+        w.write(0, 8 - w.bits_in_buf)
+    }
+}
+
+/// Total number of bits written so far.
+pub fn BitWriter.len_bits(w: BitWriter) -> u64 {
+    w.bytes.len() * 8 + w.bits_in_buf.to_u64()
+}
+
+/// The written bits as bytes, zero-padded to a byte boundary.
+pub fn BitWriter.bytes(w: BitWriter) -> Vec<u8> {
+    let out: Vec<u8> = w.bytes.clone()
+    if w.bits_in_buf > 0 {
+        out.push((w.bit_buf & 0xff).to_u8())
+    }
+    out
+}

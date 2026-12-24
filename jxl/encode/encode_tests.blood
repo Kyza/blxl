@@ -1,0 +1,141 @@
+namespace jxl
+
+// Round-trip and bit writer tests for the modular lossless encoder.
+
+// ── BitWriter ──────────────────────────────────────────────────────────────────────────────────
+
+test "bit writer writes bits LSB first and pads to a byte" {
+    let w: BitWriter = BitWriter.new()
+    assert w.len_bits() == 0
+    w.write(0b101, 3)
+    assert w.len_bits() == 3
+    w.write(0b1111111111, 5) // low 5 bits = 0b11111
+    assert w.len_bits() == 8
+    let b: Vec<u8> = w.bytes()
+    assert b.len() == 1
+    assert b[0] == 0b11111101
+    w.write(1, 1)
+    assert w.len_bits() == 9
+    w.write(0xff, 0) // zero-bit write is a no-op
+    assert w.len_bits() == 9
+    w.zero_pad_to_byte()
+    assert w.len_bits() == 16
+    let padded: Vec<u8> = w.bytes()
+    assert padded.len() == 2
+    assert padded[1] == 1
+}
+
+test "bit writer round-trips through bit reader" {
+    let w: BitWriter = BitWriter.new()
+    w.write(0x5, 3)
+    w.write(0x123, 12)
+    w.write(0xdeadbeef, 32)
+    w.write(0x1, 1)
+    assert w.len_bits() == 48
+    let data: Vec<u8> = w.bytes()
+    assert data.len() == 6
+    let br: BitReader = BitReader.new(data.view_of())
+    assert br.read(3)? == 0x5
+    assert br.read(12)? == 0x123
+    assert br.read(32)? == 0xdeadbeef
+    assert br.read(1)? == 0x1
+}
+
+test "bit writer handles a 56-bit write" {
+    let w: BitWriter = BitWriter.new()
+    w.write(0x3, 2)
+    w.write(0x00ff_ffff_ffff_ff01, 56)
+    assert w.len_bits() == 58
+    let data: Vec<u8> = w.bytes()
+    assert data.len() == 8
+    let br: BitReader = BitReader.new(data.view_of())
+    assert br.read(2)? == 0x3
+    assert br.read(56)? == 0x00ff_ffff_ffff_ff01
+}
+
+// ── Round-trips ────────────────────────────────────────────────────────────────────────────────
+
+priv fn rgb_gradient(width: u64, height: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width * height * 3)
+    for y in 0..height {
+        for x in 0..width {
+            out.push(((x * 4) % 256).to_u8())
+            out.push(((y * 5) % 256).to_u8())
+            out.push((((x + y) * 3) % 256).to_u8())
+        }
+    }
+    out
+}
+
+priv fn check_roundtrip(width: u64, height: u64, channels: u64, samples: Vec<u8>) -> () fails { Error } {
+    let encoded: Vec<u8> = encode_modular_lossless(width, height, channels, samples.view_of())?
+    let img: DecodedImage = decode_codestream(encoded.view_of())?
+    assert img.width == width
+    assert img.height == height
+    assert img.channels == channels
+    assert img.data.len() == samples.len()
+    for i in 0..samples.len() {
+        assert img.data[i] == samples[i]
+    }
+}
+
+test "encode 1x1 rgb round-trips" {
+    let samples: Vec<u8> = [12u8, 34, 56]
+    check_roundtrip(1, 1, 3, samples)?
+}
+
+test "encode 8x8 rgb gradient round-trips" {
+    check_roundtrip(8, 8, 3, rgb_gradient(8, 8))?
+}
+
+test "encode 64x48 rgb gradient round-trips" {
+    check_roundtrip(64, 48, 3, rgb_gradient(64, 48))?
+}
+
+test "encode 8x8 gray round-trips" {
+    let samples: Vec<u8> = Vec.with_capacity(64)
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            samples.push(((x * 17 + y * 23) % 256).to_u8())
+        }
+    }
+    check_roundtrip(8, 8, 1, samples)?
+}
+
+test "encode 16x16 rgba round-trips" {
+    let w: u64 = 16
+    let h: u64 = 16
+    let samples: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            samples.push(((x * 9 + y * 3) % 256).to_u8())
+            samples.push(((x * 5 + y * 11) % 256).to_u8())
+            samples.push(((x * 13 + y * 7) % 256).to_u8())
+            samples.push(((x * 4 + y * 4 + 17) % 256).to_u8())
+        }
+    }
+    check_roundtrip(w, h, 4, samples)?
+}
+
+test "encode 64x48 rgb matches f32 samples" {
+    let width: u64 = 64
+    let height: u64 = 48
+    let samples: Vec<u8> = rgb_gradient(width, height)
+    let encoded: Vec<u8> = encode_modular_lossless(width, height, 3, samples.view_of())?
+    let img: DecodedImageF32 = decode_codestream_f32(encoded.view_of())?
+    assert img.width == width && img.height == height && img.channels == 3
+    for i in 0..samples.len() {
+        let actual: f32 = img.data[i] * 255.0
+        let expected: f32 = samples[i].to_f32()
+        assert std.f32.abs(actual - expected) < 0.01
+    }
+}
+
+test "encode rejects sizes over 1024" {
+    let samples: Vec<u8> = Vec.new()
+    let ok: bool = try {
+        let _ = encode_modular_lossless(1025, 1, 3, samples.view_of())?
+        false
+    } catch { Error.Unsupported => true, _ => fail Error.Other }
+    assert ok
+}
