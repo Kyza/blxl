@@ -83,17 +83,125 @@ priv fn plus_sad(ch: ImageF32, x: u64, y: u64, dr: i64, dc: i64) -> f32 {
     sum
 }
 
-/// Simple SAD at (dr, dc): |p((dr,dc)) - p(0,0)|.
-priv fn simple_sad(ch: ImageF32, x: u64, y: u64, dr: i64, dc: i64) -> f32 {
-    let ax: u64 = mirror_index(x.to_i64() + dc, ch.width)
-    let ay: u64 = mirror_index(y.to_i64() + dr, ch.height)
-    (ch.data[ay * ch.width + ax] - ch.data[y * ch.width + x]).abs()
+@inline(always)
+priv fn epf_apply4(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, row_m1: u64, row_0: u64, row_p1: u64, xm1: u64, x: u64, xp1: u64, sads: [[f32; 4]; 3], channel_scale: [f32; 3], inv_sigma: f32) {
+    let weights: [f32; 4] = [0.0; 4]
+    for i in 0..4 {
+        let a: f32 = sads[0][i] * channel_scale[0]
+        let b: f32 = sads[1][i].fma(channel_scale[1], a)
+        let c: f32 = sads[2][i].fma(channel_scale[2], b)
+        weights[i] = c.fma(inv_sigma, 1.0).max(0.0)
+    }
+    let w_total: f32 = 1.0
+    for i in 0..4 { w_total += weights[i] }
+    let inv_w: f32 = 1.0 / w_total
+    for c in 0..3 {
+        let acc0: f32 = src[c].data[row_0 + x]
+        let acc1: f32 = src[c].data[row_m1 + x].fma(weights[0], acc0)
+        let acc2: f32 = src[c].data[row_p1 + x].fma(weights[1], acc1)
+        let acc3: f32 = src[c].data[row_0 + xm1].fma(weights[2], acc2)
+        let acc4: f32 = src[c].data[row_0 + xp1].fma(weights[3], acc3)
+        channels[c].data[row_0 + x] = acc4 * inv_w
+    }
+}
+
+// Step 1 (and any step other than 0/2): plus-shaped SAD over the 4 neighbor offsets
+// up, down, left, right. Reads the 5x5 neighborhood with hoisted indices.
+@inline(always)
+priv fn epf_step1_sads(data: [f32], row_m2: u64, row_m1: u64, row_0: u64, row_p1: u64, row_p2: u64, xm2: u64, xm1: u64, x: u64, xp1: u64, xp2: u64) -> [f32; 4] {
+    let center: f32 = data[row_0 + x]
+    let left: f32 = data[row_0 + xm1]
+    let right: f32 = data[row_0 + xp1]
+    let up: f32 = data[row_m1 + x]
+    let down: f32 = data[row_p1 + x]
+    let up_l: f32 = data[row_m1 + xm1]
+    let up_r: f32 = data[row_m1 + xp1]
+    let dn_l: f32 = data[row_p1 + xm1]
+    let dn_r: f32 = data[row_p1 + xp1]
+    let l2: f32 = data[row_0 + xm2]
+    let r2: f32 = data[row_0 + xp2]
+    let u2: f32 = data[row_m2 + x]
+    let d2: f32 = data[row_p2 + x]
+    let s_up: f32 = ((((up - center).abs() + (up_l - left).abs()) + (up_r - right).abs()) + (u2 - up).abs()) + (center - down).abs()
+    let s_dn: f32 = ((((down - center).abs() + (dn_l - left).abs()) + (dn_r - right).abs()) + (center - up).abs()) + (d2 - down).abs()
+    let s_lf: f32 = ((((left - center).abs() + (l2 - left).abs()) + (center - right).abs()) + (up_l - up).abs()) + (dn_l - down).abs()
+    let s_rt: f32 = ((((right - center).abs() + (center - left).abs()) + (r2 - right).abs()) + (up_r - up).abs()) + (dn_r - down).abs()
+    [s_up, s_dn, s_lf, s_rt]
+}
+
+// Step 2: simple SAD over the 4 neighbor offsets.
+@inline(always)
+priv fn epf_step2_sads(data: [f32], row_m1: u64, row_0: u64, row_p1: u64, xm1: u64, x: u64, xp1: u64) -> [f32; 4] {
+    let center: f32 = data[row_0 + x]
+    [
+        (data[row_m1 + x] - center).abs(),
+        (data[row_p1 + x] - center).abs(),
+        (data[row_0 + xm1] - center).abs(),
+        (data[row_0 + xp1] - center).abs(),
+    ]
 }
 
 pub fn clone_image_f32(img: ImageF32) -> ImageF32 {
-    let data: Vec<f32> = Vec.with_capacity(img.data.len())
-    for i in 0..img.data.len() { data.push(img.data[i]) }
-    ImageF32 { width: img.width, height: img.height, data }
+    ImageF32 { width: img.width, height: img.height, data: img.data.clone() }
+}
+
+/// Step 0 (EPF0): 12 offsets (7x7 neighborhood), plus-shaped SAD.
+priv fn epf_step0(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, sm: f32, bsm: f32, channel_scale: [f32; 3], sigma: SigmaSource) {
+    let w: u64 = channels[0].width
+    let h: u64 = channels[0].height
+    let dr: [i64; 12] = [-1, 1, -2, 2, 0, 0, 0, 0, -1, 1, -1, 1]
+    let dc: [i64; 12] = [0, 0, 0, 0, -1, 1, -2, 2, -1, 1, 1, -1]
+    for y in 0..h {
+        for x in 0..w {
+            let s_val: f32 = sigma_at(sigma, x, y)
+            if s_val < MIN_SIGMA { continue }
+            let sad_mul: f32 = if (y % 8 == 0) || (y % 8 == 7) || (x % 8 == 0) || (x % 8 == 7) { bsm } else { sm }
+            let inv_sigma: f32 = s_val * sad_mul
+
+            let weights: [f32; 12] = [0.0; 12]
+            for i in 0..12 {
+                let off_r: i64 = dr[i]
+                let off_c: i64 = dc[i]
+                let s0: f32 = plus_sad(src[0], x, y, off_r, off_c)
+                let s1: f32 = plus_sad(src[1], x, y, off_r, off_c)
+                let s2: f32 = plus_sad(src[2], x, y, off_r, off_c)
+                let a: f32 = s0 * channel_scale[0]
+                let b: f32 = s1.fma(channel_scale[1], a)
+                let c: f32 = s2.fma(channel_scale[2], b)
+                weights[i] = c.fma(inv_sigma, 1.0).max(0.0)
+            }
+
+            let w_total: f32 = 1.0
+            for g in 0..3 {
+                w_total += (weights[g * 4] + weights[g * 4 + 1]) + (weights[g * 4 + 2] + weights[g * 4 + 3])
+            }
+            let inv_w: f32 = 1.0 / w_total
+
+            for c in 0..3 {
+                let base: f32 = src[c].data[y * w + x]
+                let acc: f32 = base
+                for g in 0..3 {
+                    let i0: u64 = g * 4
+                    let px0: u64 = mirror_index(x.to_i64() + dc[i0], w)
+                    let py0: u64 = mirror_index(y.to_i64() + dr[i0], h)
+                    let px1: u64 = mirror_index(x.to_i64() + dc[i0 + 1], w)
+                    let py1: u64 = mirror_index(y.to_i64() + dr[i0 + 1], h)
+                    let px2: u64 = mirror_index(x.to_i64() + dc[i0 + 2], w)
+                    let py2: u64 = mirror_index(y.to_i64() + dr[i0 + 2], h)
+                    let px3: u64 = mirror_index(x.to_i64() + dc[i0 + 3], w)
+                    let py3: u64 = mirror_index(y.to_i64() + dr[i0 + 3], h)
+                    let v0: f32 = src[c].data[py0 * w + px0]
+                    let v1: f32 = src[c].data[py1 * w + px1]
+                    let v2: f32 = src[c].data[py2 * w + px2]
+                    let v3: f32 = src[c].data[py3 * w + px3]
+                    let a0: f32 = v0.fma(weights[i0], acc)
+                    let a1: f32 = v1.fma(weights[i0 + 1], v2 * weights[i0 + 2])
+                    acc = v3.fma(weights[i0 + 3], a0 + a1)
+                }
+                channels[c].data[y * w + x] = acc * inv_w
+            }
+        }
+    }
 }
 
 /// Applies one EPF stage (`step` 0, 1 or 2) to channels 0..3 in place.
@@ -114,90 +222,56 @@ pub fn epf_stage(mut channels: Vec<ImageF32>, step: u32, sigma_scale: f32, borde
     let src: Vec<ImageF32> = Vec.new()
     for c in 0..3 { src.push(clone_image_f32(channels[c])) }
 
-    // Step 0 (EPF0) uses 12 offsets (7x7 neighborhood); steps 1 and 2 use 4 offsets (5x5 / 3x3).
-    let dr: [i64; 12] = [-1, 1, -2, 2, 0, 0, 0, 0, -1, 1, -1, 1]
-    let dc: [i64; 12] = [0, 0, 0, 0, -1, 1, -2, 2, -1, 1, 1, -1]
-    let dr4: [i64; 4] = [-1, 1, 0, 0]
-    let dc4: [i64; 4] = [0, 0, -1, 1]
-    let n: u64 = if step == 0 { 12 } else { 4 }
+    if step == 0 {
+        epf_step0(mut channels, src, sm, bsm, channel_scale, sigma)
+        return
+    }
 
+    let is_step2: bool = step == 2
+    let sw: u64 = sigma.image.width
+    let sh: u64 = sigma.image.height
     for y in 0..h {
+        let row_0: u64 = y * w
+        let row_m2: u64 = mirror_index(y.to_i64() - 2, h) * w
+        let row_m1: u64 = mirror_index(y.to_i64() - 1, h) * w
+        let row_p1: u64 = mirror_index(y.to_i64() + 1, h) * w
+        let row_p2: u64 = mirror_index(y.to_i64() + 2, h) * w
+        let y_border: bool = (y & 7) == 0 || (y & 7) == 7
+        let s_row_ok: bool = (y >> 3) < sh
+        let s_row_base: u64 = (y >> 3) * sw
         for x in 0..w {
-            let s_val: f32 = sigma_at(sigma, x, y)
-            if s_val < MIN_SIGMA { continue }
-            let sad_mul: f32 = if (y % 8 == 0) || (y % 8 == 7) || (x % 8 == 0) || (x % 8 == 7) { bsm } else { sm }
-            let inv_sigma: f32 = s_val * sad_mul
-
-            let weights: [f32; 12] = [0.0; 12]
-            for i in 0..n {
-                let off_r: i64 = if step == 0 { dr[i] } else { dr4[i] }
-                let off_c: i64 = if step == 0 { dc[i] } else { dc4[i] }
-                let s0: f32 = if step == 2 {
-                    simple_sad(src[0], x, y, off_r, off_c)
-                } else {
-                    plus_sad(src[0], x, y, off_r, off_c)
-                }
-                let s1: f32 = if step == 2 {
-                    simple_sad(src[1], x, y, off_r, off_c)
-                } else {
-                    plus_sad(src[1], x, y, off_r, off_c)
-                }
-                let s2: f32 = if step == 2 {
-                    simple_sad(src[2], x, y, off_r, off_c)
-                } else {
-                    plus_sad(src[2], x, y, off_r, off_c)
-                }
-                let a: f32 = s0 * channel_scale[0]
-                let b: f32 = s1.fma(channel_scale[1], a)
-                let c: f32 = s2.fma(channel_scale[2], b)
-                let wt: f32 = c.fma(inv_sigma, 1.0).max(0.0)
-                weights[i] = wt
-            }
-
-            let w_total: f32 = 0.0
-            if step == 0 {
-                w_total = 1.0
-                for g in 0..3 {
-                    w_total += (weights[g * 4] + weights[g * 4 + 1]) + (weights[g * 4 + 2] + weights[g * 4 + 3])
-                }
+            let s_val: f32 = if !sigma.is_variable {
+                sigma.constant
+            } else if !s_row_ok {
+                0.0
+            } else if (x >> 3) >= sw {
+                0.0
             } else {
-                w_total = 1.0
-                for i in 0..4 { w_total += weights[i] }
+                sigma.image.data[s_row_base + (x >> 3)]
             }
-            let inv_w: f32 = 1.0 / w_total
-
-            for c in 0..3 {
-                let base: f32 = src[c].data[y * w + x]
-                let acc: f32 = base
-                if step == 0 {
-                    for g in 0..3 {
-                        let i0: u64 = g * 4
-                        let px0: u64 = mirror_index(x.to_i64() + dc[i0], w)
-                        let py0: u64 = mirror_index(y.to_i64() + dr[i0], h)
-                        let px1: u64 = mirror_index(x.to_i64() + dc[i0 + 1], w)
-                        let py1: u64 = mirror_index(y.to_i64() + dr[i0 + 1], h)
-                        let px2: u64 = mirror_index(x.to_i64() + dc[i0 + 2], w)
-                        let py2: u64 = mirror_index(y.to_i64() + dr[i0 + 2], h)
-                        let px3: u64 = mirror_index(x.to_i64() + dc[i0 + 3], w)
-                        let py3: u64 = mirror_index(y.to_i64() + dr[i0 + 3], h)
-                        let v0: f32 = src[c].data[py0 * w + px0]
-                        let v1: f32 = src[c].data[py1 * w + px1]
-                        let v2: f32 = src[c].data[py2 * w + px2]
-                        let v3: f32 = src[c].data[py3 * w + px3]
-                        let a0: f32 = v0.fma(weights[i0], acc)
-                        let a1: f32 = v1.fma(weights[i0 + 1], v2 * weights[i0 + 2])
-                        acc = v3.fma(weights[i0 + 3], a0 + a1)
-                    }
-                } else {
-                    for i in 0..4 {
-                        let px: u64 = mirror_index(x.to_i64() + dc4[i], w)
-                        let py: u64 = mirror_index(y.to_i64() + dr4[i], h)
-                        let v: f32 = src[c].data[py * w + px]
-                        acc = v.fma(weights[i], acc)
-                    }
-                }
-                channels[c].data[y * w + x] = acc * inv_w
+            if s_val < MIN_SIGMA { continue }
+            let sad_mul: f32 = if y_border || ((x & 7) == 0) || ((x & 7) == 7) { bsm } else { sm }
+            let inv_sigma: f32 = s_val * sad_mul
+            let xm2: u64 = mirror_index(x.to_i64() - 2, w)
+            let xm1: u64 = mirror_index(x.to_i64() - 1, w)
+            let xp1: u64 = mirror_index(x.to_i64() + 1, w)
+            let xp2: u64 = mirror_index(x.to_i64() + 2, w)
+            let s0: [f32; 4] = if is_step2 {
+                epf_step2_sads(src[0].data, row_m1, row_0, row_p1, xm1, x, xp1)
+            } else {
+                epf_step1_sads(src[0].data, row_m2, row_m1, row_0, row_p1, row_p2, xm2, xm1, x, xp1, xp2)
             }
+            let s1: [f32; 4] = if is_step2 {
+                epf_step2_sads(src[1].data, row_m1, row_0, row_p1, xm1, x, xp1)
+            } else {
+                epf_step1_sads(src[1].data, row_m2, row_m1, row_0, row_p1, row_p2, xm2, xm1, x, xp1, xp2)
+            }
+            let s2: [f32; 4] = if is_step2 {
+                epf_step2_sads(src[2].data, row_m1, row_0, row_p1, xm1, x, xp1)
+            } else {
+                epf_step1_sads(src[2].data, row_m2, row_m1, row_0, row_p1, row_p2, xm2, xm1, x, xp1, xp2)
+            }
+            epf_apply4(mut channels, src, row_m1, row_0, row_p1, xm1, x, xp1, [s0, s1, s2], channel_scale, inv_sigma)
         }
     }
 }

@@ -99,6 +99,47 @@ pub fn linear_to_bt709(x: f32) -> f32 {
     if 0.018 > x { low } else { hi }
 }
 
+/// Eight-lane `linear_to_srgb`; same operation order as the scalar path.
+@inline(always)
+pub fn linear_to_srgb_x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.abs(x)
+    let sq = std.simd.f32x8.sqrt(a)
+    let yp: simd<f32, 8> = std.simd.f32x8.splat(TF_SRGB_P[4])
+    let yp: simd<f32, 8> = std.simd.f32x8.fma(yp, sq, std.simd.f32x8.splat(TF_SRGB_P[3]))
+    let yp: simd<f32, 8> = std.simd.f32x8.fma(yp, sq, std.simd.f32x8.splat(TF_SRGB_P[2]))
+    let yp: simd<f32, 8> = std.simd.f32x8.fma(yp, sq, std.simd.f32x8.splat(TF_SRGB_P[1]))
+    let yp: simd<f32, 8> = std.simd.f32x8.fma(yp, sq, std.simd.f32x8.splat(TF_SRGB_P[0]))
+    let yq: simd<f32, 8> = std.simd.f32x8.splat(TF_SRGB_Q[4])
+    let yq: simd<f32, 8> = std.simd.f32x8.fma(yq, sq, std.simd.f32x8.splat(TF_SRGB_Q[3]))
+    let yq: simd<f32, 8> = std.simd.f32x8.fma(yq, sq, std.simd.f32x8.splat(TF_SRGB_Q[2]))
+    let yq: simd<f32, 8> = std.simd.f32x8.fma(yq, sq, std.simd.f32x8.splat(TF_SRGB_Q[1]))
+    let yq: simd<f32, 8> = std.simd.f32x8.fma(yq, sq, std.simd.f32x8.splat(TF_SRGB_Q[0]))
+    let poly: simd<f32, 8> = yp / yq
+    let low = a * std.simd.f32x8.splat(12.92f32)
+    let y: simd<f32, 8> = std.simd.f32x8.select(a < std.simd.f32x8.splat(0.0031308f32), low, poly)
+    std.simd.f32x8.select(x < std.simd.f32x8.splat(0.0f32), std.simd.f32x8.neg(y), y)
+}
+
+/// Eight-lane `linear_to_bt709`; same operation order as the scalar path.
+@inline(always)
+pub fn linear_to_bt709_x8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let clamped = std.simd.f32x8.max(x, std.simd.f32x8.splat(0.0f32))
+    let sq = std.simd.f32x8.sqrt(clamped)
+    let yp: simd<f32, 8> = std.simd.f32x8.splat(TF_BT709_P[4])
+    let yp: simd<f32, 8> = std.simd.f32x8.fma(yp, sq, std.simd.f32x8.splat(TF_BT709_P[3]))
+    let yp: simd<f32, 8> = std.simd.f32x8.fma(yp, sq, std.simd.f32x8.splat(TF_BT709_P[2]))
+    let yp: simd<f32, 8> = std.simd.f32x8.fma(yp, sq, std.simd.f32x8.splat(TF_BT709_P[1]))
+    let yp: simd<f32, 8> = std.simd.f32x8.fma(yp, sq, std.simd.f32x8.splat(TF_BT709_P[0]))
+    let yq: simd<f32, 8> = std.simd.f32x8.splat(TF_BT709_Q[4])
+    let yq: simd<f32, 8> = std.simd.f32x8.fma(yq, sq, std.simd.f32x8.splat(TF_BT709_Q[3]))
+    let yq: simd<f32, 8> = std.simd.f32x8.fma(yq, sq, std.simd.f32x8.splat(TF_BT709_Q[2]))
+    let yq: simd<f32, 8> = std.simd.f32x8.fma(yq, sq, std.simd.f32x8.splat(TF_BT709_Q[1]))
+    let yq: simd<f32, 8> = std.simd.f32x8.fma(yq, sq, std.simd.f32x8.splat(TF_BT709_Q[0]))
+    let hi: simd<f32, 8> = yp / yq
+    let low = x * std.simd.f32x8.splat(4.5f32)
+    std.simd.f32x8.select(std.simd.f32x8.splat(0.018f32) > x, low, hi)
+}
+
 /// Converts PQ signal to linear sample using the PQ EOTF, where linear 1.0 represents
 /// `intensity_target` display nits. f64 arithmetic internally.
 pub fn pq_to_linear_precise(intensity_target: f32, mut samples: [f32]) -> () {

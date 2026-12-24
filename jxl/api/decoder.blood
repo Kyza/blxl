@@ -31,12 +31,19 @@ pub struct DecodedImageF32 {
 
 /// Converts float samples to 8-bit samples using the JPEG XL blue-noise dither.
 pub fn decoded_f32_to_u8(img: DecodedImageF32) -> DecodedImage {
-    let out: Vec<u8> = Vec.with_capacity(img.data.len())
-    for y in 0..img.height {
-        for x in 0..img.width {
-            for c in 0..img.channels {
-                let v: f32 = img.data[(y * img.width + x) * img.channels + c]
-                out.push(float_to_u8(v, x, y, c))
+    let out: Vec<u8> = Vec.filled(img.data.len(), 0u8)
+    {
+        let dst: [u8] = out.view_of_mut()
+        let channels: u64 = img.channels
+        let width: u64 = img.width
+        let height: u64 = img.height
+        for y in 0..height {
+            let row_base: u64 = y * width * channels
+            for x in 0..width {
+                let pix: u64 = row_base + x * channels
+                for c in 0..channels {
+                    dst[pix + c] = float_to_u8(img.data[pix + c], x, y, c)
+                }
             }
         }
     }
@@ -152,6 +159,17 @@ pub fn ReferenceFrame.none() -> ReferenceFrame {
 /// Pads the colour planes to 3 channels with zero planes (jxl-rs pipeline layout).
 pub fn ensure_three_color(color: Vec<ImageF32>) -> Vec<ImageF32> {
     if color.len() == 0 || color.len() >= 3 { return color.clone() }
+    let w: u64 = color[0].width
+    let h: u64 = color[0].height
+    let out: Vec<ImageF32> = Vec.with_capacity(3)
+    for c in 0..color.len() { out.push(color[c].clone()) }
+    while out.len() < 3 { out.push(ImageF32.new(w, h)) }
+    out
+}
+
+/// Like `ensure_three_color`, but moves the already-3-channel case instead of cloning it.
+pub fn ensure_three_color_owned(move color: Vec<ImageF32>) -> Vec<ImageF32> {
+    if color.len() == 0 || color.len() >= 3 { return color }
     let w: u64 = color[0].width
     let h: u64 = color[0].height
     let out: Vec<ImageF32> = Vec.with_capacity(3)
@@ -437,7 +455,9 @@ priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes,
         let (canvas_color, canvas_extra) = if fh.needs_blending() {
             blend_frame_onto_canvas(planes.color, planes.extra, fh, metadata, file.size.xsize.to_u64(), file.size.ysize.to_u64(), st.refs)?
         } else {
-            (ensure_three_color(planes.color), planes.extra.clone())
+            let pc: Vec<ImageF32> = std.mem.replace(mut planes.color, Vec.new())
+            let pe: Vec<ImageF32> = std.mem.replace(mut planes.extra, Vec.new())
+            (ensure_three_color_owned(pc), pe)
         }
         if save_after_ct {
             if slot >= 4 { fail Error.PatchesRefTooLarge }
@@ -451,7 +471,11 @@ priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes,
         if visible {
             apply_spot_colors(mut canvas_color, canvas_extra, metadata)?
             let frame_img: DecodedImageF32 = interleave_frame(canvas_color, canvas_extra, metadata)?
-            for v in frame_img.data { st.data.push(v) }
+            if st.data.len() == 0 {
+                st.data = std.mem.replace(mut frame_img.data, Vec.new())
+            } else {
+                st.data.append_copy(frame_img.data)
+            }
             st.num_frames += 1
             st.width = frame_img.width
             st.height = frame_img.height
@@ -771,7 +795,7 @@ pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, 
     let pass_bits: Vec<BitReader> = Vec.new()
     pass_bits.push(move br)
     let quant_biases: [f32; 4] = file.transform_data.opsin_inverse_matrix.quant_biases
-    decode_vardct_group(0, mut pass_bits, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, pass_data, num_histograms, quant_biases, mut pixels)?
+    decode_vardct_group(0, mut pass_bits, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, mut pass_data, num_histograms, quant_biases, mut pixels)?
 
     // ── Render ────────────────────────────────────────────────────────────────────────────────
     let sigma: SigmaSource = sigma_source_for_vardct(fh, quant_params, hf_meta.raw_quant_map, hf_meta.transform_map, hf_meta.epf_map)?
@@ -886,7 +910,7 @@ pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader,
             let sec: [u8] = data[span.start..span.start + span.len]
             pass_bits.push(BitReader.new(sec))
         }
-        decode_vardct_group(g, mut pass_bits, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, pass_data, num_histograms, quant_biases, mut pixels)?
+        decode_vardct_group(g, mut pass_bits, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, mut pass_data, num_histograms, quant_biases, mut pixels)?
         let gx: u64 = g % sgx
         let gy: u64 = g / sgx
         for p in 0..fh.passes.num_passes.to_u64() {
