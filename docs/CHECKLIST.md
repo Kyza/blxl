@@ -7,8 +7,10 @@ measured decoder corpus results.
 Last measured state (2026-12-24):
 
 - `blood check` → `ok: check`
-- `blood test` → `picked=259 executed=15 passed=259 failed=0`
+- `blood test` → `picked=263 executed=263 passed=263 failed=0` (fresh run with
+  `BLOOD_NO_VERDICT_CACHE=1`)
 - `bandage` → `no findings in 96 files`
+- `blood lint jxl blxl djxl cjxl tools jxl_wasm site bench` → `ok: 0 lint findings`
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **50 / 120** files decode;
   **46 / 50** match `djxl` within 6.1e-5; **11 / 38** conformance images decode (**9 / 11** match `djxl`).
 
@@ -186,19 +188,32 @@ fallback; `perf` is not installed):
 
 ## Code quality — idiomatic Blood
 
-- [ ] `blood lint` clean (baseline was 86 findings; all `silent_catch`/`empty_catch_swallow` in
-      tests plus 33 remaining findings are being fixed by subagents)
-- [ ] `blood-lint.json` with `{"lexicon": true}` and zero lexicon findings
+- [x] `blood lint` clean: `blood lint jxl blxl djxl cjxl tools jxl_wasm site bench` →
+      `ok: 0 lint findings` (baseline was 86 findings)
+- [x] `blood-lint.json` with `{"lexicon": true}` and zero lexicon findings
 - [x] Rename `CjxlOpts`/`DjxlOpts` → `CjxlOptions`/`DjxlOptions`, `opts` → `options`
-- [ ] Rename `jxl.JxlFile` → `jxl.File` (namespace stutter) — assigned to CLI/wrapper subagent
-- [ ] Rename `jxl.Dct32.continuous_idct_fast` → drop the `_fast` suffix — assigned to codec-layers subagent
-- [ ] Rename `jxl.read_u32` → `read_u32_coder` (it reads a U32Coder from a BitReader; no byte order) — assigned to support-layers subagent
-- [x] Removed the catch-all `jxl.Error` variant; every failure is a named variant
-- [ ] Rewrite Rust/C++-style carried-over code to Blood idioms: receiver dot calls
-      (`x.abs()` instead of `std.f32.abs(x)`), `for x in mut xs`, comprehensions, `if x is .V`
-      instead of one-arm `match`, slices/views instead of copies, no redundant type annotations,
-      `defer`/`errdefer`, `Options`/`Config`/`Context` spelled out, no `*_new` C-style names
-- [ ] Every file reviewed and rewritten; `bandage` stays at zero findings; all tests stay green
+- [x] Rename `jxl.JxlFile` → `jxl.File` (namespace stutter)
+- [x] Rename `jxl.Dct32.continuous_idct_fast` → `jxl.Dct32.continuous_idct_precomputed`
+- [x] Rename `jxl.read_u32` → `jxl.read_u32_coder` (reads a U32Coder from a BitReader; no byte order)
+- [x] Removed the catch-all `jxl.Error.Other` variant; every failure is a named variant (19 new
+      variants: ChannelSizeMismatch, MatrixInversionFailed, IccInvalidWhitePointY,
+      IccInvalidWhitePoint, IccValueOutOfRangeS15Fixed16, SplineAdjacentCoincidingControlPoints,
+      SplineNotInitialized, LevelLimitExceeded, InvalidVarDCTTransform, InvalidVarDCTTransformMap,
+      HfBlockOutOfBounds, InvalidEpfValue, NoGlobalTree, MixingDifferentChannels,
+      MetaSqueezeRequiresInPlace, EndOfBlockResidualNonZeros, InvalidNumNonZeros,
+      InvalidUpsampleFactor)
+- [x] `str` builders instead of Bytes → str `catch { Malformed => "" }` in summary/djxl
+- [x] Receiver dot calls for std.f32/std.f64 helpers (0 remaining prefix calls in jxl/blxl/...)
+- [x] `initialize_draw_cache` bool flags → `DrawCacheOptions`; `run_frame_pipeline` bool flags →
+      `FramePipelineOptions`; `pnm_from_image` bool flags → `PnmMode` enum
+- [x] Indexed mutation loops → `for x in mut xs`; search loops → `for ... else`; grow loops →
+      `reserve`/`resize_u8`/`Vec.filled`; manual appends → comprehensions
+- [x] Dropped unused `fails` rows (`apply_palette`, `draw_centripetal_catmull_rom_spline`,
+      `finish_modular_image`, `modular_to_extra_planes`)
+- [x] Every lint-flagged file reviewed and rewritten; `bandage` stays at zero findings; all tests
+      stay green
+- [ ] Full file-by-file idiomatic review beyond lint-flagged code (e.g. remaining indexed loops
+      that need an index, `match` with one arm, redundant annotations) — in progress
 - [ ] Docs updated (`README.md`, `docs/PORT_MAP.md`, this checklist)
 
 ## GitHub issues
