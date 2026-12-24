@@ -1,0 +1,88 @@
+namespace jxl
+
+// Quantizers: ISO/IEC 18181-1 Annex I.1 / Annex G.
+// Port of jxl-rs jxl/src/frame/quantizer.rs
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+pub const NUM_QUANT_TABLES: u64 = 17
+pub const GLOBAL_SCALE_DENOM: u64 = 1 << 16
+
+pub const INV_LF_QUANT: [f32; 3] = [4096.0, 512.0, 256.0]
+pub const LF_QUANT: [f32; 3] = [
+    1.0 / 4096.0,
+    1.0 / 512.0,
+    1.0 / 256.0,
+]
+
+@derive(Copy, Eq)
+pub struct LfQuantFactors {
+    pub quant_factors: [f32; 3],
+}
+
+pub fn LfQuantFactors.default() -> LfQuantFactors {
+    LfQuantFactors { quant_factors: LF_QUANT }
+}
+
+pub fn read_lf_quant_factors(mut br: BitReader) -> LfQuantFactors fails { Error } {
+    let quant_factors: [f32; 3] = [0.0, 0.0, 0.0]
+    if br.read(1)? == 1 {
+        return LfQuantFactors { quant_factors: LF_QUANT }
+    }
+    for i in 0..3 {
+        let qf: f32 = read_f32(mut br)? / 128.0
+        if qf < 1e-8 { fail Error.LfQuantFactorTooSmall }
+        quant_factors[i] = qf
+    }
+    LfQuantFactors { quant_factors }
+}
+
+@derive(Copy, Eq)
+pub struct QuantizerParams {
+    pub global_scale: u32,
+    pub quant_lf: u32,
+}
+
+pub fn read_quantizer_params(mut br: BitReader) -> QuantizerParams fails { Error } {
+    let gs_sel: u64 = br.read(2)?
+    let global_scale: u64 = if gs_sel == 0 {
+        br.read(11)? + 1
+    } else if gs_sel == 1 {
+        br.read(11)? + 2049
+    } else if gs_sel == 2 {
+        br.read(12)? + 4097
+    } else {
+        br.read(16)? + 8193
+    }
+    let ql_sel: u64 = br.read(2)?
+    let quant_lf: u64 = if ql_sel == 0 {
+        16
+    } else if ql_sel == 1 {
+        br.read(5)? + 1
+    } else if ql_sel == 2 {
+        br.read(8)? + 1
+    } else {
+        br.read(16)? + 1
+    }
+    QuantizerParams { global_scale: global_scale.to_u32(), quant_lf: quant_lf.to_u32() }
+}
+
+pub fn QuantizerParams.inv_global_scale(q: QuantizerParams) -> f32 {
+    GLOBAL_SCALE_DENOM.to_f32() / q.global_scale.to_f32()
+}
+
+pub fn QuantizerParams.inv_quant_lf(q: QuantizerParams) -> f32 {
+    q.inv_global_scale() / q.quant_lf.to_f32()
+}
+
+test "quantizer params" {
+    let br = BitReader.new([0b0u8, 0b0u8, 0b0u8, 0b0u8])
+    let p: QuantizerParams = read_quantizer_params(mut br)?
+    assert p.global_scale == 1
+    assert p.quant_lf == 16
+}
+
+test "lf quant factors default" {
+    let br = BitReader.new([1u8])
+    let q: LfQuantFactors = read_lf_quant_factors(mut br)?
+    assert q.quant_factors[0] == LF_QUANT[0]
+}

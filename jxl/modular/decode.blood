@@ -1,0 +1,210 @@
+namespace jxl
+
+// Modular channel decoding (simplified i32, full-tree path).
+// Port of jxl-rs jxl/src/frame/modular/decode/{channel,common,bitstream}.rs
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+/// One modular channel buffer.
+pub struct ModularChannel {
+    pub width: u64,
+    pub height: u64,
+    pub data: Vec<i32>,
+    pub hshift: u32,
+    pub vshift: u32,
+    pub is_meta: bool,
+    pub bit_depth: u32,
+}
+
+pub fn ModularChannel.new(width: u64, height: u64) -> ModularChannel {
+    let data: Vec<i32> = Vec.with_capacity(width * height)
+    for _ in 0..(width * height) { data.push(0) }
+    ModularChannel { width, height, data, hshift: 0, vshift: 0, is_meta: false, bit_depth: 8 }
+}
+
+pub fn ModularChannel.new_shifted(width: u64, height: u64, hshift: u32, vshift: u32, is_meta: bool, bit_depth: u32) -> ModularChannel {
+    let c: ModularChannel = ModularChannel.new(width, height)
+    c.hshift = hshift
+    c.vshift = vshift
+    c.is_meta = is_meta
+    c.bit_depth = bit_depth
+    c
+}
+
+pub fn ModularChannel.get(c: ModularChannel, x: u64, y: u64) -> i32 {
+    c.data[y * c.width + x]
+}
+
+pub fn ModularChannel.set(mut c: ModularChannel, x: u64, y: u64, v: i32) {
+    c.data[y * c.width + x] = v
+}
+
+/// Next multiple of `m` that is >= `x` (m > 0).
+pub fn next_multiple_of(x: u64, m: u64) -> u64 {
+    if x == 0 { return 0 }
+    ((x + m - 1) / m) * m
+}
+
+/// Number of extra reference properties available for channel `chan`.
+pub fn num_ref_properties(max_property_count: u64, chan: u64) -> u64 {
+    let a: u64 = if max_property_count > NUM_NONREF_PROPERTIES { max_property_count - NUM_NONREF_PROPERTIES } else { 0 }
+    let b: u64 = next_multiple_of(a, PROPERTIES_PER_PREVCHAN)
+    let c: u64 = chan * PROPERTIES_PER_PREVCHAN
+    if b < c { b } else { c }
+}
+
+/// Writes 4 reference properties per pixel of row `y` of channel `ref_channel` into `references`.
+pub fn precompute_channel_refs(ref_channel: ModularChannel, w: u64, y: u64, offset: u64, num_extra_props: u64, mut references: Vec<i32>) {
+    if w == 0 { return }
+    if y == 0 {
+        let vleft: i64 = 0
+        for x in 0..w {
+            let v: i32 = ref_channel.data[x]
+            let diff: i32 = (v.to_i64() - vleft).to_i32()
+            let base: u64 = x * num_extra_props + offset
+            references[base] = abs_i32(v)
+            references[base + 1] = v
+            references[base + 2] = abs_i32(diff)
+            references[base + 3] = diff
+            vleft = v.to_i64()
+        }
+    } else {
+        let v0: i32 = ref_channel.data[y * w]
+        let vtop0: i32 = ref_channel.data[(y - 1) * w]
+        let diff0: i32 = (v0.to_i64() - vtop0.to_i64()).to_i32()
+        references[offset] = abs_i32(v0)
+        references[offset + 1] = v0
+        references[offset + 2] = abs_i32(diff0)
+        references[offset + 3] = diff0
+        let vleft: i64 = v0.to_i64()
+        let vtopleft: i64 = vtop0.to_i64()
+        for x in 1..w {
+            let v: i32 = ref_channel.data[y * w + x]
+            let vtop: i32 = ref_channel.data[(y - 1) * w + x]
+            let vpredicted: i64 = clamped_gradient(vleft, vtop.to_i64(), vtopleft)
+            let diff: i32 = (v.to_i64() - vpredicted).to_i32()
+            let base: u64 = x * num_extra_props + offset
+            references[base] = abs_i32(v)
+            references[base + 1] = v
+            references[base + 2] = abs_i32(diff)
+            references[base + 3] = diff
+            vleft = v.to_i64()
+            vtopleft = vtop.to_i64()
+        }
+    }
+}
+
+/// Computes the reference properties row for `chan_idx` (channel `channel_ids[chan_idx]` of
+/// `buffers`), clearing `references` first.
+pub fn precompute_references(buffers: [ModularChannel], channel_ids: [u64], chan_idx: u64, y: u64, num_ref_props: u64, mut references: Vec<i32>) {
+    references.clear()
+    if num_ref_props == 0 { return }
+    let bid: u64 = channel_ids[chan_idx]
+    let w: u64 = buffers[bid].width
+    for _ in 0..(num_ref_props * w) { references.push(0) }
+    let chan_hshift: u32 = buffers[bid].hshift
+    let chan_vshift: u32 = buffers[bid].vshift
+    let chan_meta: bool = buffers[bid].is_meta
+    let chan_height: u64 = buffers[bid].height
+    let offset: u64 = 0
+    let i: u64 = 0
+    while i < chan_idx {
+        if offset >= num_ref_props { break }
+        let j: u64 = chan_idx - i - 1
+        let other: u64 = channel_ids[j]
+        if buffers[other].width == w && buffers[other].height == chan_height
+            && buffers[other].hshift == chan_hshift && buffers[other].vshift == chan_vshift
+            && buffers[other].is_meta == chan_meta {
+            precompute_channel_refs(buffers[other], w, y, offset, num_ref_props, mut references)
+            offset += 4
+        }
+        i += 1
+    }
+}
+
+/// Decodes one whole channel: channel `channel_ids[chan_idx]` of `buffers`, using `chan_idx` as
+/// the tree's channel property.
+pub fn decode_modular_channel(mut buffers: [ModularChannel], channel_ids: [u64], chan_idx: u64, stream_id: u64, wp_header: WeightedHeader, tree: Tree, mut reader: SymbolReader, mut br: BitReader) -> () fails { Error } {
+    let bid: u64 = channel_ids[chan_idx]
+    let w: u64 = buffers[bid].width
+    let h: u64 = buffers[bid].height
+    if w == 0 || h == 0 { return }
+    let num_ref_props: u64 = num_ref_properties(tree.num_properties, chan_idx)
+    let wp_state: WeightedPredictorState = WeightedPredictorState.new(wp_header, w)
+    let property_buffer: [i32; 256] = [0; 256]
+    property_buffer[0] = chan_idx.to_i32()
+    property_buffer[1] = stream_id.to_i32()
+    let references: Vec<i32> = Vec.new()
+
+    for y in 0..h {
+        precompute_references(buffers, channel_ids, chan_idx, y, num_ref_props, mut references)
+        property_buffer[9] = 0
+        for x in 0..w {
+            let base: u64 = y * w + x
+            let left: i32 = if x > 0 {
+                buffers[bid].data[base - 1]
+            } else if y > 0 {
+                buffers[bid].data[base - w]
+            } else {
+                0
+            }
+            let top: i32 = if y > 0 { buffers[bid].data[base - w] } else { left }
+            let topleft: i32 = if x > 0 && y > 0 { buffers[bid].data[base - w - 1] } else { left }
+            let topright: i32 = if x + 1 < w && y > 0 { buffers[bid].data[base - w + 1] } else { top }
+            let leftleft: i32 = if x > 1 { buffers[bid].data[base - 2] } else { left }
+            let toptop: i32 = if y > 1 { buffers[bid].data[base - 2 * w] } else { top }
+            let toprightright: i32 = if x + 2 < w && y > 0 { buffers[bid].data[base - w + 2] } else { topright }
+            let pd: PredictionData = PredictionData { left, top, toptop, topleft, topright, leftleft, toprightright }
+            let pred: PredictionResult = tree_predict(tree, pd, mut wp_state, true, x, y, references.view_of(), num_ref_props, mut property_buffer)
+            let dec: i32 = reader.read_signed(tree.histograms, mut br, pred.context.to_u64())?
+            let val: i32 = (pred.guess + pred.multiplier.to_i64() * dec.to_i64()).to_i32()
+            wp_state.update_errors(val, x, y)
+            buffers[bid].data[base] = val
+        }
+    }
+}
+
+/// Decodes a modular sub-bitstream over `channel_ids` (buffer ids in bitstream order).
+///
+/// `header` is used when `has_header` is true (the global stream); otherwise a GroupHeader is
+/// read from `br`. `global_tree` is used when the header says `use_global_tree`.
+/// Local (per-stream) transforms are not applied yet.
+pub fn decode_modular_subbitstream(mut buffers: [ModularChannel], channel_ids: [u64], stream_id: u64, header: GroupHeader, has_header: bool, global_tree: Option<Tree>, mut br: BitReader) -> () fails { Error } {
+    let is_empty: bool = true
+    for i in 0..channel_ids.len() {
+        if buffers[channel_ids[i]].width != 0 && buffers[channel_ids[i]].height != 0 { is_empty = false }
+    }
+    if is_empty { return }
+
+    let gh: GroupHeader = if has_header { header } else { read_group_header(mut br)? }
+    if !has_header && gh.transforms.len() > 0 {
+        fail Error.Unsupported
+    }
+
+    let tree: Tree = if gh.use_global_tree {
+        match global_tree {
+            .Some(t) => t.clone(),
+            .None => fail Error.Other,
+        }
+    } else {
+        let num_samples: u64 = 0
+        for i in 0..channel_ids.len() {
+            num_samples += buffers[channel_ids[i]].width * buffers[channel_ids[i]].height
+        }
+        let size_limit: u64 = if 1024 + num_samples < (1u64 << 20) { 1024 + num_samples } else { 1u64 << 20 }
+        let lz77: Vec<u32> = Vec.new()
+        read_tree(mut br, size_limit, true, mut lz77)?
+    }
+
+    let max_width: u64 = 0
+    for i in 0..channel_ids.len() {
+        if buffers[channel_ids[i]].width > max_width { max_width = buffers[channel_ids[i]].width }
+    }
+    let lz77: Vec<u32> = Vec.new()
+    let reader: SymbolReader = SymbolReader.new(tree.histograms, mut br, .Some(max_width), mut lz77)?
+
+    for i in 0..channel_ids.len() {
+        if buffers[channel_ids[i]].width == 0 || buffers[channel_ids[i]].height == 0 { continue }
+        decode_modular_channel(mut buffers, channel_ids, i, stream_id, gh.wp_header, tree, mut reader, mut br)?
+    }
+    reader.check_final_state(tree.histograms, mut br)?
+}

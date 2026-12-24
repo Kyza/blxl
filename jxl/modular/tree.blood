@@ -1,0 +1,249 @@
+namespace jxl
+
+// Modular MA tree: ISO/IEC 18181-1 Annex H.
+// Port of jxl-rs jxl/src/frame/modular/tree.rs
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+@derive(Copy, Eq)
+pub enum TreeNode {
+    Split { property: u8, val: i32, left: u32, right: u32 },
+    Leaf { predictor: Predictor, offset: i32, multiplier: u32, id: u32 },
+}
+
+pub const NUM_NONREF_PROPERTIES: u64 = 16
+pub const PROPERTIES_PER_PREVCHAN: u64 = 4
+
+pub const SPLIT_VAL_CONTEXT: u64 = 0
+pub const PROPERTY_CONTEXT: u64 = 1
+pub const PREDICTOR_CONTEXT: u64 = 2
+pub const OFFSET_CONTEXT: u64 = 3
+pub const MULTIPLIER_LOG_CONTEXT: u64 = 4
+pub const MULTIPLIER_BITS_CONTEXT: u64 = 5
+pub const NUM_TREE_CONTEXTS: u64 = 6
+
+pub struct Tree {
+    pub nodes: Vec<TreeNode>,
+    pub histograms: Histograms,
+    pub num_properties: u64,
+}
+
+/// A leaf or split plus the weighted predictor's prediction.
+@derive(Copy, Eq)
+pub struct PredictionResult {
+    pub guess: i64,
+    pub multiplier: u32,
+    pub context: u32,
+}
+
+pub fn TreeNode.default() -> TreeNode {
+    TreeNode.Leaf { predictor: Predictor.Zero, offset: 0, multiplier: 1, id: 0 }
+}
+
+pub fn Tree.walk(t: Tree, properties: [i32]) -> TreeNode {
+    let idx: u64 = 0
+    loop {
+        let node: TreeNode = t.nodes[idx]
+        match node {
+            .Split { property, val, left, right } => {
+                if properties[property.to_u64()] > val {
+                    idx = left.to_u64()
+                } else {
+                    idx = right.to_u64()
+                }
+            },
+            .Leaf { .. } => return node,
+        }
+    }
+}
+
+/// Validates that no split is on an empty property range.
+pub fn validate_tree(tree: [TreeNode], num_properties: u64, level5_limits: bool) -> () fails { Error } {
+    if tree.len() == 0 { return }
+    let max_depth: u64 = if level5_limits { 64 } else { 2048 }
+
+    let property_ranges: Vec<i32> = Vec.with_capacity(num_properties * 2)
+    for _ in 0..num_properties {
+        property_ranges.push(-2147483648)
+        property_ranges.push(2147483647)
+    }
+
+    // Stack frames: node index, depth, stage (0 enter, 1 after left, 2 after right), restore property/old low/high.
+    let stack_node: Vec<u64> = Vec.new()
+    let stack_depth: Vec<u64> = Vec.new()
+    let stack_stage: Vec<u64> = Vec.new()
+    let stack_rp: Vec<u64> = Vec.new()
+    let stack_old_lo: Vec<i32> = Vec.new()
+    let stack_old_hi: Vec<i32> = Vec.new()
+    stack_node.push(0)
+    stack_depth.push(0)
+    stack_stage.push(0)
+    stack_rp.push(0)
+    stack_old_lo.push(0)
+    stack_old_hi.push(0)
+
+    while stack_node.len() > 0 {
+        let k: u64 = stack_node.len() - 1
+        let node_idx: u64 = stack_node[k]
+        let depth: u64 = stack_depth[k]
+        let stage: u64 = stack_stage[k]
+        if depth > max_depth {
+            fail Error.InvalidProperty { value: depth.to_u32() }
+        }
+        let node: TreeNode = tree[node_idx]
+        match node {
+            .Leaf { .. } => {
+                if stage == 0 {
+                    if stack_rp[k] != 0 {
+                        let rp: u64 = stack_rp[k] - 1
+                        property_ranges[rp * 2] = stack_old_lo[k]
+                        property_ranges[rp * 2 + 1] = stack_old_hi[k]
+                    }
+                    pop_ignore(mut stack_node)
+                    pop_ignore(mut stack_depth)
+                    pop_ignore(mut stack_stage)
+                    pop_ignore(mut stack_rp)
+                    pop_ignore(mut stack_old_lo)
+                    pop_ignore(mut stack_old_hi)
+                }
+            },
+            .Split { property, val, left, right } => {
+                if stage == 0 || stage == 1 {
+                    let p: u64 = property.to_u64()
+                    let lo: i32 = property_ranges[p * 2]
+                    let hi: i32 = property_ranges[p * 2 + 1]
+                    if lo > val || hi <= val {
+                        fail Error.InvalidProperty { value: property.to_u32() }
+                    }
+                    let old_lo: i32 = lo
+                    let old_hi: i32 = hi
+                    if stage == 0 {
+                        stack_stage[k] = 1
+                        property_ranges[p * 2] = val + 1
+                        property_ranges[p * 2 + 1] = hi
+                        stack_node.push(left.to_u64())
+                        stack_depth.push(depth + 1)
+                        stack_stage.push(0)
+                        stack_rp.push(p + 1)
+                        stack_old_lo.push(old_lo)
+                        stack_old_hi.push(old_hi)
+                    } else {
+                        stack_stage[k] = 2
+                        property_ranges[p * 2] = lo
+                        property_ranges[p * 2 + 1] = val
+                        stack_node.push(right.to_u64())
+                        stack_depth.push(depth + 1)
+                        stack_stage.push(0)
+                        stack_rp.push(p + 1)
+                        stack_old_lo.push(old_lo)
+                        stack_old_hi.push(old_hi)
+                    }
+                } else {
+                    if stack_rp[k] != 0 {
+                        let rp: u64 = stack_rp[k] - 1
+                        property_ranges[rp * 2] = stack_old_lo[k]
+                        property_ranges[rp * 2 + 1] = stack_old_hi[k]
+                    }
+                    pop_ignore(mut stack_node)
+                    pop_ignore(mut stack_depth)
+                    pop_ignore(mut stack_stage)
+                    pop_ignore(mut stack_rp)
+                    pop_ignore(mut stack_old_lo)
+                    pop_ignore(mut stack_old_hi)
+                }
+            },
+        }
+    }
+}
+
+/// Reads a MA tree from the bitstream (both its structure and its histograms).
+pub fn read_tree(mut br: BitReader, size_limit: u64, level5_limits: bool, mut lz77_scratch: Vec<u32>) -> Tree fails { Error } {
+    let tree_histograms: Histograms = Histograms.decode(NUM_TREE_CONTEXTS, mut br, true, mut lz77_scratch)?
+    let tree_reader: SymbolReader = SymbolReader.new(tree_histograms, mut br, .None, mut lz77_scratch)?
+    let tree: Vec<TreeNode> = Vec.new()
+    let to_decode: u64 = 1
+    let leaf_id: u32 = 0
+    let max_property: u64 = 0
+    while to_decode > 0 {
+        if tree.len() > size_limit {
+            fail Error.ImageSizeTooLarge
+        }
+        to_decode -= 1
+        let property: u32 = tree_reader.read_unsigned(tree_histograms, mut br, PROPERTY_CONTEXT)?
+        if property > 0 {
+            let prop: u32 = property - 1
+            if prop > 255 {
+                fail Error.InvalidProperty { value: prop }
+            }
+            if prop.to_u64() > max_property { max_property = prop.to_u64() }
+            let splitval: i32 = tree_reader.read_signed(tree_histograms, mut br, SPLIT_VAL_CONTEXT)?
+            let left_child: u32 = (tree.len() + to_decode + 1).to_u32()
+            tree.push(TreeNode.Split { property: prop.to_u8(), val: splitval, left: left_child, right: left_child + 1 })
+            to_decode += 2
+        } else {
+            let predictor: Predictor = predictor_from_u32(tree_reader.read_unsigned(tree_histograms, mut br, PREDICTOR_CONTEXT)?)?
+            let offset: i32 = tree_reader.read_signed(tree_histograms, mut br, OFFSET_CONTEXT)?
+            let mul_log: u32 = tree_reader.read_unsigned(tree_histograms, mut br, MULTIPLIER_LOG_CONTEXT)?
+            if mul_log >= 31 {
+                fail Error.TreeMultiplierTooLarge
+            }
+            let mul_bits: u32 = tree_reader.read_unsigned(tree_histograms, mut br, MULTIPLIER_BITS_CONTEXT)?
+            let multiplier: u64 = (mul_bits.to_u64() + 1) << mul_log
+            if multiplier > 0xffff_ffffu64 {
+                fail Error.TreeMultiplierTooLarge
+            }
+            tree.push(TreeNode.Leaf { predictor, offset, id: leaf_id, multiplier: multiplier.to_u32() })
+            leaf_id += 1
+        }
+    }
+    tree_reader.reclaim_lz77_scratch(mut lz77_scratch)
+    tree_reader.check_final_state(tree_histograms, mut br)?
+    let num_properties: u64 = max_property + 1
+    validate_tree(tree.view_of(), num_properties, level5_limits)?
+    let histograms: Histograms = Histograms.decode((tree.len() + 1) / 2, mut br, true, mut lz77_scratch)?
+    Tree { nodes: tree, histograms, num_properties }
+}
+
+/// Computes the tree properties for a pixel.
+///
+/// `property_buffer` has 256 entries: [0] channel, [1] stream, [2] y, [3] x, [4..16] neighbours and
+/// gradients, [16..] reference properties.
+pub fn compute_properties(data: PredictionData, mut wp_state: WeightedPredictorState, has_wp: bool, x: u64, y: u64, references: [i32], num_ref_props: u64, mut property_buffer: [i32; 256]) -> i64 {
+    property_buffer[2] = y.to_i32()
+    property_buffer[3] = x.to_i32()
+    property_buffer[4] = abs_i32(data.top)
+    property_buffer[5] = abs_i32(data.left)
+    property_buffer[6] = data.top
+    property_buffer[7] = data.left
+    property_buffer[8] = data.left.wrapping_sub(property_buffer[9])
+    property_buffer[9] = data.left.wrapping_add(data.top).wrapping_sub(data.topleft)
+    property_buffer[10] = data.left.wrapping_sub(data.topleft)
+    property_buffer[11] = data.topleft.wrapping_sub(data.top)
+    property_buffer[12] = data.top.wrapping_sub(data.topright)
+    property_buffer[13] = data.top.wrapping_sub(data.toptop)
+    property_buffer[14] = data.left.wrapping_sub(data.leftleft)
+    let wp_pred: i64 = 0
+    let wp_prop: i32 = 0
+    if has_wp {
+        let (pred, prop) = wp_state.predict_and_property(x, y, data)
+        wp_pred = pred
+        wp_prop = prop
+    }
+    property_buffer[15] = wp_prop
+    for i in 0..num_ref_props {
+        property_buffer[16 + i] = references[x * num_ref_props + i]
+    }
+    wp_pred
+}
+
+/// Predicts one pixel via the tree; returns guess/multiplier/context.
+pub fn tree_predict(tree: Tree, data: PredictionData, mut wp_state: WeightedPredictorState, has_wp: bool, x: u64, y: u64, references: [i32], num_ref_props: u64, mut property_buffer: [i32; 256]) -> PredictionResult {
+    let wp_pred: i64 = compute_properties(data, mut wp_state, has_wp, x, y, references, num_ref_props, mut property_buffer)
+    let leaf: TreeNode = tree.walk(property_buffer[0..256])
+    match leaf {
+        .Leaf { predictor, offset, multiplier, id } => {
+            let pred: i64 = predictor.predict_one(data, wp_pred)
+            PredictionResult { guess: pred + offset.to_i64(), multiplier, context: id }
+        },
+        .Split { .. } => PredictionResult { guess: 0, multiplier: 1, context: 0 },
+    }
+}

@@ -1,0 +1,315 @@
+namespace jxl
+
+// Full modular image: channel slots, meta transforms, section assignment and inverse steps.
+// Port of jxl-rs jxl/src/frame/modular/mod.rs and transforms/meta_apply.rs
+// (simplified: full-frame i32 buffers, no grids/borders/partial rendering).
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+/// One channel in the modular channel list.
+@derive(Copy, Eq)
+pub struct ChannelSlot {
+    pub buffer_id: u64,
+    pub width: u64,
+    pub height: u64,
+    pub hshift: u32,
+    pub vshift: u32,
+    pub is_meta: bool,
+    pub bit_depth: u32,
+    pub output_channel_idx: Option<u64>,
+}
+
+pub fn ChannelSlot.new(buffer_id: u64, width: u64, height: u64, hshift: u32, vshift: u32, is_meta: bool, bit_depth: u32, output_channel_idx: Option<u64>) -> ChannelSlot {
+    ChannelSlot { buffer_id, width, height, hshift, vshift, is_meta, bit_depth, output_channel_idx }
+}
+
+pub fn ChannelSlot.equivalent(a: ChannelSlot, b: ChannelSlot) -> bool {
+    a.width == b.width && a.height == b.height && a.hshift == b.hshift && a.vshift == b.vshift
+        && a.is_meta == b.is_meta && a.bit_depth == b.bit_depth
+}
+
+/// One inverse transform step; `out*` buffers are produced from `in*` buffers.
+pub enum TransformStep {
+    Rct { out0: u64, out1: u64, out2: u64, in0: u64, in1: u64, in2: u64, op: u32, perm: u32 },
+    Palette { out: Vec<u64>, pal: u64, inp: u64, num_deltas: u32, predictor: Predictor, wp_header: WeightedHeader },
+    HSqueeze { out_id: u64, in0: u64, in1: u64 },
+    VSqueeze { out_id: u64, in0: u64, in1: u64 },
+}
+
+pub struct ModularImage {
+    /// All channel buffers: outputs, transform inputs and coded channels.
+    pub buffers: Vec<ModularChannel>,
+    /// The coded channels, in bitstream order (after meta transforms).
+    pub slots: Vec<ChannelSlot>,
+    /// Inverse transform steps in header order; apply in reverse.
+    pub steps: Vec<TransformStep>,
+    pub header: GroupHeader,
+    /// buffer id for output channel index 0..2 (color: 0..num_color_channels) and 3.. for extra channels.
+    pub output_buffers: Vec<u64>,
+    /// Coded channel buffer ids that live in section 0 (meta or small).
+    pub section0: Vec<u64>,
+    /// True when every coded channel is in section 0 (single-group fast path).
+    pub section0_only: bool,
+    pub num_color_channels: u64,
+    pub num_extra_channels: u64,
+    pub group_dim: u64,
+}
+
+/// True if slots[begin..begin+count] all have the same size, shift and bit depth.
+priv fn slots_equivalent_range(slots: Vec<ChannelSlot>, begin: u64, count: u64) -> bool {
+    if begin + count > slots.len() { return false }
+    for i in 1..count {
+        if !ChannelSlot.equivalent(slots[begin], slots[begin + i]) { return false }
+    }
+    true
+}
+
+/// Reads a modular GroupHeader and builds the channel list for the frame's modular image.
+///
+/// `color_channels` is 1 for a grayscale modular frame, 3 for colour, 0 for VarDCT.
+pub fn read_modular_image(mut br: BitReader, frame_header: FrameHeader, metadata: ImageMetadata, color_channels: u64) -> ModularImage fails { Error } {
+    let header: GroupHeader = read_group_header(mut br)?
+    let buffers: Vec<ModularChannel> = Vec.new()
+    let slots: Vec<ChannelSlot> = Vec.new()
+    let output_buffers: Vec<u64> = Vec.new()
+    for _ in 0..(3 + metadata.extra_channel_info.len()) { output_buffers.push(0) }
+
+    let (fw, fh) = frame_header.size()
+    for c in 0..color_channels {
+        let hs: u32 = frame_header.hshift(c).to_u32()
+        let vs: u32 = frame_header.vshift(c).to_u32()
+        let w: u64 = (fw + (1u64 << hs) - 1) >> hs
+        let h: u64 = (fh + (1u64 << vs) - 1) >> vs
+        let id: u64 = buffers.len()
+        buffers.push(ModularChannel.new_shifted(w, h, hs, vs, false, metadata.bit_depth.bits_per_sample))
+        slots.push(ChannelSlot.new(id, w, h, hs, vs, false, metadata.bit_depth.bits_per_sample, .Some(c)))
+        output_buffers[c] = id
+    }
+
+    let (suw, suh) = frame_header.size_upsampled()
+    for idx in 0..metadata.extra_channel_info.len() {
+        let ecups: u32 = frame_header.ec_upsampling[idx]
+        let shift_ec: u32 = ceil_log2_u32(ecups)
+        let shift_color: u32 = ceil_log2_u32(frame_header.upsampling)
+        let shift: u32 = shift_ec - shift_color
+        let ecups64: u64 = ecups.to_u64()
+        let w: u64 = (suw + ecups64 - 1) / ecups64
+        let h: u64 = (suh + ecups64 - 1) / ecups64
+        let id: u64 = buffers.len()
+        buffers.push(ModularChannel.new_shifted(w, h, shift, shift, false, metadata.bit_depth.bits_per_sample))
+        slots.push(ChannelSlot.new(id, w, h, shift, shift, false, metadata.bit_depth.bits_per_sample, .Some(3 + idx)))
+        output_buffers[3 + idx] = id
+    }
+
+    // group_dim from the frame header's group_size_shift: 1 << (8 - 1 + group_size_shift)
+    let log_gd: u32 = 8 - 1 + frame_header.group_size_shift
+    let sh: u64 = if log_gd > 16 { 16 } else { log_gd.to_u64() }
+    let gd: u64 = 1u64 << sh
+
+    ModularImage {
+        buffers,
+        slots,
+        steps: Vec.new(),
+        header,
+        output_buffers,
+        section0: Vec.new(),
+        section0_only: true,
+        num_color_channels: color_channels,
+        num_extra_channels: metadata.extra_channel_info.len(),
+        group_dim: gd,
+    }
+}
+
+/// Applies the GroupHeader's meta transforms to the channel list, building `steps`, and
+/// determines which coded channels live in section 0.
+pub fn build_modular_image(mut img: ModularImage) -> () fails { Error } {
+    let n_transforms: u64 = img.header.transforms.len()
+    for ti in 0..n_transforms {
+        let gt: GroupTransform = img.header.transforms[ti]
+        let t: Transform = gt.transform
+        if t.id is .Rct {
+            apply_meta_rct(mut img, t.begin_channel.to_u64(), t.rct_type)?
+        } else if t.id is .Palette {
+            apply_meta_palette(mut img, t.begin_channel.to_u64(), t.num_channels, t.num_colors, t.num_deltas, t.predictor_id)?
+        } else if t.id is .Squeeze {
+            let sqps: Vec<SqueezeParams> = if gt.squeezes.len() > 0 { gt.squeezes } else { default_squeeze(img.slots.view_of()) }
+            for si in 0..sqps.len() {
+                apply_meta_squeeze(mut img, sqps[si])?
+            }
+        }
+    }
+    // Section 0 holds meta and small channels; everything else needs group sections.
+    for i in 0..img.slots.len() {
+        let s: ChannelSlot = img.slots[i]
+        if s.is_meta || (s.width <= img.group_dim && s.height <= img.group_dim) {
+            img.section0.push(s.buffer_id)
+        } else {
+            img.section0_only = false
+        }
+    }
+}
+
+priv fn apply_meta_rct(mut img: ModularImage, begin: u64, rct_type: u32) -> () fails { Error } {
+    if begin + 3 > img.slots.len() { fail Error.InvalidChannelCount }
+    if !slots_equivalent_range(img.slots, begin, 3) { fail Error.Other }
+    let op: u32 = rct_type % 7
+    let perm: u32 = rct_type / 7
+    let out0: u64 = img.slots[begin].buffer_id
+    let out1: u64 = img.slots[begin + 1].buffer_id
+    let out2: u64 = img.slots[begin + 2].buffer_id
+    let s0: ChannelSlot = img.slots[begin]
+    let new_ids: [u64; 3] = [0, 0, 0]
+    for k in 0..3 {
+        let id: u64 = img.buffers.len()
+        img.buffers.push(ModularChannel.new_shifted(s0.width, s0.height, s0.hshift, s0.vshift, s0.is_meta, s0.bit_depth))
+        img.slots[begin + k].buffer_id = id
+        img.slots[begin + k].output_channel_idx = .None
+        new_ids[k] = id
+    }
+    img.steps.push(TransformStep.Rct { out0, out1, out2, in0: new_ids[0], in1: new_ids[1], in2: new_ids[2], op, perm })
+}
+
+priv fn apply_meta_palette(mut img: ModularImage, begin: u64, num_channels: u32, num_colors: u32, num_deltas: u32, predictor_id: u32) -> () fails { Error } {
+    let nc: u64 = num_channels.to_u64()
+    if begin + nc > img.slots.len() { fail Error.InvalidChannelCount }
+    if !slots_equivalent_range(img.slots, begin, nc) { fail Error.Other }
+    let out: Vec<u64> = Vec.with_capacity(nc)
+    for i in 0..nc { out.push(img.slots[begin + i].buffer_id) }
+    let s0: ChannelSlot = img.slots[begin]
+    let predictor: Predictor = predictor_from_u32(predictor_id)?
+    let wp_header: WeightedHeader = img.header.wp_header
+
+    let pal_id: u64 = img.buffers.len()
+    img.buffers.push(ModularChannel.new_shifted((num_colors + num_deltas).to_u64(), nc, 0, 0, true, s0.bit_depth))
+    let inp_id: u64 = img.buffers.len()
+    img.buffers.push(ModularChannel.new_shifted(s0.width, s0.height, s0.hshift, s0.vshift, s0.is_meta, s0.bit_depth))
+
+    img.steps.push(TransformStep.Palette { out, pal: pal_id, inp: inp_id, num_deltas, predictor, wp_header })
+
+    // slots: insert the palette channel at index 0, replace begin with the index channel, drop the
+    // other num_channels-1 output channels (jxl-rs meta_apply.rs).
+    let new_slots: Vec<ChannelSlot> = Vec.with_capacity(img.slots.len() - nc + 2)
+    new_slots.push(ChannelSlot.new(pal_id, (num_colors + num_deltas).to_u64(), nc, 0, 0, true, s0.bit_depth, .None))
+    for i in 0..img.slots.len() {
+        if i == begin {
+            new_slots.push(ChannelSlot.new(inp_id, s0.width, s0.height, s0.hshift, s0.vshift, s0.is_meta, s0.bit_depth, .None))
+        } else if i > begin && i < begin + nc {
+            // dropped
+        } else {
+            new_slots.push(img.slots[i])
+        }
+    }
+    img.slots = new_slots
+}
+
+priv fn apply_meta_squeeze(mut img: ModularImage, sp: SqueezeParams) -> () fails { Error } {
+    let begin: u64 = sp.begin_channel.to_u64()
+    let nc: u64 = sp.num_channels.to_u64()
+    if begin + nc > img.slots.len() { fail Error.InvalidChannelCount }
+    if begin >= img.slots.len() { fail Error.InvalidChannelCount }
+    let first_meta: bool = img.slots[begin].is_meta
+    let last_meta: bool = img.slots[begin + nc - 1].is_meta
+    if first_meta != last_meta { fail Error.Other }
+    if first_meta && !sp.in_place { fail Error.Other }
+    for i in 0..nc {
+        if img.slots[begin + i].width == 0 || img.slots[begin + i].height == 0 { fail Error.Other }
+    }
+    let horizontal: bool = sp.horizontal
+    let new_chan_offset: u64 = if sp.in_place { begin + nc } else { img.slots.len() }
+    for ic in 0..nc {
+        let slot: ChannelSlot = img.slots[begin + ic]
+        let w: u64 = slot.width
+        let h: u64 = slot.height
+        let hs: u32 = slot.hshift
+        let vs: u32 = slot.vshift
+        let new_hs: u32 = if horizontal { hs + 1 } else { hs }
+        let new_vs: u32 = if horizontal { vs } else { vs + 1 }
+        let (w0, h0, w1, h1): (u64, u64, u64, u64) = if horizontal {
+            let half: u64 = (w + 1) / 2
+            (half, h, w - half, h)
+        } else {
+            let half: u64 = (h + 1) / 2
+            (w, half, w, h - half)
+        }
+        let avg_id: u64 = img.buffers.len()
+        img.buffers.push(ModularChannel.new_shifted(w0, h0, new_hs, new_vs, slot.is_meta, slot.bit_depth))
+        let res_id: u64 = img.buffers.len()
+        img.buffers.push(ModularChannel.new_shifted(w1, h1, new_hs, new_vs, slot.is_meta, slot.bit_depth))
+        if horizontal {
+            img.steps.push(TransformStep.HSqueeze { out_id: slot.buffer_id, in0: avg_id, in1: res_id })
+        } else {
+            img.steps.push(TransformStep.VSqueeze { out_id: slot.buffer_id, in0: avg_id, in1: res_id })
+        }
+        img.slots[begin + ic] = ChannelSlot.new(avg_id, w0, h0, new_hs, new_vs, slot.is_meta, slot.bit_depth, .None)
+        try { img.slots.insert(new_chan_offset + ic, ChannelSlot.new(res_id, w1, h1, new_hs, new_vs, slot.is_meta, slot.bit_depth, .None))? } catch { std.NotFound { .. } => fail Error.InvalidChannelCount }
+    }
+}
+
+/// `default_squeeze` from jxl-rs squeeze.rs.
+pub fn default_squeeze(slots: [ChannelSlot]) -> Vec<SqueezeParams> {
+    let params: Vec<SqueezeParams> = Vec.new()
+    if slots.len() == 0 { return params }
+    let num_meta_channels: u64 = 0
+    while num_meta_channels < slots.len() && slots[num_meta_channels].is_meta { num_meta_channels += 1 }
+    if num_meta_channels >= slots.len() { return params }
+    let w: u64 = slots[num_meta_channels].width
+    let h: u64 = slots[num_meta_channels].height
+    let nc: u64 = slots.len() - num_meta_channels
+    if nc > 2 && slots[num_meta_channels + 1].width == w && slots[num_meta_channels + 1].height == h {
+        params.push(SqueezeParams { horizontal: true, in_place: false, begin_channel: (num_meta_channels + 1).to_u32(), num_channels: 2 })
+        params.push(SqueezeParams { horizontal: false, in_place: false, begin_channel: (num_meta_channels + 1).to_u32(), num_channels: 2 })
+    }
+    let MAX_FIRST_PREVIEW_SIZE: u64 = 8
+    let ww: u64 = w
+    let hh: u64 = h
+    if w <= h && h > MAX_FIRST_PREVIEW_SIZE {
+        params.push(SqueezeParams { horizontal: false, in_place: true, begin_channel: num_meta_channels.to_u32(), num_channels: nc.to_u32() })
+        hh = (h + 1) / 2
+    }
+    while ww > MAX_FIRST_PREVIEW_SIZE || hh > MAX_FIRST_PREVIEW_SIZE {
+        if ww > MAX_FIRST_PREVIEW_SIZE {
+            params.push(SqueezeParams { horizontal: true, in_place: true, begin_channel: num_meta_channels.to_u32(), num_channels: nc.to_u32() })
+            ww = (ww + 1) / 2
+        }
+        if hh > MAX_FIRST_PREVIEW_SIZE {
+            params.push(SqueezeParams { horizontal: false, in_place: true, begin_channel: num_meta_channels.to_u32(), num_channels: nc.to_u32() })
+            hh = (hh + 1) / 2
+        }
+    }
+    params
+}
+
+/// Decodes the section-0 channels of the modular image (the GlobalModular stream).
+pub fn decode_modular_section0(mut img: ModularImage, global_tree: Option<Tree>, mut br: BitReader) -> () fails { Error } {
+    let header: GroupHeader = img.header
+    let section0: Vec<u64> = img.section0.clone()
+    let buffers: [ModularChannel] = img.buffers.items.slice_mut(0, img.buffers.len())
+    decode_modular_subbitstream(mut buffers, section0.view_of(), 0, header, true, global_tree, mut br)?
+}
+
+/// Applies the inverse transform steps (in reverse header order) so that the output channels hold
+/// the decoded image channels.
+pub fn finish_modular_image(mut img: ModularImage) -> () fails { Error } {
+    let i: i64 = img.steps.len().to_i64() - 1
+    while i >= 0 {
+        let idx: u64 = i.to_u64()
+        match img.steps[idx] {
+            .Rct { out0, out1, out2, in0, in1, in2, op, perm } => {
+                let buffers: [ModularChannel] = img.buffers.items.slice_mut(0, img.buffers.len())
+                apply_rct(mut buffers, out0, out1, out2, in0, in1, in2, op, perm)
+            },
+            .Palette { out, pal, inp, num_deltas, predictor, wp_header } => {
+                let buffers: [ModularChannel] = img.buffers.items.slice_mut(0, img.buffers.len())
+                apply_palette(mut buffers, out.view_of(), pal, inp, num_deltas, predictor, wp_header)?
+            },
+            .HSqueeze { out_id, in0, in1 } => {
+                let buffers: [ModularChannel] = img.buffers.items.slice_mut(0, img.buffers.len())
+                apply_hsqueeze(mut buffers, out_id, in0, in1)
+            },
+            .VSqueeze { out_id, in0, in1 } => {
+                let buffers: [ModularChannel] = img.buffers.items.slice_mut(0, img.buffers.len())
+                apply_vsqueeze(mut buffers, out_id, in0, in1)
+            },
+        }
+        i -= 1
+    }
+}
