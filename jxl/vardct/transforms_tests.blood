@@ -1,0 +1,751 @@
+namespace jxl
+
+// Ports of jxl-rs `jxl_transforms/src/tests.rs` and `jxl/src/frame/coeff_order.rs` tests.
+// BSD-3-Clause, Copyright (c) the JPEG XL Project Authors.
+
+// ===== Slow references =====
+
+priv fn alpha(u: u64) -> f64 {
+    if u == 0 { 0.7071067811865476 } else { 1.0 }
+}
+
+priv fn check_close(a: f64, b: f64, max_err: f64) {
+    let abs: f64 = std.f64.abs(a - b)
+    let m: f64 = std.f64.max(std.f64.abs(a), std.f64.abs(b))
+    let rel: f64 = abs / m
+    assert abs < max_err || rel < max_err
+}
+
+// ChaCha12 PRNG matching rand_chacha 0.10.0's `ChaCha12Rng::seed_from_u64(0)` so that the
+// test inputs are identical to jxl-rs's `random_matrix`.
+@overflow(wrap)
+priv fn pcg32(mut state: u64) -> u32 {
+    let mul: u64 = 0x5851f42d4c957f2d
+    let inc: u64 = 0xa17654e46fbe17f3
+    state = state * mul + inc
+    let xorshifted: u32 = (((state >> 18) ^ state) >> 27).to_u32()
+    let rot: u32 = (state >> 59).to_u32()
+    std.u32.rotate_right(xorshifted, rot)
+}
+
+@overflow(wrap)
+priv fn quarter_round(mut x: [u32], a: u64, b: u64, c: u64, d: u64) {
+    x[a] += x[b]
+    x[d] ^= x[a]
+    x[d] = std.u32.rotate_left(x[d], 16)
+    x[c] += x[d]
+    x[b] ^= x[c]
+    x[b] = std.u32.rotate_left(x[b], 12)
+    x[a] += x[b]
+    x[d] ^= x[a]
+    x[d] = std.u32.rotate_left(x[d], 8)
+    x[c] += x[d]
+    x[b] ^= x[c]
+    x[b] = std.u32.rotate_left(x[b], 7)
+}
+
+@overflow(wrap)
+priv fn chacha12_block(seed: [u32; 8], counter: u64, mut out: [u32]) {
+    let state: [u32; 16] = [0; 16]
+    state[0] = 0x61707865
+    state[1] = 0x3320646e
+    state[2] = 0x79622d32
+    state[3] = 0x6b206574
+    for i in 0..8 {
+        state[4 + i] = seed[i]
+    }
+    state[12] = counter.to_u32()
+    state[13] = (counter >> 32).to_u32()
+    let x: [u32; 16] = state
+    for _ in 0..6 {
+        quarter_round(mut x, 0, 4, 8, 12)
+        quarter_round(mut x, 1, 5, 9, 13)
+        quarter_round(mut x, 2, 6, 10, 14)
+        quarter_round(mut x, 3, 7, 11, 15)
+        quarter_round(mut x, 0, 5, 10, 15)
+        quarter_round(mut x, 1, 6, 11, 12)
+        quarter_round(mut x, 2, 7, 8, 13)
+        quarter_round(mut x, 3, 4, 9, 14)
+    }
+    for i in 0..16 {
+        out[i] = x[i] + state[i]
+    }
+}
+
+priv fn random_matrix(n: u64, m: u64) -> Vec<f64> {
+    let st: u64 = 0
+    let seed: [u32; 8] = [0; 8]
+    for i in 0..8 {
+        seed[i] = pcg32(mut st)
+    }
+    let counter: u64 = 0
+    let buf: [u32; 16] = [0; 16]
+    let index: u64 = 16
+    let out: Vec<f64> = Vec.with_capacity(n * m)
+    for _ in 0..n * m {
+        if index >= 16 {
+            chacha12_block(seed, counter, mut buf)
+            counter += 1
+            index = 0
+        }
+        let lo: u64 = buf[index].to_u64()
+        let hi: u64 = buf[index + 1].to_u64()
+        index += 2
+        let u: u64 = lo | (hi << 32)
+        let bits: u64 = 0x3ff0000000000000 | (u >> 12)
+        let value1_2: f64 = std.f64.from_bits(bits)
+        // rand 0.10's `UniformFloat::sample_single_inclusive(-1.0, 1.0)`.
+        out.push((value1_2 - 1.0) * 2.0 - 1.0)
+    }
+    out
+}
+
+// Port of jxl-rs `tests.rs` `idct1d` (the slow inverse DCT reference).
+priv fn slow_transform1d(input: [f64], num_rows: u64, num_cols: u64) -> Vec<f64> {
+    let output: Vec<f64> = Vec.with_capacity(num_rows * num_cols)
+    for _ in 0..num_rows * num_cols {
+        output.push(0.0)
+    }
+    let coeff: Vec<f64> = Vec.with_capacity(num_rows * num_rows)
+    for _ in 0..num_rows * num_rows {
+        coeff.push(0.0)
+    }
+    for u in 0..num_rows {
+        let alpha_u: f64 = alpha(u)
+        for y in 0..num_rows {
+            coeff[u * num_rows + y] = alpha_u
+                * std.f64.cos((y.to_f64() + 0.5) * u.to_f64() * std.f64.PI / num_rows.to_f64())
+                * 1.4142135623730951
+        }
+    }
+    for x_col in 0..num_cols {
+        for y_row in 0..num_rows {
+            let sum: f64 = 0.0
+            for u in 0..num_rows {
+                sum += coeff[u * num_rows + y_row] * input[u * num_cols + x_col]
+            }
+            output[y_row * num_cols + x_col] = sum
+        }
+    }
+    output
+}
+
+// Port of jxl-rs `tests.rs` `dct1d` (forward DCT direction, distinct from `idct1d`).
+priv fn slow_dct1d(input: [f64], num_rows: u64, num_cols: u64) -> Vec<f64> {
+    let output: Vec<f64> = Vec.with_capacity(num_rows * num_cols)
+    for _ in 0..num_rows * num_cols {
+        output.push(0.0)
+    }
+    let coeff: Vec<f64> = Vec.with_capacity(num_rows * num_rows)
+    for _ in 0..num_rows * num_rows {
+        coeff.push(0.0)
+    }
+    for u in 0..num_rows {
+        let alpha_u: f64 = alpha(u)
+        for y in 0..num_rows {
+            coeff[u * num_rows + y] = alpha_u
+                * std.f64.cos((y.to_f64() + 0.5) * u.to_f64() * std.f64.PI / num_rows.to_f64())
+                * 1.4142135623730951
+        }
+    }
+    for x_col in 0..num_cols {
+        for u_freq in 0..num_rows {
+            let sum: f64 = 0.0
+            for y_spatial in 0..num_rows {
+                sum += coeff[u_freq * num_rows + y_spatial] * input[y_spatial * num_cols + x_col]
+            }
+            output[u_freq * num_cols + x_col] = sum
+        }
+    }
+    output
+}
+
+priv fn transpose_f64(input: [f64], rows: u64, cols: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(rows * cols)
+    for _ in 0..rows * cols {
+        out.push(0.0)
+    }
+    for i in 0..rows {
+        for j in 0..cols {
+            out[j * rows + i] = input[i * cols + j]
+        }
+    }
+    out
+}
+
+// Port of jxl-rs `tests.rs` `slow_idct2d`.
+priv fn slow_idct2d(input: [f64], rows: u64, cols: u64) -> Vec<f64> {
+    let first: Vec<f64> = if rows < cols {
+        let transposed: Vec<f64> = transpose_f64(input, rows, cols)
+        slow_transform1d(transposed.view_of(), cols, rows)
+    } else {
+        slow_transform1d(input, cols, rows)
+    }
+    let transposed1: Vec<f64> = transpose_f64(first.view_of(), cols, rows)
+    slow_transform1d(transposed1.view_of(), rows, cols)
+}
+
+priv fn scales(n: u64, i: u64) -> f64 {
+    std.f64.cos(i.to_f64() / (16 * n).to_f64() * std.f64.PI)
+        * std.f64.cos(i.to_f64() / (8 * n).to_f64() * std.f64.PI)
+        * std.f64.cos(i.to_f64() / (4 * n).to_f64() * std.f64.PI)
+        * n.to_f64()
+}
+
+// Port of jxl-rs `tests.rs` `slow_reinterpreting_dct2d`.
+priv fn slow_reinterpreting_dct2d(input: [f64], rows: u64, cols: u64) -> Vec<f64> {
+    let dct1: Vec<f64> = slow_dct1d(input, rows, cols)
+    let tdct1: Vec<f64> = transpose_f64(dct1.view_of(), rows, cols)
+    let dct2: Vec<f64> = slow_dct1d(tdct1.view_of(), cols, rows)
+    let res: Vec<f64> = if rows < cols {
+        transpose_f64(dct2.view_of(), cols, rows)
+    } else {
+        dct2
+    }
+    let on: u64 = if rows < cols { rows } else { cols }
+    let om: u64 = if rows < cols { cols } else { rows }
+    let out: Vec<f64> = Vec.with_capacity(on * om)
+    for _ in 0..on * om {
+        out.push(0.0)
+    }
+    if rows < cols {
+        for y in 0..rows {
+            for x in 0..cols {
+                out[y * om + x] = res[y * om + x] / (scales(rows, y) * scales(cols, x))
+            }
+        }
+    } else {
+        for y in 0..cols {
+            for x in 0..rows {
+                out[y * om + x] = res[y * om + x] / (scales(rows, x) * scales(cols, y))
+            }
+        }
+    }
+    out
+}
+
+// ===== Transform map =====
+
+test "hf_transform_from_u32 roundtrip" {
+    for v in 0..27u32 {
+        let t: HfTransformType = hf_transform_from_u32(v)?
+        assert hf_transform_to_u32(t) == v
+    }
+}
+
+test "hf_transform_from_u32 rejects invalid" {
+    let ok27: bool = try {
+        let _ = hf_transform_from_u32(27)?
+        false
+    } catch { Error.Other => true, _ => ? }
+    assert ok27
+    let ok28: bool = try {
+        let _ = hf_transform_from_u32(28)?
+        false
+    } catch { Error.Other => true, _ => ? }
+    assert ok28
+    assert INVALID_TRANSFORM == 27
+}
+
+test "covered blocks and shape ids" {
+    assert covered_blocks_x(HfTransformType.Dct) == 1
+    assert covered_blocks_y(HfTransformType.Dct) == 1
+    assert block_shape_id(HfTransformType.Dct) == 0
+    assert covered_blocks_x(HfTransformType.Dct16x8) == 1
+    assert covered_blocks_y(HfTransformType.Dct16x8) == 2
+    assert block_shape_id(HfTransformType.Dct16x8) == 4
+    assert covered_blocks_x(HfTransformType.Dct32x64) == 8
+    assert covered_blocks_y(HfTransformType.Dct32x64) == 4
+    assert block_shape_id(HfTransformType.Dct32x64) == 8
+    assert covered_blocks_x(HfTransformType.Dct128x256) == 32
+    assert covered_blocks_y(HfTransformType.Dct128x256) == 16
+    assert block_shape_id(HfTransformType.Dct128x256) == 12
+}
+
+// ===== 1D IDCT tests =====
+
+priv fn assert_idct1d_eq_slow(n: u64, tol: f64) {
+    let input: Vec<f64> = random_matrix(n, 1)
+    let slow: Vec<f64> = slow_transform1d(input.view_of(), n, 1)
+    let output: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        output.push(input[i].to_f32())
+    }
+    idct_1d(mut output.view_of_mut(), 0, 1, n)
+    for i in 0..n {
+        check_close(output[i].to_f64(), slow[i], tol)
+    }
+}
+
+test "idct1d_2_eq_slow" { assert_idct1d_eq_slow(2, 1e-6) }
+test "idct1d_4_eq_slow" { assert_idct1d_eq_slow(4, 1e-6) }
+test "idct1d_8_eq_slow" { assert_idct1d_eq_slow(8, 1e-6) }
+test "idct1d_16_eq_slow" { assert_idct1d_eq_slow(16, 1e-6) }
+test "idct1d_32_eq_slow" { assert_idct1d_eq_slow(32, 5e-6) }
+test "idct1d_64_eq_slow" { assert_idct1d_eq_slow(64, 5e-6) }
+test "idct1d_128_eq_slow" { assert_idct1d_eq_slow(128, 5e-5) }
+test "idct1d_256_eq_slow" { assert_idct1d_eq_slow(256, 5e-5) }
+
+// ===== 1D reinterpreting DCT tests =====
+
+priv fn assert_reinterpreting_dct1d_eq_slow(n: u64, tol: f64) {
+    let input: Vec<f64> = random_matrix(n, 1)
+    let slow: Vec<f64> = slow_dct1d(input.view_of(), n, 1)
+    let output: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        output.push(input[i].to_f32())
+    }
+    reinterpreting_dct_1d(mut output.view_of_mut(), 0, 1, n)
+    for i in 0..n {
+        check_close(output[i].to_f64(), slow[i] / scales(n, i), tol)
+    }
+}
+
+test "reinterpreting_dct1d_2_eq_slow" { assert_reinterpreting_dct1d_eq_slow(2, 1e-6) }
+test "reinterpreting_dct1d_4_eq_slow" { assert_reinterpreting_dct1d_eq_slow(4, 1e-6) }
+test "reinterpreting_dct1d_8_eq_slow" { assert_reinterpreting_dct1d_eq_slow(8, 1e-6) }
+test "reinterpreting_dct1d_16_eq_slow" { assert_reinterpreting_dct1d_eq_slow(16, 5e-6) }
+test "reinterpreting_dct1d_32_eq_slow" { assert_reinterpreting_dct1d_eq_slow(32, 5e-6) }
+
+// ===== 2D IDCT tests =====
+
+priv fn idct2d_dispatch(idx: u64, mut data: [f32]) {
+    if idx == 0 { idct2d_2_2(mut data) }
+    else if idx == 1 { idct2d_4_4(mut data) }
+    else if idx == 2 { idct2d_4_8(mut data) }
+    else if idx == 3 { idct2d_8_4(mut data) }
+    else if idx == 4 { idct2d_8_8(mut data) }
+    else if idx == 5 { idct2d_16_8(mut data) }
+    else if idx == 6 { idct2d_8_16(mut data) }
+    else if idx == 7 { idct2d_16_16(mut data) }
+    else if idx == 8 { idct2d_32_8(mut data) }
+    else if idx == 9 { idct2d_8_32(mut data) }
+    else if idx == 10 { idct2d_32_16(mut data) }
+    else if idx == 11 { idct2d_16_32(mut data) }
+    else if idx == 12 { idct2d_32_32(mut data) }
+    else if idx == 13 { idct2d_64_32(mut data) }
+    else if idx == 14 { idct2d_32_64(mut data) }
+    else if idx == 15 { idct2d_64_64(mut data) }
+    else if idx == 16 { idct2d_128_64(mut data) }
+    else if idx == 17 { idct2d_64_128(mut data) }
+    else if idx == 18 { idct2d_128_128(mut data) }
+    else if idx == 19 { idct2d_256_128(mut data) }
+    else if idx == 20 { idct2d_128_256(mut data) }
+    else { idct2d_256_256(mut data) }
+}
+
+priv fn assert_idct2d_eq_slow(idx: u64, rows: u64, cols: u64, tol: f64) {
+    let input: Vec<f64> = random_matrix(rows, cols)
+    let slow: Vec<f64> = slow_idct2d(input.view_of(), rows, cols)
+    let fast: Vec<f32> = Vec.with_capacity(rows * cols)
+    for i in 0..rows * cols {
+        fast.push(input[i].to_f32())
+    }
+    idct2d_dispatch(idx, mut fast.view_of_mut())
+    for r in 0..rows {
+        for c in 0..cols {
+            check_close(fast[r * cols + c].to_f64(), slow[r * cols + c], tol)
+        }
+    }
+}
+
+test "idct2d_2_2_eq_slow" { assert_idct2d_eq_slow(0, 2, 2, 1e-6) }
+test "idct2d_4_4_eq_slow" { assert_idct2d_eq_slow(1, 4, 4, 1e-6) }
+test "idct2d_4_8_eq_slow" { assert_idct2d_eq_slow(2, 4, 8, 1e-6) }
+test "idct2d_8_4_eq_slow" { assert_idct2d_eq_slow(3, 8, 4, 1e-6) }
+test "idct2d_8_8_eq_slow" { assert_idct2d_eq_slow(4, 8, 8, 5e-6) }
+test "idct2d_16_8_eq_slow" { assert_idct2d_eq_slow(5, 16, 8, 5e-6) }
+test "idct2d_8_16_eq_slow" { assert_idct2d_eq_slow(6, 8, 16, 5e-6) }
+test "idct2d_16_16_eq_slow" { assert_idct2d_eq_slow(7, 16, 16, 1e-5) }
+test "idct2d_32_8_eq_slow" { assert_idct2d_eq_slow(8, 32, 8, 5e-6) }
+test "idct2d_8_32_eq_slow" { assert_idct2d_eq_slow(9, 8, 32, 5e-6) }
+test "idct2d_32_16_eq_slow" { assert_idct2d_eq_slow(10, 32, 16, 1e-5) }
+test "idct2d_16_32_eq_slow" { assert_idct2d_eq_slow(11, 16, 32, 1e-5) }
+test "idct2d_32_32_eq_slow" { assert_idct2d_eq_slow(12, 32, 32, 5e-5) }
+test "idct2d_64_32_eq_slow" { assert_idct2d_eq_slow(13, 64, 32, 1e-4) }
+test "idct2d_32_64_eq_slow" { assert_idct2d_eq_slow(14, 32, 64, 1e-4) }
+test "idct2d_64_64_eq_slow" { assert_idct2d_eq_slow(15, 64, 64, 1e-4) }
+test "idct2d_128_64_eq_slow" { assert_idct2d_eq_slow(16, 128, 64, 5e-4) }
+test "idct2d_64_128_eq_slow" { assert_idct2d_eq_slow(17, 64, 128, 5e-4) }
+test "idct2d_128_128_eq_slow" { assert_idct2d_eq_slow(18, 128, 128, 5e-4) }
+test "idct2d_256_128_eq_slow" { assert_idct2d_eq_slow(19, 256, 128, 1e-3) }
+test "idct2d_128_256_eq_slow" { assert_idct2d_eq_slow(20, 128, 256, 1e-3) }
+test "idct2d_256_256_eq_slow" { assert_idct2d_eq_slow(21, 256, 256, 5e-3) }
+
+// ===== 2D reinterpreting DCT tests =====
+
+priv fn reinterpreting_dispatch(idx: u64, mut data: [f32], mut output: [f32]) {
+    if idx == 0 { reinterpreting_dct2d_1_2(mut data, mut output) }
+    else if idx == 1 { reinterpreting_dct2d_2_1(mut data, mut output) }
+    else if idx == 2 { reinterpreting_dct2d_2_2(mut data, mut output) }
+    else if idx == 3 { reinterpreting_dct2d_1_4(mut data, mut output) }
+    else if idx == 4 { reinterpreting_dct2d_4_1(mut data, mut output) }
+    else if idx == 5 { reinterpreting_dct2d_2_4(mut data, mut output) }
+    else if idx == 6 { reinterpreting_dct2d_4_2(mut data, mut output) }
+    else if idx == 7 { reinterpreting_dct2d_4_4(mut data, mut output) }
+    else if idx == 8 { reinterpreting_dct2d_8_4(mut data, mut output) }
+    else if idx == 9 { reinterpreting_dct2d_4_8(mut data, mut output) }
+    else if idx == 10 { reinterpreting_dct2d_8_8(mut data, mut output) }
+    else if idx == 11 { reinterpreting_dct2d_8_16(mut data, mut output) }
+    else if idx == 12 { reinterpreting_dct2d_16_8(mut data, mut output) }
+    else if idx == 13 { reinterpreting_dct2d_16_16(mut data, mut output) }
+    else if idx == 14 { reinterpreting_dct2d_32_16(mut data, mut output) }
+    else if idx == 15 { reinterpreting_dct2d_16_32(mut data, mut output) }
+    else { reinterpreting_dct2d_32_32(mut data, mut output) }
+}
+
+priv fn assert_reinterpreting_dct2d_eq_slow(idx: u64, rows: u64, cols: u64, tol: f64) {
+    let input: Vec<f64> = random_matrix(rows, cols)
+    let slow: Vec<f64> = slow_reinterpreting_dct2d(input.view_of(), rows, cols)
+    let fast: Vec<f32> = Vec.with_capacity(rows * cols)
+    for i in 0..rows * cols {
+        fast.push(input[i].to_f32())
+    }
+    let output: Vec<f32> = Vec.with_capacity(rows * cols * 64)
+    for _ in 0..rows * cols * 64 {
+        output.push(0.0)
+    }
+    reinterpreting_dispatch(idx, mut fast.view_of_mut(), mut output.view_of_mut())
+    let on: u64 = if rows < cols { rows } else { cols }
+    let om: u64 = if rows < cols { cols } else { rows }
+    for r in 0..on {
+        for c in 0..om {
+            check_close(output[r * om * 8 + c].to_f64(), slow[r * om + c], tol)
+        }
+    }
+}
+
+test "reinterpreting_dct_1x2_eq_slow" { assert_reinterpreting_dct2d_eq_slow(0, 1, 2, 1e-6) }
+test "reinterpreting_dct_2x1_eq_slow" { assert_reinterpreting_dct2d_eq_slow(1, 2, 1, 1e-6) }
+test "reinterpreting_dct_2x2_eq_slow" { assert_reinterpreting_dct2d_eq_slow(2, 2, 2, 1e-6) }
+test "reinterpreting_dct_1x4_eq_slow" { assert_reinterpreting_dct2d_eq_slow(3, 1, 4, 1e-6) }
+test "reinterpreting_dct_4x1_eq_slow" { assert_reinterpreting_dct2d_eq_slow(4, 4, 1, 1e-6) }
+test "reinterpreting_dct_2x4_eq_slow" { assert_reinterpreting_dct2d_eq_slow(5, 2, 4, 1e-6) }
+test "reinterpreting_dct_4x2_eq_slow" { assert_reinterpreting_dct2d_eq_slow(6, 4, 2, 1e-6) }
+test "reinterpreting_dct_4x4_eq_slow" { assert_reinterpreting_dct2d_eq_slow(7, 4, 4, 1e-6) }
+test "reinterpreting_dct_8x4_eq_slow" { assert_reinterpreting_dct2d_eq_slow(8, 8, 4, 1e-6) }
+test "reinterpreting_dct_4x8_eq_slow" { assert_reinterpreting_dct2d_eq_slow(9, 4, 8, 1e-6) }
+test "reinterpreting_dct_8x8_eq_slow" { assert_reinterpreting_dct2d_eq_slow(10, 8, 8, 1e-6) }
+test "reinterpreting_dct_8x16_eq_slow" { assert_reinterpreting_dct2d_eq_slow(11, 8, 16, 5e-6) }
+test "reinterpreting_dct_16x8_eq_slow" { assert_reinterpreting_dct2d_eq_slow(12, 16, 8, 5e-6) }
+test "reinterpreting_dct_16x16_eq_slow" { assert_reinterpreting_dct2d_eq_slow(13, 16, 16, 5e-6) }
+test "reinterpreting_dct_32x16_eq_slow" { assert_reinterpreting_dct2d_eq_slow(14, 32, 16, 5e-6) }
+test "reinterpreting_dct_16x32_eq_slow" { assert_reinterpreting_dct2d_eq_slow(15, 16, 32, 5e-6) }
+test "reinterpreting_dct_32x32_eq_slow" { assert_reinterpreting_dct2d_eq_slow(16, 32, 32, 5e-6) }
+
+// ===== natural_coeff_order tests =====
+
+// Golden data generated from libjxl's `ComputeNaturalCoeffOrder` for DCT (8x8).
+priv const COEFF_ORDER_1X1: [u32; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+// Golden data generated from libjxl's `ComputeNaturalCoeffOrder` for DCT8X16 (16x8).
+priv const COEFF_ORDER_2X1: [u32; 128] = [
+    0, 1, 16, 2, 3, 17, 32, 18, 4, 5, 19, 33, 48, 34, 20, 6,
+    7, 21, 35, 49, 64, 50, 36, 22, 8, 9, 23, 37, 51, 65, 80, 66,
+    52, 38, 24, 10, 11, 25, 39, 53, 67, 81, 96, 82, 68, 54, 40, 26,
+    12, 13, 27, 41, 55, 69, 83, 97, 112, 98, 84, 70, 56, 42, 28, 14,
+    15, 29, 43, 57, 71, 85, 99, 113, 114, 100, 86, 72, 58, 44, 30, 31,
+    45, 59, 73, 87, 101, 115, 116, 102, 88, 74, 60, 46, 47, 61, 75, 89,
+    103, 117, 118, 104, 90, 76, 62, 63, 77, 91, 105, 119, 120, 106, 92, 78,
+    79, 93, 107, 121, 122, 108, 94, 95, 109, 123, 124, 110, 111, 125, 126, 127,
+]
+
+test "natural_coeff_order dct" {
+    let order: Vec<u32> = natural_coeff_order(HfTransformType.Dct)
+    assert order.len() == 64
+    for i in 0..64 {
+        assert order[i] == COEFF_ORDER_1X1[i]
+    }
+}
+
+test "natural_coeff_order dct8x16" {
+    let order: Vec<u32> = natural_coeff_order(HfTransformType.Dct8x16)
+    assert order.len() == 128
+    for i in 0..128 {
+        assert order[i] == COEFF_ORDER_2X1[i]
+    }
+}
+
+test "natural_coeff_order is a permutation for all transform LUT entries" {
+    let types: [HfTransformType; 13] = [
+        HfTransformType.Dct,
+        HfTransformType.Identity,
+        HfTransformType.Dct16x16,
+        HfTransformType.Dct32x32,
+        HfTransformType.Dct8x16,
+        HfTransformType.Dct8x32,
+        HfTransformType.Dct16x32,
+        HfTransformType.Dct64x64,
+        HfTransformType.Dct32x64,
+        HfTransformType.Dct128x128,
+        HfTransformType.Dct64x128,
+        HfTransformType.Dct256x256,
+        HfTransformType.Dct128x256,
+    ]
+    for t in types {
+        let cx: u64 = covered_blocks_x(t).to_u64()
+        let cy: u64 = covered_blocks_y(t).to_u64()
+        let n: u64 = cx * cy * 64
+        let order: Vec<u32> = natural_coeff_order(t)
+        assert order.len() == n
+        let seen: Vec<u8> = Vec.with_capacity(n)
+        for _ in 0..n {
+            seen.push(0)
+        }
+        for i in 0..n {
+            let v: u64 = order[i].to_u64()
+            assert v < n
+            assert seen[v] == 0
+            seen[v] = 1
+        }
+    }
+}
+
+// ===== transform_to_pixels tests =====
+
+priv fn transform_list() -> [HfTransformType; 27] {
+    [
+        HfTransformType.Dct,
+        HfTransformType.Identity,
+        HfTransformType.Dct2x2,
+        HfTransformType.Dct4x4,
+        HfTransformType.Dct16x16,
+        HfTransformType.Dct32x32,
+        HfTransformType.Dct16x8,
+        HfTransformType.Dct8x16,
+        HfTransformType.Dct32x8,
+        HfTransformType.Dct8x32,
+        HfTransformType.Dct32x16,
+        HfTransformType.Dct16x32,
+        HfTransformType.Dct4x8,
+        HfTransformType.Dct8x4,
+        HfTransformType.Afv0,
+        HfTransformType.Afv1,
+        HfTransformType.Afv2,
+        HfTransformType.Afv3,
+        HfTransformType.Dct64x64,
+        HfTransformType.Dct64x32,
+        HfTransformType.Dct32x64,
+        HfTransformType.Dct128x128,
+        HfTransformType.Dct128x64,
+        HfTransformType.Dct64x128,
+        HfTransformType.Dct256x256,
+        HfTransformType.Dct256x128,
+        HfTransformType.Dct128x256,
+    ]
+}
+
+test "transform_to_pixels dc only gives constant block" {
+    let types: [HfTransformType; 27] = transform_list()
+    for t in types {
+        let cx: u64 = covered_blocks_x(t).to_u64()
+        let cy: u64 = covered_blocks_y(t).to_u64()
+        let lf: Vec<f32> = Vec.with_capacity(cx * cy)
+        for _ in 0..cx * cy {
+            lf.push(1.0)
+        }
+        let tb: Vec<f32> = Vec.with_capacity(cx * cy * 64)
+        for _ in 0..cx * cy * 64 {
+            tb.push(0.0)
+        }
+        transform_to_pixels(t, mut lf.view_of_mut(), mut tb.view_of_mut())
+        for i in 0..cx * cy * 64 {
+            check_close(tb[i].to_f64(), 1.0, 1e-6)
+        }
+    }
+}
+
+test "transform_to_pixels zero gives zero block" {
+    let types: [HfTransformType; 27] = transform_list()
+    for t in types {
+        let cx: u64 = covered_blocks_x(t).to_u64()
+        let cy: u64 = covered_blocks_y(t).to_u64()
+        let lf: Vec<f32> = Vec.with_capacity(cx * cy)
+        for _ in 0..cx * cy {
+            lf.push(0.0)
+        }
+        let tb: Vec<f32> = Vec.with_capacity(cx * cy * 64)
+        for _ in 0..cx * cy * 64 {
+            tb.push(0.0)
+        }
+        transform_to_pixels(t, mut lf.view_of_mut(), mut tb.view_of_mut())
+        for i in 0..cx * cy * 64 {
+            assert tb[i] == 0.0
+        }
+    }
+}
+
+test "transform_to_pixels dct uses hf coefficients" {
+    // Compare the 8x8 DCT arm against a manual DC override followed by idct2d_8_8.
+    let lf: [f32; 1] = [0.5]
+    let tb: [f32; 64] = [
+        1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0,
+        9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0,
+        17.0, 18.0, 19.0, 20.0, 21.0, 22.0, 23.0, 24.0,
+        25.0, 26.0, 27.0, 28.0, 29.0, 30.0, 31.0, 32.0,
+        33.0, 34.0, 35.0, 36.0, 37.0, 38.0, 39.0, 40.0,
+        41.0, 42.0, 43.0, 44.0, 45.0, 46.0, 47.0, 48.0,
+        49.0, 50.0, 51.0, 52.0, 53.0, 54.0, 55.0, 56.0,
+        57.0, 58.0, 59.0, 60.0, 61.0, 62.0, 63.0, 64.0,
+    ]
+    let expected: [f32; 64] = tb
+    transform_to_pixels(HfTransformType.Dct, mut lf, mut tb)
+    expected[0] = 0.5
+    idct2d_8_8(mut expected)
+    for i in 0..64 {
+        assert tb[i] == expected[i]
+    }
+}
+
+test "transform_to_pixels afv and identity dc only" {
+    // With only the DC coefficient, AFV and Identity must reproduce it everywhere.
+    let kinds: [HfTransformType; 5] = [
+        HfTransformType.Afv0,
+        HfTransformType.Afv1,
+        HfTransformType.Afv2,
+        HfTransformType.Afv3,
+        HfTransformType.Identity,
+    ]
+    for t in kinds {
+        let lf: [f32; 1] = [4.0]
+        let tb: [f32; 64] = [0.0; 64]
+        transform_to_pixels(t, mut lf, mut tb)
+        for i in 0..64 {
+            check_close(tb[i].to_f64(), 4.0, 1e-6)
+        }
+    }
+}
+
+
+
+test "transform_to_pixels afv basis coefficient" {
+    // AFV0 with only coefficient #2 (even-even): the top-left 4x4 quadrant gets row 1 of
+    // AFV4X4BASIS, the rest stays zero.
+    let lf: [f32; 1] = [0.0]
+    let tb: [f32; 64] = [0.0; 64]
+    tb[2] = 1.0
+    transform_to_pixels(HfTransformType.Afv0, mut lf, mut tb)
+    for iy in 0..4 {
+        for ix in 0..4 {
+            assert tb[iy * 8 + ix] == AFV4X4BASIS[16 + iy * 4 + ix]
+        }
+    }
+    for iy in 0..4 {
+        for ix in 4..8 {
+            assert tb[iy * 8 + ix] == 0.0
+        }
+    }
+    for iy in 4..8 {
+        for ix in 0..8 {
+            assert tb[iy * 8 + ix] == 0.0
+        }
+    }
+    // AFV3 flips both axes: the quadrant lands bottom-right with both basis axes reversed.
+    let lf3: [f32; 1] = [0.0]
+    let tb3: [f32; 64] = [0.0; 64]
+    tb3[2] = 1.0
+    transform_to_pixels(HfTransformType.Afv3, mut lf3, mut tb3)
+    for iy in 0..4 {
+        for ix in 0..4 {
+            assert tb3[(iy + 4) * 8 + 4 + ix] == AFV4X4BASIS[16 + (3 - iy) * 4 + (3 - ix)]
+        }
+    }
+    for iy in 0..8 {
+        for ix in 0..4 {
+            assert tb3[iy * 8 + ix] == 0.0
+        }
+    }
+    for iy in 0..4 {
+        for ix in 4..8 {
+            assert tb3[iy * 8 + ix] == 0.0
+        }
+    }
+}
+
+test "transform_to_pixels identity residual formula" {
+    // Hornuss with a single residual coefficient at (0, 2): its 4x4 sub-block becomes
+    // -1/16 everywhere, with the coefficient itself added back at (0, 1).
+    let lf: [f32; 1] = [0.0]
+    let tb: [f32; 64] = [0.0; 64]
+    tb[2] = 1.0
+    transform_to_pixels(HfTransformType.Identity, mut lf, mut tb)
+    for iy in 0..4 {
+        for ix in 0..4 {
+            if iy == 0 && ix == 1 {
+                assert tb[iy * 8 + ix] == 1.0 - 1.0 / 16.0
+            } else {
+                assert tb[iy * 8 + ix] == -1.0 / 16.0
+            }
+        }
+    }
+    for iy in 0..8 {
+        for ix in 0..8 {
+            if iy < 4 && ix < 4 {
+                continue
+            }
+            assert tb[iy * 8 + ix] == 0.0
+        }
+    }
+}
+
+test "transform_to_pixels dct2x2 and dct4x4 pattern" {
+    let kinds: [HfTransformType; 2] = [HfTransformType.Dct2x2, HfTransformType.Dct4x4]
+    for t in kinds {
+        let lf: [f32; 1] = [0.0]
+        let tb: [f32; 64] = [0.0; 64]
+        tb[1] = 1.0
+        transform_to_pixels(t, mut lf, mut tb)
+        for iy in 0..8 {
+            for ix in 0..8 {
+                let expected: f32 = if iy < 4 { 1.0 } else { -1.0 }
+                assert tb[iy * 8 + ix] == expected
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn hash_slice(values: [f32]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for v in values {
+        h = (h ^ std.f32.to_bits(v).to_u64()) * 0x100000001b3
+    }
+    h
+}
+
+// Golden FNV-1a hashes of the `transform_to_pixels` output for the deterministic input
+// lf[i] = (i % 5) * 0.25 - 0.5, tb[i] = ((i * 7) % 11) * 0.125 - 0.5, generated from
+// jxl-rs `jxl_transforms` with `ScalarDescriptor`.
+priv const TRANSFORM_TO_PIXELS_GOLDEN: [u64; 27] = [
+    1670589253081075534, 14444058462616356901, 7708014911131813925, 376130599115380040,
+    7429605387841535126, 15857228952939613939, 3845162665321400052, 16704357652855972097,
+    6783466627059250875, 6161994693973078696, 9712724577193950442, 14691548067067944434,
+    18142791418576594978, 6345324081162946314, 6222666773754454064, 16024293429787027078,
+    96578998923300940, 17392650577287289174, 7976004089388220980, 1545865969569613901,
+    16500706915657877187, 8027909384878827411, 18264958188962438159, 14543584120506128792,
+    10049588250405994239, 11621075542687363280, 4405202304919967991,
+]
+
+test "transform_to_pixels matches jxl-rs scalar golden hashes" {
+    let types: [HfTransformType; 27] = transform_list()
+    for idx in 0..27 {
+        let t: HfTransformType = types[idx]
+        let cx: u64 = covered_blocks_x(t).to_u64()
+        let cy: u64 = covered_blocks_y(t).to_u64()
+        let lf: Vec<f32> = Vec.with_capacity(cx * cy)
+        for i in 0..cx * cy {
+            lf.push((i % 5).to_f32() * 0.25 - 0.5)
+        }
+        let tb: Vec<f32> = Vec.with_capacity(cx * cy * 64)
+        for i in 0..cx * cy * 64 {
+            tb.push(((i * 7) % 11).to_f32() * 0.125 - 0.5)
+        }
+        transform_to_pixels(t, mut lf.view_of_mut(), mut tb.view_of_mut())
+        assert hash_slice(tb.view_of()) == TRANSFORM_TO_PIXELS_GOLDEN[idx]
+    }
+}
