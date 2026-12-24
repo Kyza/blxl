@@ -1,0 +1,335 @@
+namespace jxl
+
+// Port of jxl-rs `jxl/src/util/linalg.rs` and `jxl/src/api/color.rs` colour math
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+/// 3x3 matrix, row-major: `m[r * 3 + c]`.
+@derive(Copy, Eq)
+pub struct Matrix3x3 {
+    pub m: [f64; 9],
+}
+
+pub fn Matrix3x3.new(
+    a00: f64, a01: f64, a02: f64,
+    a10: f64, a11: f64, a12: f64,
+    a20: f64, a21: f64, a22: f64,
+) -> Matrix3x3 {
+    Matrix3x3 { m: [a00, a01, a02, a10, a11, a12, a20, a21, a22] }
+}
+
+/// Zero matrix, used as an accumulator.
+priv fn zero_matrix() -> Matrix3x3 {
+    Matrix3x3.new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+}
+
+// Bradford matrices for chromatic adaptation.
+priv fn k_bradford() -> Matrix3x3 {
+    Matrix3x3.new(
+        0.8951, 0.2664, -0.1614,
+        -0.7502, 1.7135, 0.0367,
+        0.0389, -0.0685, 1.0296,
+    )
+}
+
+priv fn k_bradford_inv() -> Matrix3x3 {
+    Matrix3x3.new(
+        0.9869929, -0.1470543, 0.1599627,
+        0.4323053, 0.5183603, 0.0492912,
+        -0.0085287, 0.0400428, 0.9684867,
+    )
+}
+
+priv const INV_3X3_EPSILON: f64 = 1e-12
+
+pub fn mul_3x3_vector(m: Matrix3x3, v: [f64; 3]) -> [f64; 3] {
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3 {
+        out[i] = m.m[i * 3] * v[0] + m.m[i * 3 + 1] * v[1] + m.m[i * 3 + 2] * v[2]
+    }
+    out
+}
+
+pub fn mul_3x3_matrix(a: Matrix3x3, b: Matrix3x3) -> Matrix3x3 {
+    let out: Matrix3x3 = zero_matrix()
+    for i in 0..3 {
+        for j in 0..3 {
+            out.m[i * 3 + j] = a.m[i * 3] * b.m[j]
+                + a.m[i * 3 + 1] * b.m[3 + j]
+                + a.m[i * 3 + 2] * b.m[6 + j]
+        }
+    }
+    out
+}
+
+priv fn det2x2(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    a * d - b * c
+}
+
+priv fn calculate_cofactor(m: Matrix3x3, r: u64, c: u64) -> f64 {
+    // The 2x2 submatrix formed by excluding row `r` and column `c`, in ascending order.
+    let sub_rows: [u64; 2] = [0, 0]
+    let sub_cols: [u64; 2] = [0, 0]
+
+    let current_idx: u64 = 0
+    for i in 0..3 {
+        if i != r {
+            sub_rows[current_idx] = i
+            current_idx += 1
+        }
+    }
+
+    current_idx = 0
+    for i in 0..3 {
+        if i != c {
+            sub_cols[current_idx] = i
+            current_idx += 1
+        }
+    }
+
+    let minor_val: f64 = det2x2(
+        m.m[sub_rows[0] * 3 + sub_cols[0]],
+        m.m[sub_rows[0] * 3 + sub_cols[1]],
+        m.m[sub_rows[1] * 3 + sub_cols[0]],
+        m.m[sub_rows[1] * 3 + sub_cols[1]],
+    )
+
+    // Checkerboard sign pattern for the cofactor.
+    if (r + c) % 2 == 0 {
+        minor_val
+    } else {
+        -minor_val
+    }
+}
+
+/// Inverse of a 3x3 matrix. Fails with `Error.Other` when singular (|det| < 1e-12);
+/// jxl-rs reports `Error::MatrixInversionFailed(det.abs())`.
+pub fn inv_3x3_matrix(m: Matrix3x3) -> Matrix3x3 fails { Error } {
+    let cofactor_matrix: Matrix3x3 = zero_matrix()
+    for r in 0..3 {
+        for c in 0..3 {
+            cofactor_matrix.m[r * 3 + c] = calculate_cofactor(m, r, c)
+        }
+    }
+
+    let det: f64 = m.m[0] * cofactor_matrix.m[0]
+        + m.m[1] * cofactor_matrix.m[1]
+        + m.m[2] * cofactor_matrix.m[2]
+
+    if std.f64.abs(det) < INV_3X3_EPSILON {
+        fail Error.Other
+    }
+
+    let inv_det: f64 = 1.0 / det
+    let out: Matrix3x3 = zero_matrix()
+    for r in 0..3 {
+        for c in 0..3 {
+            out.m[r * 3 + c] = cofactor_matrix.m[c * 3 + r] * inv_det
+        }
+    }
+    out
+}
+
+/// CIE XYZ from CIE xy white point coordinates, Y normalised to 1.0.
+/// jxl-rs reports `Error::IccInvalidWhitePointY` when |wy| < 1e-12.
+pub fn cie_xyz_from_white_cie_xy(wx: f32, wy: f32) -> [f32; 3] fails { Error } {
+    if std.f32.abs(wy) < 1e-12 {
+        fail Error.Other
+    }
+    let factor: f32 = 1.0 / wy
+    let x_val: f32 = wx * factor
+    let y_val: f32 = 1.0
+    let z_val: f32 = (1.0 - wx - wy) * factor
+    [x_val, y_val, z_val]
+}
+
+/// Validates a white point xy pair: x in [0, 1], y in (0, 1].
+priv fn valid_white_point(wx: f32, wy: f32) -> bool {
+    wx >= 0.0 && wx <= 1.0 && wy > 0.0 && wy <= 1.0
+}
+
+/// Bradford chromatic adaptation matrix from white point (wx, wy) to D50.
+/// jxl-rs reports `Error::IccInvalidWhitePoint` for all failure modes here.
+pub fn adapt_to_xyz_d50(wx: f32, wy: f32) -> Matrix3x3 fails { Error } {
+    if !valid_white_point(wx, wy) {
+        fail Error.Other
+    }
+
+    // Convert the white point to XYZ with Y=1.
+    let x_over_y: f64 = wx.to_f64() / wy.to_f64()
+    let z_over_y: f64 = (1.0 - wx.to_f64() - wy.to_f64()) / wy.to_f64()
+
+    // 1.0 / tiny float can overflow.
+    if !std.f64.is_finite(x_over_y) || !std.f64.is_finite(z_over_y) {
+        fail Error.Other
+    }
+    let w: [f64; 3] = [x_over_y, 1.0, z_over_y]
+
+    // D50 in XYZ, Y=1 form: X_D50/Y_D50, 1.0, Z_D50/Y_D50.
+    let w50: [f64; 3] = [0.96422, 1.0, 0.82521]
+
+    let bradford: Matrix3x3 = k_bradford()
+    let lms_source: [f64; 3] = mul_3x3_vector(bradford, w)
+    let lms_d50: [f64; 3] = mul_3x3_vector(bradford, w50)
+
+    for i in 0..3 {
+        if lms_source[i] == 0.0 {
+            fail Error.Other
+        }
+    }
+
+    // Diagonal scaling matrix in LMS space.
+    let a_diag_matrix: Matrix3x3 = zero_matrix()
+    for i in 0..3 {
+        let ratio: f64 = lms_d50[i] / lms_source[i]
+        if !std.f64.is_finite(ratio) {
+            fail Error.Other
+        }
+        a_diag_matrix.m[i * 3 + i] = ratio
+    }
+
+    let b_matrix: Matrix3x3 = mul_3x3_matrix(a_diag_matrix, bradford)
+    mul_3x3_matrix(k_bradford_inv(), b_matrix)
+}
+
+/// RGB-to-XYZ matrix for the given primaries and white point (native white point).
+/// jxl-rs reports `Error::IccInvalidWhitePoint` and `Error::MatrixInversionFailed` here.
+pub fn primaries_to_xyz(
+    rx: f32, ry: f32,
+    gx: f32, gy: f32,
+    bx: f32, by: f32,
+    wx: f32, wy: f32,
+) -> Matrix3x3 fails { Error } {
+    if !valid_white_point(wx, wy) {
+        fail Error.Other
+    }
+
+    // Columns are the XYZ coordinates of the R, G, B primaries (z = 1 - x - y).
+    let rz: f64 = 1.0 - rx.to_f64() - ry.to_f64()
+    let gz: f64 = 1.0 - gx.to_f64() - gy.to_f64()
+    let bz: f64 = 1.0 - bx.to_f64() - by.to_f64()
+    let p_matrix: Matrix3x3 = Matrix3x3.new(
+        rx.to_f64(), gx.to_f64(), bx.to_f64(),
+        ry.to_f64(), gy.to_f64(), by.to_f64(),
+        rz, gz, bz,
+    )
+
+    let p_inv_matrix: Matrix3x3 = inv_3x3_matrix(p_matrix)?
+
+    // Reference white point in XYZ with Y=1: [wx/wy, 1, (1-wx-wy)/wy].
+    let x_over_y_wp: f64 = wx.to_f64() / wy.to_f64()
+    let z_over_y_wp: f64 = (1.0 - wx.to_f64() - wy.to_f64()) / wy.to_f64()
+
+    if !std.f64.is_finite(x_over_y_wp) || !std.f64.is_finite(z_over_y_wp) {
+        fail Error.Other
+    }
+    let white_point_xyz_vec: [f64; 3] = [x_over_y_wp, 1.0, z_over_y_wp]
+
+    // Scaling factors S = P_inv * WhitePoint_XYZ so that P * S = WhitePoint_XYZ.
+    let s_vec: [f64; 3] = mul_3x3_vector(p_inv_matrix, white_point_xyz_vec)
+
+    let s_diag_matrix: Matrix3x3 = Matrix3x3.new(
+        s_vec[0], 0.0, 0.0,
+        0.0, s_vec[1], 0.0,
+        0.0, 0.0, s_vec[2],
+    )
+    mul_3x3_matrix(p_matrix, s_diag_matrix)
+}
+
+/// RGB-to-XYZ matrix adapted to the D50 white point.
+pub fn primaries_to_xyz_d50(
+    rx: f32, ry: f32,
+    gx: f32, gy: f32,
+    bx: f32, by: f32,
+    wx: f32, wy: f32,
+) -> Matrix3x3 fails { Error } {
+    let rgb_to_xyz_native_wp_matrix: Matrix3x3 = primaries_to_xyz(rx, ry, gx, gy, bx, by, wx, wy)?
+    let adaptation_to_d50_matrix: Matrix3x3 = adapt_to_xyz_d50(wx, wy)?
+    mul_3x3_matrix(adaptation_to_d50_matrix, rgb_to_xyz_native_wp_matrix)
+}
+
+/// CIE xy coordinates of a white point. Port of jxl-rs `JxlWhitePoint::to_xy_coords`.
+pub fn white_point_xy(w: WhitePoint, custom: CustomXY) -> (f32, f32) {
+    match w {
+        .D65 => (0.3127, 0.3290),
+        .DCI => (0.314, 0.351),
+        .E => (1.0 / 3.0, 1.0 / 3.0),
+        .Custom => custom.as_f32_coords(),
+    }
+}
+
+/// CIE xy coordinates of the primaries (R, G, B). Port of jxl-rs `JxlPrimaries::to_xy_coords`.
+pub fn primaries_xy(p: Primaries, custom: [CustomXY; 3]) -> [(f32, f32); 3] {
+    match p {
+        .SRGB => [
+            (0.639_998_7, 0.330_010_15),
+            (0.300_003_8, 0.600_003_36),
+            (0.150_002_05, 0.059_997_204),
+        ],
+        .BT2100 => [
+            (0.708, 0.292),
+            (0.170, 0.797),
+            (0.131, 0.046),
+        ],
+        .P3 => [
+            (0.680, 0.320),
+            (0.265, 0.690),
+            (0.150, 0.060),
+        ],
+        .Custom => [
+            custom[0].as_f32_coords(),
+            custom[1].as_f32_coords(),
+            custom[2].as_f32_coords(),
+        ],
+    }
+}
+
+priv fn is_s15_fixed_16(value: f32) -> bool {
+    value >= -32767.995 && value <= 32767.995
+}
+
+/// Port of jxl-rs `ColorEncoding::check` (color_encoding.rs) plus
+/// `JxlColorEncoding::validate_icc_matrix` (api/color.rs).
+pub fn validate_color_encoding(enc: ColorEncoding) -> () fails { Error } {
+    if !enc.want_icc && (enc.color_space is .Unknown || enc.tf.transfer_function is .Unknown) {
+        fail Error.InvalidColorEncoding
+    }
+    if !enc.want_icc
+        && (enc.color_space is .XYB || enc.white_point is .Custom || enc.primaries is .Custom)
+    {
+        let (wx, wy) = white_point_xy(enc.white_point, enc.white)
+        if enc.color_space is .Gray {
+            // Grayscale profiles only carry the white point.
+            let xyz: [f32; 3] = cie_xyz_from_white_cie_xy(wx, wy)?
+            for i in 0..3 {
+                if !is_s15_fixed_16(xyz[i]) {
+                    fail Error.Other
+                }
+            }
+        } else if enc.color_space is .RGB {
+            let chad: Matrix3x3 = adapt_to_xyz_d50(wx, wy)?
+            for i in 0..9 {
+                if !is_s15_fixed_16(chad.m[i].to_f32()) {
+                    fail Error.Other
+                }
+            }
+            let prims: [(f32, f32); 3] = primaries_xy(enc.primaries, enc.custom_primaries)
+            let m: Matrix3x3 = primaries_to_xyz_d50(
+                prims[0].0, prims[0].1,
+                prims[1].0, prims[1].1,
+                prims[2].0, prims[2].1,
+                wx, wy,
+            )?
+            for i in 0..9 {
+                // jxl-rs converts the D50-adapted matrix to f32 before the range check.
+                if !is_s15_fixed_16(m.m[i].to_f32()) {
+                    fail Error.Other
+                }
+            }
+        }
+    }
+}
+
+/// Luminance coefficients for sRGB.
+pub fn srgb_luminances() -> [f32; 3] {
+    [0.2126, 0.7152, 0.0722]
+}
