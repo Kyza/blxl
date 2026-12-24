@@ -335,8 +335,17 @@ pub fn fmt_f3(v: f64) -> str {
 }
 
 /// Number of channels to write for PNM-style output (1 or 3).
-priv fn pnm_channels(img: jxl.DecodedImageF32, gray_only: bool) -> u64 {
-    if gray_only || img.channels <= 2 { 1 } else { 3 }
+/// `want_rgb` forces 3 channels (PPM), `want_gray` forces 1 (PGM).
+priv fn pnm_channels(img: jxl.DecodedImageF32, want_rgb: bool, want_gray: bool) -> u64 {
+    if want_gray { 1 } else if want_rgb { 3 } else if img.channels <= 2 { 1 } else { 3 }
+}
+
+/// Maps an output channel index to a channel index of the decoded image.
+priv fn source_channel(img_channels: u64, out_channels: u64, c: u64) -> u64 {
+    if out_channels == img_channels { return c }
+    if out_channels == 1 { return 0 }
+    if img_channels <= 2 { return 0 }
+    c
 }
 
 /// 8-bit samples for `out_channels` channels (dither at maxval 255, round ties even otherwise).
@@ -345,7 +354,7 @@ pub fn to_u8_out(img: jxl.DecodedImageF32, maxval: u32, out_channels: u64) -> Ve
     for y in 0..img.height {
         for x in 0..img.width {
             for c in 0..out_channels {
-                let sc: u64 = if img.channels == 1 || c >= img.channels { 0 } else { c }
+                let sc: u64 = source_channel(img.channels, out_channels, c)
                 let v: f32 = img.data[(y * img.width + x) * img.channels + sc]
                 if maxval == 255 {
                     out.push(jxl.float_to_u8(v, x, y, c))
@@ -366,7 +375,7 @@ pub fn to_u16_out(img: jxl.DecodedImageF32, maxval: u32, out_channels: u64) -> V
     for y in 0..img.height {
         for x in 0..img.width {
             for c in 0..out_channels {
-                let sc: u64 = if img.channels == 1 || c >= img.channels { 0 } else { c }
+                let sc: u64 = source_channel(img.channels, out_channels, c)
                 let v: f32 = std.f32.clamp(img.data[(y * img.width + x) * img.channels + sc], 0.0, 1.0)
                 let smp: u32 = std.f32.round_ties_even(v * m).to_u32()
                 out.push((smp >> 8).to_u8())
@@ -383,7 +392,7 @@ pub fn extract_channels(img: jxl.DecodedImageF32, out_channels: u64) -> Vec<f32>
     for y in 0..img.height {
         for x in 0..img.width {
             for c in 0..out_channels {
-                let sc: u64 = if img.channels == 1 || c >= img.channels { 0 } else { c }
+                let sc: u64 = source_channel(img.channels, out_channels, c)
                 out.push(img.data[(y * img.width + x) * img.channels + sc])
             }
         }
@@ -422,10 +431,10 @@ pub fn png_from_image(img: jxl.DecodedImageF32, bits: u32) -> Vec<u8> {
 }
 
 /// PNM (P5/P6) for the given bit depth and channel selection.
-pub fn pnm_from_image(img: jxl.DecodedImageF32, bits: u64, gray_only: bool) -> Vec<u8> {
+pub fn pnm_from_image(img: jxl.DecodedImageF32, bits: u64, want_rgb: bool, want_gray: bool) -> Vec<u8> {
     let b: u64 = if bits < 1 { 8 } else if bits > 16 { 16 } else { bits }
     let maxval: u64 = (1u64 << b.to_u32()) - 1
-    let out_ch: u64 = pnm_channels(img, gray_only)
+    let out_ch: u64 = pnm_channels(img, want_rgb, want_gray)
     if b <= 8 {
         let samples: Vec<u8> = to_u8_out(img, maxval.to_u32(), out_ch)
         return pnm_bytes_8(img.width, img.height, out_ch, maxval, samples.view_of())
@@ -469,13 +478,14 @@ pub fn extra_channel_type_name(t: jxl.ExtraChannel) -> str {
 }
 
 /// Builds the `--metadata_out` JSON (same field order as libjxl `GenerateMetadata`).
-pub fn metadata_json(file: jxl.FileHeader) -> str {
+pub fn metadata_json(file: jxl.FileHeader, float_output: bool) -> str {
     let meta: jxl.ImageMetadata = file.image_metadata
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
     b.push_str("{\n  \"frames\": [\n    {\n      \"name\": \"\"\n    }\n  ],\n")
     b.push_str("  \"intensity_target\": ${fmt_f6(meta.tone_mapping.intensity_target.to_f64())},\n")
     b.push_str("  \"min_nits\": ${fmt_f6(meta.tone_mapping.min_nits.to_f64())},\n")
-    b.push_str("  \"relative_to_max_display\": ${meta.tone_mapping.relative_to_max_display},\n")
+    let rel: u64 = if meta.tone_mapping.relative_to_max_display { 1 } else { 0 }
+    b.push_str("  \"relative_to_max_display\": ${rel},\n")
     b.push_str("  \"linear_below\": ${fmt_f6(meta.tone_mapping.linear_below.to_f64())},\n")
     b.push_str("  \"extra_channel_type\": [")
     for i in 0..meta.extra_channel_info.len() {
@@ -484,14 +494,18 @@ pub fn metadata_json(file: jxl.FileHeader) -> str {
     }
     if meta.extra_channel_info.len() > 0 { b.push_str("\n  ") }
     b.push_str("],\n")
-    b.push_str("  \"bits_per_sample\": [\n    ${meta.bit_depth.bits_per_sample}")
+    let main_bits: u32 = if float_output { 32 } else { meta.bit_depth.bits_per_sample }
+    let main_exp: u32 = if float_output { 8 } else { meta.bit_depth.exponent_bits_per_sample }
+    b.push_str("  \"bits_per_sample\": [\n    ${main_bits}")
     for i in 0..meta.extra_channel_info.len() {
-        b.push_str(",\n    ${meta.extra_channel_info[i].bit_depth.bits_per_sample}")
+        let eb: u32 = if float_output { 32 } else { meta.extra_channel_info[i].bit_depth.bits_per_sample }
+        b.push_str(",\n    ${eb}")
     }
     b.push_str("\n  ],\n")
-    b.push_str("  \"exp_bits_per_sample\": [\n    ${meta.bit_depth.exponent_bits_per_sample}")
+    b.push_str("  \"exp_bits_per_sample\": [\n    ${main_exp}")
     for i in 0..meta.extra_channel_info.len() {
-        b.push_str(",\n    ${meta.extra_channel_info[i].bit_depth.exponent_bits_per_sample}")
+        let ee: u32 = if float_output { 8 } else { meta.extra_channel_info[i].bit_depth.exponent_bits_per_sample }
+        b.push_str(",\n    ${ee}")
     }
     b.push_str("\n  ]\n}")
     try { std.bytes.to_str(b.view_of())? } catch { std.Malformed { .. } => "" }
@@ -620,6 +634,12 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     } }
     let t1: u64 = std.perf.now_ns()
 
+    if extension == ".pgm" && img.channels >= 3 {
+        std.sys.Stdio.eprintln("SelectFormat failed")
+        std.sys.Stdio.eprintln("DecompressJxlToPackedPixelFile failed")
+        return 1
+    }
+
     let hbr: jxl.BitReader = jxl.BitReader.new(jf.codestream.view_of())
     let file_header: jxl.FileHeader = try { jxl.read_file_header(mut hbr)? } catch { e => {
         std.sys.Stdio.eprintln("DecompressJxlToPackedPixelFile failed")
@@ -648,8 +668,8 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     if opts.icc_out.len() > 0 {
         // TODO: emit the ICC profile (embedded or generated from the colour encoding).
     }
-    if opts.metadata_out.len() > 0 {
-        let mj: str = metadata_json(file_header)
+    if opts.metadata_out.len() > 0 && extension == ".npy" {
+        let mj: str = metadata_json(file_header, true)
         if !write_output_bytes(opts.metadata_out, std.bytes.of_str(mj)) {
             return 1
         }
@@ -683,15 +703,15 @@ pub fn encode_output(opts: DjxlOpts, img: jxl.DecodedImageF32, jf: jxl.JxlFile, 
     }
     if extension == ".ppm" {
         let bits: u64 = if opts.bits_per_sample > 0 { opts.bits_per_sample.to_u64() } else { img.bit_depth.to_u64() }
-        return pnm_from_image(img, bits, false)
+        return pnm_from_image(img, bits, true, false)
     }
     if extension == ".pgm" {
         let bits: u64 = if opts.bits_per_sample > 0 { opts.bits_per_sample.to_u64() } else { img.bit_depth.to_u64() }
-        return pnm_from_image(img, bits, true)
+        return pnm_from_image(img, bits, false, true)
     }
     if extension == ".pnm" {
         let bits: u64 = if opts.bits_per_sample > 0 { opts.bits_per_sample.to_u64() } else { img.bit_depth.to_u64() }
-        return pnm_from_image(img, bits, false)
+        return pnm_from_image(img, bits, false, false)
     }
     if extension == ".pam" {
         let bits: u64 = if opts.bits_per_sample > 0 { opts.bits_per_sample.to_u64() } else { img.bit_depth.to_u64() }
