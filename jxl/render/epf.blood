@@ -114,8 +114,11 @@ pub fn epf_stage(mut channels: Vec<ImageF32>, step: u32, sigma_scale: f32, borde
     let src: Vec<ImageF32> = Vec.new()
     for c in 0..3 { src.push(clone_image_f32(channels[c])) }
 
+    // Step 0 (EPF0) uses 12 offsets (7x7 neighborhood); steps 1 and 2 use 4 offsets (5x5 / 3x3).
     let dr: [i64; 12] = [-1, 1, -2, 2, 0, 0, 0, 0, -1, 1, -1, 1]
     let dc: [i64; 12] = [0, 0, 0, 0, -1, 1, -2, 2, -1, 1, 1, -1]
+    let dr4: [i64; 4] = [-1, 1, 0, 0]
+    let dc4: [i64; 4] = [0, 0, -1, 1]
     let n: u64 = if step == 0 { 12 } else { 4 }
 
     for y in 0..h {
@@ -127,20 +130,22 @@ pub fn epf_stage(mut channels: Vec<ImageF32>, step: u32, sigma_scale: f32, borde
 
             let weights: [f32; 12] = [0.0; 12]
             for i in 0..n {
+                let off_r: i64 = if step == 0 { dr[i] } else { dr4[i] }
+                let off_c: i64 = if step == 0 { dc[i] } else { dc4[i] }
                 let s0: f32 = if step == 2 {
-                    simple_sad(src[0], x, y, dr[i], dc[i])
+                    simple_sad(src[0], x, y, off_r, off_c)
                 } else {
-                    plus_sad(src[0], x, y, dr[i], dc[i])
+                    plus_sad(src[0], x, y, off_r, off_c)
                 }
                 let s1: f32 = if step == 2 {
-                    simple_sad(src[1], x, y, dr[i], dc[i])
+                    simple_sad(src[1], x, y, off_r, off_c)
                 } else {
-                    plus_sad(src[1], x, y, dr[i], dc[i])
+                    plus_sad(src[1], x, y, off_r, off_c)
                 }
                 let s2: f32 = if step == 2 {
-                    simple_sad(src[2], x, y, dr[i], dc[i])
+                    simple_sad(src[2], x, y, off_r, off_c)
                 } else {
-                    plus_sad(src[2], x, y, dr[i], dc[i])
+                    plus_sad(src[2], x, y, off_r, off_c)
                 }
                 let a: f32 = s0 * channel_scale[0]
                 let b: f32 = std.f32.fma(s1, channel_scale[1], a)
@@ -185,8 +190,8 @@ pub fn epf_stage(mut channels: Vec<ImageF32>, step: u32, sigma_scale: f32, borde
                     }
                 } else {
                     for i in 0..4 {
-                        let px: u64 = mirror_index(x.to_i64() + dc[i], w)
-                        let py: u64 = mirror_index(y.to_i64() + dr[i], h)
+                        let px: u64 = mirror_index(x.to_i64() + dc4[i], w)
+                        let py: u64 = mirror_index(y.to_i64() + dr4[i], h)
                         let v: f32 = src[c].data[py * w + px]
                         acc = std.f32.fma(v, weights[i], acc)
                     }
