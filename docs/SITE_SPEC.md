@@ -273,6 +273,7 @@ interaction is, and what data/source it uses.
     - `gradient_lossless.jxl`
     - `gradient_lossy.jxl`
     - `orientation2_flip_horizontal.jxl`
+    - `has_permutation.jxl`
   - Status line (exact strings in Section 5.3), `Image preview` slot (fixed height 260 pt wide
     / 220 pt compact; placeholder text `Image preview` / `choose a file to preview it here.`).
   - Stats panel with exactly four rows: `File`, `Input`, `Output`, `Time`; values are `—`
@@ -453,8 +454,8 @@ interaction is, and what data/source it uses.
   - Prominent honest callout: `cjxl -d > 0 currently warns and writes a lossless modular
     codestream. cjxl options such as -e, --progressive_*, --resampling, --lossless_jpeg,
     --modular and --effort are parsed and ignored.`
-  - Live instruction: `use the converter above: choose a png, jpeg or webp up to 1024 × 1024
-    and download the lossless .jxl.`
+  - Live instruction: `use the converter above: choose a png, jpeg or webp and download the
+    lossless .jxl.`
   - Commands:
     ```
     ./cjxl photo.png photo.jxl -d 0
@@ -582,8 +583,10 @@ interaction is, and what data/source it uses.
       --allow_partial_files, --print_read_bytes.`
     - `performance: scalar single-threaded decoder, no SIMD; benchmark numbers in this page are
       pre-optimization.`
-    - `site: the browser encoder is limited to 1024 × 1024 images; preview size is bounded by
-      browser memory; GitHub Pages deployment is deferred (no automation yet).`
+    - `site: no size limits are imposed by the page: the converter accepts any image the
+      browser can decode and the wasm memory can hold (this is a test — to see how far the
+      codec can be pushed); preview size is bounded by browser memory; GitHub Pages
+      deployment is deferred (no automation yet).`
   - Roadmap (ordered):
     1. `optimize the decoder: parallelise independent groups/LF groups, SIMD hot loops, remove
        LoopTrap checks from hot loops (25 findings), cut allocation churn (169.4k heap allocs,
@@ -629,9 +632,10 @@ drag-and-drop and bundled samples.
 - **Browser images:** PNG, JPEG, WebP; `accept=".jxl,.png,.jpg,.jpeg,.webp,image/png,
   image/jpeg,image/webp"`.
   - Output: source preview + lossless `.jxl` download.
-  - Hard limit for the browser encoder: `width ≤ 1024 && height ≤ 1024`. If either exceeds
-    1024, reject with the exact message in 5.3. This 1024 limit is a showcase/browser limit,
-    not a codec limit (the Blood encoder supports much larger images; tested at 1500 × 1200).
+  - No size limit: the converter never rejects an image based on width, height or pixel
+    count. Every image the browser can decode is handed to the encoder, and every decodable
+    `.jxl` is handed to the decoder. This is a test — to see how far the codec can be
+    pushed. The only bound is available browser/wasm memory.
 - The hidden `<input id="file" type="file">` accepts a single file. Drop accepts the first
   dropped file. While a conversion is in flight, further input is ignored (the busy guard must
   prevent overlapping worker jobs).
@@ -690,8 +694,6 @@ constants and tests):
 | decoded | `decoded {width} × {height} ({channels} channels)` | preview drawn; download label `download {base}.png` |
 | encoded | `encoded {width} × {height} lossless` | preview drawn from source image; download label `download {base}.jxl` |
 | decode failed | `the decoder could not read this jpeg xl file` | no download; error ink (kit danger), not bare accent |
-| decode too large | `the decoded image is too large for the browser converter` | no download |
-| encode too large | `images larger than 1024 × 1024 are not supported by the encoder yet` | no download; limit checked before calling codec |
 | image decode failed | `the browser could not decode this image` | no download |
 | encode failed | `the encoder could not encode this image` | no download |
 | codec load failed | `the codec failed to load` | no download |
@@ -1075,9 +1077,11 @@ generator writes it next to `host.js`.
   1. Copy input bytes into wasm (`alloc(bytes.length)`, set view).
   2. Allocate 16-byte output; call `blxl_decode(inPtr, inLen, outPtr, 16) >>> 0`.
   3. If `rc == 0 && status == 2`: read `w,h,c` from header, free/reallocate
-     `16 + w*h*c`, call `blxl_decode` again.
-  4. If `rc == 0`: error mapping `status == 2` → `the decoded image is too large for the
-     browser converter`, otherwise `the decoder could not read this jpeg xl file`.
+     `16 + w*h*c`, call `blxl_decode` again. There is no size limit and no "too large"
+     rejection: any image size the decoder can produce is accepted, bounded only by available
+     wasm memory.
+  4. If `rc == 0`: error `the decoder could not read this jpeg xl file` (if the larger
+    allocation itself fails, report `conversion failed`).
   5. Copy the payload bytes into a standalone `Uint8Array`/`ArrayBuffer`, free wasm buffers,
      return `{ width, height, channels, samples, elapsedMs }`.
   6. Timing: see 5.2 (t0 immediately before the first `blxl_decode`, t1 immediately after
@@ -1086,8 +1090,8 @@ generator writes it next to `host.js`.
   1. Browser-decode the image bytes inside the worker with
      `createImageBitmap(new Blob([bytes]))`; create an `OffscreenCanvas(w, h)` (or
      `new OffscreenCanvas`), draw the bitmap, `getImageData(0, 0, w, h)`.
-  2. If `w > 1024 || h > 1024`: return error
-     `images larger than 1024 × 1024 are not supported by the encoder yet` (no codec call).
+  2. No size check: any width/height the browser decoded is encoded — there is no 1024 × 1024
+     (or any other) limit; this is a test to see how far the codec can be pushed.
   3. Determine `channels = 4` if any alpha byte != 255, else 3. Build the wasm input:
      `u32 width, u32 height, u32 channels` + interleaved samples (RGB or RGBA).
   4. Allocate a 4096-byte output buffer; call `blxl_encode(inPtr, inLen, outPtr, outSize)`.
@@ -1120,7 +1124,7 @@ site/site.js  (main thread, browser glue)
 site/codec-worker.js  (Web Worker)
         │  lazily fetch/instantiate codec.wasm (jxl_wasm)
         │  decode: t0=performance.now(); blxl_decode(...); t1=performance.now()
-        │  encode: createImageBitmap + OffscreenCanvas → RGBA; check 1024×1024;
+        │  encode: createImageBitmap + OffscreenCanvas → RGBA; no size check;
         │          t0=performance.now(); blxl_encode(...); t1=performance.now()
         │  postMessage(result, [samples|pixels, output])
         ▼
@@ -1286,8 +1290,8 @@ verified in a real browser, not only by a DOM mock.
       node -e 'const fs=require("fs"); WebAssembly.compile(fs.readFileSync("codec.wasm")).then(m=>{ console.log(WebAssembly.Module.imports(m)); console.log(WebAssembly.Module.exports(m).map(e=>e.name)) })'
       # expect imports []; exports include blxl_decode, blxl_encode, memory, blood_alloc, blood_free
       ```
-- [ ] A6. `site/dist/samples/` contains the three sample files and their sizes match
-      `159`, `458`, `52` bytes respectively (`curl -s http://127.0.0.1:8765/samples/gradient_lossless.jxl | wc -c` → `159`).
+- [ ] A6. `site/dist/samples/` contains the four sample files and their sizes match
+      `159`, `458`, `52`, `2295` bytes respectively (`curl -s http://127.0.0.1:8765/samples/gradient_lossless.jxl | wc -c` → `159`).
 
 ### B. Serve and visual system
 
@@ -1329,9 +1333,11 @@ verified in a real browser, not only by a DOM mock.
       Choose `/tmp/blxl-sample.png` → status `encoded 64 × 48 lossless`; download button
       `download blxl-sample.jxl`. Feed the downloaded `.jxl` back into the converter → it
       decodes with the same 64 × 48 dimensions and the same visual image.
-- [ ] C7. An oversized image (e.g. `convert -size 1025x10 xc:red /tmp/too-wide.png`)
-      produces the exact error `images larger than 1024 × 1024 are not supported by the
-      encoder yet`, hides the download button and keeps the page responsive.
+- [ ] C7. **No size limit:** encode an image larger than 1024 × 1024, e.g.
+      `convert -size 1025x10 xc:red /tmp/over-1024.png` (or a larger one such as
+      2048 × 1536): it produces status `encoded 1025 × 10 lossless` (no rejection), a
+      `.jxl` download, and the page stays responsive while the worker runs. Decoding a
+      `.jxl` larger than 1024 × 1024 also succeeds with no "too large" error.
 - [ ] C8. Dropping a non-image/non-JXL file (e.g. `testdata/gradient.ppm`) produces
       `the browser could not decode this image` (or another exact error from 5.3), no
       download button, and the next valid file still works.
@@ -1391,7 +1397,10 @@ verified in a real browser, not only by a DOM mock.
 
 Decisions (resolved by the parent, 2026-12-24):
 
-1. Keep the `1024 × 1024` encode limit for now.
+1. No size limits in the website converter: both the encoder and the decoder accept any
+   image size the browser can decode / the wasm memory can hold. The 1024 × 1024 encode
+   limit and the "too large" decode path are removed — this is a test to see how far the
+   codec can be pushed.
 2. Yes — include `testdata/jxl-rs/has_permutation.jxl` (2143 × 1050, 2295 B) as a fourth
    bundled sample button, since it is tiny and makes the worker's `converting…` state visible.
    (Section 5.5/A6 therefore lists four samples.)
