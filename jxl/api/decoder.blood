@@ -1101,19 +1101,25 @@ pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader,
         }
         // The modular HF tiles share their bitstreams with the VarDCT groups; decode them in
         // parallel into staging buffers, then splice in group order.
-        let modular_results: Vec<VardctModularStaging> = std.tasks.par_map<u64, VardctModularStaging>(group_ids.view_of(), |g: u64| -> VardctModularStaging {
-            let pass_bits: Vec<BitReader> = Vec.with_capacity(fh.passes.num_passes.to_u64())
-            for p in 0..fh.passes.num_passes.to_u64() {
-                let span: SectionSpan = spans[2 + num_lf_groups + num_groups * p + g]
-                let sec: [u8] = data[span.start..span.start + span.len]
-                pass_bits.push(BitReader.from_state(sec, results[g].pass_states[p]))
-            }
-            decode_vardct_modular_tiles_staged(modular_img, modular_hf_ids, g, sgx, fh, num_lf_groups, num_groups, global_tree, mut pass_bits)
-        })
-        for g in 0..num_groups {
-            if modular_results[g].err is .Some(e) { fail e }
-            for st in modular_results[g].stages {
-                apply_modular_group_staging(mut modular_img, st.plan, st.tiles)
+        let has_modular_hf: bool = false
+        for p in 0..modular_hf_ids.len() {
+            if modular_hf_ids[p].len() > 0 { has_modular_hf = true }
+        }
+        if has_modular_hf {
+            let modular_results: Vec<VardctModularStaging> = std.tasks.par_map<u64, VardctModularStaging>(group_ids.view_of(), |g: u64| -> VardctModularStaging {
+                let pass_bits: Vec<BitReader> = Vec.with_capacity(fh.passes.num_passes.to_u64())
+                for p in 0..fh.passes.num_passes.to_u64() {
+                    let span: SectionSpan = spans[2 + num_lf_groups + num_groups * p + g]
+                    let sec: [u8] = data[span.start..span.start + span.len]
+                    pass_bits.push(BitReader.from_state(sec, results[g].pass_states[p]))
+                }
+                decode_vardct_modular_tiles_staged(modular_img, modular_hf_ids, g, sgx, fh, num_lf_groups, num_groups, global_tree, mut pass_bits)
+            })
+            for g in 0..num_groups {
+                if modular_results[g].err is .Some(e) { fail e }
+                for st in modular_results[g].stages {
+                    apply_modular_group_staging(mut modular_img, st.plan, st.tiles)
+                }
             }
         }
     } else {

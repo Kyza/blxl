@@ -35,13 +35,13 @@ pub fn predict_num_nonzeros(nzeros_row: [u8; 32], bx: u64, by: u64) -> u64 {
     }
 }
 
+@inline(always)
 pub fn adjust_quant_bias(quant_i: i32, bias_c: f32, bias_num: f32) -> f32 {
     let quant: f32 = quant_i.to_f32()
-    let adjusted: f32 = quant - bias_num / quant
     if abs_i32(quant_i) < 2 {
         quant * bias_c
     } else {
-        adjusted
+        quant - bias_num / quant
     }
 }
 
@@ -128,14 +128,38 @@ pub fn decode_channel_coeffs(mut current_coeffs: [i32], permutation: [u32], num_
 
 /// Dequantizes one channel of a block into `block_c`.
 @overflow(wrap)
+@inline(always)
 pub fn dequant_channel(scaled_dequant: f32, dequant_matrix: [f32], bias_c: f32, bias_num: f32, qblock_c: [i32], has_cfl: bool, cfl_mul: f32, block_y: [f32], mut block_c: [f32]) {
-    for k in 0..dequant_matrix.len() {
-        let mul: f32 = dequant_matrix[k] * scaled_dequant
-        let dequant: f32 = adjust_quant_bias(qblock_c[k], bias_c, bias_num) * mul
+    let n: u64 = dequant_matrix.len()
+    let sdv = std.simd.f32x8.splat(scaled_dequant)
+    let bcv = std.simd.f32x8.splat(bias_c)
+    let bnv = std.simd.f32x8.splat(bias_num)
+    let lo = std.simd.i32x8.splat(-2)
+    let hi = std.simd.i32x8.splat(2)
+    let cflv = std.simd.f32x8.splat(cfl_mul)
+    let k: u64 = 0
+    while k + 8 <= n {
+        let q: simd<i32, 8> = std.simd.i32x8.load_slice(qblock_c, k)
+        let qf: simd<f32, 8> = std.simd.i32x8.to_f32(q)
+        let small: simd<bool, 8> = (q > lo) & (q < hi)
+        let bias: simd<f32, 8> = std.simd.f32x8.select(small, qf * bcv, qf - bnv / qf)
+        let mul: simd<f32, 8> = std.simd.f32x8.load_slice(dequant_matrix, k) * sdv
+        let dq: simd<f32, 8> = bias * mul
         if has_cfl {
-            block_c[k] = cfl_mul.fma(block_y[k], dequant)
+            let y: simd<f32, 8> = std.simd.f32x8.load_slice(block_y, k)
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(cflv, y, dq), mut block_c, k)
         } else {
-            block_c[k] = dequant
+            std.simd.f32x8.store_slice(dq, mut block_c, k)
+        }
+        k += 8
+    }
+    for j in k..n {
+        let mul: f32 = dequant_matrix[j] * scaled_dequant
+        let dequant: f32 = adjust_quant_bias(qblock_c[j], bias_c, bias_num) * mul
+        if has_cfl {
+            block_c[j] = cfl_mul.fma(block_y[j], dequant)
+        } else {
+            block_c[j] = dequant
         }
     }
 }
