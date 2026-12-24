@@ -99,6 +99,8 @@ pub fn dequant_block(transform_type: HfTransformType, inv_global_scale: f32, qua
         let m1: [f32] = dequant_matrices.matrix(transform_type, 1)
         let by_copy: Vec<f32> = block[1].clone()
         dequant_channel(scaled_dequant_y, m1, biases[1], biases[3], coeffs[1], false, 0.0, by_copy.view_of(), mut block[1])
+    } else if !dc_only[1] {
+        for k in 0..size { block[1][k] = 0.0 }
     }
 
     // Channels 0 (X) and 2 (B)
@@ -113,6 +115,8 @@ pub fn dequant_block(transform_type: HfTransformType, inv_global_scale: f32, qua
                 for k in 0..size {
                     block[c][k] = block[1][k] * cc_mul
                 }
+            } else {
+                for k in 0..size { block[c][k] = 0.0 }
             }
         } else {
             let mc: [f32] = dequant_matrices.matrix(transform_type, c)
@@ -140,7 +144,7 @@ priv fn copy_pixels_row(mut pixels: Vec<ImageF32>, c: u64, src: [f32], width: u6
 /// Dequantizes a block, transforms it to pixels and writes them into `pixels`.
 /// `lf_image` is at block resolution; `lf_origin[c]` is the block coordinate of the LF group's
 /// origin for channel c.
-pub fn dequant_and_transform_to_pixels(quant_biases: [f32; 4], x_dm_multiplier: f32, b_dm_multiplier: f32, mut pixels: Vec<ImageF32>, inv_global_scale: f32, mut transform_buffer: Vec<Vec<f32>>, hshift: [u64; 3], vshift: [u64; 3], bx: u64, by: u64, sbx: [u64; 3], sby: [u64; 3], lf_image: Vec<ImageF32>, lf_origin_x: [u64; 3], lf_origin_y: [u64; 3], x_cc_mul: f32, b_cc_mul: f32, raw_quant: u32, transform_type: HfTransformType, num_blocks: u64, num_coeffs: u64, coeffs: Vec<Vec<i32>>, dequant_matrices: DequantMatrices, nz: [u64; 3]) {
+pub fn dequant_and_transform_to_pixels(quant_biases: [f32; 4], x_dm_multiplier: f32, b_dm_multiplier: f32, mut pixels: Vec<ImageF32>, inv_global_scale: f32, mut transform_buffer: Vec<Vec<f32>>, hshift: [u64; 3], vshift: [u64; 3], gx: u64, gy: u64, bx: u64, by: u64, sbx: [u64; 3], sby: [u64; 3], lf_image: Vec<ImageF32>, lf_origin_x: [u64; 3], lf_origin_y: [u64; 3], x_cc_mul: f32, b_cc_mul: f32, raw_quant: u32, transform_type: HfTransformType, num_blocks: u64, num_coeffs: u64, coeffs: Vec<Vec<i32>>, dequant_matrices: DequantMatrices, nz: [u64; 3]) {
     let active: [bool; 3] = [
         (sbx[0] << hshift[0].to_u32()) == bx && (sby[0] << vshift[0].to_u32()) == by,
         (sbx[1] << hshift[1].to_u32()) == bx && (sby[1] << vshift[1].to_u32()) == by,
@@ -161,8 +165,8 @@ pub fn dequant_and_transform_to_pixels(quant_biases: [f32; 4], x_dm_multiplier: 
     for oi in 0..3 {
         let c: u64 = order[oi]
         if !active[c] { continue }
-        let ox: u64 = ((bx * 8) >> (hshift[c] + 0).to_u32())
-        let oy: u64 = ((by * 8) >> vshift[c].to_u32())
+        let ox: u64 = (gx * 8) >> hshift[c].to_u32()
+        let oy: u64 = (gy * 8) >> vshift[c].to_u32()
         if dc_only[c] {
             let lx: u64 = lf_origin_x[c] + sbx[c]
             let ly: u64 = lf_origin_y[c] + sby[c]
@@ -223,7 +227,7 @@ pub fn decode_vardct_group(group: u64, mut pass_bits: Vec<BitReader>, fh: FrameH
     let vshift: [u64; 3] = [fh.vshift(0), fh.vshift(1), fh.vshift(2)]
     let log_group_dim: u64 = fh.log_group_dim()
 
-    // LF area origins (block coordinates) per channel.
+    // LF area origins (block coordinates) per channel (jxl-rs decode_vardct_group).
     let lf_origin_x: [u64; 3] = [0, 0, 0]
     let lf_origin_y: [u64; 3] = [0, 0, 0]
     let lfgx: u64 = block_group_rect.origin_x >> log_group_dim
@@ -245,12 +249,10 @@ pub fn decode_vardct_group(group: u64, mut pass_bits: Vec<BitReader>, fh: FrameH
         transform_buffer.push(v)
     }
 
-    for by_local in 0..block_group_rect.height {
-        let by: u64 = by_local
+    for by in 0..block_group_rect.height {
         let gy: u64 = block_group_rect.origin_y + by
         let ty: u64 = gy / COLOR_TILE_DIM_IN_BLOCKS
-        for bx_local in 0..block_group_rect.width {
-            let bx: u64 = bx_local
+        for bx in 0..block_group_rect.width {
             let gx: u64 = block_group_rect.origin_x + bx
             let raw_transform_id: i32 = hf_meta.transform_map.data[gy * bw + gx]
             let transform_id: u32 = (raw_transform_id & 127).to_u32()
@@ -300,7 +302,7 @@ pub fn decode_vardct_group(group: u64, mut pass_bits: Vec<BitReader>, fh: FrameH
                 }
             }
 
-            dequant_and_transform_to_pixels(quant_biases, x_dm_multiplier, b_dm_multiplier, mut pixels, inv_global_scale, mut transform_buffer, hshift, vshift, bx, by, sbx, sby, lf_image, lf_origin_x, lf_origin_y, x_cc_mul, b_cc_mul, raw_quant, transform_type, num_blocks, num_coeffs, coeffs, dequant_matrices, block_nonzeros)
+            dequant_and_transform_to_pixels(quant_biases, x_dm_multiplier, b_dm_multiplier, mut pixels, inv_global_scale, mut transform_buffer, hshift, vshift, gx, gy, bx, by, sbx, sby, lf_image, lf_origin_x, lf_origin_y, x_cc_mul, b_cc_mul, raw_quant, transform_type, num_blocks, num_coeffs, coeffs, dequant_matrices, block_nonzeros)
         }
     }
 

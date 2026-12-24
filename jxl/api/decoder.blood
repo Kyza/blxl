@@ -3,7 +3,7 @@ namespace jxl
 // One-shot JPEG XL codestream decoder.
 // Follows jxl-rs jxl/src/api/{decoder,codestream_parser}/*.rs
 // (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors), simplified: no streaming, no
-// partial rendering, single section only for now.
+// partial rendering.
 
 /// A decoded image: interleaved 8-bit samples (1 = grayscale, 3 = RGB, 4 = RGBA).
 pub struct DecodedImage {
@@ -56,27 +56,40 @@ pub fn frame_header_context(file: FileHeader, is_preview: bool) -> FrameHeaderCo
     }
 }
 
-/// Decodes the first (main) frame of a bare JPEG XL codestream into 8-bit samples.
-pub fn decode_codestream(data: [u8]) -> DecodedImage fails { Error } {
-    let br: BitReader = BitReader.new(data)
-    let file: FileHeader = read_file_header(mut br)?
-    if file.image_metadata.color_encoding.want_icc { fail Error.Unsupported }
-    if file.image_metadata.have_preview { fail Error.Unsupported }
-    let ctx: FrameHeaderContext = frame_header_context(file, false)
-    let fh: FrameHeader = read_frame_header(mut br, ctx)?
-    postprocess_frame_header(mut fh, ctx)
-    if !(fh.frame_type is .RegularFrame) { fail Error.Unsupported }
-    if !fh.is_last { fail Error.Unsupported }
+/// A byte range of a section inside the codestream.
+@derive(Copy, Eq)
+pub struct SectionSpan {
+    pub start: u64,
+    pub len: u64,
+}
 
+/// Reads the frame TOC and returns every logical section's byte span in logical order:
+/// LfGlobal, LF groups, HfGlobal, then HF groups (pass-major).
+pub fn read_frame_sections(data: [u8], mut br: BitReader, fh: FrameHeader) -> Vec<SectionSpan> fails { Error } {
     let num_entries: u64 = fh.num_toc_entries()
     let toc: Toc = read_toc(mut br, num_entries)?
-    if toc.entries.len() != 1 { fail Error.Unsupported }
     let byte_offset: u64 = br.total_bits_read() / 8
-    let section_len: u64 = toc.entries[0].to_u64()
-    if byte_offset + section_len > data.len() { fail Error.SectionTooShort }
-    let section: [u8] = data[byte_offset..byte_offset + section_len]
-    let sbr: BitReader = BitReader.new(section)
-    let f32img: DecodedImageF32 = decode_single_section_f32(mut sbr, file, fh)?
+    let spans: Vec<SectionSpan> = Vec.with_capacity(num_entries)
+    let off: u64 = byte_offset
+    for i in 0..num_entries {
+        let len: u64 = toc.entries[i].to_u64()
+        if off + len > data.len() { fail Error.SectionTooShort }
+        spans.push(SectionSpan { start: off, len })
+        off += len
+    }
+    if !toc.permuted { return spans }
+    let out: Vec<SectionSpan> = Vec.with_capacity(num_entries)
+    for idx in 0..num_entries {
+        let fp: u64 = toc.permutation.entries[idx].to_u64()
+        if fp >= num_entries { fail Error.InvalidPermutation }
+        out.push(spans[fp])
+    }
+    out
+}
+
+/// Decodes the first (main) frame of a bare JPEG XL codestream into 8-bit samples.
+pub fn decode_codestream(data: [u8]) -> DecodedImage fails { Error } {
+    let f32img: DecodedImageF32 = decode_codestream_f32(data)?
     decoded_f32_to_u8(f32img)
 }
 
@@ -92,15 +105,14 @@ pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 fails { Error } {
     if !(fh.frame_type is .RegularFrame) { fail Error.Unsupported }
     if !fh.is_last { fail Error.Unsupported }
 
-    let num_entries: u64 = fh.num_toc_entries()
-    let toc: Toc = read_toc(mut br, num_entries)?
-    if toc.entries.len() != 1 { fail Error.Unsupported }
-    let byte_offset: u64 = br.total_bits_read() / 8
-    let section_len: u64 = toc.entries[0].to_u64()
-    if byte_offset + section_len > data.len() { fail Error.SectionTooShort }
-    let section: [u8] = data[byte_offset..byte_offset + section_len]
-    let sbr: BitReader = BitReader.new(section)
-    decode_single_section_f32(mut sbr, file, fh)?
+    let spans: Vec<SectionSpan> = read_frame_sections(data, mut br, fh)?
+    if spans.len() == 1 {
+        let section: [u8] = data[spans[0].start..spans[0].start + spans[0].len]
+        let sbr: BitReader = BitReader.new(section)
+        return decode_single_section_f32(mut sbr, file, fh)?
+    }
+    if !(fh.encoding is .VarDCT) { fail Error.Unsupported }
+    decode_vardct_frame_f32(data, file, fh, spans)?
 }
 
 /// Decodes a single-section frame (num_groups == 1 and num_passes == 1) to float samples.
@@ -198,7 +210,6 @@ pub fn describe_modular_header(codestream: [u8]) -> str fails { Error } {
     describe_group_header(gh)
 }
 
-
 /// Decodes a single-section VarDCT frame to float samples.
 pub fn decode_single_section_vardct_f32(mut br: BitReader, file: FileHeader, fh: FrameHeader) -> DecodedImageF32 fails { Error } {
     if fh.has_patches() || fh.has_splines() || fh.has_noise() { fail Error.Unsupported }
@@ -235,10 +246,7 @@ pub fn decode_single_section_vardct_f32(mut br: BitReader, file: FileHeader, fh:
     build_modular_image(mut modular_img)?
     decode_modular_section0(mut modular_img, global_tree, mut br)?
     if !modular_img.section0_only { fail Error.Unsupported }
-    // Modular channels not in section 0 are not supported yet.
-    let has_coded_modular: bool = false
-    for i in 0..modular_img.slots.len() { has_coded_modular = true }
-    if has_coded_modular && modular_img.section0.len() < modular_img.slots.len() { fail Error.Unsupported }
+    if modular_img.slots.len() > 0 { fail Error.Unsupported }
 
     // ── LF group 0 ────────────────────────────────────────────────────────────────────────────
     let (bw, bh) = fh.size_blocks()
@@ -273,6 +281,12 @@ pub fn decode_single_section_vardct_f32(mut br: BitReader, file: FileHeader, fh:
         pass_data.push(PassDecodeData { histograms, coeff_orders })
     }
 
+    if should_do_adaptive_lf_smoothing(fh) {
+        let inv_quant_lf: f32 = quant_params.inv_quant_lf()
+        let lf_factors: [f32; 3] = [inv_quant_lf * lf_quant.quant_factors[0], inv_quant_lf * lf_quant.quant_factors[1], inv_quant_lf * lf_quant.quant_factors[2]]
+        lf_image = adaptive_lf_smoothing_444(lf_image, lf_factors)
+    }
+
     // ── HF group 0 ────────────────────────────────────────────────────────────────────────────
     let (suw, suh) = fh.size_upsampled()
     let pixels: Vec<ImageF32> = Vec.new()
@@ -285,12 +299,118 @@ pub fn decode_single_section_vardct_f32(mut br: BitReader, file: FileHeader, fh:
     let quant_biases: [f32; 4] = file.transform_data.opsin_inverse_matrix.quant_biases
     decode_vardct_group(0, mut pass_bits, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, pass_data, num_histograms, quant_biases, mut pixels)?
 
-    // Extra channels (modular HF stream) are not supported yet.
+    // ── Render ────────────────────────────────────────────────────────────────────────────────
+    let sigma: SigmaSource = sigma_source_for_vardct(fh, quant_params, hf_meta.raw_quant_map, hf_meta.transform_map, hf_meta.epf_map)?
     let extra: Vec<ImageF32> = Vec.new()
-    // Modular HF stream for channels at shift < 3 (none without extra channels).
+    run_frame_pipeline(mut pixels, mut extra, file, fh, sigma)?
+    interleave_frame(pixels, extra, metadata)?
+}
+
+/// Decodes a multi-section VarDCT frame (single pass) to float samples.
+pub fn decode_vardct_frame_f32(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>) -> DecodedImageF32 fails { Error } {
+    if fh.has_patches() || fh.has_splines() || fh.has_noise() { fail Error.Unsupported }
+    if fh.upsampling != 1 { fail Error.Unsupported }
+    if !fh.is444() { fail Error.Unsupported }
+    if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
+    if fh.do_ycbcr { fail Error.Unsupported }
+    if fh.needs_blending() { fail Error.Unsupported }
+    if !(file.image_metadata.orientation is .Identity) { fail Error.Unsupported }
+    if fh.passes.num_passes != 1 { fail Error.Unsupported }
+    if file.image_metadata.extra_channel_info.len() != 0 { fail Error.Unsupported }
+    if !(file.image_metadata.color_encoding.color_space is .RGB) { fail Error.Unsupported }
+
+    let metadata: ImageMetadata = file.image_metadata
+    let num_lf_groups: u64 = fh.num_lf_groups()
+    let num_groups: u64 = fh.num_groups()
+
+    // ── LfGlobal ──────────────────────────────────────────────────────────────────────────────
+    let s0: [u8] = data[spans[0].start..spans[0].start + spans[0].len]
+    let br0: BitReader = BitReader.new(s0)
+    let lf_quant: LfQuantFactors = read_lf_quant_factors(mut br0)?
+    let quant_params: QuantizerParams = read_quantizer_params(mut br0)?
+    let lz77: Vec<u32> = Vec.new()
+    let bctx: BlockContextMap = read_block_context_map(mut br0, mut lz77)?
+    let color_correlation: ColorCorrelationParams = read_color_correlation_params(mut br0)?
+    let global_tree: Option<Tree> = if br0.read(1)? == 1 {
+        let area: u64 = fh.width.to_u64() * fh.height.to_u64()
+        let lim: u64 = 1024 + area * 3 / 16
+        let size_limit: u64 = if lim < (1u64 << 22) { lim } else { 1u64 << 22 }
+        .Some(read_tree(mut br0, size_limit, true, mut lz77)?)
+    } else {
+        .None
+    }
+    let modular_img: ModularImage = read_modular_image(mut br0, fh, metadata, 0)?
+    build_modular_image(mut modular_img)?
+    decode_modular_section0(mut modular_img, global_tree, mut br0)?
+    if modular_img.slots.len() > 0 { fail Error.Unsupported }
+
+    // ── LF groups ─────────────────────────────────────────────────────────────────────────────
+    let (bw, bh) = fh.size_blocks()
+    let lf_image: Vec<ImageF32> = Vec.new()
+    for _ in 0..3 { lf_image.push(ImageF32.new(bw, bh)) }
+    let quant_lf: ImageI32 = ImageI32.new(bw, bh)
+    let hf_meta: HfMetadata = HfMetadata.new(fh)
+
+    for g in 0..num_lf_groups {
+        let span: SectionSpan = spans[1 + g]
+        let sec: [u8] = data[span.start..span.start + span.len]
+        let gbr: BitReader = BitReader.new(sec)
+        decode_vardct_lf_group(g, fh, metadata, global_tree, color_correlation, quant_params, lf_quant, bctx, mut lf_image, mut quant_lf, mut gbr)?
+        decode_hf_metadata_group(g, fh, metadata, global_tree, mut hf_meta, mut gbr)?
+    }
+
+    // ── HfGlobal ──────────────────────────────────────────────────────────────────────────────
+    let hg: SectionSpan = spans[1 + num_lf_groups]
+    let hsec: [u8] = data[hg.start..hg.start + hg.len]
+    let hbr: BitReader = BitReader.new(hsec)
+    let dequant_matrices: DequantMatrices = DequantMatrices.decode(fh, quant_params, lf_quant, global_tree, mut hbr)?
+    let num_histo_bits: u32 = ceil_log2_u64(num_groups).to_u32()
+    let num_histograms: u64 = hbr.read(num_histo_bits)? + 1
+    let pass_data: Vec<PassDecodeData> = Vec.new()
+    for _ in 0..fh.passes.num_passes.to_u64() {
+        let sel: u64 = hbr.read(2)?
+        let used_orders: u64 = if sel == 0 {
+            0x5f
+        } else if sel == 1 {
+            0x13
+        } else if sel == 2 {
+            0
+        } else {
+            hbr.read(NUM_ORDERS.to_u32())?
+        }
+        let coeff_orders: Vec<Permutation> = decode_coeff_orders(used_orders.to_u32(), mut hbr, mut lz77)?
+        let num_contexts: u64 = num_histograms * bctx.num_ac_contexts()
+        let histograms: Histograms = Histograms.decode(num_contexts, mut hbr, true, mut lz77)?
+        histograms.resize(num_contexts + (ZERO_DENSITY_CONTEXT_LIMIT - ZERO_DENSITY_CONTEXT_COUNT))
+        pass_data.push(PassDecodeData { histograms, coeff_orders })
+    }
+
+    if should_do_adaptive_lf_smoothing(fh) {
+        let inv_quant_lf: f32 = quant_params.inv_quant_lf()
+        let lf_factors: [f32; 3] = [inv_quant_lf * lf_quant.quant_factors[0], inv_quant_lf * lf_quant.quant_factors[1], inv_quant_lf * lf_quant.quant_factors[2]]
+        lf_image = adaptive_lf_smoothing_444(lf_image, lf_factors)
+    }
+
+    // ── HF groups ─────────────────────────────────────────────────────────────────────────────
+    let (suw, suh) = fh.size_upsampled()
+    let pixels: Vec<ImageF32> = Vec.new()
+    for c in 0..3u64 {
+        pixels.push(ImageF32.new(suw >> fh.hshift(c).to_u32(), suh >> fh.vshift(c).to_u32()))
+    }
+    let quant_biases: [f32; 4] = file.transform_data.opsin_inverse_matrix.quant_biases
+    for g in 0..num_groups {
+        let span: SectionSpan = spans[2 + num_lf_groups + g]
+        let sec: [u8] = data[span.start..span.start + span.len]
+        let gbr: BitReader = BitReader.new(sec)
+        let pass_bits: Vec<BitReader> = Vec.new()
+        let last_br: BitReader = gbr.clone()
+        pass_bits.push(move last_br)
+        decode_vardct_group(g, mut pass_bits, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, pass_data, num_histograms, quant_biases, mut pixels)?
+    }
 
     // ── Render ────────────────────────────────────────────────────────────────────────────────
     let sigma: SigmaSource = sigma_source_for_vardct(fh, quant_params, hf_meta.raw_quant_map, hf_meta.transform_map, hf_meta.epf_map)?
+    let extra: Vec<ImageF32> = Vec.new()
     run_frame_pipeline(mut pixels, mut extra, file, fh, sigma)?
     interleave_frame(pixels, extra, metadata)?
 }

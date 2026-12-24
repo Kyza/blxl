@@ -1,0 +1,94 @@
+namespace jxl
+
+// Adaptive LF smoothing (VarDCT, 444 path).
+// Port of jxl-rs jxl/src/frame/adaptive_lf_smoothing.rs
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+pub const ALF_W_SIDE: f32 = 0.20345139757231578
+pub const ALF_W_CORNER: f32 = 0.0334829185968739
+pub const ALF_W_CENTER: f32 = 1.0 - 4.0 * (ALF_W_SIDE + ALF_W_CORNER)
+
+/// Whether the frame asks for adaptive LF smoothing.
+pub fn should_do_adaptive_lf_smoothing(fh: FrameHeader) -> bool {
+    (fh.flags & FLAG_SKIP_ADAPTIVE_LF_SMOOTHING) == 0 && !fh.has_lf_frame() && fh.encoding is .VarDCT
+}
+
+/// Smooths the LF image in place for a 444 frame (whole-frame full-buffer variant of
+/// `adaptive_lf_smoothing`).
+pub fn adaptive_lf_smoothing_444(lf_image: Vec<ImageF32>, lf_factors: [f32; 3]) -> Vec<ImageF32> {
+    let xsize: u64 = lf_image[0].width
+    let ysize: u64 = lf_image[0].height
+    if ysize <= 2 || xsize <= 2 { return lf_image.clone() }
+
+    let inv_dc: [f32; 3] = [1.0 / lf_factors[0], 1.0 / lf_factors[1], 1.0 / lf_factors[2]]
+
+    let out: Vec<ImageF32> = Vec.new()
+    for _ in 0..3 { out.push(ImageF32.new(xsize, ysize)) }
+
+    for gy in 0..ysize {
+        if gy == 0 || gy == ysize - 1 {
+            for c in 0..3 {
+                for x in 0..xsize { out[c].data[gy * xsize + x] = lf_image[c].data[gy * xsize + x] }
+            }
+            continue
+        }
+        for c in 0..3 {
+            out[c].data[gy * xsize] = lf_image[c].data[gy * xsize]
+            out[c].data[gy * xsize + xsize - 1] = lf_image[c].data[gy * xsize + xsize - 1]
+        }
+        for gx in 1..(xsize - 1) {
+            let mc: [f32; 3] = [0.0, 0.0, 0.0]
+            let sm: [f32; 3] = [0.0, 0.0, 0.0]
+            let gap: f32 = 0.5
+            for c in 0..3 {
+                let tl: f32 = lf_image[c].data[(gy - 1) * xsize + gx - 1]
+                let tc: f32 = lf_image[c].data[(gy - 1) * xsize + gx]
+                let tr: f32 = lf_image[c].data[(gy - 1) * xsize + gx + 1]
+                let ml: f32 = lf_image[c].data[gy * xsize + gx - 1]
+                let mcv: f32 = lf_image[c].data[gy * xsize + gx]
+                let mr: f32 = lf_image[c].data[gy * xsize + gx + 1]
+                let bl: f32 = lf_image[c].data[(gy + 1) * xsize + gx - 1]
+                let bc: f32 = lf_image[c].data[(gy + 1) * xsize + gx]
+                let br: f32 = lf_image[c].data[(gy + 1) * xsize + gx + 1]
+                let corner: f32 = (tl + tr) + (bl + br)
+                let side: f32 = (ml + mr) + (tc + bc)
+                let s: f32 = std.f32.fma(corner, ALF_W_CORNER, std.f32.fma(side, ALF_W_SIDE, mcv * ALF_W_CENTER))
+                mc[c] = mcv
+                sm[c] = s
+                let g: f32 = std.f32.abs((mcv - s) * inv_dc[c])
+                if g > gap { gap = g }
+            }
+            let factor: f32 = std.f32.max(3.0 - 4.0 * gap, 0.0)
+            for c in 0..3 {
+                out[c].data[gy * xsize + gx] = std.f32.fma(sm[c] - mc[c], factor, mc[c])
+            }
+        }
+    }
+    out
+}
+
+test "adaptive lf smoothing leaves a small image unchanged" {
+    let lf: Vec<ImageF32> = Vec.new()
+    for _ in 0..3 { lf.push(ImageF32.new_with_value(2, 2, 0.5)) }
+    let out: Vec<ImageF32> = adaptive_lf_smoothing_444(lf, [0.001, 0.002, 0.004])
+    assert out[0].data[0] == 0.5
+}
+
+test "adaptive lf smoothing keeps borders and smooths interior" {
+    let lf: Vec<ImageF32> = Vec.new()
+    for _ in 0..3 {
+        let img: ImageF32 = ImageF32.new(4, 4)
+        for y in 0..4u64 {
+            for x in 0..4u64 {
+                img.data[y * 4 + x] = (x * x + y * y).to_f32() * 0.01
+            }
+        }
+        lf.push(img)
+    }
+    let out: Vec<ImageF32> = adaptive_lf_smoothing_444(lf, [1.0, 1.0, 1.0])
+    assert out[0].data[0] == 0.0
+    assert std.f32.abs(out[0].data[3] - 0.09) < 1e-6
+    assert std.f32.abs(out[0].data[12] - 0.09) < 1e-6
+    // interior (1,1): smoothed with the 3x3 weighted kernel, differs from the input (0.02)
+    assert std.f32.abs(out[0].data[5] - 0.02) > 1e-4
+}
