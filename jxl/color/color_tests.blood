@@ -1,0 +1,411 @@
+namespace jxl
+
+// Ports of jxl-rs `jxl/src/util/linalg.rs` and `jxl/src/api/color.rs` tests.
+
+priv fn assert_close(actual: f64, expected: f64, epsilon: f64) {
+    assert(std.f64.abs(actual - expected) <= epsilon)
+}
+
+priv fn assert_matrix_close(a: Matrix3x3, b: Matrix3x3, epsilon: f64) {
+    for r in 0..3 {
+        for c in 0..3 {
+            assert_close(a.m[r * 3 + c], b.m[r * 3 + c], epsilon)
+        }
+    }
+}
+
+test "test inv_3x3_matrix inverts matrix" {
+    let m: Matrix3x3 = Matrix3x3.new(
+        1.0, -3.0, -2.0,
+        2.0, 2.0, 1.0,
+        2.0, 1.0, 1.0,
+    )
+    let expected_inv: Matrix3x3 = Matrix3x3.new(
+        0.2, 0.2, 0.2,
+        0.0, 1.0, -1.0,
+        -0.4, -1.4, 1.6,
+    )
+    let inv_m: Matrix3x3 = inv_3x3_matrix(m)?
+    assert_matrix_close(inv_m, expected_inv, 1e-12)
+
+    // Inverse times original is the identity.
+    let product: Matrix3x3 = mul_3x3_matrix(inv_m, m)
+    assert_matrix_close(product, Matrix3x3.new(
+        1.0, 0.0, 0.0,
+        0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0,
+    ), 1e-12)
+}
+
+test "test inv_3x3_matrix rejects singular matrix" {
+    let singular: Matrix3x3 = Matrix3x3.new(
+        1.0, 2.0, 3.0,
+        4.0, 5.0, 6.0,
+        7.0, 8.0, 9.0,
+    )
+    let failed: bool = try {
+        let _ = inv_3x3_matrix(singular)?
+        false
+    } catch {
+        Error.Other => true,
+        _ => false,
+    }
+    assert(failed)
+}
+
+test "test mul_3x3_vector and mul_3x3_matrix" {
+    let m: Matrix3x3 = Matrix3x3.new(
+        1.0, 2.0, 3.0,
+        4.0, 5.0, 6.0,
+        7.0, 8.0, 9.0,
+    )
+    let v: [f64; 3] = [1.0, 2.0, 3.0]
+    let mv: [f64; 3] = mul_3x3_vector(m, v)
+    assert_close(mv[0], 14.0, 0.0)
+    assert_close(mv[1], 32.0, 0.0)
+    assert_close(mv[2], 50.0, 0.0)
+
+    let identity: Matrix3x3 = Matrix3x3.new(
+        1.0, 0.0, 0.0,
+        0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0,
+    )
+    assert_matrix_close(mul_3x3_matrix(identity, m), m, 0.0)
+
+    let a: Matrix3x3 = Matrix3x3.new(
+        1.0, 2.0, 3.0,
+        4.0, 5.0, 6.0,
+        7.0, 8.0, 9.0,
+    )
+    let b: Matrix3x3 = Matrix3x3.new(
+        9.0, 8.0, 7.0,
+        6.0, 5.0, 4.0,
+        3.0, 2.0, 1.0,
+    )
+    let ab: Matrix3x3 = mul_3x3_matrix(a, b)
+    // Row 0: [1*9+2*6+3*3, 1*8+2*5+3*2, 1*7+2*4+3*1] = [30, 24, 18]
+    assert_close(ab.m[0], 30.0, 0.0)
+    assert_close(ab.m[1], 24.0, 0.0)
+    assert_close(ab.m[2], 18.0, 0.0)
+    // Row 1: [4*9+5*6+6*3, 4*8+5*5+6*2, 4*7+5*4+6*1] = [84, 69, 54]
+    assert_close(ab.m[3], 84.0, 0.0)
+    assert_close(ab.m[4], 69.0, 0.0)
+    assert_close(ab.m[5], 54.0, 0.0)
+    // Row 2: [7*9+8*6+9*3, 7*8+8*5+9*2, 7*7+8*4+9*1] = [138, 114, 90]
+    assert_close(ab.m[6], 138.0, 0.0)
+    assert_close(ab.m[7], 114.0, 0.0)
+    assert_close(ab.m[8], 90.0, 0.0)
+}
+
+test "test primaries_to_xyz sRGB at D65 gives standard RGB to XYZ matrix" {
+    let prims: [(f32, f32); 3] = primaries_xy(Primaries.SRGB, [
+        CustomXY.default(),
+        CustomXY.default(),
+        CustomXY.default(),
+    ])
+    let (wx, wy) = white_point_xy(WhitePoint.D65, CustomXY.default())
+    let m: Matrix3x3 = primaries_to_xyz(
+        prims[0].0, prims[0].1,
+        prims[1].0, prims[1].1,
+        prims[2].0, prims[2].1,
+        wx, wy,
+    )?
+    // Standard sRGB D65 RGB->XYZ matrix:
+    // [0.4124564 0.3575761 0.1804375]
+    // [0.2126729 0.7151522 0.0721750]
+    // [0.0193339 0.1191920 0.9503041]
+    let expected: Matrix3x3 = Matrix3x3.new(
+        0.4124564, 0.3575761, 0.1804375,
+        0.2126729, 0.7151522, 0.0721750,
+        0.0193339, 0.1191920, 0.9503041,
+    )
+    assert_matrix_close(m, expected, 1e-3)
+
+    // Row sums: X ~ 0.9505, Y = 1.0, Z ~ 1.089.
+    let x_sum: f64 = m.m[0] + m.m[1] + m.m[2]
+    let y_sum: f64 = m.m[3] + m.m[4] + m.m[5]
+    let z_sum: f64 = m.m[6] + m.m[7] + m.m[8]
+    assert_close(x_sum, 0.9505, 1e-3)
+    assert_close(y_sum, 1.0, 1e-6)
+    assert_close(z_sum, 1.089, 1e-3)
+
+    // Mapping white [1, 1, 1] gives the D65 XYZ white point.
+    let white: [f64; 3] = mul_3x3_vector(m, [1.0, 1.0, 1.0])
+    assert_close(white[0], 0.9504559, 1e-4)
+    assert_close(white[1], 1.0, 1e-6)
+    assert_close(white[2], 1.0890578, 1e-4)
+}
+
+test "test primaries_to_xyz rejects invalid white point" {
+    let bad_wy: bool = try {
+        let _ = primaries_to_xyz(0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 0.3127, 0.0)?
+        false
+    } catch {
+        Error.Other => true,
+        _ => false,
+    }
+    assert(bad_wy)
+
+    let bad_wx: bool = try {
+        let _ = primaries_to_xyz(0.64, 0.33, 0.30, 0.60, 0.15, 0.06, 1.5, 0.33)?
+        false
+    } catch {
+        Error.Other => true,
+        _ => false,
+    }
+    assert(bad_wx)
+}
+
+test "test adapt_to_xyz_d50 at D50 is near identity" {
+    let chad: Matrix3x3 = adapt_to_xyz_d50(0.3457, 0.3585)?
+    let identity: Matrix3x3 = Matrix3x3.new(
+        1.0, 0.0, 0.0,
+        0.0, 1.0, 0.0,
+        0.0, 0.0, 1.0,
+    )
+    assert_matrix_close(chad, identity, 1e-3)
+
+    // D65 source white maps to the D50 XYZ white point.
+    let chad_d65: Matrix3x3 = adapt_to_xyz_d50(0.3127, 0.3290)?
+    let d65_xyz: [f64; 3] = [0.9504559, 1.0, 1.0890578]
+    let adapted: [f64; 3] = mul_3x3_vector(chad_d65, d65_xyz)
+    assert_close(adapted[0], 0.96422, 1e-4)
+    assert_close(adapted[1], 1.0, 1e-6)
+    assert_close(adapted[2], 0.82521, 1e-4)
+}
+
+test "test adapt_to_xyz_d50 rejects invalid white point" {
+    let failed: bool = try {
+        let _ = adapt_to_xyz_d50(-0.1, 0.33)?
+        false
+    } catch {
+        Error.Other => true,
+        _ => false,
+    }
+    assert(failed)
+}
+
+test "test primaries_to_xyz_d50 round trip sanity" {
+    let prims: [(f32, f32); 3] = primaries_xy(Primaries.SRGB, [
+        CustomXY.default(),
+        CustomXY.default(),
+        CustomXY.default(),
+    ])
+    let (wx, wy) = white_point_xy(WhitePoint.D65, CustomXY.default())
+
+    let native: Matrix3x3 = primaries_to_xyz(
+        prims[0].0, prims[0].1,
+        prims[1].0, prims[1].1,
+        prims[2].0, prims[2].1,
+        wx, wy,
+    )?
+    let chad: Matrix3x3 = adapt_to_xyz_d50(wx, wy)?
+    let composite: Matrix3x3 = mul_3x3_matrix(chad, native)
+
+    let d50: Matrix3x3 = primaries_to_xyz_d50(
+        prims[0].0, prims[0].1,
+        prims[1].0, prims[1].1,
+        prims[2].0, prims[2].1,
+        wx, wy,
+    )?
+    assert_matrix_close(d50, composite, 1e-12)
+
+    // White maps to the D50 XYZ white point.
+    let white: [f64; 3] = mul_3x3_vector(d50, [1.0, 1.0, 1.0])
+    assert_close(white[0], 0.96422, 1e-5)
+    assert_close(white[1], 1.0, 1e-6)
+    assert_close(white[2], 0.82521, 1e-5)
+}
+
+test "test cie_xyz_from_white_cie_xy" {
+    let xyz: [f32; 3] = cie_xyz_from_white_cie_xy(0.3127, 0.3290)?
+    assert(std.f32.abs(xyz[0] - 0.9504559) < 1e-5)
+    assert(xyz[1] == 1.0)
+    assert(std.f32.abs(xyz[2] - 1.0890578) < 1e-5)
+
+    let failed: bool = try {
+        let _ = cie_xyz_from_white_cie_xy(0.3127, 0.0)?
+        false
+    } catch {
+        Error.Other => true,
+        _ => false,
+    }
+    assert(failed)
+}
+
+test "test white_point_xy and primaries_xy constants" {
+    let custom: CustomXY = CustomXY { x: 123456, y: 654321 }
+    let d65 = white_point_xy(WhitePoint.D65, custom)
+    assert(d65.0 == 0.3127 && d65.1 == 0.3290)
+    let dci = white_point_xy(WhitePoint.DCI, custom)
+    assert(dci.0 == 0.314 && dci.1 == 0.351)
+    let e = white_point_xy(WhitePoint.E, custom)
+    assert(e.0 == 1.0 / 3.0 && e.1 == 1.0 / 3.0)
+    let c = white_point_xy(WhitePoint.Custom, custom)
+    assert(c.0 == 0.123456 && c.1 == 0.654321)
+
+    let custom_prims: [CustomXY; 3] = [
+        CustomXY { x: 640000, y: 330000 },
+        CustomXY { x: 300000, y: 600000 },
+        CustomXY { x: 150000, y: 60000 },
+    ]
+    let srgb: [(f32, f32); 3] = primaries_xy(Primaries.SRGB, custom_prims)
+    assert(srgb[0].0 == 0.639_998_7 && srgb[0].1 == 0.330_010_15)
+    assert(srgb[1].0 == 0.300_003_8 && srgb[1].1 == 0.600_003_36)
+    assert(srgb[2].0 == 0.150_002_05 && srgb[2].1 == 0.059_997_204)
+
+    let bt2100: [(f32, f32); 3] = primaries_xy(Primaries.BT2100, custom_prims)
+    assert(bt2100[0].0 == 0.708 && bt2100[0].1 == 0.292)
+    assert(bt2100[1].0 == 0.170 && bt2100[1].1 == 0.797)
+    assert(bt2100[2].0 == 0.131 && bt2100[2].1 == 0.046)
+
+    let p3: [(f32, f32); 3] = primaries_xy(Primaries.P3, custom_prims)
+    assert(p3[0].0 == 0.680 && p3[0].1 == 0.320)
+    assert(p3[1].0 == 0.265 && p3[1].1 == 0.690)
+    assert(p3[2].0 == 0.150 && p3[2].1 == 0.060)
+
+    let cp: [(f32, f32); 3] = primaries_xy(Primaries.Custom, custom_prims)
+    assert(cp[0].0 == 0.64 && cp[0].1 == 0.33)
+    assert(cp[1].0 == 0.30 && cp[1].1 == 0.60)
+    assert(cp[2].0 == 0.15 && cp[2].1 == 0.06)
+}
+
+test "test validate_color_encoding accepts sRGB and rejects Unknown TF" {
+    // Default is sRGB, D65, sRGB transfer function, Relative intent.
+    let enc: ColorEncoding = ColorEncoding.default()
+    validate_color_encoding(enc)?
+
+    let bad: ColorEncoding = ColorEncoding {
+        want_icc: false,
+        color_space: ColorSpace.RGB,
+        white_point: WhitePoint.D65,
+        white: CustomXY.default(),
+        primaries: Primaries.SRGB,
+        custom_primaries: [CustomXY.default(), CustomXY.default(), CustomXY.default()],
+        tf: CustomTransferFunction {
+            have_gamma: false,
+            gamma: 3333333,
+            transfer_function: TransferFunction.Unknown,
+        },
+        rendering_intent: RenderingIntent.Relative,
+    }
+    let rejected: bool = try {
+        validate_color_encoding(bad)?
+        false
+    } catch {
+        Error.InvalidColorEncoding => true,
+        _ => false,
+    }
+    assert(rejected)
+
+    // Unknown colour space with no ICC is rejected too.
+    let bad_space: ColorEncoding = ColorEncoding {
+        want_icc: false,
+        color_space: ColorSpace.Unknown,
+        white_point: WhitePoint.D65,
+        white: CustomXY.default(),
+        primaries: Primaries.SRGB,
+        custom_primaries: [CustomXY.default(), CustomXY.default(), CustomXY.default()],
+        tf: CustomTransferFunction.default(),
+        rendering_intent: RenderingIntent.Relative,
+    }
+    let rejected_space: bool = try {
+        validate_color_encoding(bad_space)?
+        false
+    } catch {
+        Error.InvalidColorEncoding => true,
+        _ => false,
+    }
+    assert(rejected_space)
+
+    // want_icc bypasses the colour-space / transfer-function checks.
+    let icc: ColorEncoding = ColorEncoding {
+        want_icc: true,
+        color_space: ColorSpace.Unknown,
+        white_point: WhitePoint.D65,
+        white: CustomXY.default(),
+        primaries: Primaries.SRGB,
+        custom_primaries: [CustomXY.default(), CustomXY.default(), CustomXY.default()],
+        tf: CustomTransferFunction {
+            have_gamma: false,
+            gamma: 3333333,
+            transfer_function: TransferFunction.Unknown,
+        },
+        rendering_intent: RenderingIntent.Relative,
+    }
+    validate_color_encoding(icc)?
+}
+
+test "test validate_color_encoding checks custom primaries and white point" {
+    // Standard sRGB-like custom primaries with D65 white point are accepted
+    // (jxl-rs test_custom_primaries_with_standard_white_point).
+    let enc: ColorEncoding = ColorEncoding {
+        want_icc: false,
+        color_space: ColorSpace.RGB,
+        white_point: WhitePoint.D65,
+        white: CustomXY.default(),
+        primaries: Primaries.Custom,
+        custom_primaries: [
+            CustomXY { x: 640000, y: 330000 },
+            CustomXY { x: 300000, y: 600000 },
+            CustomXY { x: 150000, y: 60000 },
+        ],
+        tf: CustomTransferFunction.default(),
+        rendering_intent: RenderingIntent.Relative,
+    }
+    validate_color_encoding(enc)?
+
+    // Custom white point with y = 0 is rejected (jxl-rs test_custom_white_point_invalid).
+    let bad_white: ColorEncoding = ColorEncoding {
+        want_icc: false,
+        color_space: ColorSpace.RGB,
+        white_point: WhitePoint.Custom,
+        white: CustomXY { x: 312700, y: 0 },
+        primaries: Primaries.SRGB,
+        custom_primaries: [CustomXY.default(), CustomXY.default(), CustomXY.default()],
+        tf: CustomTransferFunction.default(),
+        rendering_intent: RenderingIntent.Relative,
+    }
+    let rejected_white: bool = try {
+        validate_color_encoding(bad_white)?
+        false
+    } catch {
+        Error.Other => true,
+        _ => false,
+    }
+    assert(rejected_white)
+
+    // Degenerate primaries cannot create an ICC profile
+    // (jxl-rs test_degenerate_primaries_cannot_create_icc).
+    let degenerate: ColorEncoding = ColorEncoding {
+        want_icc: false,
+        color_space: ColorSpace.RGB,
+        white_point: WhitePoint.DCI,
+        white: CustomXY.default(),
+        primaries: Primaries.Custom,
+        custom_primaries: [
+            CustomXY { x: 333093, y: 286720 },
+            CustomXY { x: 16, y: 8 },
+            CustomXY { x: 0, y: 0 },
+        ],
+        tf: CustomTransferFunction {
+            have_gamma: false,
+            gamma: 0,
+            transfer_function: TransferFunction.HLG,
+        },
+        rendering_intent: RenderingIntent.Relative,
+    }
+    let rejected_degenerate: bool = try {
+        validate_color_encoding(degenerate)?
+        false
+    } catch {
+        Error.Other => true,
+        _ => false,
+    }
+    assert(rejected_degenerate)
+}
+
+test "test srgb_luminances" {
+    let lum: [f32; 3] = srgb_luminances()
+    assert(lum[0] == 0.2126 && lum[1] == 0.7152 && lum[2] == 0.0722)
+}
