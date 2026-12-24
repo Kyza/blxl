@@ -1,0 +1,2126 @@
+namespace jxl
+
+// Port of jxl-rs `jxl_transforms` (lib.rs, transform_map.rs, transform.rs, idct2d.rs,
+// idct2.rs, idct4.rs, idct8.rs, idct16.rs, idct32.rs, idct_large.rs,
+// reinterpreting_dct2d.rs, reinterpreting_dct2.rs, reinterpreting_dct4.rs,
+// reinterpreting_dct8.rs, reinterpreting_dct16.rs, reinterpreting_dct32.rs)
+// and `jxl/src/frame/coeff_order.rs` `natural_coeff_order`.
+// BSD-3-Clause, Copyright (c) the JPEG XL Project Authors.
+//
+// The Rust code is SIMD-generic (jxl_simd descriptors). This is the ScalarDescriptor path,
+// where each vector is 1 lane: the SIMD block transposes are identity permutations and the
+// 2D transforms reduce to separable 1D transforms along rows and columns.
+
+priv const SQRT_2: f32 = 1.4142135623730951
+priv const BLOCK_SIZE: u64 = 64
+
+// ===== HfTransformType (transform_map.rs) =====
+
+/// High frequency transform types. Port of jxl-rs `HfTransformType`.
+@derive(Copy, Eq)
+pub enum HfTransformType {
+    // Regular block size DCT
+    Dct,
+    // Encode pixels without transforming, a.k.a "Hornuss"
+    Identity,
+    // Use 2-by-2 DCT
+    Dct2x2,
+    // Use 4-by-4 DCT
+    Dct4x4,
+    // Use 16-by-16 DCT
+    Dct16x16,
+    // Use 32-by-32 DCT
+    Dct32x32,
+    // Use 16-by-8 DCT
+    Dct16x8,
+    // Use 8-by-16 DCT
+    Dct8x16,
+    // Use 32-by-8 DCT
+    Dct32x8,
+    // Use 8-by-32 DCT
+    Dct8x32,
+    // Use 32-by-16 DCT
+    Dct32x16,
+    // Use 16-by-32 DCT
+    Dct16x32,
+    // 4x8 and 8x4 DCT
+    Dct4x8,
+    Dct8x4,
+    // Corner-DCT
+    Afv0,
+    Afv1,
+    Afv2,
+    Afv3,
+    // Larger DCTs
+    Dct64x64,
+    Dct64x32,
+    Dct32x64,
+    // No transforms smaller than 64x64 are allowed below
+    Dct128x128,
+    Dct128x64,
+    Dct64x128,
+    Dct256x256,
+    Dct256x128,
+    Dct128x256,
+}
+
+pub const INVALID_TRANSFORM: u32 = 27
+
+pub fn hf_transform_from_u32(v: u32) -> HfTransformType fails { Error } {
+    if v == 0 { return HfTransformType.Dct }
+    if v == 1 { return HfTransformType.Identity }
+    if v == 2 { return HfTransformType.Dct2x2 }
+    if v == 3 { return HfTransformType.Dct4x4 }
+    if v == 4 { return HfTransformType.Dct16x16 }
+    if v == 5 { return HfTransformType.Dct32x32 }
+    if v == 6 { return HfTransformType.Dct16x8 }
+    if v == 7 { return HfTransformType.Dct8x16 }
+    if v == 8 { return HfTransformType.Dct32x8 }
+    if v == 9 { return HfTransformType.Dct8x32 }
+    if v == 10 { return HfTransformType.Dct32x16 }
+    if v == 11 { return HfTransformType.Dct16x32 }
+    if v == 12 { return HfTransformType.Dct4x8 }
+    if v == 13 { return HfTransformType.Dct8x4 }
+    if v == 14 { return HfTransformType.Afv0 }
+    if v == 15 { return HfTransformType.Afv1 }
+    if v == 16 { return HfTransformType.Afv2 }
+    if v == 17 { return HfTransformType.Afv3 }
+    if v == 18 { return HfTransformType.Dct64x64 }
+    if v == 19 { return HfTransformType.Dct64x32 }
+    if v == 20 { return HfTransformType.Dct32x64 }
+    if v == 21 { return HfTransformType.Dct128x128 }
+    if v == 22 { return HfTransformType.Dct128x64 }
+    if v == 23 { return HfTransformType.Dct64x128 }
+    if v == 24 { return HfTransformType.Dct256x256 }
+    if v == 25 { return HfTransformType.Dct256x128 }
+    if v == 26 { return HfTransformType.Dct128x256 }
+    fail Error.Other
+}
+
+pub fn hf_transform_to_u32(t: HfTransformType) -> u32 {
+    match t {
+        .Dct => 0,
+        .Identity => 1,
+        .Dct2x2 => 2,
+        .Dct4x4 => 3,
+        .Dct16x16 => 4,
+        .Dct32x32 => 5,
+        .Dct16x8 => 6,
+        .Dct8x16 => 7,
+        .Dct32x8 => 8,
+        .Dct8x32 => 9,
+        .Dct32x16 => 10,
+        .Dct16x32 => 11,
+        .Dct4x8 => 12,
+        .Dct8x4 => 13,
+        .Afv0 => 14,
+        .Afv1 => 15,
+        .Afv2 => 16,
+        .Afv3 => 17,
+        .Dct64x64 => 18,
+        .Dct64x32 => 19,
+        .Dct32x64 => 20,
+        .Dct128x128 => 21,
+        .Dct128x64 => 22,
+        .Dct64x128 => 23,
+        .Dct256x256 => 24,
+        .Dct256x128 => 25,
+        .Dct128x256 => 26,
+    }
+}
+
+pub fn covered_blocks_x(t: HfTransformType) -> u32 {
+    let lut: [u32; 27] = [
+        1, 1, 1, 1, 2, 4, 1, 2, 1, 4, 2, 4, 1, 1, 1, 1, 1, 1, 8, 4, 8, 16, 8, 16, 32, 16, 32,
+    ]
+    lut[hf_transform_to_u32(t).to_u64()]
+}
+
+pub fn covered_blocks_y(t: HfTransformType) -> u32 {
+    let lut: [u32; 27] = [
+        1, 1, 1, 1, 2, 4, 2, 1, 4, 1, 4, 2, 1, 1, 1, 1, 1, 1, 8, 8, 4, 16, 16, 8, 32, 32, 16,
+    ]
+    lut[hf_transform_to_u32(t).to_u64()]
+}
+
+pub fn block_shape_id(t: HfTransformType) -> u32 {
+    let lut: [u32; 27] = [
+        0, 1, 1, 1, 2, 3, 4, 4, 5, 5, 6, 6, 1, 1, 1, 1, 1, 1, 7, 8, 8, 9, 10, 10, 11, 12, 12,
+    ]
+    lut[hf_transform_to_u32(t).to_u64()]
+}
+
+/// Natural coefficient order for a transform type.
+/// Port of jxl-rs `jxl/src/frame/coeff_order.rs` `natural_coeff_order`.
+pub fn natural_coeff_order(transform: HfTransformType) -> Vec<u32> {
+    let cx: u64 = covered_blocks_x(transform).to_u64()
+    let cy: u64 = covered_blocks_y(transform).to_u64()
+    let xsize: u64 = cx * BLOCK_DIM
+    assert cx >= cy
+    // We compute the zigzag order for a cx x cx block, then discard all the
+    // lines that are not multiple of the ratio between cx and cy.
+    let xs: u64 = cx / cy
+    let xsm: u64 = xs - 1
+    let xss: u64 = ceil_log2_u64(xs)
+    let out: Vec<u32> = Vec.with_capacity(cx * cy * BLOCK_SIZE)
+    for _ in 0..cx * cy * BLOCK_SIZE {
+        out.push(0)
+    }
+    // First half of the block
+    let cur: u64 = cx * cy
+    for i in 0..xsize {
+        for j in 0..i + 1 {
+            let x: u64 = j
+            let y: u64 = i - j
+            if i % 2 != 0 {
+                let tmp: u64 = x
+                x = y
+                y = tmp
+            }
+            if (y & xsm) != 0 {
+                continue
+            }
+            y >>= xss
+            let val: u64 = if x < cx && y < cy {
+                y * cx + x
+            } else {
+                let v: u64 = cur
+                cur += 1
+                v
+            }
+            out[val] = (y * xsize + x).to_u32()
+        }
+    }
+    // Second half
+    for ir in 1..xsize {
+        let ip: u64 = xsize - ir
+        let i: u64 = ip - 1
+        for j in 0..i + 1 {
+            let x: u64 = xsize - 1 - (i - j)
+            let y: u64 = xsize - 1 - j
+            if i % 2 != 0 {
+                let tmp: u64 = x
+                x = y
+                y = tmp
+            }
+            if (y & xsm) != 0 {
+                continue
+            }
+            y >>= xss
+            let val: u64 = cur
+            cur += 1
+            out[val] = (y * xsize + x).to_u32()
+        }
+    }
+    out
+}
+
+// ===== 1D IDCTs (idct2.rs, idct4.rs, idct8.rs, idct16.rs, idct32.rs, idct_large.rs) =====
+
+priv fn idct_2(mut data: [f32], off: u64, stride: u64) {
+    let v0: f32 = data[off]
+    let v1: f32 = data[off + stride]
+    data[off] = v0 + v1
+    data[off + stride] = v0 - v1
+}
+
+priv fn idct_4(mut data: [f32], off: u64, stride: u64) {
+    let v0: f32 = data[off]
+    let v1: f32 = data[off + 1 * stride]
+    let v2: f32 = data[off + 2 * stride]
+    let v3: f32 = data[off + 3 * stride]
+    let v4: f32 = v0 + v2
+    let v5: f32 = v0 - v2
+    let v6: f32 = v1 + v3
+    let v7: f32 = v1 * SQRT_2
+    let v8: f32 = v7 + v6
+    let v9: f32 = v7 - v6
+    let v10: f32 = (v8 * 0.5411961001461970) + v4
+    let v11: f32 = -(v8 * 0.5411961001461970) + v4
+    let v12: f32 = (v9 * 1.3065629648763764) + v5
+    let v13: f32 = -(v9 * 1.3065629648763764) + v5
+    data[off] = v10
+    data[off + 1 * stride] = v12
+    data[off + 2 * stride] = v13
+    data[off + 3 * stride] = v11
+}
+priv fn idct_8(mut data: [f32], off: u64, stride: u64) {
+    let v0: f32 = data[off]
+    let v1: f32 = data[off + 1 * stride]
+    let v2: f32 = data[off + 2 * stride]
+    let v3: f32 = data[off + 3 * stride]
+    let v4: f32 = data[off + 4 * stride]
+    let v5: f32 = data[off + 5 * stride]
+    let v6: f32 = data[off + 6 * stride]
+    let v7: f32 = data[off + 7 * stride]
+    let v8: f32 = v0 + v4
+    let v9: f32 = v0 - v4
+    let v10: f32 = v2 + v6
+    let v11: f32 = v2 * SQRT_2
+    let v12: f32 = v11 + v10
+    let v13: f32 = v11 - v10
+    let v14: f32 = (v12 * 0.5411961001461970) + v8
+    let v15: f32 = -(v12 * 0.5411961001461970) + v8
+    let v16: f32 = (v13 * 1.3065629648763764) + v9
+    let v17: f32 = -(v13 * 1.3065629648763764) + v9
+    let v18: f32 = v1 + v3
+    let v19: f32 = v3 + v5
+    let v20: f32 = v5 + v7
+    let v21: f32 = v1 * SQRT_2
+    let v22: f32 = v21 + v19
+    let v23: f32 = v21 - v19
+    let v24: f32 = v18 + v20
+    let v25: f32 = v18 * SQRT_2
+    let v26: f32 = v25 + v24
+    let v27: f32 = v25 - v24
+    let v28: f32 = (v26 * 0.5411961001461970) + v22
+    let v29: f32 = -(v26 * 0.5411961001461970) + v22
+    let v30: f32 = (v27 * 1.3065629648763764) + v23
+    let v31: f32 = -(v27 * 1.3065629648763764) + v23
+    let v32: f32 = (v28 * 0.5097955791041592) + v14
+    let v33: f32 = -(v28 * 0.5097955791041592) + v14
+    let v34: f32 = (v30 * 0.6013448869350453) + v16
+    let v35: f32 = -(v30 * 0.6013448869350453) + v16
+    let v36: f32 = (v31 * 0.8999762231364156) + v17
+    let v37: f32 = -(v31 * 0.8999762231364156) + v17
+    let v38: f32 = (v29 * 2.5629154477415055) + v15
+    let v39: f32 = -(v29 * 2.5629154477415055) + v15
+    data[off] = v32
+    data[off + 1 * stride] = v34
+    data[off + 2 * stride] = v36
+    data[off + 3 * stride] = v38
+    data[off + 4 * stride] = v39
+    data[off + 5 * stride] = v37
+    data[off + 6 * stride] = v35
+    data[off + 7 * stride] = v33
+}
+priv fn idct_16(mut data: [f32], off: u64, stride: u64) {
+    let v0: f32 = data[off]
+    let v1: f32 = data[off + 1 * stride]
+    let v2: f32 = data[off + 2 * stride]
+    let v3: f32 = data[off + 3 * stride]
+    let v4: f32 = data[off + 4 * stride]
+    let v5: f32 = data[off + 5 * stride]
+    let v6: f32 = data[off + 6 * stride]
+    let v7: f32 = data[off + 7 * stride]
+    let v8: f32 = data[off + 8 * stride]
+    let v9: f32 = data[off + 9 * stride]
+    let v10: f32 = data[off + 10 * stride]
+    let v11: f32 = data[off + 11 * stride]
+    let v12: f32 = data[off + 12 * stride]
+    let v13: f32 = data[off + 13 * stride]
+    let v14: f32 = data[off + 14 * stride]
+    let v15: f32 = data[off + 15 * stride]
+    let v16: f32 = v0 + v8
+    let v17: f32 = v0 - v8
+    let v18: f32 = v4 + v12
+    let v19: f32 = v4 * SQRT_2
+    let v20: f32 = v19 + v18
+    let v21: f32 = v19 - v18
+    let v22: f32 = (v20 * 0.5411961001461970) + v16
+    let v23: f32 = -(v20 * 0.5411961001461970) + v16
+    let v24: f32 = (v21 * 1.3065629648763764) + v17
+    let v25: f32 = -(v21 * 1.3065629648763764) + v17
+    let v26: f32 = v2 + v6
+    let v27: f32 = v6 + v10
+    let v28: f32 = v10 + v14
+    let v29: f32 = v2 * SQRT_2
+    let v30: f32 = v29 + v27
+    let v31: f32 = v29 - v27
+    let v32: f32 = v26 + v28
+    let v33: f32 = v26 * SQRT_2
+    let v34: f32 = v33 + v32
+    let v35: f32 = v33 - v32
+    let v36: f32 = (v34 * 0.5411961001461970) + v30
+    let v37: f32 = -(v34 * 0.5411961001461970) + v30
+    let v38: f32 = (v35 * 1.3065629648763764) + v31
+    let v39: f32 = -(v35 * 1.3065629648763764) + v31
+    let v40: f32 = (v36 * 0.5097955791041592) + v22
+    let v41: f32 = -(v36 * 0.5097955791041592) + v22
+    let v42: f32 = (v38 * 0.6013448869350453) + v24
+    let v43: f32 = -(v38 * 0.6013448869350453) + v24
+    let v44: f32 = (v39 * 0.8999762231364156) + v25
+    let v45: f32 = -(v39 * 0.8999762231364156) + v25
+    let v46: f32 = (v37 * 2.5629154477415055) + v23
+    let v47: f32 = -(v37 * 2.5629154477415055) + v23
+    let v48: f32 = v1 + v3
+    let v49: f32 = v3 + v5
+    let v50: f32 = v5 + v7
+    let v51: f32 = v7 + v9
+    let v52: f32 = v9 + v11
+    let v53: f32 = v11 + v13
+    let v54: f32 = v13 + v15
+    let v55: f32 = v1 * SQRT_2
+    let v56: f32 = v55 + v51
+    let v57: f32 = v55 - v51
+    let v58: f32 = v49 + v53
+    let v59: f32 = v49 * SQRT_2
+    let v60: f32 = v59 + v58
+    let v61: f32 = v59 - v58
+    let v62: f32 = (v60 * 0.5411961001461970) + v56
+    let v63: f32 = -(v60 * 0.5411961001461970) + v56
+    let v64: f32 = (v61 * 1.3065629648763764) + v57
+    let v65: f32 = -(v61 * 1.3065629648763764) + v57
+    let v66: f32 = v48 + v50
+    let v67: f32 = v50 + v52
+    let v68: f32 = v52 + v54
+    let v69: f32 = v48 * SQRT_2
+    let v70: f32 = v69 + v67
+    let v71: f32 = v69 - v67
+    let v72: f32 = v66 + v68
+    let v73: f32 = v66 * SQRT_2
+    let v74: f32 = v73 + v72
+    let v75: f32 = v73 - v72
+    let v76: f32 = (v74 * 0.5411961001461970) + v70
+    let v77: f32 = -(v74 * 0.5411961001461970) + v70
+    let v78: f32 = (v75 * 1.3065629648763764) + v71
+    let v79: f32 = -(v75 * 1.3065629648763764) + v71
+    let v80: f32 = (v76 * 0.5097955791041592) + v62
+    let v81: f32 = -(v76 * 0.5097955791041592) + v62
+    let v82: f32 = (v78 * 0.6013448869350453) + v64
+    let v83: f32 = -(v78 * 0.6013448869350453) + v64
+    let v84: f32 = (v79 * 0.8999762231364156) + v65
+    let v85: f32 = -(v79 * 0.8999762231364156) + v65
+    let v86: f32 = (v77 * 2.5629154477415055) + v63
+    let v87: f32 = -(v77 * 2.5629154477415055) + v63
+    let v88: f32 = (v80 * 0.5024192861881557) + v40
+    let v89: f32 = -(v80 * 0.5024192861881557) + v40
+    let v90: f32 = (v82 * 0.5224986149396889) + v42
+    let v91: f32 = -(v82 * 0.5224986149396889) + v42
+    let v92: f32 = (v84 * 0.5669440348163577) + v44
+    let v93: f32 = -(v84 * 0.5669440348163577) + v44
+    let v94: f32 = (v86 * 0.6468217833599901) + v46
+    let v95: f32 = -(v86 * 0.6468217833599901) + v46
+    let v96: f32 = (v87 * 0.7881546234512502) + v47
+    let v97: f32 = -(v87 * 0.7881546234512502) + v47
+    let v98: f32 = (v85 * 1.0606776859903471) + v45
+    let v99: f32 = -(v85 * 1.0606776859903471) + v45
+    let v100: f32 = (v83 * 1.7224470982383342) + v43
+    let v101: f32 = -(v83 * 1.7224470982383342) + v43
+    let v102: f32 = (v81 * 5.1011486186891553) + v41
+    let v103: f32 = -(v81 * 5.1011486186891553) + v41
+    data[off] = v88
+    data[off + 1 * stride] = v90
+    data[off + 2 * stride] = v92
+    data[off + 3 * stride] = v94
+    data[off + 4 * stride] = v96
+    data[off + 5 * stride] = v98
+    data[off + 6 * stride] = v100
+    data[off + 7 * stride] = v102
+    data[off + 8 * stride] = v103
+    data[off + 9 * stride] = v101
+    data[off + 10 * stride] = v99
+    data[off + 11 * stride] = v97
+    data[off + 12 * stride] = v95
+    data[off + 13 * stride] = v93
+    data[off + 14 * stride] = v91
+    data[off + 15 * stride] = v89
+}
+priv fn idct_32(mut data: [f32], off: u64, stride: u64) {
+    let v0: f32 = data[off]
+    let v1: f32 = data[off + 1 * stride]
+    let v2: f32 = data[off + 2 * stride]
+    let v3: f32 = data[off + 3 * stride]
+    let v4: f32 = data[off + 4 * stride]
+    let v5: f32 = data[off + 5 * stride]
+    let v6: f32 = data[off + 6 * stride]
+    let v7: f32 = data[off + 7 * stride]
+    let v8: f32 = data[off + 8 * stride]
+    let v9: f32 = data[off + 9 * stride]
+    let v10: f32 = data[off + 10 * stride]
+    let v11: f32 = data[off + 11 * stride]
+    let v12: f32 = data[off + 12 * stride]
+    let v13: f32 = data[off + 13 * stride]
+    let v14: f32 = data[off + 14 * stride]
+    let v15: f32 = data[off + 15 * stride]
+    let v16: f32 = data[off + 16 * stride]
+    let v17: f32 = data[off + 17 * stride]
+    let v18: f32 = data[off + 18 * stride]
+    let v19: f32 = data[off + 19 * stride]
+    let v20: f32 = data[off + 20 * stride]
+    let v21: f32 = data[off + 21 * stride]
+    let v22: f32 = data[off + 22 * stride]
+    let v23: f32 = data[off + 23 * stride]
+    let v24: f32 = data[off + 24 * stride]
+    let v25: f32 = data[off + 25 * stride]
+    let v26: f32 = data[off + 26 * stride]
+    let v27: f32 = data[off + 27 * stride]
+    let v28: f32 = data[off + 28 * stride]
+    let v29: f32 = data[off + 29 * stride]
+    let v30: f32 = data[off + 30 * stride]
+    let v31: f32 = data[off + 31 * stride]
+    let v32: f32 = v0 + v16
+    let v33: f32 = v0 - v16
+    let v34: f32 = v8 + v24
+    let v35: f32 = v8 * SQRT_2
+    let v36: f32 = v35 + v34
+    let v37: f32 = v35 - v34
+    let v38: f32 = (v36 * 0.5411961001461970) + v32
+    let v39: f32 = -(v36 * 0.5411961001461970) + v32
+    let v40: f32 = (v37 * 1.3065629648763764) + v33
+    let v41: f32 = -(v37 * 1.3065629648763764) + v33
+    let v42: f32 = v4 + v12
+    let v43: f32 = v12 + v20
+    let v44: f32 = v20 + v28
+    let v45: f32 = v4 * SQRT_2
+    let v46: f32 = v45 + v43
+    let v47: f32 = v45 - v43
+    let v48: f32 = v42 + v44
+    let v49: f32 = v42 * SQRT_2
+    let v50: f32 = v49 + v48
+    let v51: f32 = v49 - v48
+    let v52: f32 = (v50 * 0.5411961001461970) + v46
+    let v53: f32 = -(v50 * 0.5411961001461970) + v46
+    let v54: f32 = (v51 * 1.3065629648763764) + v47
+    let v55: f32 = -(v51 * 1.3065629648763764) + v47
+    let v56: f32 = (v52 * 0.5097955791041592) + v38
+    let v57: f32 = -(v52 * 0.5097955791041592) + v38
+    let v58: f32 = (v54 * 0.6013448869350453) + v40
+    let v59: f32 = -(v54 * 0.6013448869350453) + v40
+    let v60: f32 = (v55 * 0.8999762231364156) + v41
+    let v61: f32 = -(v55 * 0.8999762231364156) + v41
+    let v62: f32 = (v53 * 2.5629154477415055) + v39
+    let v63: f32 = -(v53 * 2.5629154477415055) + v39
+    let v64: f32 = v2 + v6
+    let v65: f32 = v6 + v10
+    let v66: f32 = v10 + v14
+    let v67: f32 = v14 + v18
+    let v68: f32 = v18 + v22
+    let v69: f32 = v22 + v26
+    let v70: f32 = v26 + v30
+    let v71: f32 = v2 * SQRT_2
+    let v72: f32 = v71 + v67
+    let v73: f32 = v71 - v67
+    let v74: f32 = v65 + v69
+    let v75: f32 = v65 * SQRT_2
+    let v76: f32 = v75 + v74
+    let v77: f32 = v75 - v74
+    let v78: f32 = (v76 * 0.5411961001461970) + v72
+    let v79: f32 = -(v76 * 0.5411961001461970) + v72
+    let v80: f32 = (v77 * 1.3065629648763764) + v73
+    let v81: f32 = -(v77 * 1.3065629648763764) + v73
+    let v82: f32 = v64 + v66
+    let v83: f32 = v66 + v68
+    let v84: f32 = v68 + v70
+    let v85: f32 = v64 * SQRT_2
+    let v86: f32 = v85 + v83
+    let v87: f32 = v85 - v83
+    let v88: f32 = v82 + v84
+    let v89: f32 = v82 * SQRT_2
+    let v90: f32 = v89 + v88
+    let v91: f32 = v89 - v88
+    let v92: f32 = (v90 * 0.5411961001461970) + v86
+    let v93: f32 = -(v90 * 0.5411961001461970) + v86
+    let v94: f32 = (v91 * 1.3065629648763764) + v87
+    let v95: f32 = -(v91 * 1.3065629648763764) + v87
+    let v96: f32 = (v92 * 0.5097955791041592) + v78
+    let v97: f32 = -(v92 * 0.5097955791041592) + v78
+    let v98: f32 = (v94 * 0.6013448869350453) + v80
+    let v99: f32 = -(v94 * 0.6013448869350453) + v80
+    let v100: f32 = (v95 * 0.8999762231364156) + v81
+    let v101: f32 = -(v95 * 0.8999762231364156) + v81
+    let v102: f32 = (v93 * 2.5629154477415055) + v79
+    let v103: f32 = -(v93 * 2.5629154477415055) + v79
+    let v104: f32 = (v96 * 0.5024192861881557) + v56
+    let v105: f32 = -(v96 * 0.5024192861881557) + v56
+    let v106: f32 = (v98 * 0.5224986149396889) + v58
+    let v107: f32 = -(v98 * 0.5224986149396889) + v58
+    let v108: f32 = (v100 * 0.5669440348163577) + v60
+    let v109: f32 = -(v100 * 0.5669440348163577) + v60
+    let v110: f32 = (v102 * 0.6468217833599901) + v62
+    let v111: f32 = -(v102 * 0.6468217833599901) + v62
+    let v112: f32 = (v103 * 0.7881546234512502) + v63
+    let v113: f32 = -(v103 * 0.7881546234512502) + v63
+    let v114: f32 = (v101 * 1.0606776859903471) + v61
+    let v115: f32 = -(v101 * 1.0606776859903471) + v61
+    let v116: f32 = (v99 * 1.7224470982383342) + v59
+    let v117: f32 = -(v99 * 1.7224470982383342) + v59
+    let v118: f32 = (v97 * 5.1011486186891553) + v57
+    let v119: f32 = -(v97 * 5.1011486186891553) + v57
+    let v120: f32 = v1 + v3
+    let v121: f32 = v3 + v5
+    let v122: f32 = v5 + v7
+    let v123: f32 = v7 + v9
+    let v124: f32 = v9 + v11
+    let v125: f32 = v11 + v13
+    let v126: f32 = v13 + v15
+    let v127: f32 = v15 + v17
+    let v128: f32 = v17 + v19
+    let v129: f32 = v19 + v21
+    let v130: f32 = v21 + v23
+    let v131: f32 = v23 + v25
+    let v132: f32 = v25 + v27
+    let v133: f32 = v27 + v29
+    let v134: f32 = v29 + v31
+    let v135: f32 = v1 * SQRT_2
+    let v136: f32 = v135 + v127
+    let v137: f32 = v135 - v127
+    let v138: f32 = v123 + v131
+    let v139: f32 = v123 * SQRT_2
+    let v140: f32 = v139 + v138
+    let v141: f32 = v139 - v138
+    let v142: f32 = (v140 * 0.5411961001461970) + v136
+    let v143: f32 = -(v140 * 0.5411961001461970) + v136
+    let v144: f32 = (v141 * 1.3065629648763764) + v137
+    let v145: f32 = -(v141 * 1.3065629648763764) + v137
+    let v146: f32 = v121 + v125
+    let v147: f32 = v125 + v129
+    let v148: f32 = v129 + v133
+    let v149: f32 = v121 * SQRT_2
+    let v150: f32 = v149 + v147
+    let v151: f32 = v149 - v147
+    let v152: f32 = v146 + v148
+    let v153: f32 = v146 * SQRT_2
+    let v154: f32 = v153 + v152
+    let v155: f32 = v153 - v152
+    let v156: f32 = (v154 * 0.5411961001461970) + v150
+    let v157: f32 = -(v154 * 0.5411961001461970) + v150
+    let v158: f32 = (v155 * 1.3065629648763764) + v151
+    let v159: f32 = -(v155 * 1.3065629648763764) + v151
+    let v160: f32 = (v156 * 0.5097955791041592) + v142
+    let v161: f32 = -(v156 * 0.5097955791041592) + v142
+    let v162: f32 = (v158 * 0.6013448869350453) + v144
+    let v163: f32 = -(v158 * 0.6013448869350453) + v144
+    let v164: f32 = (v159 * 0.8999762231364156) + v145
+    let v165: f32 = -(v159 * 0.8999762231364156) + v145
+    let v166: f32 = (v157 * 2.5629154477415055) + v143
+    let v167: f32 = -(v157 * 2.5629154477415055) + v143
+    let v168: f32 = v120 + v122
+    let v169: f32 = v122 + v124
+    let v170: f32 = v124 + v126
+    let v171: f32 = v126 + v128
+    let v172: f32 = v128 + v130
+    let v173: f32 = v130 + v132
+    let v174: f32 = v132 + v134
+    let v175: f32 = v120 * SQRT_2
+    let v176: f32 = v175 + v171
+    let v177: f32 = v175 - v171
+    let v178: f32 = v169 + v173
+    let v179: f32 = v169 * SQRT_2
+    let v180: f32 = v179 + v178
+    let v181: f32 = v179 - v178
+    let v182: f32 = (v180 * 0.5411961001461970) + v176
+    let v183: f32 = -(v180 * 0.5411961001461970) + v176
+    let v184: f32 = (v181 * 1.3065629648763764) + v177
+    let v185: f32 = -(v181 * 1.3065629648763764) + v177
+    let v186: f32 = v168 + v170
+    let v187: f32 = v170 + v172
+    let v188: f32 = v172 + v174
+    let v189: f32 = v168 * SQRT_2
+    let v190: f32 = v189 + v187
+    let v191: f32 = v189 - v187
+    let v192: f32 = v186 + v188
+    let v193: f32 = v186 * SQRT_2
+    let v194: f32 = v193 + v192
+    let v195: f32 = v193 - v192
+    let v196: f32 = (v194 * 0.5411961001461970) + v190
+    let v197: f32 = -(v194 * 0.5411961001461970) + v190
+    let v198: f32 = (v195 * 1.3065629648763764) + v191
+    let v199: f32 = -(v195 * 1.3065629648763764) + v191
+    let v200: f32 = (v196 * 0.5097955791041592) + v182
+    let v201: f32 = -(v196 * 0.5097955791041592) + v182
+    let v202: f32 = (v198 * 0.6013448869350453) + v184
+    let v203: f32 = -(v198 * 0.6013448869350453) + v184
+    let v204: f32 = (v199 * 0.8999762231364156) + v185
+    let v205: f32 = -(v199 * 0.8999762231364156) + v185
+    let v206: f32 = (v197 * 2.5629154477415055) + v183
+    let v207: f32 = -(v197 * 2.5629154477415055) + v183
+    let v208: f32 = (v200 * 0.5024192861881557) + v160
+    let v209: f32 = -(v200 * 0.5024192861881557) + v160
+    let v210: f32 = (v202 * 0.5224986149396889) + v162
+    let v211: f32 = -(v202 * 0.5224986149396889) + v162
+    let v212: f32 = (v204 * 0.5669440348163577) + v164
+    let v213: f32 = -(v204 * 0.5669440348163577) + v164
+    let v214: f32 = (v206 * 0.6468217833599901) + v166
+    let v215: f32 = -(v206 * 0.6468217833599901) + v166
+    let v216: f32 = (v207 * 0.7881546234512502) + v167
+    let v217: f32 = -(v207 * 0.7881546234512502) + v167
+    let v218: f32 = (v205 * 1.0606776859903471) + v165
+    let v219: f32 = -(v205 * 1.0606776859903471) + v165
+    let v220: f32 = (v203 * 1.7224470982383342) + v163
+    let v221: f32 = -(v203 * 1.7224470982383342) + v163
+    let v222: f32 = (v201 * 5.1011486186891553) + v161
+    let v223: f32 = -(v201 * 5.1011486186891553) + v161
+    let v224: f32 = (v208 * 0.5006029982351963) + v104
+    let v225: f32 = -(v208 * 0.5006029982351963) + v104
+    let v226: f32 = (v210 * 0.5054709598975436) + v106
+    let v227: f32 = -(v210 * 0.5054709598975436) + v106
+    let v228: f32 = (v212 * 0.5154473099226246) + v108
+    let v229: f32 = -(v212 * 0.5154473099226246) + v108
+    let v230: f32 = (v214 * 0.5310425910897841) + v110
+    let v231: f32 = -(v214 * 0.5310425910897841) + v110
+    let v232: f32 = (v216 * 0.5531038960344445) + v112
+    let v233: f32 = -(v216 * 0.5531038960344445) + v112
+    let v234: f32 = (v218 * 0.5829349682061339) + v114
+    let v235: f32 = -(v218 * 0.5829349682061339) + v114
+    let v236: f32 = (v220 * 0.6225041230356648) + v116
+    let v237: f32 = -(v220 * 0.6225041230356648) + v116
+    let v238: f32 = (v222 * 0.6748083414550057) + v118
+    let v239: f32 = -(v222 * 0.6748083414550057) + v118
+    let v240: f32 = (v223 * 0.7445362710022986) + v119
+    let v241: f32 = -(v223 * 0.7445362710022986) + v119
+    let v242: f32 = (v221 * 0.8393496454155268) + v117
+    let v243: f32 = -(v221 * 0.8393496454155268) + v117
+    let v244: f32 = (v219 * 0.9725682378619608) + v115
+    let v245: f32 = -(v219 * 0.9725682378619608) + v115
+    let v246: f32 = (v217 * 1.1694399334328847) + v113
+    let v247: f32 = -(v217 * 1.1694399334328847) + v113
+    let v248: f32 = (v215 * 1.4841646163141662) + v111
+    let v249: f32 = -(v215 * 1.4841646163141662) + v111
+    let v250: f32 = (v213 * 2.0577810099534108) + v109
+    let v251: f32 = -(v213 * 2.0577810099534108) + v109
+    let v252: f32 = (v211 * 3.4076084184687190) + v107
+    let v253: f32 = -(v211 * 3.4076084184687190) + v107
+    let v254: f32 = (v209 * 10.1900081235480329) + v105
+    let v255: f32 = -(v209 * 10.1900081235480329) + v105
+    data[off] = v224
+    data[off + 1 * stride] = v226
+    data[off + 2 * stride] = v228
+    data[off + 3 * stride] = v230
+    data[off + 4 * stride] = v232
+    data[off + 5 * stride] = v234
+    data[off + 6 * stride] = v236
+    data[off + 7 * stride] = v238
+    data[off + 8 * stride] = v240
+    data[off + 9 * stride] = v242
+    data[off + 10 * stride] = v244
+    data[off + 11 * stride] = v246
+    data[off + 12 * stride] = v248
+    data[off + 13 * stride] = v250
+    data[off + 14 * stride] = v252
+    data[off + 15 * stride] = v254
+    data[off + 16 * stride] = v255
+    data[off + 17 * stride] = v253
+    data[off + 18 * stride] = v251
+    data[off + 19 * stride] = v249
+    data[off + 20 * stride] = v247
+    data[off + 21 * stride] = v245
+    data[off + 22 * stride] = v243
+    data[off + 23 * stride] = v241
+    data[off + 24 * stride] = v239
+    data[off + 25 * stride] = v237
+    data[off + 26 * stride] = v235
+    data[off + 27 * stride] = v233
+    data[off + 28 * stride] = v231
+    data[off + 29 * stride] = v229
+    data[off + 30 * stride] = v227
+    data[off + 31 * stride] = v225
+}
+priv const WC_WEIGHTS_64: [f32; 32] = [
+    0.500150636020651, 0.5013584524464084, 0.5037887256810443, 0.5074711720725553,
+    0.5124514794082247, 0.5187927131053328, 0.52657731515427, 0.535909816907992,
+    0.5469204379855088, 0.5597698129470802, 0.57465518403266, 0.5918185358574165,
+    0.6115573478825099, 0.6342389366884031, 0.6603198078137061, 0.6903721282002123,
+    0.7251205223771985, 0.7654941649730891, 0.8127020908144905, 0.8683447152233481,
+    0.9345835970364075, 1.0144082649970547, 1.1120716205797176, 1.233832737976571,
+    1.3892939586328277, 1.5939722833856311, 1.8746759800084078, 2.282050068005162,
+    2.924628428158216, 4.084611078129248, 6.796750711673633, 20.373878167231453,
+]
+
+priv const WC_WEIGHTS_128: [f32; 64] = [
+    0.5000376519155477, 0.5003390374428216, 0.5009427176380873, 0.5018505174842379,
+    0.5030651913013697, 0.5045904432216454, 0.5064309549285542, 0.5085924210498143,
+    0.5110815927066812, 0.5139063298475396, 0.5170756631334912, 0.5205998663018917,
+    0.524490540114724, 0.5287607092074876, 0.5334249333971333, 0.538499435291984,
+    0.5440022463817783, 0.549953374183236, 0.5563749934898856, 0.5632916653417023,
+    0.5707305880121454, 0.5787218851348208, 0.5872989370937893, 0.5964987630244563,
+    0.606362462272146, 0.6169357260050706, 0.6282694319707711, 0.6404203382416639,
+    0.6534518953751283, 0.6674352009263413, 0.6824501259764195, 0.6985866506472291,
+    0.7159464549705746, 0.7346448236478627, 0.7548129391165311, 0.776600658233963,
+    0.8001798956216941, 0.8257487738627852, 0.8535367510066064, 0.8838110045596234,
+    0.9168844461846523, 0.9531258743921193, 0.9929729612675466, 1.036949040910389,
+    1.0856850642580145, 1.1399486751015042, 1.2006832557294167, 1.2690611716991191,
+    1.346557628206286, 1.4350550884414341, 1.5369941008524954, 1.6555965242641195,
+    1.7952052190778898, 1.961817848571166, 2.163957818751979, 2.4141600002500763,
+    2.7316450287739396, 3.147462191781909, 3.7152427383269746, 4.5362909369693565,
+    5.827688377844654, 8.153848602466814, 13.58429025728446, 40.744688103351834,
+]
+
+priv const WC_WEIGHTS_256: [f32; 128] = [
+    0.5000094125358878, 0.500084723455784, 0.5002354020255269, 0.5004615618093246,
+    0.5007633734146156, 0.5011410648064231, 0.5015949217281668, 0.502125288230386,
+    0.5027325673091954, 0.5034172216566842, 0.5041797745258774, 0.5050208107132756,
+    0.5059409776624396, 0.5069409866925212, 0.5080216143561264, 0.509183703931388,
+    0.5104281670536573, 0.5117559854927805, 0.5131682130825206, 0.5146659778093218,
+    0.516250484068288, 0.5179230150949777, 0.5196849355823947, 0.5215376944933958,
+    0.5234828280796439, 0.52552196311921, 0.5276568203859896, 0.5298892183652453,
+    0.5322210772308335, 0.5346544231010253, 0.537191392591309, 0.5398342376841637,
+    0.5425853309375497, 0.545447171055775, 0.5484223888484947, 0.551513753605893,
+    0.554724179920619, 0.5580567349898085, 0.5615146464335654, 0.5651013106696203,
+    0.5688203018875696, 0.5726753816701664, 0.5766705093136241, 0.5808098529038624,
+    0.5850978012111273, 0.58953897647151, 0.5941382481306648, 0.5989007476325463,
+    0.6038318843443582, 0.6089373627182432, 0.614223200800649, 0.6196957502119484,
+    0.6253617177319102, 0.6312281886412079, 0.6373026519855411, 0.6435930279473415,
+    0.6501076975307724, 0.6568555347890955, 0.6638459418498757, 0.6710888870233562,
+    0.6785949463131795, 0.6863753486870501, 0.6944420255086364, 0.7028076645818034,
+    0.7114857693151208, 0.7204907235796304, 0.7298378629074134, 0.7395435527641373,
+    0.749625274727372, 0.7601017215162176, 0.7709929019493761, 0.7823202570613161,
+    0.7941067887834509, 0.8063772028037925, 0.8191580674598145, 0.83247799080191,
+    0.8463678182968619, 0.860860854031955, 0.8759931087426972, 0.8918035785352535,
+    0.9083345588266809, 0.9256319988042384, 0.9437459026371479, 0.962730784794803,
+    0.9826461881778968, 1.0035572754078206, 1.0255355056139732, 1.048659411496106,
+    1.0730154944316674, 1.0986992590905857, 1.1258164135986009, 1.1544842669978943,
+    1.184833362908442, 1.217009397314603, 1.2511754798461228, 1.287514812536712,
+    1.326233878832723, 1.3675662599582539, 1.411777227500661, 1.459169302866857,
+    1.5100890297227016, 1.5649352798258847, 1.6241695131835794, 1.6883285509131505,
+    1.7580406092704062, 1.8340456094306077, 1.9172211551275689, 2.0086161135167564,
+    2.1094945286246385, 2.22139377701127, 2.346202662531156, 2.486267909203593,
+    2.644541877144861, 2.824791402350551, 3.0318994541759925, 3.2723115884254845,
+    3.5547153325075804, 3.891107790700307, 4.298537526449054, 4.802076008665048,
+    5.440166215091329, 6.274908408039339, 7.413566756422303, 9.058751453879703,
+    11.644627325175037, 16.300023088031555, 27.163977662448232, 81.48784219222516,
+]
+
+priv fn wc_weight(n: u64, i: u64) -> f32 {
+    if n == 64 { return WC_WEIGHTS_64[i] }
+    if n == 128 { return WC_WEIGHTS_128[i] }
+    WC_WEIGHTS_256[i]
+}
+
+priv fn idct_large(mut data: [f32], n: u64) {
+    if n == 32 {
+        idct_32(mut data, 0, 1)
+        return
+    }
+    let half: u64 = n / 2
+    let first: [f32; 128] = [0.0; 128]
+    let second: [f32; 128] = [0.0; 128]
+    for i in 0..half {
+        first[i] = data[i * 2]
+        second[i] = data[2 * i + 1]
+    }
+    idct_large(mut first, half)
+    let i: u64 = half - 1
+    while i > 0 {
+        second[i] += second[i - 1]
+        i -= 1
+    }
+    second[0] *= SQRT_2
+    idct_large(mut second, half)
+    for i in 0..half {
+        let mul: f32 = wc_weight(n, i)
+        data[i] = second[i] * mul + first[i]
+        data[n - i - 1] = -(second[i] * mul) + first[i]
+    }
+}
+
+priv fn idct_large_strided(mut data: [f32], off: u64, stride: u64, n: u64) {
+    let tmp: [f32; 256] = [0.0; 256]
+    for i in 0..n {
+        tmp[i] = data[off + i * stride]
+    }
+    idct_large(mut tmp, n)
+    for i in 0..n {
+        data[off + i * stride] = tmp[i]
+    }
+}
+
+priv fn idct_1d(mut data: [f32], off: u64, stride: u64, n: u64) {
+    if n == 2 {
+        idct_2(mut data, off, stride)
+    } else if n == 4 {
+        idct_4(mut data, off, stride)
+    } else if n == 8 {
+        idct_8(mut data, off, stride)
+    } else if n == 16 {
+        idct_16(mut data, off, stride)
+    } else if n == 32 {
+        idct_32(mut data, off, stride)
+    } else {
+        idct_large_strided(mut data, off, stride, n)
+    }
+}
+
+// ===== 2D IDCTs (idct2d.rs) =====
+
+priv fn transpose_square(mut data: [f32], n: u64) {
+    for i in 0..n {
+        for j in i + 1..n {
+            let tmp: f32 = data[i * n + j]
+            data[i * n + j] = data[j * n + i]
+            data[j * n + i] = tmp
+        }
+    }
+}
+
+// Square blocks: 1D IDCT on columns, transpose, 1D IDCT on columns (matches the
+// jxl-rs scalar operation order).
+priv fn idct2d_square(mut data: [f32], n: u64) {
+    for c in 0..n {
+        idct_1d(mut data, c, n, n)
+    }
+    transpose_square(mut data, n)
+    for c in 0..n {
+        idct_1d(mut data, c, n, n)
+    }
+}
+
+// Non-square wide blocks (rows < cols): 1D IDCT on each row (length cols), then on each
+// column (length rows). `rows` is the first dimension in the jxl-rs function name, `cols`
+// the second.
+priv fn idct2d_wide(mut data: [f32], rows: u64, cols: u64) {
+    for r in 0..rows {
+        idct_1d(mut data, r * cols, 1, cols)
+    }
+    for c in 0..cols {
+        idct_1d(mut data, c, cols, rows)
+    }
+}
+
+// Non-square tall blocks (rows > cols): the scalar form of the jxl-rs `_trh`/`_trq`
+// path (the SIMD transposes are identity permutations for one lane).
+priv fn idct_trh(mut data: [f32], off: u64, rows: u64, row_stride: u64) {
+    let half: u64 = rows / 2
+    let tmp: [f32; 256] = [0.0; 256]
+    for i in 0..half {
+        tmp[i] = data[off + row_stride * 2 * i]
+        tmp[half + i] = data[off + row_stride * (2 * i + 1)]
+    }
+    idct_1d(mut tmp, 0, 1, rows)
+    for i in 0..rows {
+        data[off + row_stride * i] = tmp[i]
+    }
+}
+
+priv fn idct_32_trq(mut data: [f32], off: u64, row_stride: u64) {
+    let tmp: [f32; 32] = [0.0; 32]
+    for j in 0..4 {
+        for r in 0..8 {
+            tmp[j * 8 + r] = data[off + row_stride * (4 * r + j)]
+        }
+    }
+    idct_32(mut tmp, 0, 1)
+    for k in 0..32 {
+        data[off + row_stride * k] = tmp[k]
+    }
+}
+
+priv fn idct2d_thin(mut data: [f32], rows: u64, cols: u64) {
+    for i in 0..rows {
+        idct_1d(mut data, i, rows, cols)
+    }
+    let nl: u64 = if rows == 32 && cols == 8 { 4 } else { 2 }
+    for i in 0..cols {
+        for j in i + 1..cols {
+            for l in 0..nl {
+                let a: u64 = i * rows + j + l * cols
+                let b: u64 = j * rows + i + l * cols
+                let tmp: f32 = data[a]
+                data[a] = data[b]
+                data[b] = tmp
+            }
+        }
+    }
+    for i in 0..cols {
+        if rows == 32 && cols == 8 {
+            idct_32_trq(mut data, i, cols)
+        } else {
+            idct_trh(mut data, i, rows, cols)
+        }
+    }
+}
+
+pub fn idct2d_2_2(mut data: [f32]) -> () {
+    idct2d_square(mut data, 2)
+}
+pub fn idct2d_4_4(mut data: [f32]) -> () {
+    idct2d_square(mut data, 4)
+}
+pub fn idct2d_4_8(mut data: [f32]) -> () {
+    idct2d_wide(mut data, 4, 8)
+}
+pub fn idct2d_8_4(mut data: [f32]) -> () {
+    idct2d_thin(mut data, 8, 4)
+}
+pub fn idct2d_8_8(mut data: [f32]) -> () {
+    idct2d_square(mut data, 8)
+}
+pub fn idct2d_8_16(mut data: [f32]) -> () {
+    idct2d_wide(mut data, 8, 16)
+}
+pub fn idct2d_8_32(mut data: [f32]) -> () {
+    idct2d_wide(mut data, 8, 32)
+}
+pub fn idct2d_16_8(mut data: [f32]) -> () {
+    idct2d_thin(mut data, 16, 8)
+}
+pub fn idct2d_16_16(mut data: [f32]) -> () {
+    idct2d_square(mut data, 16)
+}
+pub fn idct2d_16_32(mut data: [f32]) -> () {
+    idct2d_wide(mut data, 16, 32)
+}
+pub fn idct2d_32_8(mut data: [f32]) -> () {
+    idct2d_thin(mut data, 32, 8)
+}
+pub fn idct2d_32_16(mut data: [f32]) -> () {
+    idct2d_thin(mut data, 32, 16)
+}
+pub fn idct2d_32_32(mut data: [f32]) -> () {
+    idct2d_square(mut data, 32)
+}
+pub fn idct2d_64_64(mut data: [f32]) -> () {
+    idct2d_square(mut data, 64)
+}
+pub fn idct2d_64_32(mut data: [f32]) -> () {
+    idct2d_thin(mut data, 64, 32)
+}
+pub fn idct2d_32_64(mut data: [f32]) -> () {
+    idct2d_wide(mut data, 32, 64)
+}
+pub fn idct2d_128_128(mut data: [f32]) -> () {
+    idct2d_square(mut data, 128)
+}
+pub fn idct2d_128_64(mut data: [f32]) -> () {
+    idct2d_thin(mut data, 128, 64)
+}
+pub fn idct2d_64_128(mut data: [f32]) -> () {
+    idct2d_wide(mut data, 64, 128)
+}
+pub fn idct2d_256_256(mut data: [f32]) -> () {
+    idct2d_square(mut data, 256)
+}
+pub fn idct2d_256_128(mut data: [f32]) -> () {
+    idct2d_thin(mut data, 256, 128)
+}
+pub fn idct2d_128_256(mut data: [f32]) -> () {
+    idct2d_wide(mut data, 128, 256)
+}
+
+// ===== 1D reinterpreting DCTs (reinterpreting_dct2.rs, _4.rs, _8.rs, _16.rs, _32.rs) =====
+
+priv fn reinterpreting_dct_2(mut data: [f32], off: u64, stride: u64) {
+    let v0: f32 = data[off]
+    let v1: f32 = data[off + stride]
+    let v2: f32 = v0 + v1
+    let v3: f32 = v0 - v1
+    data[off] = v2 * 0.500000
+    data[off + stride] = v3 * 0.554469
+}
+
+priv fn reinterpreting_dct_4(mut data: [f32], off: u64, stride: u64) {
+    let v0: f32 = data[off]
+    let v1: f32 = data[off + 1 * stride]
+    let v2: f32 = data[off + 2 * stride]
+    let v3: f32 = data[off + 3 * stride]
+    let v4: f32 = v0 + v3
+    let v5: f32 = v1 + v2
+    let v6: f32 = v4 + v5
+    let v7: f32 = v4 - v5
+    let v8: f32 = v0 - v3
+    let v9: f32 = v1 - v2
+    let v10: f32 = v8 * 0.5411961001461970
+    let v11: f32 = v9 * 1.3065629648763764
+    let v12: f32 = v10 + v11
+    let v13: f32 = v10 - v11
+    let v14: f32 = (v12 * SQRT_2) + v13
+    data[off] = v6 * 0.250000
+    data[off + 1 * stride] = v14 * 0.256440
+    data[off + 2 * stride] = v7 * 0.277234
+    data[off + 3 * stride] = v13 * 0.317640
+}
+priv fn reinterpreting_dct_8(mut data: [f32], off: u64, stride: u64) {
+    let v0: f32 = data[off]
+    let v1: f32 = data[off + 1 * stride]
+    let v2: f32 = data[off + 2 * stride]
+    let v3: f32 = data[off + 3 * stride]
+    let v4: f32 = data[off + 4 * stride]
+    let v5: f32 = data[off + 5 * stride]
+    let v6: f32 = data[off + 6 * stride]
+    let v7: f32 = data[off + 7 * stride]
+    let v8: f32 = v0 + v7
+    let v9: f32 = v1 + v6
+    let v10: f32 = v2 + v5
+    let v11: f32 = v3 + v4
+    let v12: f32 = v8 + v11
+    let v13: f32 = v9 + v10
+    let v14: f32 = v12 + v13
+    let v15: f32 = v12 - v13
+    let v16: f32 = v8 - v11
+    let v17: f32 = v9 - v10
+    let v18: f32 = v16 * 0.5411961001461970
+    let v19: f32 = v17 * 1.3065629648763764
+    let v20: f32 = v18 + v19
+    let v21: f32 = v18 - v19
+    let v22: f32 = (v20 * SQRT_2) + v21
+    let v23: f32 = v0 - v7
+    let v24: f32 = v1 - v6
+    let v25: f32 = v2 - v5
+    let v26: f32 = v3 - v4
+    let v27: f32 = v23 * 0.5097955791041592
+    let v28: f32 = v24 * 0.6013448869350453
+    let v29: f32 = v25 * 0.8999762231364156
+    let v30: f32 = v26 * 2.5629154477415055
+    let v31: f32 = v27 + v30
+    let v32: f32 = v28 + v29
+    let v33: f32 = v31 + v32
+    let v34: f32 = v31 - v32
+    let v35: f32 = v27 - v30
+    let v36: f32 = v28 - v29
+    let v37: f32 = v35 * 0.5411961001461970
+    let v38: f32 = v36 * 1.3065629648763764
+    let v39: f32 = v37 + v38
+    let v40: f32 = v37 - v38
+    let v41: f32 = (v39 * SQRT_2) + v40
+    let v42: f32 = (v33 * SQRT_2) + v41
+    let v43: f32 = v41 + v34
+    let v44: f32 = v34 + v40
+    data[off] = v14 * 0.125000
+    data[off + 1 * stride] = v42 * 0.125794
+    data[off + 2 * stride] = v22 * 0.128220
+    data[off + 3 * stride] = v43 * 0.132413
+    data[off + 4 * stride] = v15 * 0.138617
+    data[off + 5 * stride] = v44 * 0.147222
+    data[off + 6 * stride] = v21 * 0.158820
+    data[off + 7 * stride] = v40 * 0.174311
+}
+priv fn reinterpreting_dct_16(mut data: [f32], off: u64, stride: u64) {
+    let v0: f32 = data[off]
+    let v1: f32 = data[off + 1 * stride]
+    let v2: f32 = data[off + 2 * stride]
+    let v3: f32 = data[off + 3 * stride]
+    let v4: f32 = data[off + 4 * stride]
+    let v5: f32 = data[off + 5 * stride]
+    let v6: f32 = data[off + 6 * stride]
+    let v7: f32 = data[off + 7 * stride]
+    let v8: f32 = data[off + 8 * stride]
+    let v9: f32 = data[off + 9 * stride]
+    let v10: f32 = data[off + 10 * stride]
+    let v11: f32 = data[off + 11 * stride]
+    let v12: f32 = data[off + 12 * stride]
+    let v13: f32 = data[off + 13 * stride]
+    let v14: f32 = data[off + 14 * stride]
+    let v15: f32 = data[off + 15 * stride]
+    let v16: f32 = v0 + v15
+    let v17: f32 = v1 + v14
+    let v18: f32 = v2 + v13
+    let v19: f32 = v3 + v12
+    let v20: f32 = v4 + v11
+    let v21: f32 = v5 + v10
+    let v22: f32 = v6 + v9
+    let v23: f32 = v7 + v8
+    let v24: f32 = v16 + v23
+    let v25: f32 = v17 + v22
+    let v26: f32 = v18 + v21
+    let v27: f32 = v19 + v20
+    let v28: f32 = v24 + v27
+    let v29: f32 = v25 + v26
+    let v30: f32 = v28 + v29
+    let v31: f32 = v28 - v29
+    let v32: f32 = v24 - v27
+    let v33: f32 = v25 - v26
+    let v34: f32 = v32 * 0.5411961001461970
+    let v35: f32 = v33 * 1.3065629648763764
+    let v36: f32 = v34 + v35
+    let v37: f32 = v34 - v35
+    let v38: f32 = (v36 * SQRT_2) + v37
+    let v39: f32 = v16 - v23
+    let v40: f32 = v17 - v22
+    let v41: f32 = v18 - v21
+    let v42: f32 = v19 - v20
+    let v43: f32 = v39 * 0.5097955791041592
+    let v44: f32 = v40 * 0.6013448869350453
+    let v45: f32 = v41 * 0.8999762231364156
+    let v46: f32 = v42 * 2.5629154477415055
+    let v47: f32 = v43 + v46
+    let v48: f32 = v44 + v45
+    let v49: f32 = v47 + v48
+    let v50: f32 = v47 - v48
+    let v51: f32 = v43 - v46
+    let v52: f32 = v44 - v45
+    let v53: f32 = v51 * 0.5411961001461970
+    let v54: f32 = v52 * 1.3065629648763764
+    let v55: f32 = v53 + v54
+    let v56: f32 = v53 - v54
+    let v57: f32 = (v55 * SQRT_2) + v56
+    let v58: f32 = (v49 * SQRT_2) + v57
+    let v59: f32 = v57 + v50
+    let v60: f32 = v50 + v56
+    let v61: f32 = v0 - v15
+    let v62: f32 = v1 - v14
+    let v63: f32 = v2 - v13
+    let v64: f32 = v3 - v12
+    let v65: f32 = v4 - v11
+    let v66: f32 = v5 - v10
+    let v67: f32 = v6 - v9
+    let v68: f32 = v7 - v8
+    let v69: f32 = v61 * 0.5024192861881557
+    let v70: f32 = v62 * 0.5224986149396889
+    let v71: f32 = v63 * 0.5669440348163577
+    let v72: f32 = v64 * 0.6468217833599901
+    let v73: f32 = v65 * 0.7881546234512502
+    let v74: f32 = v66 * 1.0606776859903471
+    let v75: f32 = v67 * 1.7224470982383342
+    let v76: f32 = v68 * 5.1011486186891553
+    let v77: f32 = v69 + v76
+    let v78: f32 = v70 + v75
+    let v79: f32 = v71 + v74
+    let v80: f32 = v72 + v73
+    let v81: f32 = v77 + v80
+    let v82: f32 = v78 + v79
+    let v83: f32 = v81 + v82
+    let v84: f32 = v81 - v82
+    let v85: f32 = v77 - v80
+    let v86: f32 = v78 - v79
+    let v87: f32 = v85 * 0.5411961001461970
+    let v88: f32 = v86 * 1.3065629648763764
+    let v89: f32 = v87 + v88
+    let v90: f32 = v87 - v88
+    let v91: f32 = (v89 * SQRT_2) + v90
+    let v92: f32 = v69 - v76
+    let v93: f32 = v70 - v75
+    let v94: f32 = v71 - v74
+    let v95: f32 = v72 - v73
+    let v96: f32 = v92 * 0.5097955791041592
+    let v97: f32 = v93 * 0.6013448869350453
+    let v98: f32 = v94 * 0.8999762231364156
+    let v99: f32 = v95 * 2.5629154477415055
+    let v100: f32 = v96 + v99
+    let v101: f32 = v97 + v98
+    let v102: f32 = v100 + v101
+    let v103: f32 = v100 - v101
+    let v104: f32 = v96 - v99
+    let v105: f32 = v97 - v98
+    let v106: f32 = v104 * 0.5411961001461970
+    let v107: f32 = v105 * 1.3065629648763764
+    let v108: f32 = v106 + v107
+    let v109: f32 = v106 - v107
+    let v110: f32 = (v108 * SQRT_2) + v109
+    let v111: f32 = (v102 * SQRT_2) + v110
+    let v112: f32 = v110 + v103
+    let v113: f32 = v103 + v109
+    let v114: f32 = (v83 * SQRT_2) + v111
+    let v115: f32 = v111 + v91
+    let v116: f32 = v91 + v112
+    let v117: f32 = v112 + v84
+    let v118: f32 = v84 + v113
+    let v119: f32 = v113 + v90
+    let v120: f32 = v90 + v109
+    data[off] = v30 * 0.062500
+    data[off + 1 * stride] = v114 * 0.062599
+    data[off + 2 * stride] = v58 * 0.062897
+    data[off + 3 * stride] = v115 * 0.063398
+    data[off + 4 * stride] = v38 * 0.064110
+    data[off + 5 * stride] = v116 * 0.065042
+    data[off + 6 * stride] = v59 * 0.066206
+    data[off + 7 * stride] = v117 * 0.067622
+    data[off + 8 * stride] = v31 * 0.069309
+    data[off + 9 * stride] = v118 * 0.071294
+    data[off + 10 * stride] = v60 * 0.073611
+    data[off + 11 * stride] = v119 * 0.076300
+    data[off + 12 * stride] = v37 * 0.079410
+    data[off + 13 * stride] = v120 * 0.083003
+    data[off + 14 * stride] = v56 * 0.087156
+    data[off + 15 * stride] = v109 * 0.091963
+}
+priv fn reinterpreting_dct_32(mut data: [f32], off: u64, stride: u64) {
+    let v0: f32 = data[off]
+    let v1: f32 = data[off + 1 * stride]
+    let v2: f32 = data[off + 2 * stride]
+    let v3: f32 = data[off + 3 * stride]
+    let v4: f32 = data[off + 4 * stride]
+    let v5: f32 = data[off + 5 * stride]
+    let v6: f32 = data[off + 6 * stride]
+    let v7: f32 = data[off + 7 * stride]
+    let v8: f32 = data[off + 8 * stride]
+    let v9: f32 = data[off + 9 * stride]
+    let v10: f32 = data[off + 10 * stride]
+    let v11: f32 = data[off + 11 * stride]
+    let v12: f32 = data[off + 12 * stride]
+    let v13: f32 = data[off + 13 * stride]
+    let v14: f32 = data[off + 14 * stride]
+    let v15: f32 = data[off + 15 * stride]
+    let v16: f32 = data[off + 16 * stride]
+    let v17: f32 = data[off + 17 * stride]
+    let v18: f32 = data[off + 18 * stride]
+    let v19: f32 = data[off + 19 * stride]
+    let v20: f32 = data[off + 20 * stride]
+    let v21: f32 = data[off + 21 * stride]
+    let v22: f32 = data[off + 22 * stride]
+    let v23: f32 = data[off + 23 * stride]
+    let v24: f32 = data[off + 24 * stride]
+    let v25: f32 = data[off + 25 * stride]
+    let v26: f32 = data[off + 26 * stride]
+    let v27: f32 = data[off + 27 * stride]
+    let v28: f32 = data[off + 28 * stride]
+    let v29: f32 = data[off + 29 * stride]
+    let v30: f32 = data[off + 30 * stride]
+    let v31: f32 = data[off + 31 * stride]
+    let v32: f32 = v0 + v31
+    let v33: f32 = v1 + v30
+    let v34: f32 = v2 + v29
+    let v35: f32 = v3 + v28
+    let v36: f32 = v4 + v27
+    let v37: f32 = v5 + v26
+    let v38: f32 = v6 + v25
+    let v39: f32 = v7 + v24
+    let v40: f32 = v8 + v23
+    let v41: f32 = v9 + v22
+    let v42: f32 = v10 + v21
+    let v43: f32 = v11 + v20
+    let v44: f32 = v12 + v19
+    let v45: f32 = v13 + v18
+    let v46: f32 = v14 + v17
+    let v47: f32 = v15 + v16
+    let v48: f32 = v32 + v47
+    let v49: f32 = v33 + v46
+    let v50: f32 = v34 + v45
+    let v51: f32 = v35 + v44
+    let v52: f32 = v36 + v43
+    let v53: f32 = v37 + v42
+    let v54: f32 = v38 + v41
+    let v55: f32 = v39 + v40
+    let v56: f32 = v48 + v55
+    let v57: f32 = v49 + v54
+    let v58: f32 = v50 + v53
+    let v59: f32 = v51 + v52
+    let v60: f32 = v56 + v59
+    let v61: f32 = v57 + v58
+    let v62: f32 = v60 + v61
+    let v63: f32 = v60 - v61
+    let v64: f32 = v56 - v59
+    let v65: f32 = v57 - v58
+    let v66: f32 = v64 * 0.5411961001461970
+    let v67: f32 = v65 * 1.3065629648763764
+    let v68: f32 = v66 + v67
+    let v69: f32 = v66 - v67
+    let v70: f32 = (v68 * SQRT_2) + v69
+    let v71: f32 = v48 - v55
+    let v72: f32 = v49 - v54
+    let v73: f32 = v50 - v53
+    let v74: f32 = v51 - v52
+    let v75: f32 = v71 * 0.5097955791041592
+    let v76: f32 = v72 * 0.6013448869350453
+    let v77: f32 = v73 * 0.8999762231364156
+    let v78: f32 = v74 * 2.5629154477415055
+    let v79: f32 = v75 + v78
+    let v80: f32 = v76 + v77
+    let v81: f32 = v79 + v80
+    let v82: f32 = v79 - v80
+    let v83: f32 = v75 - v78
+    let v84: f32 = v76 - v77
+    let v85: f32 = v83 * 0.5411961001461970
+    let v86: f32 = v84 * 1.3065629648763764
+    let v87: f32 = v85 + v86
+    let v88: f32 = v85 - v86
+    let v89: f32 = (v87 * SQRT_2) + v88
+    let v90: f32 = (v81 * SQRT_2) + v89
+    let v91: f32 = v89 + v82
+    let v92: f32 = v82 + v88
+    let v93: f32 = v32 - v47
+    let v94: f32 = v33 - v46
+    let v95: f32 = v34 - v45
+    let v96: f32 = v35 - v44
+    let v97: f32 = v36 - v43
+    let v98: f32 = v37 - v42
+    let v99: f32 = v38 - v41
+    let v100: f32 = v39 - v40
+    let v101: f32 = v93 * 0.5024192861881557
+    let v102: f32 = v94 * 0.5224986149396889
+    let v103: f32 = v95 * 0.5669440348163577
+    let v104: f32 = v96 * 0.6468217833599901
+    let v105: f32 = v97 * 0.7881546234512502
+    let v106: f32 = v98 * 1.0606776859903471
+    let v107: f32 = v99 * 1.7224470982383342
+    let v108: f32 = v100 * 5.1011486186891553
+    let v109: f32 = v101 + v108
+    let v110: f32 = v102 + v107
+    let v111: f32 = v103 + v106
+    let v112: f32 = v104 + v105
+    let v113: f32 = v109 + v112
+    let v114: f32 = v110 + v111
+    let v115: f32 = v113 + v114
+    let v116: f32 = v113 - v114
+    let v117: f32 = v109 - v112
+    let v118: f32 = v110 - v111
+    let v119: f32 = v117 * 0.5411961001461970
+    let v120: f32 = v118 * 1.3065629648763764
+    let v121: f32 = v119 + v120
+    let v122: f32 = v119 - v120
+    let v123: f32 = (v121 * SQRT_2) + v122
+    let v124: f32 = v101 - v108
+    let v125: f32 = v102 - v107
+    let v126: f32 = v103 - v106
+    let v127: f32 = v104 - v105
+    let v128: f32 = v124 * 0.5097955791041592
+    let v129: f32 = v125 * 0.6013448869350453
+    let v130: f32 = v126 * 0.8999762231364156
+    let v131: f32 = v127 * 2.5629154477415055
+    let v132: f32 = v128 + v131
+    let v133: f32 = v129 + v130
+    let v134: f32 = v132 + v133
+    let v135: f32 = v132 - v133
+    let v136: f32 = v128 - v131
+    let v137: f32 = v129 - v130
+    let v138: f32 = v136 * 0.5411961001461970
+    let v139: f32 = v137 * 1.3065629648763764
+    let v140: f32 = v138 + v139
+    let v141: f32 = v138 - v139
+    let v142: f32 = (v140 * SQRT_2) + v141
+    let v143: f32 = (v134 * SQRT_2) + v142
+    let v144: f32 = v142 + v135
+    let v145: f32 = v135 + v141
+    let v146: f32 = (v115 * SQRT_2) + v143
+    let v147: f32 = v143 + v123
+    let v148: f32 = v123 + v144
+    let v149: f32 = v144 + v116
+    let v150: f32 = v116 + v145
+    let v151: f32 = v145 + v122
+    let v152: f32 = v122 + v141
+    let v153: f32 = v0 - v31
+    let v154: f32 = v1 - v30
+    let v155: f32 = v2 - v29
+    let v156: f32 = v3 - v28
+    let v157: f32 = v4 - v27
+    let v158: f32 = v5 - v26
+    let v159: f32 = v6 - v25
+    let v160: f32 = v7 - v24
+    let v161: f32 = v8 - v23
+    let v162: f32 = v9 - v22
+    let v163: f32 = v10 - v21
+    let v164: f32 = v11 - v20
+    let v165: f32 = v12 - v19
+    let v166: f32 = v13 - v18
+    let v167: f32 = v14 - v17
+    let v168: f32 = v15 - v16
+    let v169: f32 = v153 * 0.5006029982351963
+    let v170: f32 = v154 * 0.5054709598975436
+    let v171: f32 = v155 * 0.5154473099226246
+    let v172: f32 = v156 * 0.5310425910897841
+    let v173: f32 = v157 * 0.5531038960344445
+    let v174: f32 = v158 * 0.5829349682061339
+    let v175: f32 = v159 * 0.6225041230356648
+    let v176: f32 = v160 * 0.6748083414550057
+    let v177: f32 = v161 * 0.7445362710022986
+    let v178: f32 = v162 * 0.8393496454155268
+    let v179: f32 = v163 * 0.9725682378619608
+    let v180: f32 = v164 * 1.1694399334328847
+    let v181: f32 = v165 * 1.4841646163141662
+    let v182: f32 = v166 * 2.0577810099534108
+    let v183: f32 = v167 * 3.4076084184687190
+    let v184: f32 = v168 * 10.1900081235480329
+    let v185: f32 = v169 + v184
+    let v186: f32 = v170 + v183
+    let v187: f32 = v171 + v182
+    let v188: f32 = v172 + v181
+    let v189: f32 = v173 + v180
+    let v190: f32 = v174 + v179
+    let v191: f32 = v175 + v178
+    let v192: f32 = v176 + v177
+    let v193: f32 = v185 + v192
+    let v194: f32 = v186 + v191
+    let v195: f32 = v187 + v190
+    let v196: f32 = v188 + v189
+    let v197: f32 = v193 + v196
+    let v198: f32 = v194 + v195
+    let v199: f32 = v197 + v198
+    let v200: f32 = v197 - v198
+    let v201: f32 = v193 - v196
+    let v202: f32 = v194 - v195
+    let v203: f32 = v201 * 0.5411961001461970
+    let v204: f32 = v202 * 1.3065629648763764
+    let v205: f32 = v203 + v204
+    let v206: f32 = v203 - v204
+    let v207: f32 = (v205 * SQRT_2) + v206
+    let v208: f32 = v185 - v192
+    let v209: f32 = v186 - v191
+    let v210: f32 = v187 - v190
+    let v211: f32 = v188 - v189
+    let v212: f32 = v208 * 0.5097955791041592
+    let v213: f32 = v209 * 0.6013448869350453
+    let v214: f32 = v210 * 0.8999762231364156
+    let v215: f32 = v211 * 2.5629154477415055
+    let v216: f32 = v212 + v215
+    let v217: f32 = v213 + v214
+    let v218: f32 = v216 + v217
+    let v219: f32 = v216 - v217
+    let v220: f32 = v212 - v215
+    let v221: f32 = v213 - v214
+    let v222: f32 = v220 * 0.5411961001461970
+    let v223: f32 = v221 * 1.3065629648763764
+    let v224: f32 = v222 + v223
+    let v225: f32 = v222 - v223
+    let v226: f32 = (v224 * SQRT_2) + v225
+    let v227: f32 = (v218 * SQRT_2) + v226
+    let v228: f32 = v226 + v219
+    let v229: f32 = v219 + v225
+    let v230: f32 = v169 - v184
+    let v231: f32 = v170 - v183
+    let v232: f32 = v171 - v182
+    let v233: f32 = v172 - v181
+    let v234: f32 = v173 - v180
+    let v235: f32 = v174 - v179
+    let v236: f32 = v175 - v178
+    let v237: f32 = v176 - v177
+    let v238: f32 = v230 * 0.5024192861881557
+    let v239: f32 = v231 * 0.5224986149396889
+    let v240: f32 = v232 * 0.5669440348163577
+    let v241: f32 = v233 * 0.6468217833599901
+    let v242: f32 = v234 * 0.7881546234512502
+    let v243: f32 = v235 * 1.0606776859903471
+    let v244: f32 = v236 * 1.7224470982383342
+    let v245: f32 = v237 * 5.1011486186891553
+    let v246: f32 = v238 + v245
+    let v247: f32 = v239 + v244
+    let v248: f32 = v240 + v243
+    let v249: f32 = v241 + v242
+    let v250: f32 = v246 + v249
+    let v251: f32 = v247 + v248
+    let v252: f32 = v250 + v251
+    let v253: f32 = v250 - v251
+    let v254: f32 = v246 - v249
+    let v255: f32 = v247 - v248
+    let v256: f32 = v254 * 0.5411961001461970
+    let v257: f32 = v255 * 1.3065629648763764
+    let v258: f32 = v256 + v257
+    let v259: f32 = v256 - v257
+    let v260: f32 = (v258 * SQRT_2) + v259
+    let v261: f32 = v238 - v245
+    let v262: f32 = v239 - v244
+    let v263: f32 = v240 - v243
+    let v264: f32 = v241 - v242
+    let v265: f32 = v261 * 0.5097955791041592
+    let v266: f32 = v262 * 0.6013448869350453
+    let v267: f32 = v263 * 0.8999762231364156
+    let v268: f32 = v264 * 2.5629154477415055
+    let v269: f32 = v265 + v268
+    let v270: f32 = v266 + v267
+    let v271: f32 = v269 + v270
+    let v272: f32 = v269 - v270
+    let v273: f32 = v265 - v268
+    let v274: f32 = v266 - v267
+    let v275: f32 = v273 * 0.5411961001461970
+    let v276: f32 = v274 * 1.3065629648763764
+    let v277: f32 = v275 + v276
+    let v278: f32 = v275 - v276
+    let v279: f32 = (v277 * SQRT_2) + v278
+    let v280: f32 = (v271 * SQRT_2) + v279
+    let v281: f32 = v279 + v272
+    let v282: f32 = v272 + v278
+    let v283: f32 = (v252 * SQRT_2) + v280
+    let v284: f32 = v280 + v260
+    let v285: f32 = v260 + v281
+    let v286: f32 = v281 + v253
+    let v287: f32 = v253 + v282
+    let v288: f32 = v282 + v259
+    let v289: f32 = v259 + v278
+    let v290: f32 = (v199 * SQRT_2) + v283
+    let v291: f32 = v283 + v227
+    let v292: f32 = v227 + v284
+    let v293: f32 = v284 + v207
+    let v294: f32 = v207 + v285
+    let v295: f32 = v285 + v228
+    let v296: f32 = v228 + v286
+    let v297: f32 = v286 + v200
+    let v298: f32 = v200 + v287
+    let v299: f32 = v287 + v229
+    let v300: f32 = v229 + v288
+    let v301: f32 = v288 + v206
+    let v302: f32 = v206 + v289
+    let v303: f32 = v289 + v225
+    let v304: f32 = v225 + v278
+    data[off] = v62 * 0.031250
+    data[off + 1 * stride] = v290 * 0.031262
+    data[off + 2 * stride] = v146 * 0.031299
+    data[off + 3 * stride] = v291 * 0.031361
+    data[off + 4 * stride] = v90 * 0.031449
+    data[off + 5 * stride] = v292 * 0.031561
+    data[off + 6 * stride] = v147 * 0.031699
+    data[off + 7 * stride] = v293 * 0.031864
+    data[off + 8 * stride] = v70 * 0.032055
+    data[off + 9 * stride] = v294 * 0.032274
+    data[off + 10 * stride] = v148 * 0.032521
+    data[off + 11 * stride] = v295 * 0.032797
+    data[off + 12 * stride] = v91 * 0.033103
+    data[off + 13 * stride] = v296 * 0.033441
+    data[off + 14 * stride] = v149 * 0.033811
+    data[off + 15 * stride] = v297 * 0.034215
+    data[off + 16 * stride] = v63 * 0.034654
+    data[off + 17 * stride] = v298 * 0.035131
+    data[off + 18 * stride] = v150 * 0.035647
+    data[off + 19 * stride] = v299 * 0.036204
+    data[off + 20 * stride] = v92 * 0.036806
+    data[off + 21 * stride] = v300 * 0.037453
+    data[off + 22 * stride] = v151 * 0.038150
+    data[off + 23 * stride] = v301 * 0.038899
+    data[off + 24 * stride] = v69 * 0.039705
+    data[off + 25 * stride] = v302 * 0.040571
+    data[off + 26 * stride] = v152 * 0.041502
+    data[off + 27 * stride] = v303 * 0.042502
+    data[off + 28 * stride] = v88 * 0.043578
+    data[off + 29 * stride] = v304 * 0.044735
+    data[off + 30 * stride] = v141 * 0.045981
+    data[off + 31 * stride] = v278 * 0.047324
+}
+
+priv fn reinterpreting_dct_1d(mut data: [f32], off: u64, stride: u64, n: u64) {
+    if n == 2 {
+        reinterpreting_dct_2(mut data, off, stride)
+    } else if n == 4 {
+        reinterpreting_dct_4(mut data, off, stride)
+    } else if n == 8 {
+        reinterpreting_dct_8(mut data, off, stride)
+    } else if n == 16 {
+        reinterpreting_dct_16(mut data, off, stride)
+    } else if n == 32 {
+        reinterpreting_dct_32(mut data, off, stride)
+    }
+}
+
+// ===== 2D reinterpreting DCTs (reinterpreting_dct2d.rs) =====
+
+// Computes the 2D reinterpreting DCT of an `h` x `w` block in `data`, matching the scalar
+// jxl-rs path (including the `_trh` layout for tall blocks and the transpose for h >= w),
+// and writes the low frequency coefficients into `output` at stride max(h, w) * 8.
+priv fn reinterpreting_dct_trh(mut data: [f32], off: u64, h: u64, w: u64) {
+    let tmp: [f32; 32] = [0.0; 32]
+    for k in 0..h {
+        tmp[k] = data[off + w * k]
+    }
+    reinterpreting_dct_1d(mut tmp, 0, 1, h)
+    let half: u64 = h / 2
+    for k in 0..half {
+        data[off + w * (2 * k)] = tmp[k]
+        data[off + w * (2 * k + 1)] = tmp[half + k]
+    }
+}
+
+priv fn reinterpreting_dct2d(mut data: [f32], mut output: [f32], h: u64, w: u64) {
+    if h == 1 || w == 1 {
+        reinterpreting_dct_1d(mut data, 0, 1, h * w)
+    } else if h == w {
+        // Square: column pass, transpose, column pass (jxl-rs scalar order).
+        for c in 0..w {
+            reinterpreting_dct_1d(mut data, c, w, h)
+        }
+        transpose_square(mut data, h)
+        for c in 0..w {
+            reinterpreting_dct_1d(mut data, c, w, h)
+        }
+    } else if h < w {
+        // Wide: row pass, then column pass.
+        for r in 0..h {
+            reinterpreting_dct_1d(mut data, r * w, 1, w)
+        }
+        for c in 0..w {
+            reinterpreting_dct_1d(mut data, c, w, h)
+        }
+    } else {
+        // Tall: scalar form of the jxl-rs `_trh` path.
+        for i in 0..w {
+            reinterpreting_dct_trh(mut data, i, h, w)
+        }
+        for l in 0..2 {
+            for i in 0..w {
+                for j in i + 1..w {
+                    let a: u64 = i * h + j + l * w
+                    let b: u64 = j * h + i + l * w
+                    let tmp: f32 = data[a]
+                    data[a] = data[b]
+                    data[b] = tmp
+                }
+                reinterpreting_dct_1d(mut data, i + l * w, h, w)
+            }
+        }
+    }
+    if h < w {
+        let stride: u64 = w * 8
+        for r in 0..h {
+            for c in 0..w {
+                output[r * stride + c] = data[r * w + c]
+            }
+        }
+    } else {
+        let stride: u64 = h * 8
+        for r in 0..w {
+            for c in 0..h {
+                output[r * stride + c] = data[r * h + c]
+            }
+        }
+    }
+}
+
+pub fn reinterpreting_dct2d_1_2(mut data: [f32], mut output: [f32]) {
+    reinterpreting_dct2d(mut data, mut output, 1, 2)
+}
+
+pub fn reinterpreting_dct2d_2_1(mut data: [f32], mut output: [f32]) {
+    reinterpreting_dct2d(mut data, mut output, 2, 1)
+}
+
+pub fn reinterpreting_dct2d_1_4(mut data: [f32], mut output: [f32]) {
+    reinterpreting_dct2d(mut data, mut output, 1, 4)
+}
+
+pub fn reinterpreting_dct2d_4_1(mut data: [f32], mut output: [f32]) {
+    reinterpreting_dct2d(mut data, mut output, 4, 1)
+}
+
+pub fn reinterpreting_dct2d_2_2(mut data: [f32], mut output: [f32]) {
+    reinterpreting_dct2d(mut data, mut output, 2, 2)
+}
+
+pub fn reinterpreting_dct2d_2_4(mut data: [f32], mut output: [f32]) {
+    reinterpreting_dct2d(mut data, mut output, 2, 4)
+}
+
+pub fn reinterpreting_dct2d_4_2(mut data: [f32], mut output: [f32]) {
+    reinterpreting_dct2d(mut data, mut output, 4, 2)
+}
+
+pub fn reinterpreting_dct2d_4_4(mut data: [f32], mut output: [f32]) {
+    reinterpreting_dct2d(mut data, mut output, 4, 4)
+}
+
+pub fn reinterpreting_dct2d_8_4(mut data: [f32], mut output: [f32]) {
+    reinterpreting_dct2d(mut data, mut output, 8, 4)
+}
+
+pub fn reinterpreting_dct2d_4_8(mut data: [f32], mut output: [f32]) {
+    reinterpreting_dct2d(mut data, mut output, 4, 8)
+}
+
+pub fn reinterpreting_dct2d_8_8(mut data: [f32], mut output: [f32]) {
+    reinterpreting_dct2d(mut data, mut output, 8, 8)
+}
+
+pub fn reinterpreting_dct2d_8_16(mut data: [f32], mut output: [f32]) {
+    reinterpreting_dct2d(mut data, mut output, 8, 16)
+}
+
+pub fn reinterpreting_dct2d_16_8(mut data: [f32], mut output: [f32]) {
+    reinterpreting_dct2d(mut data, mut output, 16, 8)
+}
+
+pub fn reinterpreting_dct2d_16_16(mut data: [f32], mut output: [f32]) {
+    reinterpreting_dct2d(mut data, mut output, 16, 16)
+}
+
+pub fn reinterpreting_dct2d_16_32(mut data: [f32], mut output: [f32]) {
+    reinterpreting_dct2d(mut data, mut output, 16, 32)
+}
+
+pub fn reinterpreting_dct2d_32_16(mut data: [f32], mut output: [f32]) {
+    reinterpreting_dct2d(mut data, mut output, 32, 16)
+}
+
+pub fn reinterpreting_dct2d_32_32(mut data: [f32], mut output: [f32]) {
+    reinterpreting_dct2d(mut data, mut output, 32, 32)
+}
+
+priv const AFV4X4BASIS: [f32; 256] = [
+    0.25, 0.25, 0.25, 0.25,
+    0.25, 0.25, 0.25, 0.25,
+    0.25, 0.25, 0.25, 0.25,
+    0.25, 0.25, 0.25, 0.25,
+    0.876902929799142, 0.2206518106944235, -0.10140050393753763, -0.1014005039375375,
+    0.2206518106944236, -0.10140050393753777, -0.10140050393753772, -0.10140050393753763,
+    -0.10140050393753758, -0.10140050393753769, -0.1014005039375375, -0.10140050393753768,
+    -0.10140050393753768, -0.10140050393753759, -0.10140050393753763, -0.10140050393753741,
+    0.0, 0.0, 0.40670075830260755, 0.44444816619734445,
+    0.0, 0.0, 0.19574399372042936, 0.2929100136981264,
+    -0.40670075830260716, -0.19574399372042872, 0.0, 0.11379074460448091,
+    -0.44444816619734384, -0.29291001369812636, -0.1137907446044814, 0.0,
+    0.0, 0.0, -0.21255748058288748, 0.3085497062849767,
+    0.0, 0.4706702258572536, -0.1621205195722993, 0.0,
+    -0.21255748058287047, -0.16212051957228327, -0.47067022585725277, -0.1464291867126764,
+    0.3085497062849487, 0.0, -0.14642918671266536, 0.4251149611657548,
+    0.0, -0.7071067811865474, 0.0, 0.0,
+    0.7071067811865476, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0,
+    -0.4105377591765233, 0.6235485373547691, -0.06435071657946274, -0.06435071657946266,
+    0.6235485373547694, -0.06435071657946284, -0.0643507165794628, -0.06435071657946274,
+    -0.06435071657946272, -0.06435071657946279, -0.06435071657946266, -0.06435071657946277,
+    -0.06435071657946277, -0.06435071657946273, -0.06435071657946274, -0.0643507165794626,
+    0.0, 0.0, -0.4517556589999482, 0.15854503551840063,
+    0.0, -0.04038515160822202, 0.0074182263792423875, 0.39351034269210167,
+    -0.45175565899994635, 0.007418226379244351, 0.1107416575309343, 0.08298163094882051,
+    0.15854503551839705, 0.3935103426921022, 0.0829816309488214, -0.45175565899994796,
+    0.0, 0.0, -0.304684750724869, 0.5112616136591823,
+    0.0, 0.0, -0.290480129728998, -0.06578701549142804,
+    0.304684750724884, 0.2904801297290076, 0.0, -0.23889773523344604,
+    -0.5112616136592012, 0.06578701549142545, 0.23889773523345467, 0.0,
+    0.0, 0.0, 0.3017929516615495, 0.25792362796341184,
+    0.0, 0.16272340142866204, 0.09520022653475037, 0.0,
+    0.3017929516615503, 0.09520022653475055, -0.16272340142866173, -0.35312385449816297,
+    0.25792362796341295, 0.0, -0.3531238544981624, -0.6035859033230976,
+    0.0, 0.0, 0.40824829046386274, 0.0,
+    0.0, 0.0, 0.0, -0.4082482904638628,
+    -0.4082482904638635, 0.0, 0.0, -0.40824829046386296,
+    0.0, 0.4082482904638634, 0.408248290463863, 0.0,
+    0.0, 0.0, 0.1747866975480809, 0.0812611176717539,
+    0.0, 0.0, -0.3675398009862027, -0.307882213957909,
+    -0.17478669754808135, 0.3675398009862011, 0.0, 0.4826689115059883,
+    -0.08126111767175039, 0.30788221395790305, -0.48266891150598584, 0.0,
+    0.0, 0.0, -0.21105601049335784, 0.18567180916109802,
+    0.0, 0.0, 0.49215859013738733, -0.38525013709251915,
+    0.21105601049335806, -0.49215859013738905, 0.0, 0.17419412659916217,
+    -0.18567180916109904, 0.3852501370925211, -0.1741941265991621, 0.0,
+    0.0, 0.0, -0.14266084808807264, -0.3416446842253372,
+    0.0, 0.7367497537172237, 0.24627107722075148, -0.08574019035519306,
+    -0.14266084808807344, 0.24627107722075137, 0.14883399227113567, -0.04768680350229251,
+    -0.3416446842253373, -0.08574019035519267, -0.047686803502292804, -0.14266084808807242,
+    0.0, 0.0, -0.13813540350758585, 0.3302282550303788,
+    0.0, 0.08755115000587084, -0.07946706605909573, -0.4613374887461511,
+    -0.13813540350758294, -0.07946706605910261, 0.49724647109535086, 0.12538059448563663,
+    0.3302282550303805, -0.4613374887461554, 0.12538059448564315, -0.13813540350758452,
+    0.0, 0.0, -0.17437602599651067, 0.0702790691196284,
+    0.0, -0.2921026642334881, 0.3623817333531167, 0.0,
+    -0.1743760259965108, 0.36238173335311646, 0.29210266423348785, -0.4326608024727445,
+    0.07027906911962818, 0.0, -0.4326608024727457, 0.34875205199302267,
+    0.0, 0.0, 0.11354987314994337, -0.07417504595810355,
+    0.0, 0.19402893032594343, -0.435190496523228, 0.21918684838857466,
+    0.11354987314994257, -0.4351904965232251, 0.5550443808910661, -0.25468277124066463,
+    -0.07417504595810233, 0.2191868483885728, -0.25468277124066413, 0.1135498731499429,
+]
+
+// ===== transform_to_pixels (transform.rs) =====
+
+priv fn idct2_top_block(s: u64, block_in: [f32], mut block_out: [f32]) {
+    let num_2x2: u64 = s / 2
+    for y in 0..num_2x2 {
+        for x in 0..num_2x2 {
+            let c00: f32 = block_in[y * 8 + x]
+            let c01: f32 = block_in[y * 8 + num_2x2 + x]
+            let c10: f32 = block_in[(y + num_2x2) * 8 + x]
+            let c11: f32 = block_in[(y + num_2x2) * 8 + num_2x2 + x]
+            let r00: f32 = c00 + c01 + c10 + c11
+            let r01: f32 = c00 + c01 - c10 - c11
+            let r10: f32 = c00 - c01 + c10 - c11
+            let r11: f32 = c00 - c01 - c10 + c11
+            block_out[y * 2 * 8 + x * 2] = r00
+            block_out[y * 2 * 8 + x * 2 + 1] = r01
+            block_out[(y * 2 + 1) * 8 + x * 2] = r10
+            block_out[(y * 2 + 1) * 8 + x * 2 + 1] = r11
+        }
+    }
+}
+
+priv fn avfidct4x4(coeffs: [f32], mut pixels: [f32]) {
+    for i in 0..16 {
+        let pixel: f32 = 0.0
+        for j in 0..16 {
+            pixel += coeffs[j] * AFV4X4BASIS[j * 16 + i]
+        }
+        pixels[i] = pixel
+    }
+}
+
+priv fn afv_transform_to_pixels(afv_kind: u64, coefficients: [f32], mut pixels: [f32]) {
+    let afv_x: u64 = afv_kind & 1
+    let afv_y: u64 = afv_kind / 2
+    let block00: f32 = coefficients[0]
+    let block01: f32 = coefficients[1]
+    let block10: f32 = coefficients[8]
+    let dcs: [f32; 3] = [
+        (block00 + block10 + block01) * 4.0,
+        block00 + block10 - block01,
+        block00 - block10,
+    ]
+    // IAFV: (even, even) positions.
+    let coeff: [f32; 16] = [0.0; 16]
+    for iy in 0..4 {
+        for ix in 0..4 {
+            coeff[iy * 4 + ix] = if ix == 0 && iy == 0 {
+                dcs[0]
+            } else {
+                coefficients[iy * 2 * 8 + ix * 2]
+            }
+        }
+    }
+    let block: [f32; 32] = [0.0; 32]
+    avfidct4x4(coeff, mut block)
+    for iy in 0..4 {
+        let block_y: u64 = if afv_y == 1 { 3 - iy } else { iy }
+        for ix in 0..4 {
+            let block_x: u64 = if afv_x == 1 { 3 - ix } else { ix }
+            pixels[(iy + afv_y * 4) * 8 + afv_x * 4 + ix] = block[block_y * 4 + block_x]
+        }
+    }
+    // IDCT4x4 in (odd, even) positions.
+    for iy in 0..4 {
+        for ix in 0..4 {
+            block[iy * 4 + ix] = if ix == 0 && iy == 0 {
+                dcs[1]
+            } else {
+                coefficients[iy * 2 * 8 + ix * 2 + 1]
+            }
+        }
+    }
+    idct2d_4_4(mut block)
+    for iy in 0..4 {
+        for ix in 0..4 {
+            pixels[(iy + afv_y * 4) * 8 + (1 - afv_x) * 4 + ix] = block[iy * 4 + ix]
+        }
+    }
+    // IDCT4x8.
+    for iy in 0..4 {
+        for ix in 0..8 {
+            block[iy * 8 + ix] = if ix == 0 && iy == 0 {
+                dcs[2]
+            } else {
+                coefficients[(1 + iy * 2) * 8 + ix]
+            }
+        }
+    }
+    idct2d_4_8(mut block)
+    for iy in 0..4 {
+        for ix in 0..8 {
+            pixels[(iy + (1 - afv_y) * 4) * 8 + ix] = block[iy * 8 + ix]
+        }
+    }
+}
+
+pub fn transform_to_pixels(transform_type: HfTransformType, mut lf: [f32], mut transform_buffer: [f32]) -> () {
+    match transform_type {
+        .Dct => {
+            transform_buffer[0] = lf[0]
+            idct2d_8_8(mut transform_buffer)
+        },
+        .Dct16x16 => {
+            reinterpreting_dct2d(mut lf, mut transform_buffer, 2, 2)
+            idct2d_16_16(mut transform_buffer)
+        },
+        .Dct32x32 => {
+            reinterpreting_dct2d(mut lf, mut transform_buffer, 4, 4)
+            idct2d_32_32(mut transform_buffer)
+        },
+        .Dct16x8 => {
+            reinterpreting_dct2d(mut lf, mut transform_buffer, 2, 1)
+            idct2d_16_8(mut transform_buffer)
+        },
+        .Dct8x16 => {
+            reinterpreting_dct2d(mut lf, mut transform_buffer, 1, 2)
+            idct2d_8_16(mut transform_buffer)
+        },
+        .Dct32x8 => {
+            reinterpreting_dct2d(mut lf, mut transform_buffer, 4, 1)
+            idct2d_32_8(mut transform_buffer)
+        },
+        .Dct8x32 => {
+            reinterpreting_dct2d(mut lf, mut transform_buffer, 1, 4)
+            idct2d_8_32(mut transform_buffer)
+        },
+        .Dct32x16 => {
+            reinterpreting_dct2d(mut lf, mut transform_buffer, 4, 2)
+            idct2d_32_16(mut transform_buffer)
+        },
+        .Dct16x32 => {
+            reinterpreting_dct2d(mut lf, mut transform_buffer, 2, 4)
+            idct2d_16_32(mut transform_buffer)
+        },
+        .Dct64x64 => {
+            reinterpreting_dct2d(mut lf, mut transform_buffer, 8, 8)
+            idct2d_64_64(mut transform_buffer)
+        },
+        .Dct64x32 => {
+            reinterpreting_dct2d(mut lf, mut transform_buffer, 8, 4)
+            idct2d_64_32(mut transform_buffer)
+        },
+        .Dct32x64 => {
+            reinterpreting_dct2d(mut lf, mut transform_buffer, 4, 8)
+            idct2d_32_64(mut transform_buffer)
+        },
+        .Dct128x128 => {
+            reinterpreting_dct2d(mut lf, mut transform_buffer, 16, 16)
+            idct2d_128_128(mut transform_buffer)
+        },
+        .Dct128x64 => {
+            reinterpreting_dct2d(mut lf, mut transform_buffer, 16, 8)
+            idct2d_128_64(mut transform_buffer)
+        },
+        .Dct64x128 => {
+            reinterpreting_dct2d(mut lf, mut transform_buffer, 8, 16)
+            idct2d_64_128(mut transform_buffer)
+        },
+        .Dct256x256 => {
+            reinterpreting_dct2d(mut lf, mut transform_buffer, 32, 32)
+            idct2d_256_256(mut transform_buffer)
+        },
+        .Dct256x128 => {
+            reinterpreting_dct2d(mut lf, mut transform_buffer, 32, 16)
+            idct2d_256_128(mut transform_buffer)
+        },
+        .Dct128x256 => {
+            reinterpreting_dct2d(mut lf, mut transform_buffer, 16, 32)
+            idct2d_128_256(mut transform_buffer)
+        },
+        .Afv0 => {
+            transform_buffer[0] = lf[0]
+            let block: [f32; 64] = [0.0; 64]
+            for i in 0..64 {
+                block[i] = transform_buffer[i]
+            }
+            afv_transform_to_pixels(0, block, mut transform_buffer)
+        },
+        .Afv1 => {
+            transform_buffer[0] = lf[0]
+            let block: [f32; 64] = [0.0; 64]
+            for i in 0..64 {
+                block[i] = transform_buffer[i]
+            }
+            afv_transform_to_pixels(1, block, mut transform_buffer)
+        },
+        .Afv2 => {
+            transform_buffer[0] = lf[0]
+            let block: [f32; 64] = [0.0; 64]
+            for i in 0..64 {
+                block[i] = transform_buffer[i]
+            }
+            afv_transform_to_pixels(2, block, mut transform_buffer)
+        },
+        .Afv3 => {
+            transform_buffer[0] = lf[0]
+            let block: [f32; 64] = [0.0; 64]
+            for i in 0..64 {
+                block[i] = transform_buffer[i]
+            }
+            afv_transform_to_pixels(3, block, mut transform_buffer)
+        },
+        .Identity => {
+            transform_buffer[0] = lf[0]
+            let coefficients: [f32; 64] = [0.0; 64]
+            for i in 0..64 {
+                coefficients[i] = transform_buffer[i]
+            }
+            let block00: f32 = coefficients[0]
+            let block01: f32 = coefficients[1]
+            let block10: f32 = coefficients[8]
+            let block11: f32 = coefficients[9]
+            let dcs: [f32; 4] = [
+                block00 + block01 + block10 + block11,
+                block00 + block01 - block10 - block11,
+                block00 - block01 + block10 - block11,
+                block00 - block01 - block10 + block11,
+            ]
+            for y in 0..2 {
+                for x in 0..2 {
+                    let block_dc: f32 = dcs[y * 2 + x]
+                    let residual_sum: f32 = 0.0
+                    for iy in 0..4 {
+                        for ix in 0..4 {
+                            if ix == 0 && iy == 0 {
+                                continue
+                            }
+                            residual_sum += coefficients[(y + iy * 2) * 8 + x + ix * 2]
+                        }
+                    }
+                    transform_buffer[(4 * y + 1) * 8 + 4 * x + 1] = block_dc - residual_sum * (1.0 / 16.0)
+                    for iy in 0..4 {
+                        for ix in 0..4 {
+                            if ix == 1 && iy == 1 {
+                                continue
+                            }
+                            transform_buffer[(y * 4 + iy) * 8 + x * 4 + ix] = coefficients[(y + iy * 2) * 8 + x + ix * 2] + transform_buffer[(4 * y + 1) * 8 + 4 * x + 1]
+                        }
+                    }
+                    transform_buffer[y * 4 * 8 + x * 4] = coefficients[(y + 2) * 8 + x + 2] + transform_buffer[(4 * y + 1) * 8 + 4 * x + 1]
+                }
+            }
+        },
+        .Dct2x2 => {
+            transform_buffer[0] = lf[0]
+            let tmp: [f32; 64] = [0.0; 64]
+            for i in 0..64 {
+                tmp[i] = transform_buffer[i]
+            }
+            idct2_top_block(2, tmp, mut transform_buffer)
+            idct2_top_block(4, transform_buffer, mut tmp)
+            idct2_top_block(8, tmp, mut transform_buffer)
+        },
+        .Dct4x4 => {
+            transform_buffer[0] = lf[0]
+            let coefficients: [f32; 64] = [0.0; 64]
+            for i in 0..64 {
+                coefficients[i] = transform_buffer[i]
+            }
+            let block00: f32 = coefficients[0]
+            let block01: f32 = coefficients[1]
+            let block10: f32 = coefficients[8]
+            let block11: f32 = coefficients[9]
+            let dcs: [f32; 4] = [
+                block00 + block01 + block10 + block11,
+                block00 + block01 - block10 - block11,
+                block00 - block01 + block10 - block11,
+                block00 - block01 - block10 + block11,
+            ]
+            for y in 0..2 {
+                for x in 0..2 {
+                    let block: [f32; 16] = [0.0; 16]
+                    block[0] = dcs[y * 2 + x]
+                    for iy in 0..4 {
+                        for ix in 0..4 {
+                            if ix == 0 && iy == 0 {
+                                continue
+                            }
+                            block[iy * 4 + ix] = coefficients[(y + iy * 2) * 8 + x + ix * 2]
+                        }
+                    }
+                    idct2d_4_4(mut block)
+                    for iy in 0..4 {
+                        for ix in 0..4 {
+                            transform_buffer[(y * 4 + iy) * 8 + x * 4 + ix] = block[iy * 4 + ix]
+                        }
+                    }
+                }
+            }
+        },
+        .Dct8x4 => {
+            transform_buffer[0] = lf[0]
+            let coefficients: [f32; 64] = [0.0; 64]
+            for i in 0..64 {
+                coefficients[i] = transform_buffer[i]
+            }
+            let block0: f32 = coefficients[0]
+            let block1: f32 = coefficients[8]
+            let dcs: [f32; 2] = [block0 + block1, block0 - block1]
+            for x in 0..2 {
+                let block: [f32; 32] = [0.0; 32]
+                for iy in 0..4 {
+                    for ix in 0..8 {
+                        block[iy * 8 + ix] = if ix == 0 && iy == 0 {
+                            dcs[x]
+                        } else {
+                            coefficients[(x + iy * 2) * 8 + ix]
+                        }
+                    }
+                }
+                idct2d_8_4(mut block)
+                for iy in 0..8 {
+                    for ix in 0..4 {
+                        transform_buffer[iy * 8 + x * 4 + ix] = block[iy * 4 + ix]
+                    }
+                }
+            }
+        },
+        .Dct4x8 => {
+            transform_buffer[0] = lf[0]
+            let coefficients: [f32; 64] = [0.0; 64]
+            for i in 0..64 {
+                coefficients[i] = transform_buffer[i]
+            }
+            let block0: f32 = coefficients[0]
+            let block1: f32 = coefficients[8]
+            let dcs: [f32; 2] = [block0 + block1, block0 - block1]
+            for y in 0..2 {
+                let block: [f32; 32] = [0.0; 32]
+                for iy in 0..4 {
+                    for ix in 0..8 {
+                        block[iy * 8 + ix] = if ix == 0 && iy == 0 {
+                            dcs[y]
+                        } else {
+                            coefficients[(y + iy * 2) * 8 + ix]
+                        }
+                    }
+                }
+                idct2d_4_8(mut block)
+                for iy in 0..4 {
+                    for ix in 0..8 {
+                        transform_buffer[(y * 4 + iy) * 8 + ix] = block[iy * 8 + ix]
+                    }
+                }
+            }
+        },
+    }
+}
