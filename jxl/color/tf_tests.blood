@@ -1,0 +1,319 @@
+namespace jxl
+
+// Ports of jxl-rs `jxl/src/color/tf.rs` tests in scalar form.
+
+priv fn tf_rng_next(mut state: i64) -> i64 {
+    let out: i64 = state * 48271 % 0x7fffffff
+    state = out
+    out
+}
+
+priv fn tf_make_samples() -> Vec<f32> {
+    let samples: Vec<f32> = Vec.new()
+    let specials: [f32; 8] = [
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        0.0031308,
+        -0.0031308,
+        1.0 / 12.0,
+        -1.0 / 12.0,
+    ]
+    for i in 0..specials.len() {
+        samples.push(specials[i])
+    }
+    for i in 0..=1024 {
+        let x: f32 = i.to_f32() / 1024.0
+        samples.push(x)
+        samples.push(-x)
+    }
+    let rng: i64 = 1
+    for _ in 0..2048 {
+        let r: i64 = tf_rng_next(mut rng) % 16777217
+        let a: f32 = r.to_f32() / 16777216.0
+        if (r & 1) == 0 {
+            samples.push(a)
+        } else {
+            samples.push(-a)
+        }
+    }
+    samples
+}
+
+priv fn tf_assert_close(actual: f32, expected: f32, tol: f32) {
+    let diff: f32 = std.f32.abs(actual - expected)
+    if diff > tol {
+        dbg(actual)
+        dbg(expected)
+        dbg(diff)
+    }
+    assert(diff <= tol)
+}
+
+priv fn tf_srgb_to_linear(x: f32) -> f32 {
+    let a: f64 = std.f32.abs(x).to_f64()
+    let y: f64 = if a <= 0.04045 {
+        a / 12.92
+    } else {
+        std.f64.pow((a + 0.055) / 1.055, 2.4)
+    }
+    std.f32.copysign(y.to_f32(), x)
+}
+
+priv fn tf_bt709_to_linear(x: f32) -> f32 {
+    let a: f64 = x.to_f64()
+    let y: f64 = if a <= 0.081 {
+        a / 4.5
+    } else {
+        std.f64.pow((a + 0.099) / 1.099, 1.0 / 0.45)
+    }
+    y.to_f32()
+}
+
+priv fn tf_linear_to_srgb_naive(x: f32) -> f32 {
+    let a: f32 = std.f32.abs(x)
+    let y: f32 = if a <= 0.0031308 {
+        a * 12.92
+    } else {
+        std.f32.fma(std.f32.pow(a, 1.0 / 2.4), 1.055, -0.055)
+    }
+    std.f32.copysign(y, x)
+}
+
+priv fn tf_linear_to_bt709_naive(x: f32) -> f32 {
+    if x <= 0.018 {
+        x * 4.5
+    } else {
+        std.f32.fma(std.f32.pow(x, 0.45), 1.099, -0.099)
+    }
+}
+
+priv fn tf_hlg_display_to_scene_precise(intensity_display: f32, luminance_rgb: [f32; 3], rgb: [f32; 3]) -> [f32; 3] {
+    let system_gamma: f64 = hlg_system_gamma(intensity_display).to_f64()
+    let exp: f64 = (1.0 - system_gamma) / system_gamma
+    if std.f64.abs(exp) < 0.01 {
+        return rgb
+    }
+    let lr: f64 = luminance_rgb[0].to_f64()
+    let lg: f64 = luminance_rgb[1].to_f64()
+    let lb: f64 = luminance_rgb[2].to_f64()
+    let r: f64 = rgb[0].to_f64()
+    let g: f64 = rgb[1].to_f64()
+    let b: f64 = rgb[2].to_f64()
+    let mixed: f64 = std.f64.fma(r, lr, std.f64.fma(g, lg, b * lb))
+    let mult: f64 = if mixed == 0.0 { mixed } else { std.f64.pow(mixed, exp) }
+    [(r * mult).to_f32(), (g * mult).to_f32(), (b * mult).to_f32()]
+}
+
+priv fn tf_scene_to_hlg_precise(x: f32) -> f32 {
+    let a: f64 = std.f32.abs(x).to_f64()
+    let y: f64 = if a <= 1.0 / 12.0 {
+        std.f64.sqrt(3.0 * a)
+    } else {
+        HLG_A * std.f64.ln(12.0 * a - HLG_B) + HLG_C
+    }
+    let signed: f32 = std.f32.copysign(y.to_f32(), x)
+    let lo: f32 = std.f32.max(signed, -0.074)
+    std.f32.min(lo, 1.1)
+}
+
+priv fn tf_hlg_to_scene_precise(x: f32) -> f32 {
+    let a: f64 = std.f32.abs(x).to_f64()
+    let y: f64 = if a <= 0.5 {
+        a * a / 3.0
+    } else {
+        (std.f64.exp((a - HLG_C) / HLG_A) + HLG_B) / 12.0
+    }
+    std.f32.copysign(y.to_f32(), x)
+}
+
+priv fn tf_encoding_for(transfer_function: TransferFunction) -> CustomTransferFunction {
+    CustomTransferFunction { have_gamma: false, gamma: 3333333, transfer_function }
+}
+
+priv fn tf_assert_gamma(tf: Tf, expected: f32) {
+    match tf {
+        .Gamma { g } => tf_assert_close(g, expected, 1e-7),
+        _ => assert(false),
+    }
+}
+
+priv fn tf_assert_unit(tf: Tf, which: u32) {
+    match tf {
+        .Bt709 => assert(which == 0),
+        .Srgb => assert(which == 1),
+        _ => assert(false),
+    }
+}
+
+test "srgb roundtrip" {
+    let samples: Vec<f32> = tf_make_samples()
+    for i in 0..samples.len() {
+        let x: f32 = samples[i]
+        let y: f32 = tf_srgb_to_linear(linear_to_srgb(x))
+        tf_assert_close(y, x, 2e-6)
+    }
+}
+
+test "bt709 roundtrip" {
+    let samples: Vec<f32> = tf_make_samples()
+    for i in 0..samples.len() {
+        let x: f32 = samples[i]
+        let y: f32 = tf_bt709_to_linear(linear_to_bt709(x))
+        tf_assert_close(y, x, 5e-6)
+    }
+}
+
+test "linear_to_srgb matches naive" {
+    let samples: Vec<f32> = tf_make_samples()
+    for i in 0..samples.len() {
+        let x: f32 = samples[i]
+        tf_assert_close(linear_to_srgb(x), tf_linear_to_srgb_naive(x), 1e-6)
+    }
+}
+
+test "linear_to_bt709 matches naive" {
+    let samples: Vec<f32> = tf_make_samples()
+    for i in 0..samples.len() {
+        let x: f32 = samples[i]
+        tf_assert_close(linear_to_bt709(x), tf_linear_to_bt709_naive(x), 1e-6)
+    }
+}
+
+test "pq precise roundtrip" {
+    let targets: [f32; 5] = [9900.0, 9950.0, 10000.0, 10050.0, 10100.0]
+    for t in 0..targets.len() {
+        let intensity_target: f32 = targets[t]
+        let source: Vec<f32> = tf_make_samples()
+        let encoded: Vec<f32> = Vec.new()
+        for i in 0..source.len() {
+            encoded.push(std.f32.abs(source[i]))
+        }
+        linear_to_pq_precise(intensity_target, mut encoded)
+        pq_to_linear_precise(intensity_target, mut encoded)
+        let max_linear: f32 = 10000.0 / intensity_target
+        let checked: u64 = 0
+        for i in 0..encoded.len() {
+            let expected: f32 = std.f32.abs(source[i])
+            // linear_to_pq_precise clamps its signal to [0, 1]; skip inputs above display peak.
+            if expected <= max_linear {
+                tf_assert_close(encoded[i], expected, 3.2e-6)
+                checked += 1
+            }
+        }
+        assert(checked > 0)
+    }
+}
+
+test "hlg ootf applied at 600 nits" {
+    let intensity_target: f32 = 600.0
+    let system_gamma: f32 = hlg_system_gamma(intensity_target)
+    let luminance_rgb: [f32; 3] = [0.2627, 0.6780, 0.0593]
+    let rgb: [f32; 3] = [0.5, 0.5, 0.5]
+    let out: [f32; 3] = hlg_display_to_scene(intensity_target, luminance_rgb, rgb)
+    let expected_gain: f32 = std.f32.pow(0.5, (1.0 - system_gamma) / system_gamma)
+    for i in 0..3 {
+        tf_assert_close(out[i], rgb[i] * expected_gain, 2e-5)
+    }
+}
+
+test "hlg display to scene matches precise" {
+    let targets: [f32; 5] = [900.0, 950.0, 1000.0, 1050.0, 1100.0]
+    let luminance_rgb: [f32; 3] = [0.2627, 0.6780, 0.0593]
+    let rgb: [f32; 3] = [0.2, 0.6, 0.9]
+    for i in 0..targets.len() {
+        let actual: [f32; 3] = hlg_display_to_scene(targets[i], luminance_rgb, rgb)
+        let expected: [f32; 3] = tf_hlg_display_to_scene_precise(targets[i], luminance_rgb, rgb)
+        for c in 0..3 {
+            tf_assert_close(actual[c], expected[c], 7.2e-7)
+        }
+    }
+}
+
+test "scene_to_hlg matches precise" {
+    let samples: Vec<f32> = tf_make_samples()
+    for i in 0..samples.len() {
+        let x: f32 = samples[i]
+        tf_assert_close(scene_to_hlg(x), tf_scene_to_hlg_precise(x), 5e-7)
+    }
+}
+
+test "hlg_to_scene matches precise" {
+    let samples: Vec<f32> = tf_make_samples()
+    for i in 0..samples.len() {
+        let x: f32 = samples[i]
+        tf_assert_close(hlg_to_scene(x), tf_hlg_to_scene_precise(x), 5e-6)
+    }
+}
+
+test "tf_from_encoding covers every transfer function" {
+    let luminance: [f32; 3] = [0.2126, 0.7152, 0.0722]
+    tf_assert_unit(tf_from_encoding(tf_encoding_for(TransferFunction.BT709), 10000.0, luminance)?, 0)
+    tf_assert_unit(tf_from_encoding(tf_encoding_for(TransferFunction.SRGB), 10000.0, luminance)?, 1)
+    tf_assert_gamma(tf_from_encoding(tf_encoding_for(TransferFunction.Linear), 10000.0, luminance)?, 1.0)
+    tf_assert_gamma(tf_from_encoding(tf_encoding_for(TransferFunction.DCI), 10000.0, luminance)?, 1.0 / 2.6)
+
+    match tf_from_encoding(tf_encoding_for(TransferFunction.PQ), 250.0, luminance)? {
+        .Pq { intensity_target } => assert(intensity_target == 250.0),
+        _ => assert(false),
+    }
+    match tf_from_encoding(tf_encoding_for(TransferFunction.HLG), 300.0, luminance)? {
+        .Hlg { intensity_target, luminance_rgb } => {
+            assert(intensity_target == 300.0)
+            assert(luminance_rgb[0] == luminance[0])
+            assert(luminance_rgb[1] == luminance[1])
+            assert(luminance_rgb[2] == luminance[2])
+        },
+        _ => assert(false),
+    }
+    let unknown_ok: bool = try {
+        let _ = tf_from_encoding(tf_encoding_for(TransferFunction.Unknown), 10000.0, luminance)?
+        false
+    } catch {
+        Error.InvalidColorEncoding => true,
+        _ => false,
+    }
+    assert(unknown_ok)
+    let gamma_enc: CustomTransferFunction = CustomTransferFunction {
+        have_gamma: true,
+        gamma: 3333333,
+        transfer_function: TransferFunction.SRGB,
+    }
+    tf_assert_gamma(tf_from_encoding(gamma_enc, 10000.0, luminance)?, gamma_enc.gamma_value())
+}
+
+test "tf_apply matches transfer functions" {
+    let rgb: [f32; 3] = [0.2, 0.5, 0.8]
+    let bt: [f32; 3] = tf_apply(Tf.Bt709, rgb[0], rgb[1], rgb[2])
+    tf_assert_close(bt[0], linear_to_bt709(rgb[0]), 0.0)
+    tf_assert_close(bt[1], linear_to_bt709(rgb[1]), 0.0)
+    tf_assert_close(bt[2], linear_to_bt709(rgb[2]), 0.0)
+
+    let srgb: [f32; 3] = tf_apply(Tf.Srgb, rgb[0], rgb[1], rgb[2])
+    tf_assert_close(srgb[0], linear_to_srgb(rgb[0]), 0.0)
+    tf_assert_close(srgb[1], linear_to_srgb(rgb[1]), 0.0)
+    tf_assert_close(srgb[2], linear_to_srgb(rgb[2]), 0.0)
+
+    let pqtf: Tf = Tf.Pq { intensity_target: 10000.0 }
+    let pq: [f32; 3] = tf_apply(pqtf, rgb[0], rgb[1], rgb[2])
+    let pq_expected: [f32; 3] = [rgb[0], rgb[1], rgb[2]]
+    linear_to_pq_precise(10000.0, mut pq_expected)
+    for i in 0..3 {
+        tf_assert_close(pq[i], pq_expected[i], 0.0)
+    }
+
+    let hlg: Tf = Tf.Hlg { intensity_target: 1000.0, luminance_rgb: [0.2627, 0.6780, 0.0593] }
+    let hlg_out: [f32; 3] = tf_apply(hlg, rgb[0], rgb[1], rgb[2])
+    let scene: [f32; 3] = hlg_display_to_scene(1000.0, [0.2627, 0.6780, 0.0593], rgb)
+    for i in 0..3 {
+        tf_assert_close(hlg_out[i], scene_to_hlg(scene[i]), 0.0)
+    }
+
+    let identity: [f32; 3] = tf_apply(Tf.Gamma { g: 1.0 }, rgb[0], rgb[1], rgb[2])
+    assert(identity[0] == rgb[0] && identity[1] == rgb[1] && identity[2] == rgb[2])
+    let gamma: [f32; 3] = tf_apply(Tf.Gamma { g: 0.4545455 }, rgb[0], rgb[1], rgb[2])
+    for i in 0..3 {
+        tf_assert_close(gamma[i], std.f32.signum(rgb[i]) * std.f32.pow(std.f32.abs(rgb[i]), 0.4545455), 0.0)
+    }
+}
