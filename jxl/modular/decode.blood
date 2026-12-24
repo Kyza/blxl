@@ -16,8 +16,7 @@ pub struct ModularChannel {
 }
 
 pub fn ModularChannel.new(width: u64, height: u64) -> ModularChannel {
-    let data: Vec<i32> = Vec.with_capacity(width * height)
-    for _ in 0..(width * height) { data.push(0) }
+    let data: Vec<i32> = Vec.filled(width * height, 0)
     ModularChannel { width, height, data, hshift: 0, vshift: 0, is_meta: false, bit_depth: 8 }
 }
 
@@ -101,7 +100,7 @@ pub fn precompute_references(buffers: [ModularChannel], channel_ids: [u64], chan
     if num_ref_props == 0 { return }
     let bid: u64 = channel_ids[chan_idx]
     let w: u64 = buffers[bid].width
-    for _ in 0..(num_ref_props * w) { references.push(0) }
+    references = Vec.filled(num_ref_props * w, 0)
     let chan_hshift: u32 = buffers[bid].hshift
     let chan_vshift: u32 = buffers[bid].vshift
     let chan_meta: bool = buffers[bid].is_meta
@@ -171,8 +170,8 @@ pub fn decode_modular_channel(mut buffers: [ModularChannel], channel_ids: [u64],
 /// Local (per-stream) transforms are not applied yet.
 pub fn decode_modular_subbitstream(mut buffers: [ModularChannel], channel_ids: [u64], stream_id: u64, header: GroupHeader, has_header: bool, global_tree: Option<Tree>, mut br: BitReader) -> () fails { Error } {
     let is_empty: bool = true
-    for i in 0..channel_ids.len() {
-        if buffers[channel_ids[i]].width != 0 && buffers[channel_ids[i]].height != 0 { is_empty = false }
+    for id in channel_ids {
+        if buffers[id].width != 0 && buffers[id].height != 0 { is_empty = false }
     }
     if is_empty { return }
 
@@ -188,8 +187,8 @@ pub fn decode_modular_subbitstream(mut buffers: [ModularChannel], channel_ids: [
         }
     } else {
         let num_samples: u64 = 0
-        for i in 0..channel_ids.len() {
-            num_samples += buffers[channel_ids[i]].width * buffers[channel_ids[i]].height
+        for id in channel_ids {
+            num_samples += buffers[id].width * buffers[id].height
         }
         let size_limit: u64 = if 1024 + num_samples < (1u64 << 20) { 1024 + num_samples } else { 1u64 << 20 }
         let lz77: Vec<u32> = Vec.new()
@@ -197,8 +196,8 @@ pub fn decode_modular_subbitstream(mut buffers: [ModularChannel], channel_ids: [
     }
 
     let max_width: u64 = 0
-    for i in 0..channel_ids.len() {
-        if buffers[channel_ids[i]].width > max_width { max_width = buffers[channel_ids[i]].width }
+    for id in channel_ids {
+        if buffers[id].width > max_width { max_width = buffers[id].width }
     }
     let lz77: Vec<u32> = Vec.new()
     let reader: SymbolReader = SymbolReader.new(tree.histograms, mut br, .Some(max_width), mut lz77)?
@@ -213,10 +212,7 @@ pub fn decode_modular_subbitstream(mut buffers: [ModularChannel], channel_ids: [
 /// Decodes one raw quant table from the modular stream `QuantTable(index)`.
 /// Port of jxl-rs `frame/modular/mod.rs` `decode_quant_table`.
 pub fn decode_quant_table(index: u64, frame_header: FrameHeader, required_size_x: u64, required_size_y: u64, global_tree: Option<Tree>, mut br: BitReader) -> Vec<i32> fails { Error } {
-    let buffers: Vec<ModularChannel> = Vec.new()
-    for _ in 0..3 {
-        buffers.push(ModularChannel.new_shifted(required_size_x, required_size_y, 0, 0, false, 8))
-    }
+    let buffers: Vec<ModularChannel> = [ModularChannel.new_shifted(required_size_x, required_size_y, 0, 0, false, 8) for _ in 0..3]
     let ids: Vec<u64> = [0u64, 1, 2]
     let stream_id: u64 = 1 + frame_header.num_lf_groups() * 3 + index
     let hdr: GroupHeader = GroupHeader.default()

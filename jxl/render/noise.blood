@@ -126,15 +126,14 @@ pub fn convolve_noise_into(raw: [u16], width: u64, height: u64, mut out: Vec<f32
                 }
             }
             let center: u64 = raw[y * width + x].to_u64()
-            out[y * width + x] = std.f32.fma(sum.to_f32(), c_sum, center.to_f32() * c_center)
+            out[y * width + x] = sum.to_f32().fma(c_sum, center.to_f32() * c_center)
         }
     }
 }
 
 /// Allocates and returns the convolved noise plane for one channel.
 pub fn convolve_noise(raw: [u16], width: u64, height: u64) -> Vec<f32> {
-    let out: Vec<f32> = Vec.with_capacity(width * height)
-    for _ in 0..(width * height) { out.push(0.0) }
+    let out: Vec<f32> = Vec.filled(width * height, 0.0)
     convolve_noise_into(raw, width, height, mut out)
     out
 }
@@ -148,17 +147,17 @@ priv fn noise_lut_is_zero(noise: Noise) -> bool {
 
 /// Noise strength lookup: `noise_strength(v)` from jxl-rs `AddNoiseStage`.
 pub fn noise_strength(noise: Noise, v: f32) -> f32 {
-    let scaled: f32 = std.f32.max(v * 6.0, 0.0)
-    let floor: f32 = std.f32.floor(scaled)
+    let scaled: f32 = (v * 6.0).max(0.0)
+    let floor: f32 = scaled.floor()
     let frac: f32 = scaled - floor
     let is_ge_7: bool = floor > 6.0
-    let floor_x: f32 = std.f32.min(floor, 6.0)
+    let floor_x: f32 = floor.min(6.0)
     let frac_x: f32 = if is_ge_7 { 1.0 } else { frac }
     let idx: u64 = floor_x.to_u64()
     let low: f32 = noise.lut[idx]
     let hi: f32 = noise.lut[idx + 1]
-    let value: f32 = std.f32.fma(hi - low, frac_x, low)
-    std.f32.max(std.f32.min(value, 1.0), 0.0)
+    let value: f32 = (hi - low).fma(frac_x, low)
+    value.min(1.0).max(0.0)
 }
 
 /// Applies the AddNoise stage to color channels 0..3 using pre-convolved
@@ -194,11 +193,11 @@ pub fn add_noise_rows(mut color: Vec<ImageF32>, rnd: Vec<ImageF32>, noise: Noise
             let rnd_g: f32 = rnd[1].data[idx] * 0.22
             let rnd_c: f32 = rnd[2].data[idx] * 0.22
 
-            let red: f32 = sr * std.f32.fma(rnd_r, 0.0078125, rnd_c * 0.9921875)
-            let green: f32 = sg * std.f32.fma(rnd_g, 0.0078125, rnd_c * 0.9921875)
+            let red: f32 = sr * rnd_r.fma(0.0078125, rnd_c * 0.9921875)
+            let green: f32 = sg * rnd_g.fma(0.0078125, rnd_c * 0.9921875)
             let rg: f32 = red + green
 
-            color[0].data[idx] = vx + std.f32.fma(rg, ytox, red - green)
+            color[0].data[idx] = vx + rg.fma(ytox, red - green)
             color[1].data[idx] = vy + rg
             color[2].data[idx] = vb + rg * ytob
         }
@@ -231,8 +230,7 @@ pub fn add_noise_frame(
     if frame_header_group_xsize == 0 || frame_header_group_ysize == 0 { return }
 
     let frame_size: u64 = upsampled_width * upsampled_height
-    let raw_all: Vec<u16> = Vec.with_capacity(3 * frame_size)
-    for _ in 0..(3 * frame_size) { raw_all.push(0) }
+    let raw_all: Vec<u16> = Vec.filled(3 * frame_size, 0)
 
     let up: u64 = upsampling.to_u64()
     let num_groups: u64 = frame_header_group_xsize * frame_header_group_ysize

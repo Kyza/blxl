@@ -82,7 +82,7 @@ pub fn dequant_channel(scaled_dequant: f32, dequant_matrix: [f32], bias_c: f32, 
         let mul: f32 = dequant_matrix[k] * scaled_dequant
         let dequant: f32 = adjust_quant_bias(qblock_c[k], bias_c, bias_num) * mul
         if has_cfl {
-            block_c[k] = std.f32.fma(cfl_mul, block_y[k], dequant)
+            block_c[k] = cfl_mul.fma(block_y[k], dequant)
         } else {
             block_c[k] = dequant
         }
@@ -203,8 +203,8 @@ pub fn dequant_and_transform_to_pixels(quant_biases: [f32; 4], x_dm_multiplier: 
 
 /// Decodes one VarDCT HF group into `pixels` (3 full-frame f32 planes).
 pub fn decode_vardct_group(group: u64, mut pass_bits: Vec<BitReader>, fh: FrameHeader, quant_params: QuantizerParams, color_correlation: ColorCorrelationParams, bctx: BlockContextMap, hf_meta: HfMetadata, lf_image: Vec<ImageF32>, dequant_matrices: DequantMatrices, pass_data: Vec<PassDecodeData>, num_histograms: u64, quant_biases: [f32; 4], mut pixels: Vec<ImageF32>) -> () fails { Error } {
-    let x_dm_multiplier: f32 = std.f32.pow(1.0 / 1.25, fh.x_qm_scale.to_f32() - 2.0)
-    let b_dm_multiplier: f32 = std.f32.pow(1.0 / 1.25, fh.b_qm_scale.to_f32() - 2.0)
+    let x_dm_multiplier: f32 = (1.0f32 / 1.25).pow(fh.x_qm_scale.to_f32() - 2.0)
+    let b_dm_multiplier: f32 = (1.0f32 / 1.25).pow(fh.b_qm_scale.to_f32() - 2.0)
 
     let block_group_rect: Rect = fh.block_group_rect(group)
     let num_passes: u64 = pass_data.len()
@@ -239,15 +239,9 @@ pub fn decode_vardct_group(group: u64, mut pass_bits: Vec<BitReader>, fh: FrameH
         lf_origin_y[c] = lfby + ((block_group_rect.origin_y - lfby) >> vshift[c].to_u32())
     }
 
-    let num_nzeros: Vec<[u8; 32]> = Vec.with_capacity(num_passes * 3)
-    for _ in 0..(num_passes * 3) { num_nzeros.push([0u8; 32]) }
+    let num_nzeros: Vec<[u8; 32]> = Vec.filled(num_passes * 3, [0u8; 32])
 
-    let transform_buffer: Vec<Vec<f32>> = Vec.new()
-    for _ in 0..3 {
-        let v: Vec<f32> = Vec.with_capacity(64 * 64)
-        for _ in 0u64..4096 { v.push(0.0f32) }
-        transform_buffer.push(v)
-    }
+    let transform_buffer: Vec<Vec<f32>> = [Vec.filled(64 * 64, 0.0f32) for _ in 0..3]
 
     for by in 0..block_group_rect.height {
         let gy: u64 = block_group_rect.origin_y + by
@@ -274,12 +268,7 @@ pub fn decode_vardct_group(group: u64, mut pass_bits: Vec<BitReader>, fh: FrameH
             let sbx: [u64; 3] = [bx >> hshift[0].to_u32(), bx >> hshift[1].to_u32(), bx >> hshift[2].to_u32()]
             let sby: [u64; 3] = [by >> vshift[0].to_u32(), by >> vshift[1].to_u32(), by >> vshift[2].to_u32()]
 
-            let coeffs: Vec<Vec<i32>> = Vec.new()
-            for _ in 0..3 {
-                let v: Vec<i32> = Vec.with_capacity(num_coeffs)
-                for _ in 0..num_coeffs { v.push(0) }
-                coeffs.push(v)
-            }
+            let coeffs: Vec<Vec<i32>> = [Vec.filled(num_coeffs, 0) for _ in 0..3]
             let block_nonzeros: [u64; 3] = [0, 0, 0]
 
             for p in 0..num_passes {
