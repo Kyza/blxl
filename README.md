@@ -15,11 +15,14 @@ blood run site.main                    # writes the showcase site to site/dist
 ## What it does
 
 - **Decodes JPEG XL** (`.jxl` bare codestreams and containers): Modular and VarDCT frames,
+  multi-frame images with reference frames, animation coalescing and blending, preview frames,
   prefix/Huffman and ANS entropy, LZ77, RCT, palette, squeeze, MA trees, IDCT 2–256 (DCT,
   AFV, Hornuss), dequantization matrices, block context maps, adaptive LF smoothing,
-  gaborish, EPF, noise synthesis, splines, upsampling, chroma upsampling, YCbCr, XYB colour
-  conversion, extra channels (alpha), orientation.
-- **Encodes JPEG XL** (lossless modular, single group up to 1024×1024) and round-trips through
+  gaborish, EPF, noise synthesis, splines, patches, upsampling, chroma upsampling (4:2:0,
+  4:2:2, 4:4:0), YCbCr, XYB colour conversion, multi-group modular, multi-pass frames,
+  float bit depths, extra channels (alpha, spot colour), orientation.
+- **Encodes JPEG XL** (lossless modular): integer bit depths 1–16, 1/3/4 channels,
+  multi-group tiling, YCoCg RCT and optional ISOBMFF container wrapping; round-trips through
   the Blood decoder, `jxl_cli` and `djxl`.
 - **Drop-in CLIs**: `blxl`, `djxl`, `cjxl` reproduce libjxl v0.13.0's help text, option
   parsing, output formats and messages for the supported feature set.
@@ -105,12 +108,13 @@ process startup.
 ## Output parity
 
 - Decoding aims for pixel parity with the C++ reference implementation (`libjxl`); the
-  conformance tolerances of ISO/IEC 18181-3 are the acceptance bar.
-Verified: modular
-  lossless output is byte-identical to `djxl` on the fixtures; VarDCT output is within 2.3e-5
-  max abs error on multi-group test images (conformance limit is 6.1e-5).
-- Encoding emits valid JPEG XL bitstreams that `djxl` decodes; encoder output is not
-  byte-identical to `cjxl` (the standard does not specify an encoding process).
+  conformance tolerances of ISO/IEC 18181-3 are the acceptance bar. Against the 120-file
+  jxl-rs test corpus: 120/120 decode with matching shapes, 113/120 match `djxl` within
+  6.1e-5 max abs error (the other 7 decode correctly but differ numerically by up to
+  0.00128; the Rust reference `jxl_cli` also differs from `djxl` on those files).
+  Modular lossless output is byte-identical to `djxl` on the fixtures.
+- Encoding emits valid JPEG XL bitstreams that `djxl` decodes losslessly; encoder output is
+  not byte-identical to `cjxl` (the standard does not specify an encoding process).
 
 ## Specification
 

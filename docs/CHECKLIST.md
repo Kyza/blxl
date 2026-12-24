@@ -7,19 +7,33 @@ measured decoder corpus results.
 Last measured state (2026-12-24):
 
 - `blood check` → `ok: check`
-- `blood test` → `picked=263 executed=263 passed=263 failed=0` (fresh run with
+- `blood test` → `picked=273 executed=273 passed=273 failed=0` (fresh run with
   `BLOOD_NO_VERDICT_CACHE=1`)
-- `bandage` → `no findings in 96 files`
+- `bandage` → `no findings in 96 files` (`2.2% duplicated, 22 suppressed`)
 - `blood lint jxl blxl djxl cjxl tools jxl_wasm site bench` → `ok: 0 lint findings`
-- jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **50 / 120** files decode;
-  **46 / 50** match `djxl` within 6.1e-5; **11 / 38** conformance images decode (**9 / 11** match `djxl`).
-
-The 4 remaining decoded files that differ from `djxl`:
-- `conformance_test_images/grayscale.jxl`, `grayscale_5.jxl`: CMS / `want_icc` gray transfer function (max 0.287)
-- `lossy_with_icc.jxl`: CMS / embedded ICC (max 0.231)
-- `large_header.jxl`: only 3 of 259 channels are emitted (256 extra channels dropped)
+- jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
+  decode, **0** shape mismatches; **113 / 120** match `djxl` within 6.1e-5 max abs error.
+- conformance images (`conformance_test_images/`, 38 files): **38 / 38** decode, **34 / 38**
+  within 6.1e-5 of `djxl`.
 - libjxl 0.13.0 `djxl` / `cjxl` are the output and CLI references; jxl-rs `jxl_cli` is the
   decoder source reference and the second benchmark target.
+
+The 7 decoded files that still differ from `djxl` (all shapes match):
+
+```
+DIFF max=0.00128174 over=602 candle.jxl
+DIFF max=0.00042462 over=18314 tirr_photo.jxl
+DIFF max=0.000348091 over=4458 multiple_layers_noise_spline.jxl
+DIFF max=0.000248387 over=3 conformance_test_images/bike.jxl
+DIFF max=0.000248387 over=3 conformance_test_images/bike_5.jxl
+DIFF max=7.7337e-05 over=29 conformance_test_images/animation_spline.jxl
+DIFF max=7.7337e-05 over=29 conformance_test_images/animation_spline_5.jxl
+```
+
+`jxl_cli` differs from `djxl` too on these files (e.g. `candle.jxl` 0.00128, `tirr_photo.jxl`
+0.2718, `bike.jxl` 0.000248, `multiple_layers_noise_spline.jxl` 0.000366,
+`animation_spline.jxl` 0.000154), except that our `tirr_photo.jxl` output is closer to `djxl`
+than `jxl_cli`'s.
 
 ## Decoder (jxl-rs port, ISO/IEC 18181-1)
 
@@ -37,36 +51,49 @@ The 4 remaining decoded files that differ from `djxl`:
 - [x] Render: gaborish, EPF, upsampling, chroma upsampling, YCbCr, XYB→RGB, dither, orientation
       (`jxl/render/`)
 - [x] Noise synthesis and spline rendering (`jxl/features/`, `jxl/render/`)
-- [x] Box parsing for containers (`jxl/api/box.blood`)
+- [x] Box parsing for containers (`jxl/api/box.blood`), including out-of-order `jxlp` boxes
 - [x] Compressed ICC profile decoding (`jxl/icc/`)
 - [x] Transfer functions and colour-encoding math (`jxl/color/`)
 - [x] One-shot decode API (`decode_codestream`, `decode_codestream_f32`)
-- [x] Tests: `verify` library property tests (`encode round-trips random images`, `upsample clips to the target size on odd frames`)
+- [x] Tests: `verify` library property tests (`encode round-trips random images`,
+      `upsample clips to the target size on odd frames`)
+
+### Decoder features — ported and wired
+
+- [x] Multi-frame codestreams and reference frames: frame coalescing, `is_last=false`,
+      `ReferenceOnly` frames, LF frames, 4 reference slots (`save_as_reference`),
+      `save_before_color_transform`; all coalesced visible frames returned in npy
+      `(num_frames, H, W, C)` order
+- [x] Preview frames (`have_preview`): preview frame parsed and skipped
+- [x] Patches wired into the decode pipeline (`has_patches()`)
+- [x] Blending and frame cropping wired into the pipeline (`needs_blending()`,
+      `jxl/features/blending.blood`)
+- [x] Chroma subsampling: 4:2:0, 4:2:2, 4:4:0 (`jxl/render/chroma_upsample.blood`)
+- [x] `do_ycbcr` frames (`jxl/render/ycbcr.blood`)
+- [x] Multi-group modular frames (tile-based modular decoding)
+- [x] Multi-group modular extra channels in VarDCT frames
+- [x] Multi-pass (progressive) VarDCT frames
+- [x] `xyb_encoded` modular frames
+- [x] Floating-point sample bit depth (16-bit float, 32-bit float)
+- [x] `want_icc=1` XYB files: output linear sRGB like libjxl `djxl` (both float and u8);
+      all extra channels are emitted after the colour channels; spot colours applied
+- [x] Output of all extra channels (`large_header.jxl` now matches `djxl` shape `(1,1,1,259)`)
 
 ### Decoder features still missing
 
-- [ ] Multi-frame codestreams and reference frames (animation, frame coalescing, frame names,
-      frame durations, `is_last=false`, `ReferenceOnly` frames, LF frames)
-- [ ] Preview frames (`have_preview`; `djxl --preview_out`)
-- [ ] Patches wired into the decode pipeline (`read_frame_features` rejects `has_patches()`;
-      `jxl/features/patches.blood` is ported and tested)
-- [ ] Blending and frame cropping wired into the pipeline (`needs_blending()`; `jxl/features/blending.blood`
-      is ported and tested)
-- [ ] Chroma subsampling: 4:2:0, 4:2:2, 4:4:0 (`is444()` is required today)
-- [ ] `do_ycbcr` frames and JPEG reconstruction (`jbrd` / lossless JPEG transcode)
-- [ ] Multi-group modular frames (tile-based modular decoding with borders)
-- [ ] Multi-group modular extra channels in VarDCT frames (`section0_only` is required today)
-- [ ] Multi-pass (progressive) frames (`passes.num_passes != 1` rejected today)
-- [ ] `xyb_encoded` modular frames
-- [ ] Floating-point sample bit depth (16-bit float, 32-bit float)
-- [ ] CMS / ICC colour transforms for `want_icc=1` files and non-sRGB primaries / white point /
-      custom gamma (currently sRGB fallback)
-- [ ] Extra channel types beyond alpha (spot colour, black, …) and premultiply alpha
+- [ ] Frame name / duration metadata exposed in the API and `--metadata_out` (the decoder writes
+      `"name": ""` and no per-frame durations)
+- [ ] Premultiplied alpha handling (`alpha_associated`)
+- [ ] General CMS / ICC colour transforms for non-sRGB primaries, white points and arbitrary ICC
+      profiles (the corpus' `want_icc` files match `djxl` with the linear-sRGB rule, but no ICC
+      transform engine exists yet)
+- [ ] JPEG reconstruction / lossless JPEG transcode (`jbrd` / `--output_format=jpg`)
 - [ ] Output downsampling (`djxl --downsampling`, decoder `downsampling_shift`)
 - [ ] Incremental / progressive decoder API
 - [ ] Official conformance suite (`libjxl/conformance` testcases) run and recorded
+- [ ] Remaining 7 files outside 6.1e-5 (see table above; all decode with correct shape)
 
-### Decoder bugs found against `djxl` (all in the 49 passing files)
+### Decoder bugs found against `djxl` — fixed
 
 - [x] `oddsize_ups.jxl`: upsampling 2 of a 257×257 frame returned 258×258 instead of 257×257;
       fixed: `upsample_channel` now takes the frame's upsampled size and clips (max diff 4.26e-6)
@@ -79,21 +106,28 @@ The 4 remaining decoded files that differ from `djxl`:
       file has a custom gamma transfer function (`have_gamma=true`, gamma=0.45455) and `djxl`
       clamps negative linear values to 0 before applying gamma. Fixed in `jxl/color/tf.blood`
       (`gamma_from_linear`); max diff now 8.34e-7.
-- [ ] `large_header.jxl`: 256 extra channels are dropped in output (only colour + alpha are
-      interleaved)
-- [ ] `grayscale.jxl`, `grayscale_5.jxl`, `lossy_with_icc.jxl`: CMS/ICC mismatch (see CMS item)
+- [x] `large_header.jxl`: 256 extra channels were dropped in output; fixed (all extra channels
+      are emitted after colour)
+- [x] `grayscale.jxl`, `grayscale_5.jxl`, `lossy_with_icc.jxl`: `want_icc` XYB output was
+      sRGB-encoded; libjxl `djxl` outputs linear sRGB. Fixed in `jxl/render/xyb.blood`
 
 ## Encoder
 
 - [x] Bit writer (`jxl/encode/bit_writer.blood`)
-- [x] Modular lossless encoder: 8-bit, 1/3/4 channels, ≤ 1024×1024, single group, Gradient
-      predictor, fixed Huffman, bare codestream (`jxl/encode/modular.blood`)
-- [x] Round-trips through `blxl`, `jxl_cli` and `djxl` (tests in `jxl/encode/encode_tests.blood`)
-- [ ] Modular encoder: multi-group (> 1024×1024)
-- [ ] Modular encoder: RCT / palette / squeeze transforms
+- [x] Modular lossless encoder: 1/3/4 channels, 8-bit and 16-bit (`encode_modular_lossless`
+      and `encode_modular_lossless_samples`), integer bit depth 1..16 (`BitDepth` header),
+      Gradient predictor, fixed Huffman codes, `(4, 2, 0)` hybrid uint
+      (`jxl/encode/modular.blood`)
+- [x] Multi-group encoding (group size 256×256, `group_size_shift=1`; tested at 1500×1200)
+- [x] YCoCg RCT (rct_type 6) for 3+ channels
+- [x] Optional ISOBMFF container wrapping (`wrap_jxl_container`,
+      `encode_modular_lossless_container`), `cjxl --container=0/1`
+- [x] Round-trips through `blxl`, `jxl_cli` and `djxl` (tests in `jxl/encode/encode_tests.blood`,
+      incl. verify property test with random sizes/bit depths up to >1024)
+- [ ] Modular encoder: palette / squeeze transforms
 - [ ] Modular encoder: ANS entropy and better predictor/tree selection
-- [ ] Modular encoder: 16-bit input and output
-- [ ] Modular encoder: container output (jxlc/jxlp), metadata, ICC
+- [ ] Modular encoder: container metadata boxes (ICC/Exif/XMP)
+- [ ] Modular encoder: 16-bit PNG input (16-bit PNM works)
 - [ ] VarDCT lossy encoder (forward transforms, XYB forward, quantizer and quant tables, AC
       strategy, adaptive quantization, LF/HF metadata, block context map, colour correlation,
       entropy coding, distance→quality mapping, effort levels) — `cjxl -d > 0` currently warns and
@@ -104,11 +138,13 @@ The 4 remaining decoded files that differ from `djxl`:
 ## CLI / library API (libjxl drop-in)
 
 - [x] `blxl` combined binary: `info`, `decode`, `debug`, `djxl`, `cjxl`, `version`
-- [x] `djxl` / `cjxl` help text byte-identical to libjxl 0.13.0 at all verbosity levels
+- [x] `djxl` / `cjxl` help text matches libjxl 0.13.0 at all verbosity levels (line 1 is the
+      blxl version string)
 - [x] `--version` format and error messages (`SelectFormat failed`, `DecompressJxlToPackedPixelFile failed`, …)
-- [x] Output formats: PNG (8/16-bit), PPM, PGM, PAM, PFM, npy
+- [x] Output formats: PNG (8/16-bit), PPM, PGM, PAM, PFM, npy (multi-frame npy supported)
 - [x] `--metadata_out` JSON and `--icc_out` (embedded ICC profile)
-- [x] Library API: `decode_codestream`, `decode_codestream_f32`, `parse_jxl_file`, `encode_modular_lossless`
+- [x] Library API: `decode_codestream`, `decode_codestream_f32`, `parse_jxl_file`,
+      `encode_modular_lossless`, `encode_modular_lossless_samples`, `wrap_jxl_container`
 - [ ] `djxl --preview_out`
 - [ ] `djxl --orig_icc_out`
 - [ ] `djxl --downsampling` (parsed, ignored today)
@@ -122,8 +158,10 @@ The 4 remaining decoded files that differ from `djxl`:
 
 - [x] Blood static site generator (`site/main.blood` → `site/dist/`)
 - [x] WebAssembly converter (`jxl_wasm`: `blxl_decode`, `blxl_encode`, wasm32-unknown-unknown)
-- [ ] Serve the site from a local HTTP server for development (GitHub Pages is deferred)
-- [ ] Verify the wasm converter in a real browser (decode + encode round-trip)
+- [x] Serve the site from a local HTTP server for development
+      (`python3 -m http.server 8765 --bind 127.0.0.1` in `site/dist`; http://127.0.0.1:8765)
+- [ ] Verify the wasm converter in a real browser (decode + encode round-trip) — verified with a
+      Node DOM-mock harness only
 - [ ] Enable GitHub Pages and publish `gh-pages` (deferred by kyza; needs repo admin)
 
 ## Benchmarks
@@ -180,7 +218,7 @@ fallback; `perf` is not installed):
 - hot functions: `jxl.float_to_u8` 17.3%, `jxl.plus_sad` (EPF) 10.9%, `std.pow_pos64_norm` 8.2%,
   `jxl.read_token` 7.3%, `jxl.epf_stage` 6.4%.
 - 25 `LoopTrap` findings (bounds/overflow checks inside hot loops), including `compute_table` 84,
-  `decode_vardct_lf_group` 42, `decode_vadct_group` 41, `apply_palette` 34, `idct_32` 33,
+  `decode_vardct_lf_group` 42, `decode_vardct_group` 41, `apply_palette` 34, `idct_32` 33,
   `reinterpreting_dct_32` 33, `afv_transform_to_pixels` 32, `epf_stage` 32, `apply_hsqueeze` 31,
   `decode_hf_metadata_group` 30.
 - Blood 0.0.22 provides both `std.tasks` (`par_for_chunks_mut`, `par_map_dynamic`) and
