@@ -5,7 +5,19 @@ Blood 0.0.22 workspace implementing JPEG XL (ISO/IEC 18181).
 ## Layout
 
 - `jxl/` — core codec library (namespace `jxl`): decoder and encoder.
+  - `base/` bit reader, errors, image buffers, rect, util
+  - `headers/` codestream headers (image, colour encoding, frame, TOC, permutation, modular)
+  - `entropy/` prefix codes, ANS, hybrid uint, context map, symbol reader, LZ77
+  - `modular/` modular mode (MA tree, predictors, transforms, channel decode)
+  - `vardct/` VarDCT mode (transforms/IDCT, quantizer, dequant matrices, block maps, LF metadata)
+  - `color/` transfer functions and colour encoding math
+  - `icc/` compressed ICC profile decoding
+  - `render/` frame render stages (gaborish, EPF, upsample, chroma, XYB, YCbCr, dither)
+  - `features/` patches, splines, noise, blending
+  - `encode/` encoder
+  - `api/` box parser and one-shot decoder
 - `blxl/` — command line tools: `blxl` (combined), `cjxl` (encoder), `djxl` (decoder).
+- `tools/` — Blood dev tools (`dump`, `compare` against `djxl`).
 - `licenses/` — BSD-3-Clause LICENSE and PATENTS from libjxl and jxl-rs.
 - `docs/reference/` — captured reference CLI help.
 - `testdata/` — generated test images and `.jxl` files.
