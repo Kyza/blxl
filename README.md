@@ -132,6 +132,13 @@ blood build blxl.main -o ./bin/blxl
 - The table reports hyperfine's `summary.time_wall_clock` mean/stddev/min/max/median in ms,
   speed in MP/s (`width*height/1e6 / mean_seconds`), and ratio vs blxl (`tool speed / blxl
   speed` in the same thread block; greater than 1 means faster than blxl).
+- Peak memory is reported from the same hyperfine run: hyperfine 2.0.0's
+  `summary.memory_peak_resident` (unit byte) is parsed from the same JSON into `rss mean (MiB)`
+  and `rss max (MiB)` columns, converted with `bytes / 1048576` and printed with two decimals.
+  No second timing or memory tool is run. A missing or null `memory_peak_resident` (or a missing
+  `mean`) prints `-` in that row's memory columns and a note line
+  `note: peak RSS unavailable for <tool>: hyperfine output has no memory_peak_resident summary`;
+  a missing or null memory `stddev` is treated as `0.0`.
 
 Output shape:
 
@@ -140,13 +147,13 @@ file: <path>
 image: 896x1080 (0.97 MP), runs: 10, warmup: 3, tool: hyperfine 2.0.0
 
 threads: 1 (matched)
-decoder              mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs blxl
+decoder              mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs blxl  rss mean (MiB)   rss max (MiB)
 blxl (Blood)              ...
 libjxl (djxl)             ...
 jxl-rs (jxl_cli)          ...
 
 threads: max (machine default)
-decoder              mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs blxl
+decoder              mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs blxl  rss mean (MiB)   rss max (MiB)
 blxl (Blood)              ...
 libjxl (djxl)             ...
 jxl-rs (jxl_cli)          ...
@@ -155,29 +162,31 @@ jxl-rs (jxl_cli)          ...
 Measured with hyperfine 2.0.0 on 2026-12-24 on this 24-thread machine (`runs: 10, warmup: 3`,
 default `--threads both`), `jxl_cli` supplied as
 `~/Projects/.reference/jxl-rs/target/release/jxl_cli`, using the parallel `./bin/blxl` built from
-this tree. Numbers are mean ms · MP/s with the speed ratio vs blxl in parentheses.
+this tree. Numbers are mean ms · MP/s with the speed ratio vs blxl in parentheses; the RSS columns
+are peak resident memory in MiB as mean (max), from the same hyperfine JSON.
 
 `threads: 1 (matched)`:
 
-| File | blxl (Blood) | libjxl (djxl) | jxl-rs (jxl_cli) |
-|---|---:|---:|---:|
-| `zoltan_tasi_unsplash.jxl` (896×1080) | 49.85 ms · 19.410 MP/s | 44.42 ms · 21.785 MP/s (1.12x) | 35.39 ms · 27.345 MP/s (1.41x) |
-| `green_queen_vardct_e3.jxl` (438×589) | 16.26 ms · 15.862 MP/s | 13.18 ms · 19.580 MP/s (1.23x) | 10.11 ms · 25.516 MP/s (1.61x) |
-| `gradient_lossy.jxl` (64×48) | 5.46 ms · 0.563 MP/s | 2.63 ms · 1.170 MP/s (2.08x) | 1.25 ms · 2.449 MP/s (4.35x) |
-| `gradient_lossless.jxl` (64×48) | 2.37 ms · 1.295 MP/s | 2.80 ms · 1.099 MP/s (0.85x) | 1.44 ms · 2.140 MP/s (1.65x) |
+| File | blxl (Blood) | libjxl (djxl) | jxl-rs (jxl_cli) | blxl RSS (MiB) | djxl RSS (MiB) | jxl_cli RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| `zoltan_tasi_unsplash.jxl` (896×1080) | 49.74 ms · 19.455 MP/s (1.00x) | 43.73 ms · 22.128 MP/s (1.14x) | 35.10 ms · 27.572 MP/s (1.42x) | 39.23 (max 39.36) | 43.86 (max 43.92) | 19.86 (max 19.99) |
+| `green_queen_vardct_e3.jxl` (438×589) | 16.36 ms · 15.773 MP/s (1.00x) | 13.31 ms · 19.382 MP/s (1.23x) | 9.89 ms · 26.080 MP/s (1.65x) | 10.95 (max 11.05) | 19.14 (max 19.30) | 10.50 (max 10.58) |
+| `gradient_lossy.jxl` (64×48) | 4.87 ms · 0.631 MP/s (1.00x) | 2.55 ms · 1.206 MP/s (1.91x) | 1.31 ms · 2.338 MP/s (3.71x) | 4.97 (max 5.05) | 9.56 (max 9.69) | 6.60 (max 6.79) |
+| `gradient_lossless.jxl` (64×48) | 1.90 ms · 1.620 MP/s (1.00x) | 2.76 ms · 1.114 MP/s (0.69x) | 1.44 ms · 2.138 MP/s (1.32x) | 3.94 (max 4.02) | 9.20 (max 9.27) | 5.89 (max 6.06) |
 
 `threads: max (machine default)`:
 
-| File | blxl (Blood) | libjxl (djxl) | jxl-rs (jxl_cli) |
-|---|---:|---:|---:|
-| `zoltan_tasi_unsplash.jxl` (896×1080) | 25.89 ms · 37.372 MP/s | 24.41 ms · 39.641 MP/s (1.06x) | 16.52 ms · 58.580 MP/s (1.57x) |
-| `green_queen_vardct_e3.jxl` (438×589) | 12.86 ms · 20.057 MP/s | 8.60 ms · 30.001 MP/s (1.50x) | 7.39 ms · 34.895 MP/s (1.74x) |
-| `gradient_lossy.jxl` (64×48) | 5.43 ms · 0.566 MP/s | 3.18 ms · 0.966 MP/s (1.71x) | 1.69 ms · 1.819 MP/s (3.22x) |
-| `gradient_lossless.jxl` (64×48) | 2.25 ms · 1.363 MP/s | 3.69 ms · 0.833 MP/s (0.61x) | 1.81 ms · 1.699 MP/s (1.25x) |
+| File | blxl (Blood) | libjxl (djxl) | jxl-rs (jxl_cli) | blxl RSS (MiB) | djxl RSS (MiB) | jxl_cli RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| `zoltan_tasi_unsplash.jxl` (896×1080) | 25.88 ms · 37.395 MP/s (1.00x) | 24.36 ms · 39.726 MP/s (1.06x) | 16.69 ms · 57.997 MP/s (1.55x) | 55.78 (max 56.80) | 52.59 (max 53.26) | 31.66 (max 32.37) |
+| `green_queen_vardct_e3.jxl` (438×589) | 12.73 ms · 20.258 MP/s (1.00x) | 8.89 ms · 29.007 MP/s (1.43x) | 7.24 ms · 35.649 MP/s (1.76x) | 15.53 (max 16.12) | 20.64 (max 20.85) | 12.44 (max 12.69) |
+| `gradient_lossy.jxl` (64×48) | 5.30 ms · 0.579 MP/s (1.00x) | 3.85 ms · 0.798 MP/s (1.38x) | 1.86 ms · 1.649 MP/s (2.85x) | 4.93 (max 5.07) | 9.53 (max 9.73) | 6.84 (max 6.97) |
+| `gradient_lossless.jxl` (64×48) | 1.86 ms · 1.651 MP/s (1.00x) | 3.59 ms · 0.856 MP/s (0.52x) | 1.84 ms · 1.673 MP/s (1.01x) | 3.91 (max 4.08) | 9.51 (max 9.65) | 6.12 (max 6.22) |
 
 Threads help blxl on the larger images: with the parallel decoder, `zoltan_tasi_unsplash.jxl`
-drops from 49.85 ms to 25.89 ms and `green_queen_vardct_e3.jxl` from 16.26 ms to 12.86 ms.
-For the whole test corpus, `./bin/bench --corpus [DIR]` (default `testdata/corpus/jxl`) times
+drops from 49.74 ms to 25.88 ms and `green_queen_vardct_e3.jxl` from 16.36 ms to 12.73 ms;
+blxl's peak RSS rises with it (39.23 → 55.78 MiB mean on zoltan, 10.95 → 15.53 MiB on green
+queen). For the whole test corpus, `./bin/bench --corpus [DIR]` (default `testdata/corpus/jxl`) times
 every `.jxl` file with the Blood decoder only, in-process, and prints a per-file line plus a
 summary; see [docs/CORPUS.md](docs/CORPUS.md#benchmarks).
 

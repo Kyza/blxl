@@ -21,6 +21,15 @@ priv const HYPERFINE_SAMPLE: str = """
           "median": 0.044,
           "min": 0.043,
           "max": 0.046
+        },
+        "memory_peak_resident": {
+          "unit": "byte",
+          "count": 5,
+          "mean": 40645427.2,
+          "stddev": 143780.7,
+          "median": 40636416.0,
+          "min": 40423424.0,
+          "max": 40812544.0
         }
       }
     },
@@ -37,6 +46,15 @@ priv const HYPERFINE_SAMPLE: str = """
           "median": 0.0418,
           "min": 0.0418,
           "max": 0.0418
+        },
+        "memory_peak_resident": {
+          "unit": "byte",
+          "count": 1,
+          "mean": 25000000.0,
+          "stddev": null,
+          "median": 25000000.0,
+          "min": 25000000.0,
+          "max": 25000000.0
         }
       }
     },
@@ -129,17 +147,106 @@ test "ratio and row formatting" {
     assert fmt_ratio(2.5, true) == "2.50x"
     assert fmt_ratio(2.5, false) == "-"
     let stats: Stats = Stats { mean: 0.5, stddev: 0.1, min: 0.4, max: 0.6, median: 0.5 }
-    let row: str = format_row("blxl (Blood)", stats, 1.0, 1.0, true)
+    let memory: Stats = Stats { mean: 40645427.2, stddev: 143780.7, min: 40423424.0, max: 40812544.0, median: 40636416.0 }
+    let row: str = format_row("blxl (Blood)", stats, .Some(memory), 1.0, 1.0, true)
     assert row.contains("500.00")
     assert row.contains("100.00")
     assert row.contains("400.00")
     assert row.contains("600.00")
     assert row.contains("2.000")
-    assert row.ends_with("2.00x")
-    let no_baseline: str = format_row("libjxl (djxl)", stats, 1.0, 0.0, false)
-    assert no_baseline.ends_with("-")
-    assert format_header().contains("speed (MP/s)")
-    assert format_header().contains("ratio vs blxl")
+    assert row.ends_with("${pad_left("38.76", 14)}  ${pad_left("38.92", 14)}")
+    let no_baseline: str = format_row("libjxl (djxl)", stats, .Some(memory), 1.0, 0.0, false)
+    assert no_baseline.contains("1.00x") == false
+    let header: str = format_header()
+    assert header.contains("speed (MP/s)")
+    assert header.contains("ratio vs blxl")
+    assert header.contains("rss mean (MiB)")
+    assert header.contains("rss max (MiB)")
+    assert header.len() == row.len()
+}
+
+test "row formatting prints dashes when peak memory is missing" {
+    let stats: Stats = Stats { mean: 0.5, stddev: 0.1, min: 0.4, max: 0.6, median: 0.5 }
+    let row: str = format_row("blxl (Blood)", stats, .None, 1.0, 1.0, true)
+    assert row.ends_with("${pad_left("-", 14)}  ${pad_left("-", 14)}")
+    assert row.contains("500.00")
+}
+
+test "bytes convert to MiB with two decimals" {
+    assert fmt_mib(40636416.0) == "38.75"
+    assert fmt_mib(0.0) == "0.00"
+    assert fmt_mib(1048576.0) == "1.00"
+    assert (bytes_to_mib(40636416.0) - 38.75390625).abs() < 1e-9
+}
+
+test "hyperfine JSON parser extracts peak resident memory statistics" {
+    let root: std.json.Value = std.json.Value.parse(HYPERFINE_SAMPLE)?
+    let memory: Option<Stats> = hyperfine_memory_stats(root, "blxl")
+    assert memory is .Some(_)
+    let m: Stats = memory ?? Stats { mean: 0.0, stddev: 0.0, min: 0.0, max: 0.0, median: 0.0 }
+    assert m.mean == 40645427.2
+    assert m.stddev == 143780.7
+    assert m.min == 40423424.0
+    assert m.max == 40812544.0
+    assert m.median == 40636416.0
+    assert fmt_mib(m.mean) == "38.76"
+    assert fmt_mib(m.max) == "38.92"
+}
+
+test "hyperfine JSON parser handles missing or null memory stddev" {
+    let root: std.json.Value = std.json.Value.parse(HYPERFINE_SAMPLE)?
+    let memory: Option<Stats> = hyperfine_memory_stats(root, "djxl")
+    assert memory is .Some(_)
+    let m: Stats = memory ?? Stats { mean: 0.0, stddev: 0.0, min: 0.0, max: 0.0, median: 0.0 }
+    assert m.mean == 25000000.0
+    assert m.stddev == 0.0
+    assert m.min == 25000000.0
+    assert m.max == 25000000.0
+    assert m.median == 25000000.0
+    assert hyperfine_memory_stats(root, "unknown") is .None
+}
+
+test "hyperfine JSON parser returns None for a missing or null memory metric" {
+    let sample: str = """
+{
+  "results": [
+    {
+      "name": "no_memory",
+      "summary": {
+        "time_wall_clock": {
+          "unit": "second", "count": 1, "mean": 0.01, "stddev": 0.0,
+          "median": 0.01, "min": 0.01, "max": 0.01
+        }
+      }
+    },
+    {
+      "name": "null_memory",
+      "summary": {
+        "time_wall_clock": {
+          "unit": "second", "count": 1, "mean": 0.01, "stddev": 0.0,
+          "median": 0.01, "min": 0.01, "max": 0.01
+        },
+        "memory_peak_resident": null
+      }
+    },
+    {
+      "name": "missing_mean",
+      "summary": {
+        "time_wall_clock": {
+          "unit": "second", "count": 1, "mean": 0.01, "stddev": 0.0,
+          "median": 0.01, "min": 0.01, "max": 0.01
+        },
+        "memory_peak_resident": { "unit": "byte", "count": 1, "max": 100.0 }
+      }
+    }
+  ]
+}
+"""
+    let root: std.json.Value = std.json.Value.parse(sample)?
+    assert hyperfine_memory_stats(root, "no_memory") is .None
+    assert hyperfine_stats(root, "no_memory") is .Some(_)
+    assert hyperfine_memory_stats(root, "null_memory") is .None
+    assert hyperfine_memory_stats(root, "missing_mean") is .None
 }
 
 priv fn sample_config() -> CompareConfig {
