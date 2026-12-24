@@ -59,9 +59,8 @@ than `jxl_cli`'s.
       `upsample clips to the target size on odd frames`)
 - [x] Optional test image corpus: `./jxl_tools corpus fetch|verify|status` fetches the
       sha256-pinned imazen/codec-corpus v1.1.0 release into gitignored `testdata/corpus`;
-      `jxl/api/corpus_tests.blood` decodes all 184 `.jxl` files (180 decode, 4 known failures:
-      `distance_2_0.jxl`, `ec_resampling_1x.jxl`, `epf_level_2.jxl`, `resampling_1x.jxl`) and
-      checks deterministic decode with `verify.property`. See `docs/CORPUS.md`.
+      `jxl/api/corpus_tests.blood` decodes all 184 `.jxl` files and checks deterministic
+      decode with `verify.property`. See `docs/CORPUS.md`.
 
 ### Decoder features — ported and wired
 

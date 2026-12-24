@@ -4,6 +4,7 @@ namespace jxl
 //
 // The corpus is not committed. Fetch it with `./jxl_tools corpus fetch` (or extract
 // the release archives under testdata/corpus); when it is absent these tests skip.
+// All 184 `.jxl` files decode.
 
 priv fn corpus_dir() -> str needs { std.sys.Fs } {
     let candidates: Vec<str> = Vec.new()
@@ -42,17 +43,6 @@ priv fn corpus_jxl_files(root: str) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-// Known decoder failures in the v1.1.0 corpus: the decoder rejects these four with
-// `non-zero padding bits` (distance_2_0.jxl, epf_level_2.jxl, resampling_1x.jxl) or
-// `read out of bounds; size hint: 1` (ec_resampling_1x.jxl). They are reported, not
-// hidden; remove an entry here once the decoder accepts the file.
-priv fn corpus_known_failure(path: str) -> bool {
-    path.ends_with("features/distance_2_0.jxl") ||
-        path.ends_with("features/ec_resampling_1x.jxl") ||
-        path.ends_with("features/epf_level_2.jxl") ||
-        path.ends_with("features/resampling_1x.jxl")
-}
-
 priv fn corpus_decode_check(path: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
     try {
         let data: Vec<u8> = std.sys.Fs.read(path)?
@@ -88,25 +78,19 @@ test "decode every corpus jxl file" {
         let files: Vec<str> = corpus_jxl_files(std.path.join(dir, "jxl"))
         assert files.len() == 184
         let decoded: u64 = 0
-        let known_failed: u64 = 0
-        let unexpected_failed: u64 = 0
         provide { std.tasks.Tasks = std.tasks.PoolTasks } {
             for i in 0..files.len() {
                 let path: str = files[i].clone()
                 let err: str = corpus_decode_check(path)
                 if err.len() == 0 {
                     decoded += 1
-                } else if corpus_known_failure(path) {
-                    known_failed += 1
                 } else {
-                    unexpected_failed += 1
-                    let _ = dbg("unexpected corpus decode failure: ${path}: ${err}")
+                    let _ = dbg("corpus decode failure: ${path}: ${err}")
                 }
             }
         }
-        assert unexpected_failed == 0
-        assert decoded + known_failed == 184
-        let _ = dbg("decoded ${decoded} corpus jxl files (${known_failed} known failures)")
+        assert decoded == 184
+        let _ = dbg("decoded ${decoded} corpus jxl files")
     }
 }
 
@@ -117,15 +101,9 @@ test "corpus decode is deterministic" {
         if dir.len() == 0 { return }
         let files: Vec<str> = corpus_jxl_files(std.path.join(dir, "jxl"))
         assert files.len() == 184
-        let decodable: Vec<str> = Vec.new()
-        for i in 0..files.len() {
-            let path: str = files[i].clone()
-            if !corpus_known_failure(path) { decodable.push(path) }
-        }
-        assert decodable.len() == 180
         provide { std.tasks.Tasks = std.tasks.PoolTasks } {
             verify.property(name: "corpus_decode_deterministic", seed: 0x434f5250_5553u64, trials: 8u64) { mut t =>
-                let path: str = decodable[t.pick(decodable.len())].clone()
+                let path: str = files[t.pick(files.len())].clone()
                 corpus_deterministic(path) ?? false
             }
         }

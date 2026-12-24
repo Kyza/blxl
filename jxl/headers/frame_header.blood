@@ -339,14 +339,14 @@ pub fn read_frame_header(mut br: BitReader, ctx: FrameHeaderContext) -> FrameHea
     } else {
         [0, 0, 0]
     }
-    let upsampling: u32 = if (flags & FLAG_USE_LF_FRAME) == 0 {
+    let upsampling: u32 = if !all_default && (flags & FLAG_USE_LF_FRAME) == 0 {
         read_u32_select(mut br, U32Coder.constant(1), U32Coder.constant(2), U32Coder.constant(4), U32Coder.constant(8))?
     } else {
         1
     }
     let ec_upsampling: Vec<u32> = Vec.with_capacity(ctx.num_extra_channels.to_u64())
     for _ in 0..ctx.num_extra_channels {
-        if (flags & FLAG_USE_LF_FRAME) == 0 {
+        if !all_default && (flags & FLAG_USE_LF_FRAME) == 0 {
             ec_upsampling.push(read_u32_select(mut br, U32Coder.constant(1), U32Coder.constant(2), U32Coder.constant(4), U32Coder.constant(8))?)
         } else {
             ec_upsampling.push(1)
@@ -389,36 +389,36 @@ pub fn read_frame_header(mut br: BitReader, ctx: FrameHeaderContext) -> FrameHea
     let full_frame: bool = !have_crop || completely_covers
 
     let is_regular_or_skip: bool = frame_type is .RegularFrame || frame_type is .SkipProgressive
-    let blending_info: BlendingInfo = if is_regular_or_skip {
+    let blending_info: BlendingInfo = if !all_default && is_regular_or_skip {
         read_blending_info(mut br, ctx.num_extra_channels, full_frame)?
     } else {
         BlendingInfo.default()
     }
     let ec_blending_info: Vec<BlendingInfo> = Vec.with_capacity(ctx.num_extra_channels.to_u64())
     for _ in 0..ctx.num_extra_channels {
-        if is_regular_or_skip {
+        if !all_default && is_regular_or_skip {
             ec_blending_info.push(read_blending_info(mut br, ctx.num_extra_channels, full_frame)?)
         } else {
             ec_blending_info.push(BlendingInfo.default())
         }
     }
-    let duration: u32 = if is_regular_or_skip && ctx.have_animation {
+    let duration: u32 = if !all_default && is_regular_or_skip && ctx.have_animation {
         read_u32_select(mut br, U32Coder.constant(0), U32Coder.constant(1), U32Coder.bits(8), U32Coder.bits(32))?
     } else {
         0
     }
-    let timecode: u32 = if is_regular_or_skip && ctx.have_timecode { br.read(32)?.to_u32() } else { 0 }
-    let is_last: bool = if is_regular_or_skip { read_bool(mut br)? } else { frame_type is .RegularFrame }
-    let save_as_reference: u32 = if !(frame_type is .LFFrame) && !is_last { br.read(2)?.to_u32() } else { 0 }
+    let timecode: u32 = if !all_default && is_regular_or_skip && ctx.have_timecode { br.read(32)?.to_u32() } else { 0 }
+    let is_last: bool = if !all_default && is_regular_or_skip { read_bool(mut br)? } else { frame_type is .RegularFrame }
+    let save_as_reference: u32 = if !all_default && !(frame_type is .LFFrame) && !is_last { br.read(2)?.to_u32() } else { 0 }
     let can_be_referenced: bool = !is_last && !(frame_type is .LFFrame) && (duration == 0 || save_as_reference != 0)
     let save_before_ct_def_false: bool = can_be_referenced && (blending_info.mode is .Replace) && full_frame && is_regular_or_skip
-    let save_before_ct: bool = if frame_type is .ReferenceOnly || save_before_ct_def_false {
+    let save_before_ct: bool = if !all_default && (frame_type is .ReferenceOnly || save_before_ct_def_false) {
         read_bool(mut br)?
     } else {
         frame_type is .LFFrame
     }
-    let name: Vec<u8> = read_bytes(mut br)?
-    let restoration_filter: RestorationFilter = read_restoration_filter(mut br, encoding)?
+    let name: Vec<u8> = if all_default { Vec.new() } else { read_bytes(mut br)? }
+    let restoration_filter: RestorationFilter = if all_default { RestorationFilter.default() } else { read_restoration_filter(mut br, encoding)? }
     if !all_default {
         read_extensions(mut br)?
     }
