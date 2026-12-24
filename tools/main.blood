@@ -18,6 +18,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Proc
         }
         return dump_command(args[1])
     }
+    if cmd == "encode" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("usage: jxl_tools encode IN.ppm OUT.jxl")
+            return 1
+        }
+        return encode_command(args[1], args[2])
+    }
     if cmd == "compare" {
         if args.len() < 2 {
             std.sys.Stdio.eprintln("usage: jxl_tools compare FILE.jxl")
@@ -217,4 +224,27 @@ priv fn channel_to_slice_c(img: jxl.DecodedImage, my_base: u64, c: u64, ref_is_c
         return gray
     }
     img.data[my_base]
+}
+
+/// Encodes a PPM/PGM file as a modular lossless codestream.
+pub fn encode_command(input: str, output: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let raw: Vec<u8> = try { std.sys.Fs.read(input)? } catch { e => {
+        std.sys.Stdio.eprintln("error: cannot read ${input}")
+        return 1
+    } }
+    let ph: PnmHeader = try { parse_pnm(raw.view_of())? } catch { e => {
+        std.sys.Stdio.eprintln("error: invalid PNM input")
+        return 1
+    } }
+    let channels: u64 = if ph.magic == '5' { 1 } else { 3 }
+    let pixels: [u8] = raw[ph.data_offset..raw.len()]
+    let encoded: Vec<u8> = try { jxl.encode_modular_lossless(ph.width, ph.height, channels, pixels)? } catch { e => {
+        std.sys.Stdio.eprintln("error: ${jxl.Error.message(e)}")
+        return 1
+    } }
+    try { std.sys.Fs.write(output, encoded)? } catch { e => {
+        std.sys.Stdio.eprintln("error: cannot write ${output}")
+        return 1
+    } }
+    0
 }

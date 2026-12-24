@@ -1,14 +1,335 @@
 namespace blxl
 
 // `cjxl`: drop-in replacement for libjxl's cjxl.
-// CLI structure and messages follow libjxl tools/cjxl_main.cc + tools/cmdline.cc
-// (BSD-3-Clause, Copyright (c) the JPEG XL Project).
+// CLI structure, option list and messages follow libjxl tools/cjxl_main.cc + tools/cmdline.cc
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+//
+// Encoding currently uses the modular lossless encoder (jxl.encode_modular_lossless); the
+// VarDCT encoder is not implemented yet.
 
 pub const CJXL_VERSION: str = "v0.1.0 (blxl, Blood 0.0.22)"
 
+pub struct CjxlOpts {
+    pub file_in: str = ""
+    pub file_out: str = ""
+    pub have_in: bool = false
+    pub have_out: bool = false
+    pub distance: f64 = 1.0
+    pub distance_matched: bool = false
+    pub quality: f64 = -1001.0
+    pub quality_matched: bool = false
+    pub effort: u64 = 7
+    pub alpha_distance: f64 = 0.0
+    pub version: bool = false
+    pub quiet: bool = false
+    pub help: bool = false
+    pub verbosity: u64 = 0
+    pub modular: i64 = -1
+    pub lossless_jpeg: i64 = 1
+    pub lossless_jpeg_matched: bool = false
+    pub container: i64 = -1
+    pub num_threads: i64 = -1
+    pub num_reps: u64 = 1
+    pub disable_output: bool = false
+    pub already_downsampled: bool = false
+    pub allow_expert_options: bool = false
+}
+
+pub fn CjxlOpts.default() -> CjxlOpts {
+    CjxlOpts {}
+}
+
+/// Maps a libjpeg-style quality (0..100) to a JPEG XL distance (libjxl
+/// `JxlEncoderDistanceFromQuality`).
+pub fn distance_from_quality(quality: f64) -> f64 {
+    if quality >= 100.0 { return 0.0 }
+    if quality >= 30.0 { return 0.1 + (100.0 - quality) * 0.09 }
+    53.0 / 3000.0 * quality * quality - 23.0 / 20.0 * quality + 25.0
+}
+
+pub fn print_cjxl_help(opts: CjxlOpts) needs { std.sys.Stdio } {
+    if opts.verbosity >= 4 {
+        write_stdout(CJXL_HELP_4)
+        write_stdout(CJXL_HELP_FOOTER_ALL)
+    } else if opts.verbosity == 3 {
+        write_stdout(CJXL_HELP_3)
+        write_stdout(CJXL_HELP_FOOTER_MORE)
+    } else if opts.verbosity == 2 {
+        write_stdout(CJXL_HELP_2)
+        write_stdout(CJXL_HELP_FOOTER_MORE)
+    } else if opts.verbosity == 1 {
+        write_stdout(CJXL_HELP_1)
+        write_stdout(CJXL_HELP_FOOTER_MORE)
+    } else {
+        write_stdout(CJXL_HELP_0)
+        write_stdout(CJXL_HELP_FOOTER_MORE)
+    }
+}
+
+priv fn cjxl_flag_is_value(name: str) -> bool {
+    name == "distance" || name == "quality" || name == "effort" || name == "alpha_distance"
+        || name == "strip_alpha" || name == "group_order" || name == "container"
+        || name == "compress_boxes" || name == "brotli_effort" || name == "modular"
+        || name == "lossless_jpeg" || name == "num_threads" || name == "photon_noise_iso"
+        || name == "intensity_target" || name == "dec-hints" || name == "allow_jpeg_reconstruction"
+        || name == "codestream_level" || name == "buffering" || name == "faster_decoding"
+        || name == "premultiply" || name == "keep_invisible" || name == "center_x"
+        || name == "center_y" || name == "progressive_dc" || name == "resampling"
+        || name == "ec_resampling" || name == "upsampling_mode" || name == "epf"
+        || name == "gaborish" || name == "override_bitdepth" || name == "jpeg_reconstruction_lfs"
+        || name == "noise" || name == "jpeg_reconstruction_cfl" || name == "num_reps"
+        || name == "output_mode" || name == "dots" || name == "patches" || name == "frame_indexing"
+}
+
+pub fn parse_cjxl_args(args: [str], mut opts: CjxlOpts) -> bool needs { std.sys.Stdio } {
+    let parse_options: bool = true
+    let i: u64 = 0
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "-h" || arg == "--help" {
+            opts.help = true
+            i += 1
+            continue
+        }
+        if arg == "-v" || arg == "--verbose" {
+            opts.verbosity += 1
+            i += 1
+            continue
+        }
+        if arg == "--" {
+            parse_options = false
+            i += 1
+            continue
+        }
+        let parse_this: bool = arg != "-"
+        if parse_options && parse_this && arg.len() > 0 && arg.byte(0) == '-' {
+            let is_long: bool = arg.len() >= 2 && arg.byte(1) == '-'
+            let name: str = ""
+            let value: str = ""
+            let has_inline_value: bool = false
+            if is_long {
+                let eq: i64 = -1
+                for k in 0..arg.len() {
+                    if arg.byte(k) == '=' && eq < 0 { eq = k.to_i64() }
+                }
+                if eq >= 0 {
+                    name = arg[2..eq.to_u64()]
+                    value = arg[eq.to_u64() + 1..arg.len()]
+                    has_inline_value = true
+                } else {
+                    name = arg[2..arg.len()]
+                }
+            } else {
+                name = arg[1..arg.len()]
+            }
+            if name == "version" || name == "V" {
+                opts.version = true
+                i += 1
+                continue
+            }
+            if name == "quiet" {
+                opts.quiet = true
+                i += 1
+                continue
+            }
+            if name == "progressive" || name == "p" {
+                i += 1
+                continue
+            }
+            if name == "progressive_ac" || name == "qprogressive_ac" || name == "streaming_input" || name == "streaming_output" || name == "disable_output" || name == "allow_expert_options" {
+                if name == "disable_output" { opts.disable_output = true }
+                if name == "allow_expert_options" { opts.allow_expert_options = true }
+                i += 1
+                continue
+            }
+            if name == "already_downsampled" {
+                opts.already_downsampled = true
+                i += 1
+                continue
+            }
+            if !has_inline_value {
+                if i + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("${arg} expected an argument but none passed.")
+                    return false
+                }
+                value = args[i + 1]
+                i += 1
+            }
+            i += 1
+            if name == "distance" || name == "d" {
+                let p: Option<f64> = parse_f64_opt(value)
+                if p.is_none() { std.sys.Stdio.eprintln("Error parsing flag ${arg}"); return false }
+                opts.distance = p ?? 0.0
+                opts.distance_matched = true
+            } else if name == "quality" || name == "q" {
+                let p: Option<f64> = parse_f64_opt(value)
+                if p.is_none() { std.sys.Stdio.eprintln("Error parsing flag ${arg}"); return false }
+                opts.quality = p ?? 0.0
+                opts.quality_matched = true
+            } else if name == "effort" || name == "e" {
+                let p: Option<u64> = parse_u64_opt(value)
+                if p.is_none() { std.sys.Stdio.eprintln("Error parsing flag ${arg}"); return false }
+                opts.effort = p ?? 7
+            } else if name == "alpha_distance" || name == "a" {
+                let p: Option<f64> = parse_f64_opt(value)
+                if p.is_none() { std.sys.Stdio.eprintln("Error parsing flag ${arg}"); return false }
+                opts.alpha_distance = p ?? 0.0
+            } else if name == "modular" || name == "m" {
+                let p: Option<i64> = parse_i64_opt(value)
+                if p.is_none() { std.sys.Stdio.eprintln("Error parsing flag ${arg}"); return false }
+                opts.modular = p ?? -1
+            } else if name == "lossless_jpeg" || name == "j" {
+                let p: Option<i64> = parse_i64_opt(value)
+                if p.is_none() { std.sys.Stdio.eprintln("Error parsing flag ${arg}"); return false }
+                opts.lossless_jpeg = p ?? 1
+                opts.lossless_jpeg_matched = true
+            } else if name == "container" {
+                let p: Option<i64> = parse_i64_opt(value)
+                if p.is_none() { std.sys.Stdio.eprintln("Error parsing flag ${arg}"); return false }
+                opts.container = p ?? -1
+            } else if name == "num_threads" {
+                let p: Option<i64> = parse_i64_opt(value)
+                if p.is_none() { std.sys.Stdio.eprintln("Error parsing flag ${arg}"); return false }
+                opts.num_threads = p ?? -1
+            } else if name == "num_reps" {
+                let p: Option<u64> = parse_u64_opt(value)
+                if p.is_none() { std.sys.Stdio.eprintln("Error parsing flag ${arg}"); return false }
+                opts.num_reps = p ?? 1
+            } else if cjxl_flag_is_value(name) {
+                // Accepted, ignored (not relevant for the modular lossless encoder).
+            } else {
+                std.sys.Stdio.eprintln("Unknown argument: ${arg}")
+                return false
+            }
+            continue
+        }
+        if !opts.have_in {
+            opts.file_in = arg.clone()
+            opts.have_in = true
+        } else if !opts.have_out {
+            opts.file_out = arg.clone()
+            opts.have_out = true
+        } else {
+            std.sys.Stdio.eprintln("Unknown argument: ${arg}")
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
 pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
-    let _ = args
-    std.sys.Stdio.eprintln("JPEG XL encoder ${CJXL_VERSION}")
-    std.sys.Stdio.eprintln("error: the encoder is not implemented yet")
-    1
+    let argv0: str = argv0_name()
+    let opts: CjxlOpts = CjxlOpts.default()
+    if !parse_cjxl_args(args, mut opts) {
+        std.sys.Stdio.eprintln("Use '${argv0}' -h for more information")
+        return 1
+    }
+    if opts.version {
+        write_stdout("cjxl ${CJXL_VERSION}\nCopyright (c) the JPEG XL Project\n")
+        return 0
+    }
+    if !opts.quiet {
+        std.sys.Stdio.eprintln("JPEG XL encoder ${CJXL_VERSION}")
+    }
+    if opts.help || !opts.have_in {
+        print_cjxl_help(opts)
+        return 0
+    }
+    if !opts.have_out && !opts.disable_output {
+        std.sys.Stdio.eprintln("No output file specified and --disable_output flag not passed.")
+        return 1
+    }
+    if opts.have_out && opts.disable_output && !opts.quiet {
+        std.sys.Stdio.eprintln("Encoding will be performed, but the result will be discarded.")
+    }
+
+    // Validate effort.
+    let max_effort: u64 = if opts.allow_expert_options { 11 } else { 10 }
+    if opts.effort < 1 || opts.effort > max_effort {
+        std.sys.Stdio.eprintln("Invalid flag value for --effort: Valid range is {1, 2, ..., ${max_effort}}.")
+        return 1
+    }
+
+    // Read the input file.
+    let data: Vec<u8> = try { std.sys.Fs.read(opts.file_in)? } catch { e => {
+        std.sys.Stdio.eprintln("Reading image data failed.")
+        return 1
+    } }
+    let is_jpeg: bool = data.len() >= 2 && data[0] == 0xff && data[1] == 0xd8
+    let is_gif: bool = data.len() >= 6 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F'
+    if !is_jpeg { opts.lossless_jpeg = 0 }
+
+    let t_dec0: u64 = std.perf.now_ns()
+    let img: InputImage = try { read_input_image(data.view_of())? } catch { e => {
+        std.sys.Stdio.eprintln("Getting pixel data failed.")
+        return 1
+    } }
+    let t_dec1: u64 = std.perf.now_ns()
+    let decode_mps: f64 = if t_dec1 > t_dec0 {
+        img.width.to_f64() * img.height.to_f64() * img.channels.to_f64() * 1e-6 / ((t_dec1 - t_dec0).to_f64() * 1e-9)
+    } else {
+        0.0
+    }
+
+    // Distance resolution.
+    if opts.quality_matched {
+        if opts.distance_matched {
+            std.sys.Stdio.eprintln("Must not set both --distance and --quality.")
+            return 1
+        }
+        opts.distance = distance_from_quality(opts.quality)
+        opts.distance_matched = true
+    }
+    if !opts.distance_matched {
+        let lossy_input: bool = is_jpeg || is_gif
+        opts.distance = if lossy_input { 0.0 } else { 1.0 }
+    }
+
+    if !opts.quiet && opts.verbosity >= 1 {
+        std.sys.Stdio.eprintln("Read ${img.width}x${img.height} image, ${data.len()} bytes, ${fmt_f1(decode_mps)} MP/s")
+    }
+
+    let lossless: bool = opts.distance == 0.0 || opts.modular == 1
+    if !opts.quiet {
+        let dist_str: str = if opts.distance == 0.0 { "lossless" } else if opts.lossless_jpeg == 1 { "lossless transcode" } else { "d${fmt_f3(opts.distance)}" }
+        let mode: str = if lossless { "Modular" } else { "VarDCT" }
+        let cont: str = if opts.container == 1 { "Container | " } else { "" }
+        std.sys.Stdio.eprintln("Encoding [${cont}${mode}, ${dist_str}, effort: ${opts.effort}]")
+    }
+    if !lossless {
+        std.sys.Stdio.eprintln("Warning: VarDCT encoding is not implemented yet; writing a lossless modular image instead.")
+    }
+
+    // Encode (modular lossless).
+    let t0: u64 = std.perf.now_ns()
+    let encoded: Vec<u8> = try { jxl.encode_modular_lossless(img.width, img.height, img.channels, img.samples.view_of())? } catch { e => {
+        std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
+        return 1
+    } }
+    let t1: u64 = std.perf.now_ns()
+
+    if opts.have_out && !opts.disable_output {
+        try { std.sys.Fs.write(opts.file_out, encoded)? } catch { e => {
+            std.sys.Stdio.eprintln("Could not write jxl file.")
+            return 1
+        } }
+    }
+
+    if !opts.quiet {
+        let compressed_size: u64 = encoded.len()
+        let pixels: u64 = img.width * img.height
+        if compressed_size < 100000 {
+            std.sys.Stdio.eprintln("Compressed to ${compressed_size} bytes (${fmt_f3(compressed_size.to_f64() * 8.0 / pixels.to_f64())} bpp).")
+        } else {
+            std.sys.Stdio.eprintln("Compressed to ${fmt_f1(compressed_size.to_f64() * 0.001)} kB (${fmt_f3(compressed_size.to_f64() * 8.0 / pixels.to_f64())} bpp).")
+        }
+        let threads: u64 = 1
+        if t1 > t0 {
+            let mp: f64 = img.width.to_f64() * img.height.to_f64() * 1e-6
+            let mps: f64 = mp / ((t1 - t0).to_f64() * 1e-9)
+            std.sys.Stdio.eprintln("${img.width} x ${img.height}, ${fmt_f3(mps)} MP/s, ${threads} threads.")
+        }
+    }
+    0
 }

@@ -1,0 +1,220 @@
+namespace blxl
+
+// Image input readers (PNM and PNG) for the `cjxl` drop-in and `blxl decode`.
+
+pub struct InputImage {
+    pub width: u64,
+    pub height: u64,
+    /// 1 = gray, 2 = gray+alpha, 3 = RGB, 4 = RGBA
+    pub channels: u64,
+    /// Interleaved 8-bit samples.
+    pub samples: Vec<u8>,
+    /// Bit depth of the source file.
+    pub bits: u32,
+}
+
+pub fn is_png(data: [u8]) -> bool {
+    if data.len() < 8 { return false }
+    data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G'
+        && data[4] == 0x0d && data[5] == 0x0a && data[6] == 0x1a && data[7] == 0x0a
+}
+
+pub fn is_pnm(data: [u8]) -> bool {
+    data.len() >= 2 && data[0] == 'P' && (data[1] == '5' || data[1] == '6')
+}
+
+pub fn read_input_image(data: [u8]) -> InputImage fails { jxl.Error } {
+    if is_png(data) { return read_png(data)? }
+    if is_pnm(data) { return read_pnm(data)? }
+    fail jxl.Error.InvalidSignature
+}
+
+// ── PNM ───────────────────────────────────────────────────────────────────────────────────────
+
+priv fn pnm_space(b: u8) -> bool {
+    b == ' ' || b == '\n' || b == '\r' || b == '\t'
+}
+
+priv fn pnm_token(data: [u8], mut pos: u64) -> Option<str> {
+    while pos < data.len() {
+        if pnm_space(data[pos]) {
+            pos += 1
+        } else if data[pos] == '#' {
+            while pos < data.len() && data[pos] != '\n' { pos += 1 }
+        } else {
+            break
+        }
+    }
+    if pos >= data.len() { return .None }
+    let start: u64 = pos
+    while pos < data.len() && !pnm_space(data[pos]) { pos += 1 }
+    try { .Some(std.bytes.to_str(data[start..pos])?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Reads a binary PPM (P6) or PGM (P5) image.
+pub fn read_pnm(data: [u8]) -> InputImage fails { jxl.Error } {
+    let pos: u64 = 0
+    let magic: str = match pnm_token(data, mut pos) { .Some(s) => s, .None => fail jxl.Error.InvalidSignature }
+    let ws: str = match pnm_token(data, mut pos) { .Some(s) => s, .None => fail jxl.Error.InvalidSignature }
+    let hs: str = match pnm_token(data, mut pos) { .Some(s) => s, .None => fail jxl.Error.InvalidSignature }
+    let ms: str = match pnm_token(data, mut pos) { .Some(s) => s, .None => fail jxl.Error.InvalidSignature }
+    let width: u64 = std.num.parse_u64(ws) catch { _ => fail jxl.Error.InvalidSignature }
+    let height: u64 = std.num.parse_u64(hs) catch { _ => fail jxl.Error.InvalidSignature }
+    let maxval: u64 = std.num.parse_u64(ms) catch { _ => fail jxl.Error.InvalidSignature }
+    if maxval == 0 || maxval > 65535 { fail jxl.Error.InvalidSignature }
+    let channels: u64 = if magic == "P5" { 1 } else { 3 }
+    let data_start: u64 = pos + 1
+    if maxval > 255 { fail jxl.Error.Unsupported }
+    let n: u64 = width * height * channels
+    if data_start + n > data.len() { fail jxl.Error.SectionTooShort }
+    let samples: Vec<u8> = Vec.with_capacity(n)
+    if maxval == 255 {
+        for i in 0..n { samples.push(data[data_start + i]) }
+    } else {
+        let mv: u64 = maxval
+        for i in 0..n {
+            let v: u64 = data[data_start + i].to_u64()
+            samples.push(((v * 255 + mv / 2) / mv).to_u8())
+        }
+    }
+    InputImage { width, height, channels, samples, bits: 8 }
+}
+
+// ── PNG ───────────────────────────────────────────────────────────────────────────────────────
+
+priv fn be32(data: [u8], at: u64) -> u32 {
+    (data[at].to_u32() << 24) | (data[at + 1].to_u32() << 16) | (data[at + 2].to_u32() << 8) | data[at + 3].to_u32()
+}
+
+priv fn paeth(a: i32, b: i32, c: i32) -> i32 {
+    let p: i32 = a + b - c
+    let pa: i32 = abs_i32(p - a)
+    let pb: i32 = abs_i32(p - b)
+    let pc: i32 = abs_i32(p - c)
+    if pa <= pb && pa <= pc { return a }
+    if pb <= pc { return b }
+    c
+}
+
+priv fn abs_i32(x: i32) -> i32 {
+    if x < 0 { -x } else { x }
+}
+
+/// Reads an 8-bit non-interlaced PNG (color types 0, 2, 3, 4, 6).
+pub fn read_png(data: [u8]) -> InputImage fails { jxl.Error } {
+    if !is_png(data) { fail jxl.Error.InvalidSignature }
+    let width: u64 = 0
+    let height: u64 = 0
+    let bit_depth: u64 = 0
+    let color_type: u64 = 0
+    let interlace: u64 = 0
+    let idat: Vec<u8> = Vec.new()
+    let palette: Vec<u8> = Vec.new()
+    let pos: u64 = 8
+    while pos + 8 <= data.len() {
+        let chunk_len: u64 = be32(data, pos).to_u64()
+        let chunk_start: u64 = pos + 8
+        if chunk_start + chunk_len + 4 > data.len() { fail jxl.Error.InvalidBox }
+        let t0: u8 = data[pos + 4]
+        let t1: u8 = data[pos + 5]
+        let t2: u8 = data[pos + 6]
+        let t3: u8 = data[pos + 7]
+        if t0 == 'I' && t1 == 'H' && t2 == 'D' && t3 == 'R' {
+            if chunk_len < 13 { fail jxl.Error.InvalidBox }
+            width = be32(data, chunk_start).to_u64()
+            height = be32(data, chunk_start + 4).to_u64()
+            bit_depth = data[chunk_start + 8].to_u64()
+            color_type = data[chunk_start + 9].to_u64()
+            interlace = data[chunk_start + 12].to_u64()
+        } else if t0 == 'I' && t1 == 'D' && t2 == 'A' && t3 == 'T' {
+            for i in chunk_start..(chunk_start + chunk_len) { idat.push(data[i]) }
+        } else if t0 == 'P' && t1 == 'L' && t2 == 'T' && t3 == 'E' {
+            for i in chunk_start..(chunk_start + chunk_len) { palette.push(data[i]) }
+        } else if t0 == 'I' && t1 == 'E' && t2 == 'N' && t3 == 'D' {
+            break
+        }
+        pos = chunk_start + chunk_len + 4
+    }
+    if width == 0 || height == 0 { fail jxl.Error.InvalidBox }
+    if bit_depth != 8 { fail jxl.Error.Unsupported }
+    if interlace != 0 { fail jxl.Error.Unsupported }
+    let channels: u64 = if color_type == 0 {
+        1
+    } else if color_type == 2 {
+        3
+    } else if color_type == 3 {
+        1
+    } else if color_type == 4 {
+        2
+    } else if color_type == 6 {
+        4
+    } else {
+        fail jxl.Error.Unsupported
+    }
+
+    let raw: Vec<u8> = std.compress.deflate.inflate_zlib(idat.view_of(), std.compress.deflate.Options.default()) catch { _ => fail jxl.Error.InvalidBox }
+    let stride: u64 = width * channels
+    if raw.len() < (stride + 1) * height { fail jxl.Error.SectionTooShort }
+
+    // Unfilter into `unfiltered`.
+    let out: Vec<u8> = Vec.with_capacity(stride * height)
+    for _ in 0..(stride * height) { out.push(0) }
+    for y in 0..height {
+        let ft: u8 = raw[y * (stride + 1)]
+        let row_start: u64 = y * (stride + 1) + 1
+        for x in 0..stride {
+            let raw_val: i32 = raw[row_start + x].to_i32()
+            let a: i32 = if x >= channels { out[y * stride + x - channels].to_i32() } else { 0 }
+            let b: i32 = if y > 0 { out[(y - 1) * stride + x].to_i32() } else { 0 }
+            let c: i32 = if y > 0 && x >= channels { out[(y - 1) * stride + x - channels].to_i32() } else { 0 }
+            let recon: i32 = if ft == 0 {
+                raw_val
+            } else if ft == 1 {
+                raw_val + a
+            } else if ft == 2 {
+                raw_val + b
+            } else if ft == 3 {
+                raw_val + ((a + b) >> 1)
+            } else if ft == 4 {
+                raw_val + paeth(a, b, c)
+            } else {
+                fail jxl.Error.InvalidBox
+            }
+            out[y * stride + x] = (recon & 255).to_u8()
+        }
+    }
+
+    if color_type == 3 {
+        // Palette index to RGB.
+        let pal_channels: u64 = palette.len() / 3
+        let samples: Vec<u8> = Vec.with_capacity(width * height * 3)
+        for i in 0..(width * height) {
+            let idx: u64 = out[i].to_u64()
+            if idx >= pal_channels { fail jxl.Error.InvalidBox }
+            samples.push(palette[idx * 3])
+            samples.push(palette[idx * 3 + 1])
+            samples.push(palette[idx * 3 + 2])
+        }
+        return InputImage { width, height, channels: 3, samples, bits: 8 }
+    }
+    InputImage { width, height, channels, samples: out, bits: 8 }
+}
+
+// ── Tests ──────────────────────────────────────────────────────────────────────────────────────
+
+test "read pnm rgb" {
+    let data: [u8] = [80, 54, 10, 50, 32, 49, 10, 50, 53, 53, 10, 1, 2, 3, 4, 5, 6]
+    let img: InputImage = read_pnm(data)?
+    assert img.width == 2 && img.height == 1 && img.channels == 3
+    assert img.samples.len() == 6
+    assert img.samples[0] == 1 && img.samples[5] == 6
+}
+
+test "read pnm gray scaled maxval" {
+    // P5 2x1 maxval 100: values 50 and 100 -> 127 and 255 (rounded).
+    let data: [u8] = [80, 53, 10, 50, 32, 49, 10, 49, 48, 48, 10, 50, 100]
+    let img: InputImage = read_pnm(data)?
+    assert img.channels == 1
+    assert img.samples[0] == 128
+    assert img.samples[1] == 255
+}
