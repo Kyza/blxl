@@ -1,0 +1,369 @@
+namespace jxl
+
+// Blending of frames and patches.
+// Port of jxl-rs `jxl/src/features/blending.rs` and `jxl/src/render/stages/blending.rs`
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+// Scalar semantics of jxl_simd (1 lane); `mul_add` / `neg_mul_add` map to `std.f32.fma`.
+
+@derive(Copy, Eq)
+pub enum PatchBlendMode {
+    None,
+    Replace,
+    Add,
+    Mul,
+    BlendAbove,
+    BlendBelow,
+    AlphaWeightedAddAbove,
+    AlphaWeightedAddBelow,
+}
+
+@derive(Copy, Eq)
+pub struct PatchBlending {
+    pub mode: PatchBlendMode,
+    pub alpha_channel: u32,
+    pub clamp: bool,
+    pub factor: i32,
+}
+
+pub fn PatchBlending.default() -> PatchBlending {
+    PatchBlending { mode: PatchBlendMode.Replace, alpha_channel: 0, clamp: false, factor: 0 }
+}
+
+/// `From<&BlendingInfo> for PatchBlending` in jxl-rs `render/stages/blending.rs`.
+pub fn patch_blending_from_info(info: BlendingInfo) -> PatchBlending {
+    let mode: PatchBlendMode = match info.mode {
+        .Replace => PatchBlendMode.None,
+        .Add => PatchBlendMode.Add,
+        .Mul => PatchBlendMode.Mul,
+        .Blend => PatchBlendMode.BlendBelow,
+        .AlphaWeightedAdd => PatchBlendMode.AlphaWeightedAddBelow,
+    }
+    PatchBlending { mode, alpha_channel: info.alpha_channel, clamp: info.clamp, factor: 0 }
+}
+
+priv fn maybe_clamp(v: f32, clamp: bool) -> f32 {
+    if clamp { std.f32.clamp(v, 0.0, 1.0) } else { v }
+}
+
+priv fn blend_clamp01(v: f32) -> f32 {
+    std.f32.min(std.f32.max(v, 0.0), 1.0)
+}
+
+priv fn uses_alpha(mode: PatchBlendMode) -> bool {
+    mode is .BlendAbove || mode is .BlendBelow || mode is .AlphaWeightedAddAbove || mode is .AlphaWeightedAddBelow
+}
+
+priv fn blend_add(mut dst: Vec<f32>, src: Vec<f32>, xsize: u64) {
+    for x in 0..xsize { dst[x] = dst[x] + src[x] }
+}
+
+priv fn blend_mul(mut dst: Vec<f32>, src: Vec<f32>, xsize: u64, clamp: bool) {
+    for x in 0..xsize {
+        let s: f32 = if clamp { blend_clamp01(src[x]) } else { src[x] }
+        dst[x] = dst[x] * s
+    }
+}
+
+priv fn blend_alpha_weighted_add(mut dst: Vec<f32>, src: Vec<f32>, weight: Vec<f32>, xsize: u64, clamp: bool, fg_on_top: bool) {
+    for x in 0..xsize {
+        let w: f32 = if clamp { blend_clamp01(weight[x]) } else { weight[x] }
+        let dst_v: f32 = dst[x]
+        let src_v: f32 = src[x]
+        let unweighted: f32 = if fg_on_top { dst_v } else { src_v }
+        let weighted: f32 = if fg_on_top { src_v } else { dst_v }
+        dst[x] = std.f32.fma(weighted, w, unweighted)
+    }
+}
+
+priv fn blend_alpha_only(mut bg_alpha: Vec<f32>, fg_alpha: Vec<f32>, xsize: u64, clamp: bool, fg_on_top: bool) {
+    for x in 0..xsize {
+        let fg_a: f32 = fg_alpha[x]
+        let bg_a: f32 = bg_alpha[x]
+        let top_a: f32 = if fg_on_top { fg_a } else { bg_a }
+        let bottom_a: f32 = if fg_on_top { bg_a } else { fg_a }
+        if clamp { top_a = blend_clamp01(top_a) }
+        bg_alpha[x] = std.f32.fma(-(1.0 - top_a), 1.0 - bottom_a, 1.0)
+    }
+}
+
+priv fn blend_channel_value(top_c: f32, bottom_c: f32, top_a: f32, one_minus_top_a: f32, bottom_weight: f32, reciprocal_a: f32, alpha_associated: bool) -> f32 {
+    if alpha_associated {
+        std.f32.fma(bottom_c, one_minus_top_a, top_c)
+    } else {
+        std.f32.fma(top_c, top_a, bottom_c * bottom_weight) * reciprocal_a
+    }
+}
+
+priv fn blend_color_core(
+    mut bg: Vec<Vec<f32>>,
+    bg_alpha_ch: u64,
+    fg: Vec<Vec<f32>>,
+    fg_alpha_ch: u64,
+    old_ec: Vec<Vec<f32>>,
+    old_alpha_ch: u64,
+    xsize: u64,
+    clamp: bool,
+    alpha_associated: bool,
+    fg_on_top: bool,
+) {
+    for x in 0..xsize {
+        let top_a: f32 = if fg_on_top { fg[fg_alpha_ch][x] } else { old_ec[old_alpha_ch][x] }
+        if clamp { top_a = blend_clamp01(top_a) }
+        let bottom_a: f32 = if fg_on_top { old_ec[old_alpha_ch][x] } else { fg[fg_alpha_ch][x] }
+        let one_minus_top_a: f32 = 1.0 - top_a
+        let new_a: f32 = std.f32.fma(-one_minus_top_a, 1.0 - bottom_a, 1.0)
+        let reciprocal_a: f32 = if new_a > 0.0 { 1.0 / new_a } else { 0.0 }
+        let bottom_weight: f32 = bottom_a * one_minus_top_a
+        for c in 0..3u64 {
+            let bg_v: f32 = bg[c][x]
+            let fg_v: f32 = fg[c][x]
+            let out: f32 = if fg_on_top {
+                blend_channel_value(fg_v, bg_v, top_a, one_minus_top_a, bottom_weight, reciprocal_a, alpha_associated)
+            } else {
+                blend_channel_value(bg_v, fg_v, top_a, one_minus_top_a, bottom_weight, reciprocal_a, alpha_associated)
+            }
+            bg[c][x] = out
+        }
+        bg[bg_alpha_ch][x] = new_a
+    }
+}
+
+/// Blends `fg` onto `bg` in place.
+/// `bg` and `fg` are per-channel rows: 3 color channels followed by `num_ec` extra channels.
+/// Port of jxl-rs `features/blending.rs` `perform_blending`.
+pub fn perform_blending_row(
+    mut bg: Vec<Vec<f32>>,
+    fg: Vec<Vec<f32>>,
+    color_blending: PatchBlending,
+    ec_blending: Vec<PatchBlending>,
+    extra_channel_info: Vec<ExtraChannelInfo>,
+) -> () fails { Error } {
+    let num_ec: u64 = extra_channel_info.len()
+    let total: u64 = 3 + num_ec
+    if bg.len() < total || fg.len() < total || ec_blending.len() < num_ec {
+        fail Error.InvalidChannelCount
+    }
+    let xsize: u64 = bg[0].len()
+    for c in 0..total {
+        if bg[c].len() != xsize || fg[c].len() != xsize {
+            fail Error.Other
+        }
+    }
+
+    let has_alpha: bool = false
+    for i in 0..num_ec {
+        if extra_channel_info[i].ec_type is .Alpha { has_alpha = true }
+    }
+
+    for i in 0..num_ec {
+        if ec_blending[i].alpha_channel.to_u64() >= num_ec {
+            fail Error.PatchesInvalidAlphaChannel
+        }
+    }
+    if has_alpha && uses_alpha(color_blending.mode) && color_blending.alpha_channel.to_u64() >= num_ec {
+        fail Error.PatchesInvalidAlphaChannel
+    }
+
+    // Fast path: Replace color + Replace/None extra channels -> copy fg directly to bg.
+    if color_blending.mode is .Replace {
+        let all_simple: bool = true
+        for i in 0..num_ec {
+            let m: PatchBlendMode = ec_blending[i].mode
+            if !(m is .Replace) && !(m is .None) { all_simple = false }
+        }
+        if all_simple {
+            for c in 0..3u64 {
+                for x in 0..xsize { bg[c][x] = fg[c][x] }
+            }
+            for i in 0..num_ec {
+                if ec_blending[i].mode is .Replace {
+                    for x in 0..xsize { bg[3 + i][x] = fg[3 + i][x] }
+                }
+            }
+            return
+        }
+    }
+
+    // Snapshot the old extra channels before any of them are mutated.
+    let old_ec: Vec<Vec<f32>> = Vec.with_capacity(num_ec)
+    for i in 0..num_ec {
+        let row: Vec<f32> = Vec.with_capacity(xsize)
+        for x in 0..xsize { row.push(bg[3 + i][x]) }
+        old_ec.push(row)
+    }
+
+    // Extra channels.
+    for i in 0..num_ec {
+        let alpha: u64 = ec_blending[i].alpha_channel.to_u64()
+        let clamp: bool = ec_blending[i].clamp
+        let alpha_associated: bool = extra_channel_info[alpha].alpha_associated
+        let mode: PatchBlendMode = ec_blending[i].mode
+        match mode {
+            .Add => {
+                blend_add(mut bg[3 + i], fg[3 + i], xsize)
+            }
+            .BlendAbove => {
+                if i == alpha {
+                    blend_alpha_only(mut bg[3 + i], fg[3 + alpha], xsize, clamp, true)
+                } else if alpha_associated {
+                    for x in 0..xsize {
+                        let fa: f32 = maybe_clamp(fg[3 + alpha][x], clamp)
+                        bg[3 + i][x] = fg[3 + i][x] + bg[3 + i][x] * (1.0 - fa)
+                    }
+                } else {
+                    for x in 0..xsize {
+                        let fa: f32 = maybe_clamp(fg[3 + alpha][x], clamp)
+                        let oa: f32 = old_ec[alpha][x]
+                        let new_a: f32 = 1.0 - (1.0 - fa) * (1.0 - oa)
+                        let rnew_a: f32 = if new_a > 0.0 { 1.0 / new_a } else { 0.0 }
+                        bg[3 + i][x] = (fg[3 + i][x] * fa + bg[3 + i][x] * oa * (1.0 - fa)) * rnew_a
+                    }
+                }
+            }
+            .BlendBelow => {
+                if i == alpha {
+                    blend_alpha_only(mut bg[3 + i], fg[3 + i], xsize, clamp, false)
+                } else if alpha_associated {
+                    for x in 0..xsize {
+                        let oa: f32 = old_ec[alpha][x]
+                        let ba: f32 = maybe_clamp(oa, clamp)
+                        bg[3 + i][x] = bg[3 + i][x] + fg[3 + i][x] * (1.0 - ba)
+                    }
+                } else {
+                    for x in 0..xsize {
+                        let oa: f32 = old_ec[alpha][x]
+                        let ba: f32 = maybe_clamp(oa, clamp)
+                        let new_a: f32 = 1.0 - (1.0 - ba) * (1.0 - fg[3 + alpha][x])
+                        let rnew_a: f32 = if new_a > 0.0 { 1.0 / new_a } else { 0.0 }
+                        bg[3 + i][x] = (bg[3 + i][x] * ba + fg[3 + i][x] * fg[3 + alpha][x] * (1.0 - ba)) * rnew_a
+                    }
+                }
+            }
+            .AlphaWeightedAddAbove => {
+                if i != alpha {
+                    blend_alpha_weighted_add(mut bg[3 + i], fg[3 + i], fg[3 + alpha], xsize, clamp, true)
+                }
+            }
+            .AlphaWeightedAddBelow => {
+                if i == alpha {
+                    for x in 0..xsize { bg[3 + i][x] = fg[3 + i][x] }
+                } else {
+                    blend_alpha_weighted_add(mut bg[3 + i], fg[3 + i], old_ec[alpha], xsize, clamp, false)
+                }
+            }
+            .Mul => {
+                blend_mul(mut bg[3 + i], fg[3 + i], xsize, clamp)
+            }
+            .Replace => {
+                for x in 0..xsize { bg[3 + i][x] = fg[3 + i][x] }
+            }
+            .None => {}
+        }
+    }
+
+    // Color channels.
+    let alpha: u64 = color_blending.alpha_channel.to_u64()
+    let clamp: bool = color_blending.clamp
+    let mode: PatchBlendMode = color_blending.mode
+    match mode {
+        .Add => {
+            for c in 0..3u64 { blend_add(mut bg[c], fg[c], xsize) }
+        }
+        .AlphaWeightedAddAbove => {
+            for c in 0..3u64 {
+                if !has_alpha {
+                    blend_add(mut bg[c], fg[c], xsize)
+                } else {
+                    blend_alpha_weighted_add(mut bg[c], fg[c], fg[3 + alpha], xsize, clamp, true)
+                }
+            }
+        }
+        .AlphaWeightedAddBelow => {
+            for c in 0..3u64 {
+                if !has_alpha {
+                    blend_add(mut bg[c], fg[c], xsize)
+                } else {
+                    blend_alpha_weighted_add(mut bg[c], fg[c], old_ec[alpha], xsize, clamp, false)
+                }
+            }
+        }
+        .BlendAbove => {
+            if !has_alpha {
+                for c in 0..3u64 {
+                    for x in 0..xsize { bg[c][x] = fg[c][x] }
+                }
+            } else {
+                blend_color_core(mut bg, 3 + alpha, fg, 3 + alpha, old_ec, alpha, xsize, clamp, extra_channel_info[alpha].alpha_associated, true)
+            }
+        }
+        .BlendBelow => {
+            if has_alpha {
+                blend_color_core(mut bg, 3 + alpha, fg, 3 + alpha, old_ec, alpha, xsize, clamp, extra_channel_info[alpha].alpha_associated, false)
+            }
+        }
+        .Mul => {
+            for c in 0..3u64 { blend_mul(mut bg[c], fg[c], xsize, clamp) }
+        }
+        .Replace => {
+            for c in 0..3u64 {
+                for x in 0..xsize { bg[c][x] = fg[c][x] }
+            }
+        }
+        .None => {}
+    }
+}
+
+/// Applies `perform_blending_row` to each row of the `width x height` rect at `(x0, y0)`.
+/// `bg` and `fg` are full images with 3 color planes followed by `num_ec` extra planes.
+pub fn blend_rect(
+    mut bg: Vec<ImageF32>,
+    fg: Vec<ImageF32>,
+    x0: u64,
+    y0: u64,
+    width: u64,
+    height: u64,
+    color_blending: PatchBlending,
+    ec_blending: Vec<PatchBlending>,
+    extra_channel_info: Vec<ExtraChannelInfo>,
+) -> () fails { Error } {
+    let total: u64 = 3 + extra_channel_info.len()
+    if bg.len() < total || fg.len() < total {
+        fail Error.InvalidChannelCount
+    }
+    if width == 0 || height == 0 { return }
+    if x0 > std.u64.MAX - width || y0 > std.u64.MAX - height {
+        fail Error.PatchesOutOfBounds
+    }
+    for c in 0..total {
+        if x0 + width > bg[c].width || y0 + height > bg[c].height
+            || x0 + width > fg[c].width || y0 + height > fg[c].height {
+            fail Error.PatchesOutOfBounds
+        }
+        if bg[c].data.len() < bg[c].width * bg[c].height || fg[c].data.len() < fg[c].width * fg[c].height {
+            fail Error.Other
+        }
+    }
+    for y in 0..height {
+        let bg_row: Vec<Vec<f32>> = Vec.with_capacity(total)
+        let fg_row: Vec<Vec<f32>> = Vec.with_capacity(total)
+        for c in 0..total {
+            let b: Vec<f32> = Vec.with_capacity(width)
+            let f: Vec<f32> = Vec.with_capacity(width)
+            for x in 0..width {
+                let bidx: u64 = (y0 + y) * bg[c].width + (x0 + x)
+                let fidx: u64 = (y0 + y) * fg[c].width + (x0 + x)
+                b.push(bg[c].data[bidx])
+                f.push(fg[c].data[fidx])
+            }
+            bg_row.push(b)
+            fg_row.push(f)
+        }
+        perform_blending_row(mut bg_row, fg_row, color_blending, ec_blending, extra_channel_info)?
+        for c in 0..total {
+            for x in 0..width {
+                let bidx: u64 = (y0 + y) * bg[c].width + (x0 + x)
+                bg[c].data[bidx] = bg_row[c][x]
+            }
+        }
+    }
+}

@@ -1,0 +1,345 @@
+namespace jxl
+
+// Port of jxl-rs `jxl/src/features/blending.rs` tests
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+priv const BLEND_TEST_ABS_DELTA: f32 = 1e-6
+
+priv fn blend_test_channels(vals: [f32]) -> Vec<Vec<f32>> {
+    let out: Vec<Vec<f32>> = Vec.with_capacity(vals.len())
+    for v in vals {
+        let row: Vec<f32> = Vec.new()
+        row.push(v)
+        out.push(row)
+    }
+    out
+}
+
+priv fn blend_test_blending(mode: PatchBlendMode, alpha_channel: u32, clamp: bool) -> PatchBlending {
+    PatchBlending { mode, alpha_channel, clamp, factor: 0 }
+}
+
+priv fn blend_test_ec_info(ec_type: ExtraChannel, alpha_associated: bool) -> ExtraChannelInfo {
+    ExtraChannelInfo {
+        ec_type,
+        bit_depth: BitDepth.default(),
+        dim_shift: 0,
+        alpha_associated,
+        spot_color: [0.0, 0.0, 0.0, 0.0],
+        has_spot_color: false,
+        cfa_channel: 0,
+    }
+}
+
+priv fn blend_test_assert_close(actual: f32, expected: f32) {
+    assert(std.f32.abs(actual - expected) <= BLEND_TEST_ABS_DELTA)
+}
+
+// Alpha compositing formula: Ao = As + Ab * (1 - As)
+priv fn blend_test_expected_alpha_blend(fg_a: f32, bg_a: f32) -> f32 {
+    fg_a + bg_a * (1.0 - fg_a)
+}
+
+// Color compositing for kBlend, premultiplied alpha: Co = Cs_premult + Cb_premult * (1 - As)
+priv fn blend_test_expected_color_blend_premultiplied(c_fg: f32, c_bg: f32, fg_a: f32) -> f32 {
+    c_fg + c_bg * (1.0 - fg_a)
+}
+
+// Color compositing for kBlend, non-premultiplied alpha: Co = (Cs * As + Cb * Ab * (1 - As)) / Ao
+priv fn blend_test_expected_color_blend_non_premultiplied(c_fg: f32, fg_a: f32, c_bg: f32, bg_a: f32, alpha_blend_out: f32) -> f32 {
+    if std.f32.abs(alpha_blend_out) < BLEND_TEST_ABS_DELTA {
+        0.0
+    } else {
+        (c_fg * fg_a + c_bg * bg_a * (1.0 - fg_a)) / alpha_blend_out
+    }
+}
+
+// For kAlphaWeightedAdd modes: Co = Cb + Cs * As
+priv fn blend_test_expected_alpha_weighted_add(c_bg: f32, c_fg: f32, fg_a: f32) -> f32 {
+    c_bg + c_fg * fg_a
+}
+
+// For kMul mode: Co = Cb * Cs
+priv fn blend_test_expected_mul_blend(c_bg: f32, c_fg: f32) -> f32 {
+    c_bg * c_fg
+}
+
+priv fn blend_test_clamp(x: f32) -> f32 {
+    std.f32.clamp(x, 0.0, 1.0)
+}
+
+test "test_color_replace_fg_over_bg" {
+    let bg: Vec<Vec<f32>> = blend_test_channels([0.1, 0.2, 0.3])
+    let fg: Vec<Vec<f32>> = blend_test_channels([0.7, 0.8, 0.9])
+    let color_blending: PatchBlending = blend_test_blending(PatchBlendMode.Replace, 0, false)
+    let ec_blending: Vec<PatchBlending> = Vec.new()
+    let extra_channel_info: Vec<ExtraChannelInfo> = Vec.new()
+
+    perform_blending_row(mut bg, fg, color_blending, ec_blending, extra_channel_info)?
+
+    blend_test_assert_close(bg[0][0], 0.7)
+    blend_test_assert_close(bg[1][0], 0.8)
+    blend_test_assert_close(bg[2][0], 0.9)
+}
+
+test "test_color_add" {
+    let bg: Vec<Vec<f32>> = blend_test_channels([0.1, 0.2, 0.3])
+    let fg: Vec<Vec<f32>> = blend_test_channels([0.7, 0.6, 0.5])
+    let expected_r: f32 = bg[0][0] + fg[0][0]
+    let expected_g: f32 = bg[1][0] + fg[1][0]
+    let expected_b: f32 = bg[2][0] + fg[2][0]
+    let color_blending: PatchBlending = blend_test_blending(PatchBlendMode.Add, 0, false)
+    let ec_blending: Vec<PatchBlending> = Vec.new()
+    let extra_channel_info: Vec<ExtraChannelInfo> = Vec.new()
+
+    perform_blending_row(mut bg, fg, color_blending, ec_blending, extra_channel_info)?
+
+    blend_test_assert_close(bg[0][0], expected_r)
+    blend_test_assert_close(bg[1][0], expected_g)
+    blend_test_assert_close(bg[2][0], expected_b)
+}
+
+test "test_color_blend_above_premultiplied_alpha" {
+    let bg: Vec<Vec<f32>> = blend_test_channels([0.1, 0.2, 0.3, 0.8])
+    let fg: Vec<Vec<f32>> = blend_test_channels([0.4, 0.3, 0.2, 0.5])
+    let fga: f32 = fg[3][0]
+    let bga: f32 = bg[3][0]
+    let expected_a_val: f32 = blend_test_expected_alpha_blend(fga, bga)
+    let expected_r_val: f32 = blend_test_expected_color_blend_premultiplied(fg[0][0], bg[0][0], fga)
+    let expected_g_val: f32 = blend_test_expected_color_blend_premultiplied(fg[1][0], bg[1][0], fga)
+    let expected_b_val: f32 = blend_test_expected_color_blend_premultiplied(fg[2][0], bg[2][0], fga)
+
+    let color_blending: PatchBlending = blend_test_blending(PatchBlendMode.BlendAbove, 0, false)
+    let ec_blending: Vec<PatchBlending> = Vec.new()
+    ec_blending.push(blend_test_blending(PatchBlendMode.Replace, 0, false))
+    let extra_channel_info: Vec<ExtraChannelInfo> = Vec.new()
+    extra_channel_info.push(blend_test_ec_info(ExtraChannel.Alpha, true))
+
+    perform_blending_row(mut bg, fg, color_blending, ec_blending, extra_channel_info)?
+
+    blend_test_assert_close(bg[3][0], expected_a_val)
+    blend_test_assert_close(bg[0][0], expected_r_val)
+    blend_test_assert_close(bg[1][0], expected_g_val)
+    blend_test_assert_close(bg[2][0], expected_b_val)
+}
+
+test "test_color_blend_above_non_premultiplied_alpha" {
+    let bg: Vec<Vec<f32>> = blend_test_channels([0.1, 0.2, 0.3, 0.8])
+    let fg: Vec<Vec<f32>> = blend_test_channels([0.7, 0.6, 0.5, 0.5])
+    let fga: f32 = fg[3][0]
+    let bga: f32 = bg[3][0]
+    let expected_a_val: f32 = blend_test_expected_alpha_blend(fga, bga)
+    let expected_r_val: f32 = blend_test_expected_color_blend_non_premultiplied(fg[0][0], fga, bg[0][0], bga, expected_a_val)
+    let expected_g_val: f32 = blend_test_expected_color_blend_non_premultiplied(fg[1][0], fga, bg[1][0], bga, expected_a_val)
+    let expected_b_val: f32 = blend_test_expected_color_blend_non_premultiplied(fg[2][0], fga, bg[2][0], bga, expected_a_val)
+
+    let color_blending: PatchBlending = blend_test_blending(PatchBlendMode.BlendAbove, 0, false)
+    let ec_blending: Vec<PatchBlending> = Vec.new()
+    ec_blending.push(blend_test_blending(PatchBlendMode.Replace, 0, false))
+    let extra_channel_info: Vec<ExtraChannelInfo> = Vec.new()
+    extra_channel_info.push(blend_test_ec_info(ExtraChannel.Alpha, false))
+
+    perform_blending_row(mut bg, fg, color_blending, ec_blending, extra_channel_info)?
+
+    blend_test_assert_close(bg[3][0], expected_a_val)
+    blend_test_assert_close(bg[0][0], expected_r_val)
+    blend_test_assert_close(bg[1][0], expected_g_val)
+    blend_test_assert_close(bg[2][0], expected_b_val)
+}
+
+test "test_color_blend_below_premultiplied_alpha" {
+    let bg: Vec<Vec<f32>> = blend_test_channels([0.1, 0.2, 0.3, 0.8])
+    let fg: Vec<Vec<f32>> = blend_test_channels([0.4, 0.3, 0.2, 0.5])
+    let expected_a_val: f32 = blend_test_expected_alpha_blend(fg[3][0], bg[3][0])
+    // Below: bg is the top layer, fg is the bottom layer.
+    let expected_r_val: f32 = blend_test_expected_color_blend_premultiplied(bg[0][0], fg[0][0], bg[3][0])
+    let expected_g_val: f32 = blend_test_expected_color_blend_premultiplied(bg[1][0], fg[1][0], bg[3][0])
+    let expected_b_val: f32 = blend_test_expected_color_blend_premultiplied(bg[2][0], fg[2][0], bg[3][0])
+
+    let color_blending: PatchBlending = blend_test_blending(PatchBlendMode.BlendBelow, 0, false)
+    let ec_blending: Vec<PatchBlending> = Vec.new()
+    ec_blending.push(blend_test_blending(PatchBlendMode.Replace, 0, false))
+    let extra_channel_info: Vec<ExtraChannelInfo> = Vec.new()
+    extra_channel_info.push(blend_test_ec_info(ExtraChannel.Alpha, true))
+
+    perform_blending_row(mut bg, fg, color_blending, ec_blending, extra_channel_info)?
+
+    blend_test_assert_close(bg[3][0], expected_a_val)
+    blend_test_assert_close(bg[0][0], expected_r_val)
+    blend_test_assert_close(bg[1][0], expected_g_val)
+    blend_test_assert_close(bg[2][0], expected_b_val)
+}
+
+test "test_color_alpha_weighted_add_above" {
+    let bg: Vec<Vec<f32>> = blend_test_channels([0.1, 0.2, 0.3, 0.8])
+    let fg: Vec<Vec<f32>> = blend_test_channels([0.7, 0.6, 0.5, 0.5])
+    let fga_for_weighting: f32 = fg[3][0]
+    let expected_r_val: f32 = blend_test_expected_alpha_weighted_add(bg[0][0], fg[0][0], fga_for_weighting)
+    let expected_g_val: f32 = blend_test_expected_alpha_weighted_add(bg[1][0], fg[1][0], fga_for_weighting)
+    let expected_b_val: f32 = blend_test_expected_alpha_weighted_add(bg[2][0], fg[2][0], fga_for_weighting)
+    let expected_a_val: f32 = blend_test_expected_alpha_blend(fg[3][0], bg[3][0])
+
+    let color_blending: PatchBlending = blend_test_blending(PatchBlendMode.AlphaWeightedAddAbove, 0, false)
+    let ec_blending: Vec<PatchBlending> = Vec.new()
+    ec_blending.push(blend_test_blending(PatchBlendMode.BlendAbove, 0, false))
+    let extra_channel_info: Vec<ExtraChannelInfo> = Vec.new()
+    extra_channel_info.push(blend_test_ec_info(ExtraChannel.Alpha, true))
+
+    perform_blending_row(mut bg, fg, color_blending, ec_blending, extra_channel_info)?
+
+    blend_test_assert_close(bg[0][0], expected_r_val)
+    blend_test_assert_close(bg[1][0], expected_g_val)
+    blend_test_assert_close(bg[2][0], expected_b_val)
+    blend_test_assert_close(bg[3][0], expected_a_val)
+}
+
+test "test_color_mul_with_clamp" {
+    let bg: Vec<Vec<f32>> = blend_test_channels([0.5, 0.8, 1.0])
+    let fg: Vec<Vec<f32>> = blend_test_channels([1.5, -0.2, 0.5])
+    let expected_r: f32 = blend_test_expected_mul_blend(bg[0][0], blend_test_clamp(fg[0][0]))
+    let expected_g: f32 = blend_test_expected_mul_blend(bg[1][0], blend_test_clamp(fg[1][0]))
+    let expected_b: f32 = blend_test_expected_mul_blend(bg[2][0], blend_test_clamp(fg[2][0]))
+    let color_blending: PatchBlending = blend_test_blending(PatchBlendMode.Mul, 0, true)
+    let ec_blending: Vec<PatchBlending> = Vec.new()
+    let extra_channel_info: Vec<ExtraChannelInfo> = Vec.new()
+
+    perform_blending_row(mut bg, fg, color_blending, ec_blending, extra_channel_info)?
+
+    blend_test_assert_close(bg[0][0], expected_r)
+    blend_test_assert_close(bg[1][0], expected_g)
+    blend_test_assert_close(bg[2][0], expected_b)
+}
+
+test "test_ec_blend_data_with_separate_alpha_premultiplied" {
+    let bg: Vec<Vec<f32>> = blend_test_channels([0.1, 0.1, 0.1, 0.2, 0.9])
+    let fg: Vec<Vec<f32>> = blend_test_channels([0.5, 0.5, 0.5, 0.6, 0.4])
+    let expected_out_ec1_alpha: f32 = blend_test_expected_alpha_blend(fg[4][0], bg[4][0])
+    let expected_out_ec0: f32 = blend_test_expected_color_blend_premultiplied(fg[3][0], bg[3][0], fg[4][0])
+
+    let color_blending: PatchBlending = blend_test_blending(PatchBlendMode.Replace, 0, false)
+    let ec_blending: Vec<PatchBlending> = Vec.new()
+    ec_blending.push(blend_test_blending(PatchBlendMode.BlendAbove, 1, false))
+    ec_blending.push(blend_test_blending(PatchBlendMode.BlendAbove, 1, false))
+    let extra_channel_info: Vec<ExtraChannelInfo> = Vec.new()
+    extra_channel_info.push(blend_test_ec_info(ExtraChannel.Unknown, false))
+    extra_channel_info.push(blend_test_ec_info(ExtraChannel.Alpha, true))
+
+    perform_blending_row(mut bg, fg, color_blending, ec_blending, extra_channel_info)?
+
+    blend_test_assert_close(bg[0][0], fg[0][0])
+    blend_test_assert_close(bg[1][0], fg[1][0])
+    blend_test_assert_close(bg[2][0], fg[2][0])
+    blend_test_assert_close(bg[4][0], expected_out_ec1_alpha)
+    blend_test_assert_close(bg[3][0], expected_out_ec0)
+}
+
+test "test_no_alpha_channel_blend_above_falls_back_to_copy_fg" {
+    let bg: Vec<Vec<f32>> = blend_test_channels([0.1, 0.2, 0.3])
+    let fg: Vec<Vec<f32>> = blend_test_channels([0.7, 0.8, 0.9])
+    let color_blending: PatchBlending = blend_test_blending(PatchBlendMode.BlendAbove, 0, false)
+    let ec_blending: Vec<PatchBlending> = Vec.new()
+    let extra_channel_info: Vec<ExtraChannelInfo> = Vec.new()
+
+    perform_blending_row(mut bg, fg, color_blending, ec_blending, extra_channel_info)?
+
+    blend_test_assert_close(bg[0][0], fg[0][0])
+    blend_test_assert_close(bg[1][0], fg[1][0])
+    blend_test_assert_close(bg[2][0], fg[2][0])
+}
+
+test "test_empty_pixels" {
+    let bg: Vec<Vec<f32>> = Vec.new()
+    let fg: Vec<Vec<f32>> = Vec.new()
+    for _ in 0..3u64 {
+        let bg_row: Vec<f32> = Vec.new()
+        let fg_row: Vec<f32> = Vec.new()
+        bg.push(bg_row)
+        fg.push(fg_row)
+    }
+    let color_blending: PatchBlending = blend_test_blending(PatchBlendMode.Replace, 0, false)
+    let ec_blending: Vec<PatchBlending> = Vec.new()
+    let extra_channel_info: Vec<ExtraChannelInfo> = Vec.new()
+
+    perform_blending_row(mut bg, fg, color_blending, ec_blending, extra_channel_info)?
+
+    assert(bg[0].len() == 0)
+    assert(bg[1].len() == 0)
+    assert(bg[2].len() == 0)
+}
+
+test "patch blending default and from info" {
+    let d: PatchBlending = PatchBlending.default()
+    assert(d.mode is .Replace)
+    assert(d.alpha_channel == 0)
+    assert(!d.clamp)
+    assert(d.factor == 0)
+
+    let info: BlendingInfo = BlendingInfo { mode: BlendingMode.Replace, alpha_channel: 2, clamp: true, source: 1 }
+    let b: PatchBlending = patch_blending_from_info(info)
+    assert(b.mode is .None)
+    assert(b.alpha_channel == 2)
+    assert(b.clamp)
+    assert(b.factor == 0)
+
+    let add_info: BlendingInfo = BlendingInfo { mode: BlendingMode.Add, alpha_channel: 0, clamp: false, source: 0 }
+    assert(patch_blending_from_info(add_info).mode is .Add)
+    let mul_info: BlendingInfo = BlendingInfo { mode: BlendingMode.Mul, alpha_channel: 0, clamp: false, source: 0 }
+    assert(patch_blending_from_info(mul_info).mode is .Mul)
+    let blend_info: BlendingInfo = BlendingInfo { mode: BlendingMode.Blend, alpha_channel: 0, clamp: false, source: 0 }
+    assert(patch_blending_from_info(blend_info).mode is .BlendBelow)
+    let awa_info: BlendingInfo = BlendingInfo { mode: BlendingMode.AlphaWeightedAdd, alpha_channel: 0, clamp: false, source: 0 }
+    assert(patch_blending_from_info(awa_info).mode is .AlphaWeightedAddBelow)
+}
+
+test "blend_rect applies row blending to the rect" {
+    let bg: Vec<ImageF32> = Vec.new()
+    let fg: Vec<ImageF32> = Vec.new()
+    for _ in 0..3u64 {
+        let b: ImageF32 = ImageF32.new(4, 3)
+        ImageF32.fill(mut b, 1.0)
+        bg.push(b)
+        let f: ImageF32 = ImageF32.new(4, 3)
+        ImageF32.fill(mut f, 2.0)
+        fg.push(f)
+    }
+    let color_blending: PatchBlending = blend_test_blending(PatchBlendMode.Add, 0, false)
+    let ec_blending: Vec<PatchBlending> = Vec.new()
+    let extra_channel_info: Vec<ExtraChannelInfo> = Vec.new()
+
+    blend_rect(mut bg, fg, 1, 1, 2, 2, color_blending, ec_blending, extra_channel_info)?
+
+    for c in 0..3u64 {
+        assert(bg[c].data[0] == 1.0)
+        assert(bg[c].data[1] == 1.0)
+        assert(bg[c].data[4] == 1.0)
+        assert(bg[c].data[5] == 3.0)
+        assert(bg[c].data[6] == 3.0)
+        assert(bg[c].data[9] == 3.0)
+        assert(bg[c].data[10] == 3.0)
+        assert(bg[c].data[11] == 1.0)
+    }
+}
+
+test "blend_rect out of bounds fails" {
+    let bg: Vec<ImageF32> = Vec.new()
+    let fg: Vec<ImageF32> = Vec.new()
+    for _ in 0..3u64 {
+        let b: ImageF32 = ImageF32.new(2, 2)
+        ImageF32.fill(mut b, 1.0)
+        bg.push(b)
+        let f: ImageF32 = ImageF32.new(2, 2)
+        ImageF32.fill(mut f, 1.0)
+        fg.push(f)
+    }
+    let color_blending: PatchBlending = blend_test_blending(PatchBlendMode.Add, 0, false)
+    let ec_blending: Vec<PatchBlending> = Vec.new()
+    let extra_channel_info: Vec<ExtraChannelInfo> = Vec.new()
+    let failed: bool = try {
+        blend_rect(mut bg, fg, 1, 1, 2, 2, color_blending, ec_blending, extra_channel_info)?
+        false
+    } catch {
+        Error.PatchesOutOfBounds => true,
+        _ => false,
+    }
+    assert(failed)
+}
