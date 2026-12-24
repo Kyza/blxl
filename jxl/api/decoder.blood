@@ -87,6 +87,27 @@ pub fn read_frame_sections(data: [u8], mut br: BitReader, fh: FrameHeader) -> Ve
     out
 }
 
+/// Per-frame features read at the start of the LfGlobal section.
+pub struct FrameFeatures {
+    pub noise: Noise,
+    pub has_noise: bool,
+    pub splines: Splines,
+    pub has_splines: bool,
+}
+
+/// Reads the frame features at the start of LfGlobal (patches, splines, noise).
+pub fn read_frame_features(mut br: BitReader, fh: FrameHeader) -> FrameFeatures fails { Error } {
+    if fh.has_patches() { fail Error.Unsupported }
+    let splines: Splines = if fh.has_splines() {
+        let lz: Vec<u32> = Vec.new()
+        read_splines(mut br, fh.width.to_u64() * fh.height.to_u64(), mut lz)?
+    } else {
+        Splines.default()
+    }
+    let noise: Noise = if fh.has_noise() { read_noise(mut br)? } else { Noise.default() }
+    FrameFeatures { noise, has_noise: fh.has_noise(), splines, has_splines: fh.has_splines() }
+}
+
 /// Decodes the first (main) frame of a bare JPEG XL codestream into 8-bit samples.
 pub fn decode_codestream(data: [u8]) -> DecodedImage fails { Error } {
     let f32img: DecodedImageF32 = decode_codestream_f32(data)?
@@ -120,7 +141,6 @@ pub fn decode_single_section_f32(mut br: BitReader, file: FileHeader, fh: FrameH
     if !(fh.encoding is .Modular) {
         return decode_single_section_vardct_f32(mut br, file, fh)?
     }
-    if fh.has_patches() || fh.has_splines() || fh.has_noise() { fail Error.Unsupported }
     if fh.upsampling != 1 { fail Error.Unsupported }
     if !fh.is444() { fail Error.Unsupported }
     if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
@@ -128,6 +148,11 @@ pub fn decode_single_section_f32(mut br: BitReader, file: FileHeader, fh: FrameH
     if fh.do_ycbcr { fail Error.Unsupported }
     if fh.needs_blending() { fail Error.Unsupported }
     if !(file.image_metadata.orientation is .Identity) { fail Error.Unsupported }
+
+    let feat: FrameFeatures = read_frame_features(mut br, fh)?
+    if feat.has_splines {
+        feat.splines.initialize_draw_cache(fh.width.to_u64(), fh.height.to_u64(), ColorCorrelationParams.default(), false, true, 0)?
+    }
 
     let lf_quant: LfQuantFactors = read_lf_quant_factors(mut br)?
     let _ = lf_quant
@@ -150,12 +175,12 @@ pub fn decode_single_section_f32(mut br: BitReader, file: FileHeader, fh: FrameH
     build_modular_image(mut img)?
     decode_modular_section0(mut img, global_tree, mut br)?
     finish_modular_image(mut img)?
-    render_modular_output_f32(img, file, fh)?
+    render_modular_output_f32(img, file, fh, mut feat)?
 }
 
 /// Converts the decoded modular output channels to interleaved float samples, applying chroma
 /// upsampling, the restoration filters (gaborish, EPF) and the colour transform.
-pub fn render_modular_output_f32(img: ModularImage, file: FileHeader, fh: FrameHeader) -> DecodedImageF32 fails { Error } {
+pub fn render_modular_output_f32(img: ModularImage, file: FileHeader, fh: FrameHeader, mut feat: FrameFeatures) -> DecodedImageF32 fails { Error } {
     let metadata: ImageMetadata = file.image_metadata
     let color_channels: u64 = img.num_color_channels
 
@@ -181,7 +206,8 @@ pub fn render_modular_output_f32(img: ModularImage, file: FileHeader, fh: FrameH
     }
 
     let sigma: SigmaSource = sigma_source_for_modular(fh)
-    run_frame_pipeline(mut color, mut extra, file, fh, sigma)?
+    let ccp: ColorCorrelationParams = ColorCorrelationParams.default()
+    run_frame_pipeline(mut color, mut extra, file, fh, sigma, feat.noise, feat.has_noise, mut feat.splines, feat.has_splines, ccp)?
     interleave_frame(color, extra, metadata)?
 }
 
@@ -228,7 +254,6 @@ pub fn describe_modular_header(codestream: [u8]) -> str fails { Error } {
 
 /// Decodes a single-section VarDCT frame to float samples.
 pub fn decode_single_section_vardct_f32(mut br: BitReader, file: FileHeader, fh: FrameHeader) -> DecodedImageF32 fails { Error } {
-    if fh.has_patches() || fh.has_splines() || fh.has_noise() { fail Error.Unsupported }
     if fh.upsampling != 1 { fail Error.Unsupported }
     if !fh.is444() { fail Error.Unsupported }
     if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
@@ -242,11 +267,15 @@ pub fn decode_single_section_vardct_f32(mut br: BitReader, file: FileHeader, fh:
     let metadata: ImageMetadata = file.image_metadata
 
     // ── LfGlobal ──────────────────────────────────────────────────────────────────────────────
+    let feat: FrameFeatures = read_frame_features(mut br, fh)?
     let lf_quant: LfQuantFactors = read_lf_quant_factors(mut br)?
     let quant_params: QuantizerParams = read_quantizer_params(mut br)?
     let lz77: Vec<u32> = Vec.new()
     let bctx: BlockContextMap = read_block_context_map(mut br, mut lz77)?
     let color_correlation: ColorCorrelationParams = read_color_correlation_params(mut br)?
+    if feat.has_splines {
+        feat.splines.initialize_draw_cache(fh.width.to_u64(), fh.height.to_u64(), color_correlation, false, true, 0)?
+    }
 
     let global_tree: Option<Tree> = if br.read(1)? == 1 {
         let area: u64 = fh.width.to_u64() * fh.height.to_u64()
@@ -316,13 +345,12 @@ pub fn decode_single_section_vardct_f32(mut br: BitReader, file: FileHeader, fh:
 
     // ── Render ────────────────────────────────────────────────────────────────────────────────
     let sigma: SigmaSource = sigma_source_for_vardct(fh, quant_params, hf_meta.raw_quant_map, hf_meta.transform_map, hf_meta.epf_map)?
-    run_frame_pipeline(mut pixels, mut extra, file, fh, sigma)?
+    run_frame_pipeline(mut pixels, mut extra, file, fh, sigma, feat.noise, feat.has_noise, mut feat.splines, feat.has_splines, color_correlation)?
     interleave_frame(pixels, extra, metadata)?
 }
 
 /// Decodes a multi-section VarDCT frame (single pass) to float samples.
 pub fn decode_vardct_frame_f32(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>) -> DecodedImageF32 fails { Error } {
-    if fh.has_patches() || fh.has_splines() || fh.has_noise() { fail Error.Unsupported }
     if fh.upsampling != 1 { fail Error.Unsupported }
     if !fh.is444() { fail Error.Unsupported }
     if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
@@ -339,11 +367,15 @@ pub fn decode_vardct_frame_f32(data: [u8], file: FileHeader, fh: FrameHeader, sp
     // ── LfGlobal ──────────────────────────────────────────────────────────────────────────────
     let s0: [u8] = data[spans[0].start..spans[0].start + spans[0].len]
     let br0: BitReader = BitReader.new(s0)
+    let feat: FrameFeatures = read_frame_features(mut br0, fh)?
     let lf_quant: LfQuantFactors = read_lf_quant_factors(mut br0)?
     let quant_params: QuantizerParams = read_quantizer_params(mut br0)?
     let lz77: Vec<u32> = Vec.new()
     let bctx: BlockContextMap = read_block_context_map(mut br0, mut lz77)?
     let color_correlation: ColorCorrelationParams = read_color_correlation_params(mut br0)?
+    if feat.has_splines {
+        feat.splines.initialize_draw_cache(fh.width.to_u64(), fh.height.to_u64(), color_correlation, false, true, 0)?
+    }
     let global_tree: Option<Tree> = if br0.read(1)? == 1 {
         let area: u64 = fh.width.to_u64() * fh.height.to_u64()
         let lim: u64 = 1024 + area * 3 / 16
@@ -424,6 +456,6 @@ pub fn decode_vardct_frame_f32(data: [u8], file: FileHeader, fh: FrameHeader, sp
 
     // ── Render ────────────────────────────────────────────────────────────────────────────────
     let sigma: SigmaSource = sigma_source_for_vardct(fh, quant_params, hf_meta.raw_quant_map, hf_meta.transform_map, hf_meta.epf_map)?
-    run_frame_pipeline(mut pixels, mut extra, file, fh, sigma)?
+    run_frame_pipeline(mut pixels, mut extra, file, fh, sigma, feat.noise, feat.has_noise, mut feat.splines, feat.has_splines, color_correlation)?
     interleave_frame(pixels, extra, metadata)?
 }
