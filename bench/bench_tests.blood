@@ -141,3 +141,70 @@ test "ratio and row formatting" {
     assert format_header().contains("speed (MP/s)")
     assert format_header().contains("ratio vs blxl")
 }
+
+priv fn sample_config() -> CompareConfig {
+    CompareConfig {
+        file: "/tmp/in.jxl",
+        blxl_path: "./bin/blxl",
+        djxl_path: "djxl",
+        jxl_cli_path: "jxl_cli",
+        hyperfine_path: "hyperfine",
+        runs: 10,
+        warmup: 3,
+        threads: .Both,
+    }
+}
+
+test "thread selection parsing and expansion" {
+    assert parse_thread_selection("1") == .Some(.One)
+    assert parse_thread_selection("max") == .Some(.Max)
+    assert parse_thread_selection("both") == .Some(.Both)
+    assert parse_thread_selection("2") == .None
+    assert parse_thread_selection("") == .None
+    let both: Vec<ThreadMode> = thread_modes_of(.Both)
+    assert both.len() == 2
+    assert both[0] == .One
+    assert both[1] == .Max
+    let one: Vec<ThreadMode> = thread_modes_of(.One)
+    assert one.len() == 1
+    assert one[0] == .One
+    let max: Vec<ThreadMode> = thread_modes_of(.Max)
+    assert max.len() == 1
+    assert max[0] == .Max
+}
+
+test "matrix rows build all decoders with matched thread flags in threads=1" {
+    let rows: Vec<Row> = build_rows(sample_config(), .One, "/tmp", "tag", true, true, true)
+    assert rows.len() == 3
+    assert rows[0].name == "blxl"
+    assert rows[0].label == "blxl (Blood)"
+    assert rows[0].command == "BLOOD_THREADS=1 './bin/blxl' decode '/tmp/in.jxl' '/tmp/blxl_bench_tag_1_blxl.npy'"
+    assert rows[1].name == "djxl"
+    assert rows[1].label == "libjxl (djxl)"
+    assert rows[1].command == "'djxl' --num_threads=1 '/tmp/in.jxl' '/tmp/blxl_bench_tag_1_djxl.npy'"
+    assert rows[2].name == "jxl_cli"
+    assert rows[2].label == "jxl-rs (jxl_cli)"
+    assert rows[2].command == "'jxl_cli' --num-threads 1 '/tmp/in.jxl' '/tmp/blxl_bench_tag_1_jxl_cli.npy'"
+}
+
+test "matrix rows omit thread overrides in threads=max" {
+    let rows: Vec<Row> = build_rows(sample_config(), .Max, "/tmp", "tag", true, true, true)
+    assert rows.len() == 3
+    assert rows[0].command == "'./bin/blxl' decode '/tmp/in.jxl' '/tmp/blxl_bench_tag_max_blxl.npy'"
+    assert rows[0].command.contains("BLOOD_THREADS") == false
+    assert rows[1].command == "'djxl' '/tmp/in.jxl' '/tmp/blxl_bench_tag_max_djxl.npy'"
+    assert rows[2].command == "'jxl_cli' '/tmp/in.jxl' '/tmp/blxl_bench_tag_max_jxl_cli.npy'"
+}
+
+test "matrix rows skip missing decoders and use distinct output paths per thread mode" {
+    let rows: Vec<Row> = build_rows(sample_config(), .One, "/tmp", "tag", true, false, false)
+    assert rows.len() == 1
+    assert rows[0].name == "blxl"
+    let one_out: str = benchmark_output_path("/tmp", "tag", .One, "blxl")
+    let max_out: str = benchmark_output_path("/tmp", "tag", .Max, "blxl")
+    assert one_out == "/tmp/blxl_bench_tag_1_blxl.npy"
+    assert max_out == "/tmp/blxl_bench_tag_max_blxl.npy"
+    assert one_out != max_out
+    assert benchmark_json_path("/tmp", "tag", .One) == "/tmp/blxl_bench_tag_1.json"
+    assert benchmark_json_path("/tmp", "tag", .Max) == "/tmp/blxl_bench_tag_max.json"
+}

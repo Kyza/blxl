@@ -3,7 +3,7 @@ namespace bench
 // Benchmark harness: fair hyperfine comparison of the Blood decoder (blxl) against
 // libjxl (djxl) and jxl-rs (jxl_cli), plus cheap corpus mode for the Blood decoder alone.
 //
-// usage: bench FILE.jxl [--runs N] [--warmup N] [--threads 1|max]
+// usage: bench FILE.jxl [--runs N] [--warmup N] [--threads 1|max|both]
 //                        [--blxl PATH] [--djxl PATH] [--jxl-cli PATH] [--hyperfine PATH]
 //        bench DIR [--runs N]
 //        bench --corpus [DIR] [--runs N]     (default DIR: testdata/corpus/jxl; --reps is an alias)
@@ -15,6 +15,13 @@ pub const WARMUP_DEFAULT: u64 = 3
 pub enum ThreadMode {
     One,
     Max,
+}
+
+@derive(Copy, std.Eq)
+pub enum ThreadSelection {
+    One,
+    Max,
+    Both,
 }
 
 @derive(Copy)
@@ -34,7 +41,7 @@ pub struct CompareConfig {
     pub hyperfine_path: str,
     pub runs: u64,
     pub warmup: u64,
-    pub mode: ThreadMode,
+    pub threads: ThreadSelection,
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env } {
@@ -69,7 +76,7 @@ priv fn run_bench() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, st
     let hyperfine_path: str = "hyperfine"
     let runs: u64 = RUNS_DEFAULT
     let warmup: u64 = WARMUP_DEFAULT
-    let thread_mode: ThreadMode = .One
+    let threads: ThreadSelection = .Both
     let i: u64 = first_flag
     while i < args.len() {
         if args[i] == "--blxl" {
@@ -120,23 +127,23 @@ priv fn run_bench() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, st
         } else if args[i] == "--threads" {
             let value: Option<str> = flag_value(args.view_of(), i, "--threads")
             if value is .None { return 1 }
-            let parsed: Option<ThreadMode> = parse_thread_mode(value ?? "")
+            let parsed: Option<ThreadSelection> = parse_thread_selection(value ?? "")
             if parsed is .None {
-                std.sys.Stdio.eprintln("error: invalid value for --threads: ${value ?? ""} (expected 1 or max)")
+                std.sys.Stdio.eprintln("error: invalid value for --threads: ${value ?? ""} (expected 1, max or both)")
                 return 1
             }
-            thread_mode = parsed ?? thread_mode
+            threads = parsed ?? threads
             i += 2
         } else {
             i += 1
         }
     }
     if corpus_mode { return bench_corpus(file, runs) }
-    bench_compare(CompareConfig { file, blxl_path, djxl_path, jxl_cli_path, hyperfine_path, runs, warmup, mode: thread_mode })
+    bench_compare(CompareConfig { file, blxl_path, djxl_path, jxl_cli_path, hyperfine_path, runs, warmup, threads })
 }
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: bench FILE.jxl [--runs N] [--warmup N] [--threads 1|max]")
+    std.sys.Stdio.eprintln("usage: bench FILE.jxl [--runs N] [--warmup N] [--threads 1|max|both]")
     std.sys.Stdio.eprintln("                    [--blxl PATH] [--djxl PATH] [--jxl-cli PATH] [--hyperfine PATH]")
     std.sys.Stdio.eprintln("       bench DIR [--runs N]")
     std.sys.Stdio.eprintln("       bench --corpus [DIR] [--runs N]")
@@ -167,6 +174,28 @@ pub fn parse_thread_mode(text: str) -> Option<ThreadMode> {
     }
 }
 
+pub fn parse_thread_selection(text: str) -> Option<ThreadSelection> {
+    if text == "both" { return .Some(.Both) }
+    match parse_thread_mode(text) {
+        .Some(.One) => .Some(.One),
+        .Some(.Max) => .Some(.Max),
+        .None => .None,
+    }
+}
+
+pub fn thread_modes_of(selection: ThreadSelection) -> Vec<ThreadMode> {
+    let modes: Vec<ThreadMode> = Vec.new()
+    match selection {
+        .One => modes.push(.One),
+        .Max => modes.push(.Max),
+        .Both => {
+            modes.push(.One)
+            modes.push(.Max)
+        },
+    }
+    modes
+}
+
 pub fn thread_mode_label(mode: ThreadMode) -> str {
     match mode {
         .One => "threads: 1 (matched)",
@@ -193,6 +222,45 @@ pub fn jxl_cli_command(binary: str, input: str, output: str, mode: ThreadMode) -
     } else {
         "${std.os.shell_quote(binary)} ${std.os.shell_quote(input)} ${std.os.shell_quote(output)}"
     }
+}
+
+pub struct Row {
+    pub name: str,
+    pub label: str,
+    pub command: str,
+}
+
+pub fn benchmark_output_path(tmp_dir: str, tag: str, mode: ThreadMode, name: str) -> str {
+    let mode_tag: str = match mode {
+        .One => "1",
+        .Max => "max",
+    }
+    std.path.join(tmp_dir, "blxl_bench_${tag}_${mode_tag}_${name}.npy")
+}
+
+pub fn benchmark_json_path(tmp_dir: str, tag: str, mode: ThreadMode) -> str {
+    let mode_tag: str = match mode {
+        .One => "1",
+        .Max => "max",
+    }
+    std.path.join(tmp_dir, "blxl_bench_${tag}_${mode_tag}.json")
+}
+
+priv fn build_rows(config: CompareConfig, mode: ThreadMode, tmp_dir: str, tag: str, have_blxl: bool, have_djxl: bool, have_jxl_cli: bool) -> Vec<Row> {
+    let rows: Vec<Row> = Vec.new()
+    if have_blxl {
+        let output: str = benchmark_output_path(tmp_dir, tag, mode, "blxl")
+        rows.push(Row { name: "blxl", label: "blxl (Blood)", command: blxl_command(config.blxl_path, config.file, output, mode) })
+    }
+    if have_djxl {
+        let output: str = benchmark_output_path(tmp_dir, tag, mode, "djxl")
+        rows.push(Row { name: "djxl", label: "libjxl (djxl)", command: djxl_command(config.djxl_path, config.file, output, mode) })
+    }
+    if have_jxl_cli {
+        let output: str = benchmark_output_path(tmp_dir, tag, mode, "jxl_cli")
+        rows.push(Row { name: "jxl_cli", label: "jxl-rs (jxl_cli)", command: jxl_cli_command(config.jxl_cli_path, config.file, output, mode) })
+    }
+    rows
 }
 
 pub fn megapixels_of(width: u64, height: u64) -> f64 {
@@ -329,11 +397,24 @@ pub fn bench_compare(config: CompareConfig) -> u8 needs { std.sys.Stdio, std.sys
 
     let tmp_dir: str = benchmark_temp_dir()
     let tag: str = std.text.show(std.sys.Process.pid())
-    let out_blxl: str = std.path.join(tmp_dir, "blxl_bench_${tag}_blxl.npy")
-    let out_djxl: str = std.path.join(tmp_dir, "blxl_bench_${tag}_djxl.npy")
-    let out_jxl_cli: str = std.path.join(tmp_dir, "blxl_bench_${tag}_jxl_cli.npy")
-    let json_path: str = std.path.join(tmp_dir, "blxl_bench_${tag}.json")
+    let version: str = hyperfine_version(config.hyperfine_path)
+    std.sys.Stdio.eprintln("file: ${config.file}")
+    std.sys.Stdio.eprintln("image: ${width}x${height} (${fmt_f2(megapixels)} MP), runs: ${config.runs}, warmup: ${config.warmup}, tool: ${version}")
 
+    let modes: Vec<ThreadMode> = thread_modes_of(config.threads)
+    let first_block: bool = true
+    for mode in modes {
+        if !first_block { std.sys.Stdio.eprintln("") }
+        first_block = false
+        let rc: u8 = run_thread_block(config, mode, tmp_dir, tag, megapixels, have_blxl, have_djxl, have_jxl_cli)
+        if rc != 0 { return rc }
+    }
+    0
+}
+
+priv fn run_thread_block(config: CompareConfig, mode: ThreadMode, tmp_dir: str, tag: str, megapixels: f64, have_blxl: bool, have_djxl: bool, have_jxl_cli: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let rows: Vec<Row> = build_rows(config, mode, tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli)
+    let json_path: str = benchmark_json_path(tmp_dir, tag, mode)
     let cmd: std.sys.Command = std.sys.command(config.hyperfine_path)
     std.sys.arg(mut cmd, "--shell=default")
     std.sys.arg(mut cmd, "--warmup")
@@ -342,20 +423,10 @@ pub fn bench_compare(config: CompareConfig) -> u8 needs { std.sys.Stdio, std.sys
     std.sys.arg(mut cmd, std.text.show(config.runs))
     std.sys.arg(mut cmd, "--export-json")
     std.sys.arg(mut cmd, json_path)
-    if have_blxl {
+    for row in rows {
         std.sys.arg(mut cmd, "-n")
-        std.sys.arg(mut cmd, "blxl")
-        std.sys.arg(mut cmd, blxl_command(config.blxl_path, config.file, out_blxl, config.mode))
-    }
-    if have_djxl {
-        std.sys.arg(mut cmd, "-n")
-        std.sys.arg(mut cmd, "djxl")
-        std.sys.arg(mut cmd, djxl_command(config.djxl_path, config.file, out_djxl, config.mode))
-    }
-    if have_jxl_cli {
-        std.sys.arg(mut cmd, "-n")
-        std.sys.arg(mut cmd, "jxl_cli")
-        std.sys.arg(mut cmd, jxl_cli_command(config.jxl_cli_path, config.file, out_jxl_cli, config.mode))
+        std.sys.arg(mut cmd, row.name)
+        std.sys.arg(mut cmd, row.command)
     }
     let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => {
         std.sys.Stdio.eprintln("error: cannot run hyperfine: ${config.hyperfine_path}")
@@ -386,41 +457,27 @@ pub fn bench_compare(config: CompareConfig) -> u8 needs { std.sys.Stdio, std.sys
         std.sys.Stdio.eprintln("error: cannot parse hyperfine output: ${json_path}")
         return 1
     } }
-    let stats_blxl: Option<Stats> = if have_blxl { hyperfine_stats(root, "blxl") } else { .None }
-    let stats_djxl: Option<Stats> = if have_djxl { hyperfine_stats(root, "djxl") } else { .None }
-    let stats_jxl_cli: Option<Stats> = if have_jxl_cli { hyperfine_stats(root, "jxl_cli") } else { .None }
-    if have_blxl && stats_blxl is .None {
-        std.sys.Stdio.eprintln("error: hyperfine output is missing the time_wall_clock summary for blxl")
-        return 1
-    }
-    if have_djxl && stats_djxl is .None {
-        std.sys.Stdio.eprintln("error: hyperfine output is missing the time_wall_clock summary for djxl")
-        return 1
-    }
-    if have_jxl_cli && stats_jxl_cli is .None {
-        std.sys.Stdio.eprintln("error: hyperfine output is missing the time_wall_clock summary for jxl_cli")
-        return 1
-    }
-    let blxl_speed: f64 = match stats_blxl {
-        .Some(s) => speed_mps(megapixels, s.mean),
-        .None => 0.0,
+    let stats_list: Vec<Option<Stats>> = Vec.new()
+    let blxl_speed: f64 = 0.0
+    for row in rows {
+        let stats: Option<Stats> = hyperfine_stats(root, row.name)
+        if stats is .None {
+            std.sys.Stdio.eprintln("error: hyperfine output is missing the time_wall_clock summary for ${row.name}")
+            return 1
+        }
+        if row.name == "blxl" {
+            if stats is .Some(s) { blxl_speed = speed_mps(megapixels, s.mean) }
+        }
+        stats_list.push(stats)
     }
     let has_baseline: bool = blxl_speed > 0.0
-    let version: str = hyperfine_version(config.hyperfine_path)
-    std.sys.Stdio.eprintln("file: ${config.file}")
-    std.sys.Stdio.eprintln("image: ${width}x${height} (${fmt_f2(megapixels)} MP), ${thread_mode_label(config.mode)}, runs: ${config.runs}, warmup: ${config.warmup}, tool: ${version}")
+    std.sys.Stdio.eprintln(thread_mode_label(mode))
     std.sys.Stdio.eprintln(format_header())
-    match stats_blxl {
-        .Some(s) => std.sys.Stdio.eprintln(format_row("blxl (Blood)", s, megapixels, blxl_speed, has_baseline)),
-        .None => {},
-    }
-    match stats_djxl {
-        .Some(s) => std.sys.Stdio.eprintln(format_row("libjxl (djxl)", s, megapixels, blxl_speed, has_baseline)),
-        .None => {},
-    }
-    match stats_jxl_cli {
-        .Some(s) => std.sys.Stdio.eprintln(format_row("jxl-rs (jxl_cli)", s, megapixels, blxl_speed, has_baseline)),
-        .None => {},
+    for i in 0..rows.len() {
+        let stats: Option<Stats> = stats_list[i]
+        if stats is .Some(s) {
+            std.sys.Stdio.eprintln(format_row(rows[i].label, s, megapixels, blxl_speed, has_baseline))
+        }
     }
     0
 }
