@@ -53,7 +53,7 @@ priv fn corpus_known_failure(path: str) -> bool {
         path.ends_with("features/resampling_1x.jxl")
 }
 
-priv fn corpus_decode_check(path: str) -> str needs { std.sys.Fs } {
+priv fn corpus_decode_check(path: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
     try {
         let data: Vec<u8> = std.sys.Fs.read(path)?
         let jf: File = parse_jxl_file(data.view_of())?
@@ -69,7 +69,7 @@ priv fn corpus_decode_check(path: str) -> str needs { std.sys.Fs } {
     }
 }
 
-priv fn corpus_deterministic(path: str) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+priv fn corpus_deterministic(path: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error, std.sys.IoError } {
     let data: Vec<u8> = std.sys.Fs.read(path)?
     let jf: File = parse_jxl_file(data.view_of())?
     let a: DecodedImageF32 = decode_codestream_f32(jf.codestream.view_of())?
@@ -90,16 +90,18 @@ test "decode every corpus jxl file" {
         let decoded: u64 = 0
         let known_failed: u64 = 0
         let unexpected_failed: u64 = 0
-        for i in 0..files.len() {
-            let path: str = files[i].clone()
-            let err: str = corpus_decode_check(path)
-            if err.len() == 0 {
-                decoded += 1
-            } else if corpus_known_failure(path) {
-                known_failed += 1
-            } else {
-                unexpected_failed += 1
-                let _ = dbg("unexpected corpus decode failure: ${path}: ${err}")
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            for i in 0..files.len() {
+                let path: str = files[i].clone()
+                let err: str = corpus_decode_check(path)
+                if err.len() == 0 {
+                    decoded += 1
+                } else if corpus_known_failure(path) {
+                    known_failed += 1
+                } else {
+                    unexpected_failed += 1
+                    let _ = dbg("unexpected corpus decode failure: ${path}: ${err}")
+                }
             }
         }
         assert unexpected_failed == 0
@@ -121,9 +123,11 @@ test "corpus decode is deterministic" {
             if !corpus_known_failure(path) { decodable.push(path) }
         }
         assert decodable.len() == 180
-        verify.property(name: "corpus_decode_deterministic", seed: 0x434f5250_5553u64, trials: 8u64) { mut t =>
-            let path: str = decodable[t.pick(decodable.len())].clone()
-            corpus_deterministic(path) ?? false
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            verify.property(name: "corpus_decode_deterministic", seed: 0x434f5250_5553u64, trials: 8u64) { mut t =>
+                let path: str = decodable[t.pick(decodable.len())].clone()
+                corpus_deterministic(path) ?? false
+            }
         }
     }
 }
