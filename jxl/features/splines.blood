@@ -1,0 +1,882 @@
+namespace jxl
+
+// Splines: ISO/IEC 18181-1 8.6 / Annex J.
+// Port of jxl-rs jxl/src/features/spline.rs and jxl/src/render/stages/splines.rs
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+// Scalar only: the SIMD loops in jxl-rs are ported with scalar f32 semantics.
+
+pub const MAX_NUM_CONTROL_POINTS: u32 = 1048576
+pub const MAX_NUM_CONTROL_POINTS_PER_PIXEL_RATIO: u32 = 2
+pub const DELTA_LIMIT: i64 = 1073741824
+pub const SPLINE_POS_LIMIT: i64 = 8388608
+
+pub const QUANTIZATION_ADJUSTMENT_CONTEXT: u64 = 0
+pub const STARTING_POSITION_CONTEXT: u64 = 1
+pub const NUM_SPLINES_CONTEXT: u64 = 2
+pub const NUM_CONTROL_POINTS_CONTEXT: u64 = 3
+pub const CONTROL_POINTS_CONTEXT: u64 = 4
+pub const DCT_CONTEXT: u64 = 5
+pub const NUM_SPLINE_CONTEXTS: u64 = 6
+pub const DESIRED_RENDERING_DISTANCE: f32 = 1.0
+
+priv const SQRT_2_F32: f32 = 1.4142135381698608
+priv const FRAC_1_SQRT_2_F32: f32 = 0.7071067690849304
+priv const PI_F32: f32 = 3.1415927410125732
+
+// Precomputed PI / 32.0 * i in f32 (jxl-rs `DCT_MULTIPLIERS`).
+priv const DCT_MULTIPLIERS: [f32; 32] = [
+    0.0,
+    0.09817477315664291,
+    0.19634954631328583,
+    0.29452431201934814,
+    0.39269909262657166,
+    0.49087387323379517,
+    0.5890486240386963,
+    0.6872234344482422,
+    0.7853981852531433,
+    0.8835729360580444,
+    0.9817477464675903,
+    1.0799225568771362,
+    1.1780972480773926,
+    1.2762720584869385,
+    1.3744468688964844,
+    1.4726215600967407,
+    1.5707963705062866,
+    1.6689711809158325,
+    1.7671458721160889,
+    1.8653206825256348,
+    1.9634954929351807,
+    2.0616703033447266,
+    2.1598451137542725,
+    2.2580196857452393,
+    2.356194496154785,
+    2.454369306564331,
+    2.552544116973877,
+    2.650718927383423,
+    2.7488937377929688,
+    2.8470683097839355,
+    2.9452431201934814,
+    3.0434179306030273,
+]
+
+@derive(Copy, Eq)
+pub struct Point {
+    pub x: f32,
+    pub y: f32,
+}
+
+pub fn Point.default() -> Point {
+    Point { x: 0.0, y: 0.0 }
+}
+
+priv fn point_add(a: Point, b: Point) -> Point {
+    Point { x: a.x + b.x, y: a.y + b.y }
+}
+
+priv fn point_sub(a: Point, b: Point) -> Point {
+    Point { x: a.x - b.x, y: a.y - b.y }
+}
+
+priv fn point_mul(a: Point, s: f32) -> Point {
+    Point { x: a.x * s, y: a.y * s }
+}
+
+priv fn point_div(a: Point, s: f32) -> Point {
+    let inv: f32 = 1.0 / s
+    Point { x: a.x * inv, y: a.y * inv }
+}
+
+priv fn point_abs(p: Point) -> f32 {
+    std.f32.hypot(p.x, p.y)
+}
+
+priv fn points_close(a: Point, b: Point) -> bool {
+    std.f32.abs(a.x - b.x) < 1e-3 && std.f32.abs(a.y - b.y) < 1e-3
+}
+
+// ── Math helpers (jxl-rs util/fast_math.rs) ────────────────────────────────────────────────────
+
+priv fn fast_cos(x: f32) -> f32 {
+    let pi2: f32 = PI_F32 * 2.0
+    let pi2_inv: f32 = 0.5 / PI_F32
+    let npi2: f32 = std.f32.floor(x * pi2_inv) * pi2
+    let xmodpi2: f32 = x - npi2
+    let x_pi: f32 = std.f32.min(xmodpi2, pi2 - xmodpi2)
+    let above_pihalf: bool = x_pi >= PI_F32 / 2.0
+    let x_pihalf: f32 = if above_pihalf { PI_F32 - x_pi } else { x_pi }
+    let xs: f32 = x_pihalf * 0.25
+    let x2: f32 = xs * xs
+    let x4: f32 = x2 * x2
+    let cosx_prescaling: f32 = x4 * 0.06960438 + (x2 * -0.84087373 + 1.68179268)
+    let cosx_scale1: f32 = cosx_prescaling * cosx_prescaling - SQRT_2_F32
+    let cosx_scale2: f32 = cosx_scale1 * cosx_scale1 - 1.0
+    if above_pihalf {
+        -cosx_scale2
+    } else {
+        cosx_scale2
+    }
+}
+
+priv fn fast_erff(x: f32) -> f32 {
+    let absx: f32 = std.f32.abs(x)
+    let denom1: f32 = std.f32.fma(absx, 7.77394369e-02, 2.05260015e-04)
+    let denom2: f32 = std.f32.fma(denom1, absx, 2.32120216e-01)
+    let denom3: f32 = std.f32.fma(denom2, absx, 2.77820801e-01)
+    let denom4: f32 = std.f32.fma(denom3, absx, 1.0)
+    let denom5: f32 = denom4 * denom4
+    let inv_denom5: f32 = 1.0 / denom5
+    let result: f32 = std.f32.fma(-inv_denom5, inv_denom5, 1.0)
+    std.f32.copysign(result, x)
+}
+
+// ── Scalar saturation helpers matching Rust float `as` casts ──────────────────────────────────
+
+priv fn f32_to_u64_sat(x: f32) -> u64 {
+    if std.f32.is_nan(x) || x <= 0.0 { return 0 }
+    if x >= 18446744073709551616.0 { return std.u64.MAX }
+    x.to_u64()
+}
+
+priv fn f32_to_i64_sat(x: f32) -> i64 {
+    if std.f32.is_nan(x) { return 0 }
+    if x <= -9223372036854775808.0 { return std.i64.MIN }
+    if x >= 9223372036854775808.0 { return std.i64.MAX }
+    x.to_i64()
+}
+
+priv fn f32_total_order_bits(x: f32) -> i32 {
+    let bits: i32 = std.f32.to_bits(x).to_i32()
+    bits ^ ((bits >> 31) & 0x7fffffff)
+}
+
+priv fn abs_i32_u64(v: i32) -> u64 {
+    std.i64.unsigned_abs(v.to_i64())
+}
+
+// ── DCT ────────────────────────────────────────────────────────────────────────────────────────
+
+@derive(Eq)
+pub struct Dct32 {
+    pub coeffs: [f32; 32],
+}
+
+pub fn Dct32.default() -> Dct32 {
+    Dct32 { coeffs: [0.0; 32] }
+}
+
+pub struct PrecomputedCosines {
+    pub values: [f32; 32],
+}
+
+pub fn PrecomputedCosines.new(t: f32) -> PrecomputedCosines {
+    let tandhalf: f32 = t + 0.5
+    let values: [f32; 32] = [0.0; 32]
+    for i in 0..32u64 {
+        values[i] = fast_cos(DCT_MULTIPLIERS[i] * tandhalf)
+    }
+    PrecomputedCosines { values }
+}
+
+pub fn Dct32.continuous_idct_fast(d: Dct32, precomputed: PrecomputedCosines) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..32u64 {
+        sum += d.coeffs[i] * precomputed.values[i]
+    }
+    sum * SQRT_2_F32
+}
+
+/// Original continuous IDCT (used by the golden tests).
+pub fn Dct32.continuous_idct(d: Dct32, t: f32) -> f32 {
+    let tandhalf: f32 = t + 0.5
+    let sum: f32 = 0.0
+    for i in 0..32u64 {
+        sum += SQRT_2_F32 * d.coeffs[i] * fast_cos(DCT_MULTIPLIERS[i] * tandhalf)
+    }
+    sum
+}
+
+// ── Data model ────────────────────────────────────────────────────────────────────────────────
+
+@derive(Copy)
+pub struct ControlPointDelta {
+    pub dx: i64,
+    pub dy: i64,
+}
+
+pub struct Spline {
+    pub control_points: Vec<Point>,
+    pub color_dct: [Dct32; 3],
+    pub sigma_dct: Dct32,
+    pub estimated_area_reached: u64,
+}
+
+pub fn Spline.default() -> Spline {
+    Spline {
+        control_points: Vec.new(),
+        color_dct: [Dct32.default(), Dct32.default(), Dct32.default()],
+        sigma_dct: Dct32.default(),
+        estimated_area_reached: 0,
+    }
+}
+
+pub fn Spline.validate_adjacent_point_coincidence(sp: Spline) -> () fails { Error } {
+    if sp.control_points.len() < 2 { return }
+    for index in 0..(sp.control_points.len() - 1) {
+        let p0: Point = sp.control_points[index]
+        let p1: Point = sp.control_points[index + 1]
+        if points_close(p0, p1) {
+            fail Error.Other
+        }
+    }
+}
+
+pub struct QuantizedSpline {
+    pub control_points: Vec<ControlPointDelta>,
+    pub color_dct: [[i32; 32]; 3],
+    pub sigma_dct: [i32; 32],
+}
+
+pub fn QuantizedSpline.default() -> QuantizedSpline {
+    QuantizedSpline {
+        control_points: Vec.new(),
+        color_dct: [[0; 32]; 3],
+        sigma_dct: [0; 32],
+    }
+}
+
+@derive(Copy)
+pub struct SplineSegment {
+    pub center_x: f32,
+    pub center_y: f32,
+    pub maximum_distance: f32,
+    pub inv_sigma: f32,
+    pub sigma_over_4_times_intensity: f32,
+    pub color: [f32; 3],
+}
+
+pub fn SplineSegment.default() -> SplineSegment {
+    SplineSegment {
+        center_x: 0.0,
+        center_y: 0.0,
+        maximum_distance: 0.0,
+        inv_sigma: 0.0,
+        sigma_over_4_times_intensity: 0.0,
+        color: [0.0, 0.0, 0.0],
+    }
+}
+
+@derive(Copy)
+pub struct DrawPoint {
+    pub point: Point,
+    pub multiplier: f32,
+}
+
+@derive(Copy)
+pub struct SegmentByY {
+    pub y: u64,
+    pub index: u64,
+}
+
+@derive(Copy)
+pub struct ControlPointCounter {
+    pub total_num_control_points: u32,
+}
+
+pub fn ControlPointCounter.new() -> ControlPointCounter {
+    ControlPointCounter { total_num_control_points: 0 }
+}
+
+pub struct Splines {
+    pub quantization_adjustment: i32,
+    pub splines: Vec<QuantizedSpline>,
+    pub starting_points: Vec<Point>,
+    pub segments: Vec<SplineSegment>,
+    pub segment_indices: Vec<u64>,
+    pub segment_y_start: Vec<u64>,
+}
+
+pub fn Splines.default() -> Splines {
+    Splines {
+        quantization_adjustment: 0,
+        splines: Vec.new(),
+        starting_points: Vec.new(),
+        segments: Vec.new(),
+        segment_indices: Vec.new(),
+        segment_y_start: Vec.new(),
+    }
+}
+
+/// Test constructor mirroring jxl-rs `Splines::create`.
+pub fn Splines.create(
+    quantization_adjustment: i32,
+    move splines: Vec<QuantizedSpline>,
+    move starting_points: Vec<Point>,
+) -> Splines {
+    Splines {
+        quantization_adjustment,
+        splines,
+        starting_points,
+        segments: Vec.new(),
+        segment_indices: Vec.new(),
+        segment_y_start: Vec.new(),
+    }
+}
+
+pub fn Splines.is_initialized(s: Splines) -> bool {
+    s.segment_y_start.len() != 0
+}
+
+// ── Quantization / dequantization ─────────────────────────────────────────────────────────────
+
+priv fn inv_adjusted_quant(adjustment: i32) -> f32 {
+    if adjustment >= 0 {
+        1.0 / (1.0 + 0.125 * adjustment.to_f32())
+    } else {
+        1.0 - 0.125 * adjustment.to_f32()
+    }
+}
+
+priv fn validate_spline_point_pos_f32(x: f32, y: f32) -> () fails { Error } {
+    let xi: i32 = std.f32.to_i32_sat(x)
+    let yi: i32 = std.f32.to_i32_sat(y)
+    if xi < -8388608 || xi >= 8388608 { fail Error.SplinesPointOutOfRange }
+    if yi < -8388608 || yi >= 8388608 { fail Error.SplinesPointOutOfRange }
+}
+
+priv fn validate_spline_point_pos_i32(x: i32, y: i32) -> () fails { Error } {
+    if x < -8388608 || x >= 8388608 { fail Error.SplinesPointOutOfRange }
+    if y < -8388608 || y >= 8388608 { fail Error.SplinesPointOutOfRange }
+}
+
+priv const CHANNEL_WEIGHT: [f32; 4] = [0.0042, 0.075, 0.07, 0.3333]
+
+pub fn area_limit(image_size: u64, level5_limits: bool) -> u64 {
+    if level5_limits {
+        let v: u64 = 8u64.saturating_mul(image_size).saturating_add(33554432)
+        if v < 1073741824 { v } else { 1073741824 }
+    } else {
+        let v: u64 = 1024u64.saturating_mul(image_size).saturating_add(4294967296)
+        if v < 4398046511104 { v } else { 4398046511104 }
+    }
+}
+
+pub fn QuantizedSpline.read(
+    mut br: BitReader,
+    splines_histograms: Histograms,
+    mut splines_reader: SymbolReader,
+    max_control_points: u32,
+    mut counter: ControlPointCounter,
+) -> QuantizedSpline fails { Error } {
+    let num_control_points: u32 =
+        splines_reader.read_unsigned(splines_histograms, mut br, NUM_CONTROL_POINTS_CONTEXT)?
+    let sum_u64: u64 = counter.total_num_control_points.to_u64() + num_control_points.to_u64()
+    if sum_u64 > 4294967295 { fail Error.SplinesTooManyControlPoints }
+    counter.total_num_control_points = sum_u64.to_u32()
+    if counter.total_num_control_points > max_control_points {
+        fail Error.SplinesTooManyControlPoints
+    }
+    let control_points: Vec<ControlPointDelta> = Vec.with_capacity(num_control_points.to_u64())
+    for _ in 0..num_control_points.to_u64() {
+        let x: i64 = splines_reader.read_signed(splines_histograms, mut br, CONTROL_POINTS_CONTEXT)?.to_i64()
+        let y: i64 = splines_reader.read_signed(splines_histograms, mut br, CONTROL_POINTS_CONTEXT)?.to_i64()
+        control_points.push(ControlPointDelta { dx: x, dy: y })
+        let abs_x: i64 = std.i64.unsigned_abs(x).to_i64()
+        let abs_y: i64 = std.i64.unsigned_abs(y).to_i64()
+        let max_delta_delta: i64 = if abs_x > abs_y { abs_x } else { abs_y }
+        if max_delta_delta >= DELTA_LIMIT {
+            fail Error.SplinesDeltaLimit
+        }
+    }
+    let color_dct: [[i32; 32]; 3] = [[0; 32]; 3]
+    let sigma_dct: [i32; 32] = [0; 32]
+    for channel in 0..3u64 {
+        for i in 0..32u64 {
+            color_dct[channel][i] = splines_reader.read_signed(splines_histograms, mut br, DCT_CONTEXT)?
+        }
+    }
+    for i in 0..32u64 {
+        sigma_dct[i] = splines_reader.read_signed(splines_histograms, mut br, DCT_CONTEXT)?
+    }
+    QuantizedSpline { control_points, color_dct, sigma_dct }
+}
+
+pub fn QuantizedSpline.dequantize(
+    q: QuantizedSpline,
+    starting_point: Point,
+    quantization_adjustment: i32,
+    y_to_x: f32,
+    y_to_b: f32,
+    area_limit_val: u64,
+    level5_limits: bool,
+) -> Spline fails { Error } {
+    let result: Spline = Spline.default()
+    let px: f32 = std.f32.round(starting_point.x)
+    let py: f32 = std.f32.round(starting_point.y)
+    validate_spline_point_pos_f32(px, py)?
+    let current_x: i32 = std.f32.to_i32_sat(px)
+    let current_y: i32 = std.f32.to_i32_sat(py)
+    result.control_points.push(Point { x: current_x.to_f32(), y: current_y.to_f32() })
+    let current_delta_x: i32 = 0
+    let current_delta_y: i32 = 0
+    let manhattan_distance: u64 = 0
+    for i in 0..q.control_points.len() {
+        let dx: i32 = q.control_points[i].dx.to_i32()
+        let dy: i32 = q.control_points[i].dy.to_i32()
+        current_delta_x = current_delta_x.wrapping_add(dx)
+        current_delta_y = current_delta_y.wrapping_add(dy)
+        validate_spline_point_pos_i32(current_delta_x, current_delta_y)?
+        manhattan_distance = manhattan_distance
+            .saturating_add(abs_i32_u64(current_delta_x))
+            .saturating_add(abs_i32_u64(current_delta_y))
+        if manhattan_distance > area_limit_val {
+            // jxl-rs returns LevelLimitExceeded here; jxl.Error has no such variant.
+            fail Error.Other
+        }
+        current_x = current_x.wrapping_add(current_delta_x)
+        current_y = current_y.wrapping_add(current_delta_y)
+        validate_spline_point_pos_i32(current_x, current_y)?
+        result.control_points.push(Point { x: current_x.to_f32(), y: current_y.to_f32() })
+    }
+    let inv_quant: f32 = inv_adjusted_quant(quantization_adjustment)
+    for c in 0..3u64 {
+        let weight: f32 = CHANNEL_WEIGHT[c]
+        for i in 0..32u64 {
+            let inv_dct_factor: f32 = if i == 0 { FRAC_1_SQRT_2_F32 } else { 1.0 }
+            result.color_dct[c].coeffs[i] =
+                q.color_dct[c][i].to_f32() * inv_dct_factor * weight * inv_quant
+        }
+    }
+    for i in 0..32u64 {
+        result.color_dct[0].coeffs[i] += y_to_x * result.color_dct[1].coeffs[i]
+        result.color_dct[2].coeffs[i] += y_to_b * result.color_dct[1].coeffs[i]
+    }
+    let color: [u64; 3] = [0, 0, 0]
+    for c in 0..3u64 {
+        for i in 0..32u64 {
+            let term: f32 = inv_quant * abs_i32_u64(q.color_dct[c][i]).to_f32()
+            color[c] = color[c].saturating_add(f32_to_u64_sat(std.f32.ceil(term)))
+        }
+    }
+    color[0] = color[0].saturating_add(f32_to_u64_sat(std.f32.ceil(std.f32.abs(y_to_x))).saturating_mul(color[1]))
+    color[2] = color[2].saturating_add(f32_to_u64_sat(std.f32.ceil(std.f32.abs(y_to_b))).saturating_mul(color[1]))
+    let max01: u64 = if color[0] > color[1] { color[0] } else { color[1] }
+    let max_color: u64 = if max01 > color[2] { max01 } else { color[2] }
+    let logcolor_raw: u64 = ceil_log2_u64(1u64.saturating_add(max_color))
+    let logcolor: u64 = if logcolor_raw > 1 { logcolor_raw } else { 1 }
+    let md: u64 = if manhattan_distance > 1 { manhattan_distance } else { 1 }
+    let weight_limit: f32 = std.f32.ceil(std.f32.sqrt(
+        (area_limit_val.to_f32() / logcolor.to_f32()) / md.to_f32(),
+    ))
+    let width_estimate: u64 = 0
+    for i in 0..32u64 {
+        let inv_dct_factor: f32 = if i == 0 { FRAC_1_SQRT_2_F32 } else { 1.0 }
+        result.sigma_dct.coeffs[i] =
+            q.sigma_dct[i].to_f32() * inv_dct_factor * CHANNEL_WEIGHT[3] * inv_quant
+        let weight_f: f32 = std.f32.ceil(inv_quant * abs_i32_u64(q.sigma_dct[i]).to_f32())
+        let wf_clamped: f32 = if weight_f > 1.0 { weight_f } else { 1.0 }
+        let weight: u64 = f32_to_u64_sat(if weight_limit < wf_clamped { weight_limit } else { wf_clamped })
+        width_estimate = width_estimate
+            .saturating_add(weight.saturating_mul(weight).saturating_mul(logcolor))
+    }
+    result.estimated_area_reached = width_estimate.saturating_mul(manhattan_distance)
+    result
+}
+
+// ─── Spline tessellation ──────────────────────────────────────────────────────────────────────
+
+pub fn draw_centripetal_catmull_rom_spline(points: Vec<Point>) -> Vec<Point> fails { Error } {
+    let result: Vec<Point> = Vec.new()
+    if points.len() == 0 { return result }
+    if points.len() == 1 {
+        result.push(points[0])
+        return result
+    }
+    let n: u64 = points.len()
+    // Extended sequence: points[0] + (points[0] - points[1]), points..., last + (last - prev).
+    let first_ext: Point = point_add(points[0], point_sub(points[0], points[1]))
+    let last_ext: Point = point_add(points[n - 1], point_sub(points[n - 1], points[n - 2]))
+    // Build (point, sqrt(distance to previous)) pairs, skipping the seed pair as jxl-rs `.skip(1)` does.
+    let seq: Vec<Point> = Vec.with_capacity(n + 3)
+    seq.push(first_ext)
+    for i in 0..n { seq.push(points[i]) }
+    seq.push(last_ext)
+    seq.push(Point.default())
+    let deltas: Vec<f32> = Vec.with_capacity(n + 2)
+    let previous: Point = Point.default()
+    for i in 0..seq.len() {
+        let p: Point = seq[i]
+        let d: f32 = std.f32.sqrt(point_abs(point_sub(p, previous)))
+        if i != 0 { deltas.push(d) }
+        previous = p
+    }
+    // deltas[i] is the distance from seq[i] to seq[i + 1]. The last valid window starts at n - 2.
+    for w in 0..(n - 1) {
+        let p0: Point = seq[w]
+        let p1: Point = seq[w + 1]
+        let p2: Point = seq[w + 2]
+        let p3: Point = seq[w + 3]
+        let d0: f32 = deltas[w]
+        let d1: f32 = deltas[w + 1]
+        let d2: f32 = deltas[w + 2]
+        let pts: [Point; 4] = [p0, p1, p2, p3]
+        let ds: [f32; 4] = [d0, d1, d2, 0.0]
+        result.push(p1)
+        let t: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        for k in 0..3u64 {
+            t[k + 1] = t[k] + ds[k]
+        }
+        for i in 1..16u64 {
+            let tt: f32 = d0 + (i.to_f32() / 16.0) * d1
+            let a: [Point; 3] = [Point.default(), Point.default(), Point.default()]
+            for k in 0..3u64 {
+                let ratio: f32 = (tt - t[k]) / ds[k]
+                a[k] = point_add(pts[k], point_mul(point_sub(pts[k + 1], pts[k]), ratio))
+            }
+            let b: [Point; 2] = [Point.default(), Point.default()]
+            for k in 0..2u64 {
+                let ratio: f32 = (tt - t[k]) / (ds[k] + ds[k + 1])
+                b[k] = point_add(a[k], point_mul(point_sub(a[k + 1], a[k]), ratio))
+            }
+            let ratio: f32 = (tt - t[1]) / d1
+            result.push(point_add(b[0], point_mul(point_sub(b[1], b[0]), ratio)))
+        }
+    }
+    result.push(points[n - 1])
+    result
+}
+
+/// jxl-rs `for_each_equally_spaced_point`, returning the collected `(point, multiplier)` list.
+pub fn equally_spaced_points(points: Vec<Point>, desired_distance: f32) -> Vec<DrawPoint> {
+    let out: Vec<DrawPoint> = Vec.new()
+    if points.len() == 0 { return out }
+    let accumulated_distance: f32 = 0.0
+    out.push(DrawPoint { point: points[0], multiplier: desired_distance })
+    if points.len() == 1 { return out }
+    for index in 0..(points.len() - 1) {
+        let current: Point = points[index]
+        let next: Point = points[index + 1]
+        let segment: Point = point_sub(next, current)
+        let segment_length: f32 = point_abs(segment)
+        let unit_step: Point = point_div(segment, segment_length)
+        if accumulated_distance + segment_length >= desired_distance {
+            current = point_add(current, point_mul(unit_step, desired_distance - accumulated_distance))
+            out.push(DrawPoint { point: current, multiplier: desired_distance })
+            accumulated_distance -= desired_distance
+        }
+        accumulated_distance += segment_length
+        while accumulated_distance >= desired_distance {
+            current = point_add(current, point_mul(unit_step, desired_distance))
+            out.push(DrawPoint { point: current, multiplier: desired_distance })
+            accumulated_distance -= desired_distance
+        }
+    }
+    out.push(DrawPoint { point: points[points.len() - 1], multiplier: accumulated_distance })
+    out
+}
+
+// ─── Draw cache ───────────────────────────────────────────────────────────────────────────────
+
+pub fn Splines.add_segment(
+    mut s: Splines,
+    center: Point,
+    intensity: f32,
+    color: [f32; 3],
+    sigma: f32,
+    high_precision: bool,
+    mut segments_by_y: Vec<SegmentByY>,
+) {
+    if std.f32.is_infinite(sigma)
+        || sigma == 0.0
+        || std.f32.is_infinite(1.0 / sigma)
+        || std.f32.is_infinite(intensity) {
+        return
+    }
+    let distance_exp: f32 = if high_precision { 5.0 } else { 3.0 }
+    let candidates: [f32; 4] = [0.01, color[0], color[1], color[2]]
+    let best: f32 = std.f32.abs(candidates[0] * intensity)
+    for i in 1..4u64 {
+        let v: f32 = std.f32.abs(candidates[i] * intensity)
+        if f32_total_order_bits(v) >= f32_total_order_bits(best) {
+            best = v
+        }
+    }
+    let max_color: f32 = best
+    let max_distance: f32 = std.f32.sqrt(
+        -2.0 * sigma * sigma * (std.f32.ln(0.1) * distance_exp - std.f32.ln(max_color)),
+    )
+    let segment: SplineSegment = SplineSegment {
+        center_x: center.x,
+        center_y: center.y,
+        color,
+        inv_sigma: 1.0 / sigma,
+        sigma_over_4_times_intensity: 0.25 * sigma * intensity,
+        maximum_distance: max_distance,
+    }
+    let y0: i64 = f32_to_i64_sat(std.f32.round(center.y - max_distance))
+    let y1: i64 = f32_to_i64_sat(std.f32.round(center.y + max_distance)) + 1
+    let start: i64 = if y0 > 0 { y0 } else { 0 }
+    if start < y1 {
+        for y in start..y1 {
+            segments_by_y.push(SegmentByY { y: y.to_u64(), index: s.segments.len() })
+        }
+    }
+    s.segments.push(segment)
+}
+
+pub fn Splines.add_segments_from_points(
+    mut s: Splines,
+    spline: Spline,
+    points_to_draw: Vec<DrawPoint>,
+    length: f32,
+    desired_distance: f32,
+    high_precision: bool,
+    mut segments_by_y: Vec<SegmentByY>,
+) {
+    let inv_length: f32 = 1.0 / length
+    for point_index in 0..points_to_draw.len() {
+        let dp: DrawPoint = points_to_draw[point_index]
+        let progress: f32 = std.f32.min(point_index.to_f32() * desired_distance * inv_length, 1.0)
+        let t: f32 = 31.0 * progress
+        let precomputed: PrecomputedCosines = PrecomputedCosines.new(t)
+        let color: [f32; 3] = [
+            spline.color_dct[0].continuous_idct_fast(precomputed),
+            spline.color_dct[1].continuous_idct_fast(precomputed),
+            spline.color_dct[2].continuous_idct_fast(precomputed),
+        ]
+        let sigma: f32 = spline.sigma_dct.continuous_idct_fast(precomputed)
+        s.add_segment(dp.point, dp.multiplier, color, sigma, high_precision, mut segments_by_y)
+    }
+}
+
+pub fn Splines.initialize_draw_cache(
+    mut s: Splines,
+    xsize: u64,
+    ysize: u64,
+    color_correlation: ColorCorrelationParams,
+    high_precision: bool,
+    level5_limits: bool,
+    feature_shift: u64,
+) -> () fails { Error } {
+    let total_estimated_area_reached: u64 = 0
+    let dequantized: Vec<Spline> = Vec.new()
+    let image_area: u64 = xsize.saturating_mul(ysize)
+    let area_limit_val: u64 = area_limit(image_area, level5_limits)
+    let y_to_x: f32 = color_correlation.y_to_x(0)
+    let y_to_b: f32 = color_correlation.y_to_b(0)
+    for index in 0..s.splines.len() {
+        let qspline: QuantizedSpline = s.splines[index].clone()
+        let sp: Point = s.starting_points[index]
+        let spline: Spline = qspline.dequantize(
+            sp,
+            s.quantization_adjustment,
+            y_to_x,
+            y_to_b,
+            area_limit_val,
+            level5_limits,
+        )?
+        total_estimated_area_reached = total_estimated_area_reached.saturating_add(spline.estimated_area_reached)
+        if total_estimated_area_reached > area_limit_val {
+            // jxl-rs returns LevelLimitExceeded here; jxl.Error has no such variant.
+            fail Error.Other
+        }
+        spline.validate_adjacent_point_coincidence()?
+        if feature_shift != 0 {
+            let scale: f32 = 1.0 / (1u64 << feature_shift.to_u32()).to_f32()
+            for point in mut spline.control_points {
+                point.x = (point.x + 0.5) * scale - 0.5
+                point.y = (point.y + 0.5) * scale - 0.5
+            }
+            for coeff in mut spline.sigma_dct.coeffs {
+                coeff *= scale
+            }
+        }
+        dequantized.push(move spline)
+    }
+    let image_ysize: u64 = shrc(ysize, feature_shift)
+    let segments_by_y: Vec<SegmentByY> = Vec.new()
+    let desired_distance: f32 = DESIRED_RENDERING_DISTANCE / (1u64 << feature_shift.to_u32()).to_f32()
+    s.segments.clear()
+    for si in 0..dequantized.len() {
+        let spline: Spline = dequantized[si].clone()
+        let intermediate_points: Vec<Point> = draw_centripetal_catmull_rom_spline(spline.control_points)?
+        let points_to_draw: Vec<DrawPoint> = equally_spaced_points(intermediate_points, desired_distance)
+        if points_to_draw.len() == 0 { continue }
+        let length: f32 = (points_to_draw.len().to_i64() - 2).to_f32() * desired_distance
+            + points_to_draw[points_to_draw.len() - 1].multiplier
+        if length <= 0.0 { continue }
+        s.add_segments_from_points(
+            spline,
+            points_to_draw,
+            length,
+            desired_distance,
+            high_precision,
+            mut segments_by_y,
+        )
+    }
+    // Group segment indices by y (equivalent to sorting segments_by_y by y and filling in order).
+    s.segment_indices = Vec.filled(segments_by_y.len(), 0)
+    s.segment_y_start = Vec.filled(image_ysize + 1, 0)
+    for i in 0..segments_by_y.len() {
+        let y: u64 = segments_by_y[i].y
+        if y < image_ysize {
+            s.segment_y_start[y + 1] += 1
+        }
+    }
+    for y in 0..image_ysize {
+        s.segment_y_start[y + 1] += s.segment_y_start[y]
+    }
+    let cursor: Vec<u64> = s.segment_y_start.clone()
+    for i in 0..segments_by_y.len() {
+        let y: u64 = segments_by_y[i].y
+        if y < image_ysize {
+            let pos: u64 = cursor[y]
+            s.segment_indices[pos] = segments_by_y[i].index
+            cursor[y] += 1
+        }
+    }
+}
+
+// ─── Reading ───────────────────────────────────────────────────────────────────────────────────
+
+pub fn read_splines(mut br: BitReader, pixels_to_cover: u64, mut lz77_scratch: Vec<u32>) -> Splines fails { Error } {
+    let splines_histograms: Histograms = Histograms.decode(NUM_SPLINE_CONTEXTS, mut br, true, mut lz77_scratch)?
+    let splines_reader: SymbolReader = SymbolReader.new(splines_histograms, mut br, .None, mut lz77_scratch)?
+    let num_splines: u32 = splines_reader
+        .read_unsigned(splines_histograms, mut br, NUM_SPLINES_CONTEXT)?
+        .saturating_add(1)
+    let pixel_limit: u64 = pixels_to_cover / MAX_NUM_CONTROL_POINTS_PER_PIXEL_RATIO.to_u64()
+    let max_control_points: u32 = if MAX_NUM_CONTROL_POINTS.to_u64() < pixel_limit {
+        MAX_NUM_CONTROL_POINTS
+    } else {
+        pixel_limit.to_u32()
+    }
+    if num_splines > max_control_points {
+        fail Error.SplinesTooMany
+    }
+    let starting_points: Vec<Point> = Vec.new()
+    let last_x: i64 = 0
+    let last_y: i64 = 0
+    for i in 0..num_splines {
+        let unsigned_x: u32 = splines_reader.read_unsigned(splines_histograms, mut br, STARTING_POSITION_CONTEXT)?
+        let unsigned_y: u32 = splines_reader.read_unsigned(splines_histograms, mut br, STARTING_POSITION_CONTEXT)?
+        let x: i64 = if i != 0 {
+            last_x.wrapping_add(unpack_signed(unsigned_x).to_i64())
+        } else {
+            unsigned_x.to_i64()
+        }
+        let y: i64 = if i != 0 {
+            last_y.wrapping_add(unpack_signed(unsigned_y).to_i64())
+        } else {
+            unsigned_y.to_i64()
+        }
+        let abs_x: i64 = std.i64.unsigned_abs(x).to_i64()
+        let abs_y: i64 = std.i64.unsigned_abs(y).to_i64()
+        let max_coordinate: i64 = if abs_x > abs_y { abs_x } else { abs_y }
+        if max_coordinate >= SPLINE_POS_LIMIT {
+            fail Error.SplinesCoordinatesLimit
+        }
+        starting_points.push(Point { x: x.to_f32(), y: y.to_f32() })
+        last_x = x
+        last_y = y
+    }
+    let quantization_adjustment: i32 =
+        splines_reader.read_signed(splines_histograms, mut br, QUANTIZATION_ADJUSTMENT_CONTEXT)?
+    let splines: Vec<QuantizedSpline> = Vec.with_capacity(num_splines.to_u64())
+    let counter: ControlPointCounter = ControlPointCounter.new()
+    for _ in 0..num_splines {
+        splines.push(QuantizedSpline.read(
+            mut br,
+            splines_histograms,
+            mut splines_reader,
+            max_control_points,
+            mut counter,
+        )?)
+    }
+    splines_reader.reclaim_lz77_scratch(mut lz77_scratch)
+    splines_reader.check_final_state(splines_histograms, mut br)?
+    Splines {
+        quantization_adjustment,
+        splines,
+        starting_points,
+        segments: Vec.new(),
+        segment_indices: Vec.new(),
+        segment_y_start: Vec.new(),
+    }
+}
+
+// ─── Drawing ───────────────────────────────────────────────────────────────────────────────────
+
+priv fn spline_local_intensity(
+    x: u64,
+    dy2: f32,
+    center_x: f32,
+    half: f32,
+    one_over_2s2: f32,
+    neg_one_over_2s2: f32,
+    inv_sigma: f32,
+    sigma_over_4_times_intensity: f32,
+) -> f32 {
+    let vx: f32 = x.to_f32()
+    let dx: f32 = vx - center_x
+    let sqd: f32 = std.f32.fma(dx, dx, dy2)
+    let distance: f32 = std.f32.sqrt(sqd)
+    let arg1: f32 = std.f32.fma(distance, half, one_over_2s2) * inv_sigma
+    let arg2: f32 = std.f32.fma(distance, half, neg_one_over_2s2) * inv_sigma
+    let one_dimensional_factor: f32 = fast_erff(arg1) - fast_erff(arg2)
+    sigma_over_4_times_intensity * one_dimensional_factor * one_dimensional_factor
+}
+
+pub fn Splines.draw(mut s: Splines, mut channels: Vec<ImageF32>) -> () fails { Error } {
+    if channels.len() < 3 { fail Error.Other }
+    if s.splines.len() == 0 { return }
+    if !s.is_initialized() { fail Error.Other }
+    let w: u64 = channels[0].width
+    let h: u64 = channels[0].height
+    for c in 1..3u64 {
+        if channels[c].width != w || channels[c].height != h { fail Error.Other }
+    }
+    if w == 0 || h == 0 { return }
+    let half: f32 = 0.5
+    let one_over_2s2: f32 = 0.35355338
+    let neg_one_over_2s2: f32 = -0.35355338
+    for y in 0..h {
+        if y + 1 >= s.segment_y_start.len() { continue }
+        let first: u64 = s.segment_y_start[y]
+        let last: u64 = s.segment_y_start[y + 1]
+        if first >= last { continue }
+        let vy: f32 = y.to_f32()
+        for si in first..last {
+            let seg_index: u64 = s.segment_indices[si]
+            if seg_index >= s.segments.len() { continue }
+            let segment: SplineSegment = s.segments[seg_index]
+            let cx_minus: f32 = segment.center_x - segment.maximum_distance
+            let cx_plus: f32 = segment.center_x + segment.maximum_distance
+            let rounded_x0: u64 = f32_to_u64_sat(std.f32.round(cx_minus))
+            let rounded_x1: u64 = f32_to_u64_sat(std.f32.round(cx_plus)).saturating_add(1)
+            let clamped_x0: u64 = rounded_x0
+            let clamped_x1: u64 = if rounded_x1 < w { rounded_x1 } else { w }
+            if clamped_x1 <= clamped_x0 { continue }
+            let dy: f32 = vy - segment.center_y
+            let dy2: f32 = dy * dy
+            let inv_sigma: f32 = segment.inv_sigma
+            let so4i: f32 = segment.sigma_over_4_times_intensity
+            let center_x: f32 = segment.center_x
+            for x in clamped_x0..clamped_x1 {
+                let local_intensity: f32 = spline_local_intensity(
+                    x,
+                    dy2,
+                    center_x,
+                    half,
+                    one_over_2s2,
+                    neg_one_over_2s2,
+                    inv_sigma,
+                    so4i,
+                )
+                let pix: u64 = y * w + x
+                channels[0].data[pix] = std.f32.fma(segment.color[0], local_intensity, channels[0].data[pix])
+                channels[1].data[pix] = std.f32.fma(segment.color[1], local_intensity, channels[1].data[pix])
+                channels[2].data[pix] = std.f32.fma(segment.color[2], local_intensity, channels[2].data[pix])
+            }
+        }
+    }
+}
