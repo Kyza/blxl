@@ -1,0 +1,296 @@
+namespace jxl
+
+// Noise synthesis and render stages.
+// Port of jxl-rs `jxl/src/util/xorshift128plus.rs`,
+// `jxl/src/frame/decode.rs` render_noise_for_group,
+// `jxl/src/render/stages/noise.rs` ConvolveNoiseStage and AddNoiseStage.
+// BSD-3-Clause, Copyright (c) the JPEG XL Project Authors.
+
+/// Xorshift128+ PRNG with 8 u64 lanes, matching jxl-rs `Xorshift128Plus`.
+pub struct Xorshift128Plus {
+    s0: [u64; 8],
+    s1: [u64; 8],
+}
+
+@overflow(wrap)
+priv fn split_mix_64(z0: u64) -> u64 {
+    let z: u64 = z0
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+@overflow(wrap)
+pub fn Xorshift128Plus.new_with_seeds(seed1: u32, seed2: u32, seed3: u32, seed4: u32) -> Xorshift128Plus {
+    let s0: [u64; 8] = [0; 8]
+    let s1: [u64; 8] = [0; 8]
+    s0[0] = split_mix_64(((seed1.to_u64() << 32u32) + seed2.to_u64()) + 0x9E3779B97F4A7C15)
+    s1[0] = split_mix_64(((seed3.to_u64() << 32u32) + seed4.to_u64()) + 0x9E3779B97F4A7C15)
+    for i in 1..8 {
+        s0[i] = split_mix_64(s0[i - 1])
+        s1[i] = split_mix_64(s1[i - 1])
+    }
+    Xorshift128Plus { s0, s1 }
+}
+
+/// Single-seed constructor (jxl-rs `new_with_seed`, used for golden testing).
+@overflow(wrap)
+pub fn Xorshift128Plus.new_with_seed(seed: u64) -> Xorshift128Plus {
+    let s0: [u64; 8] = [0; 8]
+    let s1: [u64; 8] = [0; 8]
+    s0[0] = split_mix_64(seed + 0x9E3779B97F4A7C15)
+    s1[0] = split_mix_64(s0[0])
+    for i in 1..8 {
+        s0[i] = split_mix_64(s1[i - 1])
+        s1[i] = split_mix_64(s0[i])
+    }
+    Xorshift128Plus { s0, s1 }
+}
+
+/// Advances all 8 lanes, writing one raw u64 per lane.
+@overflow(wrap)
+pub fn Xorshift128Plus.fill_u64_into(mut rng: Xorshift128Plus, mut dest: [u64]) {
+    for i in 0..8 {
+        let new_s1: u64 = rng.s0[i]
+        rng.s0[i] = rng.s1[i]
+        let bits: u64 = new_s1 + rng.s0[i]
+        new_s1 = new_s1 ^ (new_s1 << 23)
+        dest[i] = bits
+        new_s1 = new_s1 ^ rng.s0[i] ^ (new_s1 >> 18) ^ (rng.s0[i] >> 5)
+        rng.s1[i] = new_s1
+    }
+}
+
+/// Advances all 8 lanes, writing 16 u16s (2 per lane), matching jxl-rs
+/// `fill_u16_simd` with `U64Vec::LEN == 1`.
+@overflow(wrap)
+pub fn Xorshift128Plus.fill_u16_into(mut rng: Xorshift128Plus, mut dest: [u16]) {
+    for i in 0..8 {
+        let new_s1: u64 = rng.s0[i]
+        rng.s0[i] = rng.s1[i]
+        let bits: u64 = new_s1 + rng.s0[i]
+        new_s1 = new_s1 ^ (new_s1 << 23)
+        dest[i * 2] = (bits >> 16).to_u16()
+        dest[i * 2 + 1] = (bits >> 48).to_u16()
+        new_s1 = new_s1 ^ rng.s0[i] ^ (new_s1 >> 18) ^ (rng.s0[i] >> 5)
+        rng.s1[i] = new_s1
+    }
+}
+
+/// Fills one channel's subregion of raw noise.
+///
+/// `dst_x0`/`dst_y0` are global frame pixel coordinates corresponding to the
+/// subregion origin in the group's noise buffer.
+priv fn render_noise_subregion_channel(
+    mut rng: Xorshift128Plus,
+    mut raw: Vec<u16>,
+    raw_offset: u64,
+    stride: u64,
+    dst_x0: u64,
+    dst_y0: u64,
+    sub_xsize: u64,
+    sub_ysize: u64,
+) {
+    for y in 0..sub_ysize {
+        let row_base: u64 = raw_offset + (dst_y0 + y) * stride + dst_x0
+        let x: u64 = 0
+        while x + 16 <= sub_xsize {
+            rng.fill_u16_into(mut raw.items.slice_mut(row_base + x, row_base + x + 16))
+            x += 16
+        }
+        if x < sub_xsize {
+            let temp: [u16; 16] = [0; 16]
+            rng.fill_u16_into(mut temp)
+            let rem: u64 = sub_xsize - x
+            for k in 0..rem {
+                raw[row_base + x + k] = temp[k]
+            }
+        }
+    }
+}
+
+/// 5x5 noise convolution: `fma(sum_5x5, 0.16/65536, center * (-4.0/65536))`,
+/// with mirrored edges of radius 2. Writes `width * height` values into `out`.
+pub fn convolve_noise_into(raw: [u16], width: u64, height: u64, mut out: Vec<f32>) {
+    if width == 0 || height == 0 { return }
+    let c_sum: f32 = 0.16 / 65536.0
+    let c_center: f32 = -4.0 / 65536.0
+    for y in 0..height {
+        for x in 0..width {
+            let sum: u64 = 0
+            for dy in 0..5 {
+                let yy: u64 = mirror_index(y.to_i64() + dy.to_i64() - 2, height)
+                for dx in 0..5 {
+                    let xx: u64 = mirror_index(x.to_i64() + dx.to_i64() - 2, width)
+                    sum += raw[yy * width + xx].to_u64()
+                }
+            }
+            let center: u64 = raw[y * width + x].to_u64()
+            out[y * width + x] = std.f32.fma(sum.to_f32(), c_sum, center.to_f32() * c_center)
+        }
+    }
+}
+
+/// Allocates and returns the convolved noise plane for one channel.
+pub fn convolve_noise(raw: [u16], width: u64, height: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(width * height)
+    for _ in 0..(width * height) { out.push(0.0) }
+    convolve_noise_into(raw, width, height, mut out)
+    out
+}
+
+priv fn noise_lut_is_zero(noise: Noise) -> bool {
+    for i in 0..8 {
+        if noise.lut[i] != 0.0 { return false }
+    }
+    true
+}
+
+/// Noise strength lookup: `noise_strength(v)` from jxl-rs `AddNoiseStage`.
+pub fn noise_strength(noise: Noise, v: f32) -> f32 {
+    let scaled: f32 = std.f32.max(v * 6.0, 0.0)
+    let floor: f32 = std.f32.floor(scaled)
+    let frac: f32 = scaled - floor
+    let is_ge_7: bool = floor > 6.0
+    let floor_x: f32 = std.f32.min(floor, 6.0)
+    let frac_x: f32 = if is_ge_7 { 1.0 } else { frac }
+    let idx: u64 = floor_x.to_u64()
+    let low: f32 = noise.lut[idx]
+    let hi: f32 = noise.lut[idx + 1]
+    let value: f32 = std.f32.fma(hi - low, frac_x, low)
+    std.f32.max(std.f32.min(value, 1.0), 0.0)
+}
+
+/// Applies the AddNoise stage to color channels 0..3 using pre-convolved
+/// random noise planes `rnd` (3 planes, same dimensions as `color`).
+pub fn add_noise_rows(mut color: Vec<ImageF32>, rnd: Vec<ImageF32>, noise: Noise, color_correlation: ColorCorrelationParams) {
+    if noise_lut_is_zero(noise) { return }
+    if color.len() < 3 || rnd.len() < 3 { return }
+    let width: u64 = color[0].width
+    let height: u64 = color[0].height
+    if width == 0 || height == 0 { return }
+    for c in 1..3 {
+        if color[c].width != width || color[c].height != height { return }
+    }
+    for c in 0..3 {
+        if rnd[c].width != width || rnd[c].height != height { return }
+    }
+
+    let ytox: f32 = color_correlation.y_to_x_lf()
+    let ytob: f32 = color_correlation.y_to_b_lf()
+    for y in 0..height {
+        for x in 0..width {
+            let idx: u64 = y * width + x
+            let vx: f32 = color[0].data[idx]
+            let vy: f32 = color[1].data[idx]
+            let vb: f32 = color[2].data[idx]
+
+            let in_g: f32 = (vy - vx) * 0.5
+            let in_r: f32 = (vy + vx) * 0.5
+            let sr: f32 = noise_strength(noise, in_r)
+            let sg: f32 = noise_strength(noise, in_g)
+
+            let rnd_r: f32 = rnd[0].data[idx] * 0.22
+            let rnd_g: f32 = rnd[1].data[idx] * 0.22
+            let rnd_c: f32 = rnd[2].data[idx] * 0.22
+
+            let red: f32 = sr * std.f32.fma(rnd_r, 0.0078125, rnd_c * 0.9921875)
+            let green: f32 = sg * std.f32.fma(rnd_g, 0.0078125, rnd_c * 0.9921875)
+            let rg: f32 = red + green
+
+            color[0].data[idx] = vx + std.f32.fma(rg, ytox, red - green)
+            color[1].data[idx] = vy + rg
+            color[2].data[idx] = vb + rg * ytob
+        }
+    }
+}
+
+/// Adds convolved noise to channels 0..3 for every group of the frame
+/// (full-frame planes of size `upsampled_width x upsampled_height`).
+pub fn add_noise_frame(
+    mut channels: Vec<ImageF32>,
+    upsampled_width: u64,
+    upsampled_height: u64,
+    frame_header_group_xsize: u64,
+    frame_header_group_ysize: u64,
+    group_dim: u64,
+    upsampling: u32,
+    frame_counters_0: u32,
+    frame_counters_1: u32,
+    noise: Noise,
+    color_correlation: ColorCorrelationParams,
+) -> () fails { Error } {
+    if noise_lut_is_zero(noise) { return }
+    if channels.len() < 3 { fail Error.Other }
+    if upsampled_width == 0 || upsampled_height == 0 { return }
+    for c in 0..3 {
+        if channels[c].width != upsampled_width || channels[c].height != upsampled_height {
+            fail Error.Other
+        }
+    }
+    if frame_header_group_xsize == 0 || frame_header_group_ysize == 0 { return }
+
+    let frame_size: u64 = upsampled_width * upsampled_height
+    let raw_all: Vec<u16> = Vec.with_capacity(3 * frame_size)
+    for _ in 0..(3 * frame_size) { raw_all.push(0) }
+
+    let up: u64 = upsampling.to_u64()
+    let num_groups: u64 = frame_header_group_xsize * frame_header_group_ysize
+    for g in 0..num_groups {
+        let gx: u64 = g % frame_header_group_xsize
+        let gy: u64 = g / frame_header_group_xsize
+
+        // Visible region of this group in full-frame pixel coordinates.
+        let buf_x0: u64 = gx * up * group_dim
+        let buf_y0: u64 = gy * up * group_dim
+        let buf_x1_raw: u64 = (gx + 1) * up * group_dim
+        let buf_y1_raw: u64 = (gy + 1) * up * group_dim
+        let buf_x1: u64 = if buf_x1_raw < upsampled_width { buf_x1_raw } else { upsampled_width }
+        let buf_y1: u64 = if buf_y1_raw < upsampled_height { buf_y1_raw } else { upsampled_height }
+        let buf_xsize: u64 = buf_x1.saturating_sub(buf_x0)
+        let buf_ysize: u64 = buf_y1.saturating_sub(buf_y0)
+
+        // libjxl iterates the upsampling subdivisions with separate RNG seeds;
+        // each subregion's RNG is shared across the 3 channels in order 0,1,2.
+        for iy in 0..upsampling {
+            for ix in 0..upsampling {
+                let x0: u64 = (gx * up + ix.to_u64()) * group_dim
+                let y0: u64 = (gy * up + iy.to_u64()) * group_dim
+                let rng: Xorshift128Plus = Xorshift128Plus.new_with_seeds(
+                    frame_counters_0, frame_counters_1, x0.to_u32(), y0.to_u32())
+
+                let sub_x0: u64 = ix.to_u64() * group_dim
+                let sub_y0: u64 = iy.to_u64() * group_dim
+                let sub_x1_raw: u64 = (ix.to_u64() + 1) * group_dim
+                let sub_y1_raw: u64 = (iy.to_u64() + 1) * group_dim
+                let sub_x1: u64 = if sub_x1_raw < buf_xsize { sub_x1_raw } else { buf_xsize }
+                let sub_y1: u64 = if sub_y1_raw < buf_ysize { sub_y1_raw } else { buf_ysize }
+                let sub_xsize: u64 = sub_x1.saturating_sub(sub_x0)
+                let sub_ysize: u64 = sub_y1.saturating_sub(sub_y0)
+                if sub_xsize == 0 || sub_ysize == 0 { continue }
+
+                for c in 0..3u64 {
+                    render_noise_subregion_channel(
+                        mut rng,
+                        mut raw_all,
+                        c * frame_size,
+                        upsampled_width,
+                        buf_x0 + sub_x0,
+                        buf_y0 + sub_y0,
+                        sub_xsize,
+                        sub_ysize)
+                }
+            }
+        }
+    }
+
+    let raw_view: [u16] = raw_all.view_of()
+    let rnd: Vec<ImageF32> = Vec.with_capacity(3)
+    for c in 0..3u64 {
+        let raw_c: [u16] = raw_view[c * frame_size..(c + 1) * frame_size]
+        let out: Vec<f32> = convolve_noise(raw_c, upsampled_width, upsampled_height)
+        rnd.push(ImageF32 { width: upsampled_width, height: upsampled_height, data: out })
+    }
+
+    add_noise_rows(mut channels, rnd, noise, color_correlation)
+}
