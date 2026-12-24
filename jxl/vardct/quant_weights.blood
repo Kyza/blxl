@@ -1,0 +1,703 @@
+namespace jxl
+
+// Dequantization matrices: ISO/IEC 18181-1 Annex I.2.
+// Port of jxl-rs jxl/src/frame/quant_weights.rs
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+priv const QW_ALMOST_ZERO: f32 = 1e-8
+priv const QW_LOG2_NUM_QUANT_MODES: u32 = 3
+priv const QW_SQRT_2: f32 = 1.4142135623730951
+priv const QW_BLOCK_SIZE: u64 = 64
+
+pub const QUANT_REQUIRED_SIZE_X: [u64; 17] = [1, 1, 1, 1, 2, 4, 1, 1, 2, 1, 1, 8, 4, 16, 8, 32, 16]
+pub const QUANT_REQUIRED_SIZE_Y: [u64; 17] = [1, 1, 1, 1, 2, 4, 2, 4, 4, 1, 1, 8, 8, 16, 16, 32, 32]
+
+// ===== QuantTable::for_strategy =====
+
+pub fn quant_table_index_for_strategy(t: HfTransformType) -> u64 {
+    match t {
+        .Dct => 0,
+        .Identity => 1,
+        .Dct2x2 => 2,
+        .Dct4x4 => 3,
+        .Dct16x16 => 4,
+        .Dct32x32 => 5,
+        .Dct16x8 | .Dct8x16 => 6,
+        .Dct32x8 | .Dct8x32 => 7,
+        .Dct32x16 | .Dct16x32 => 8,
+        .Dct4x8 | .Dct8x4 => 9,
+        .Afv0 | .Afv1 | .Afv2 | .Afv3 => 10,
+        .Dct64x64 => 11,
+        .Dct64x32 | .Dct32x64 => 12,
+        .Dct128x128 => 13,
+        .Dct128x64 | .Dct64x128 => 14,
+        .Dct256x256 => 15,
+        .Dct256x128 | .Dct128x256 => 16,
+    }
+}
+
+// ===== DctQuantWeightParams =====
+
+priv struct DctQuantWeightParams {
+    params: [[f32; 17]; 3],
+    num_bands: u64,
+}
+
+priv fn make_dct_params(p0: [f32], p1: [f32], p2: [f32]) -> DctQuantWeightParams {
+    let params: [[f32; 17]; 3] = [[0.0; 17]; 3]
+    for i in 0..p0.len() { params[0][i] = p0[i] }
+    for i in 0..p1.len() { params[1][i] = p1[i] }
+    for i in 0..p2.len() { params[2][i] = p2[i] }
+    DctQuantWeightParams { params, num_bands: p0.len() }
+}
+
+priv fn decode_dct_weight_params(mut br: BitReader) -> DctQuantWeightParams fails { Error } {
+    let num_bands: u64 = br.read(4)? + 1
+    let params: [[f32; 17]; 3] = [[0.0; 17]; 3]
+    for c in 0..3 {
+        for i in 0..num_bands {
+            params[c][i] = std.f16.from_bits(br.read(16)?.to_u16()).to_f32()
+        }
+        if params[c][0] < QW_ALMOST_ZERO {
+            fail Error.HfQuantFactorTooSmall
+        }
+        params[c][0] *= 64.0
+    }
+    DctQuantWeightParams { params, num_bands }
+}
+
+// ===== QuantEncoding =====
+
+priv enum QuantEncoding {
+    Library,
+    Identity { xyb_weights: [[f32; 3]; 3] },
+    Dct2 { xyb_weights: [[f32; 6]; 3] },
+    Dct4 { params: DctQuantWeightParams, xyb_mul: [[f32; 2]; 3] },
+    Dct4x8 { params: DctQuantWeightParams, xyb_mul: [f32; 3] },
+    Afv { params4x8: DctQuantWeightParams, params4x4: DctQuantWeightParams, weights: [[f32; 9]; 3] },
+    Dct { params: DctQuantWeightParams },
+    Raw { qtable: Vec<i32>, qtable_den: f32 },
+}
+
+priv fn decode_quant_encoding(
+    required_size_x: u64,
+    required_size_y: u64,
+    index: u64,
+    frame_header: FrameHeader,
+    quant_params: QuantizerParams,
+    lf_quant: LfQuantFactors,
+    global_tree: Option<Tree>,
+    mut br: BitReader,
+) -> QuantEncoding fails { Error } {
+    let _ = quant_params
+    let _ = lf_quant
+    let required_size: u64 = required_size_x * required_size_y
+    let size_x: u64 = required_size_x * BLOCK_DIM
+    let size_y: u64 = required_size_y * BLOCK_DIM
+    let mode: u64 = br.read(QW_LOG2_NUM_QUANT_MODES)?
+    if mode == 0 {
+        return QuantEncoding.Library
+    }
+    if mode == 1 {
+        if required_size != 1 { fail Error.InvalidQuantEncoding }
+        let xyb_weights: [[f32; 3]; 3] = [[0.0; 3]; 3]
+        for c in 0..3 {
+            for i in 0..3 {
+                let item: f32 = std.f16.from_bits(br.read(16)?.to_u16()).to_f32()
+                if std.f32.abs(item) < QW_ALMOST_ZERO { fail Error.HfQuantFactorTooSmall }
+                xyb_weights[c][i] = item * 64.0
+            }
+        }
+        return QuantEncoding.Identity { xyb_weights }
+    }
+    if mode == 2 {
+        if required_size != 1 { fail Error.InvalidQuantEncoding }
+        let xyb_weights: [[f32; 6]; 3] = [[0.0; 6]; 3]
+        for c in 0..3 {
+            for i in 0..6 {
+                let item: f32 = std.f16.from_bits(br.read(16)?.to_u16()).to_f32()
+                if std.f32.abs(item) < QW_ALMOST_ZERO { fail Error.HfQuantFactorTooSmall }
+                xyb_weights[c][i] = item * 64.0
+            }
+        }
+        return QuantEncoding.Dct2 { xyb_weights }
+    }
+    if mode == 3 {
+        if required_size != 1 { fail Error.InvalidQuantEncoding }
+        let xyb_mul: [[f32; 2]; 3] = [[0.0; 2]; 3]
+        for c in 0..3 {
+            for i in 0..2 {
+                let item: f32 = std.f16.from_bits(br.read(16)?.to_u16()).to_f32()
+                if std.f32.abs(item) < QW_ALMOST_ZERO { fail Error.HfQuantFactorTooSmall }
+                xyb_mul[c][i] = item
+            }
+        }
+        let params: DctQuantWeightParams = decode_dct_weight_params(mut br)?
+        return QuantEncoding.Dct4 { params, xyb_mul }
+    }
+    if mode == 4 {
+        if required_size != 1 { fail Error.InvalidQuantEncoding }
+        let xyb_mul: [f32; 3] = [0.0; 3]
+        for i in 0..3 {
+            let item: f32 = std.f16.from_bits(br.read(16)?.to_u16()).to_f32()
+            if std.f32.abs(item) < QW_ALMOST_ZERO { fail Error.HfQuantFactorTooSmall }
+            xyb_mul[i] = item
+        }
+        let params: DctQuantWeightParams = decode_dct_weight_params(mut br)?
+        return QuantEncoding.Dct4x8 { params, xyb_mul }
+    }
+    if mode == 5 {
+        if required_size != 1 { fail Error.InvalidQuantEncoding }
+        let weights: [[f32; 9]; 3] = [[0.0; 9]; 3]
+        for c in 0..3 {
+            for i in 0..9 {
+                weights[c][i] = std.f16.from_bits(br.read(16)?.to_u16()).to_f32()
+            }
+            for i in 0..6 {
+                weights[c][i] *= 64.0
+            }
+        }
+        let params4x8: DctQuantWeightParams = decode_dct_weight_params(mut br)?
+        let params4x4: DctQuantWeightParams = decode_dct_weight_params(mut br)?
+        return QuantEncoding.Afv { params4x8, params4x4, weights }
+    }
+    if mode == 6 {
+        let params: DctQuantWeightParams = decode_dct_weight_params(mut br)?
+        return QuantEncoding.Dct { params }
+    }
+    if mode == 7 {
+        let qtable_den: f32 = std.f16.from_bits(br.read(16)?.to_u16()).to_f32()
+        if qtable_den < QW_ALMOST_ZERO {
+            // qtable[] values are already checked for <= 0 so the denominator may not be negative.
+            fail Error.Other
+        }
+        let qtable: Vec<i32> = decode_quant_table(index, frame_header, size_x, size_y, global_tree, mut br)?
+        return QuantEncoding.Raw { qtable, qtable_den }
+    }
+    fail Error.InvalidQuantEncoding
+}
+
+// ===== Library encodings =====
+
+priv fn lib_dct() -> QuantEncoding {
+    QuantEncoding.Dct {
+        params: make_dct_params(
+            [3150.0, 0.0, -0.4, -0.4, -0.4, -2.0],
+            [560.0, 0.0, -0.3, -0.3, -0.3, -0.3],
+            [512.0, -2.0, -1.0, 0.0, -1.0, -2.0],
+        ),
+    }
+}
+
+priv fn lib_id() -> QuantEncoding {
+    QuantEncoding.Identity {
+        xyb_weights: [
+            [280.0, 3160.0, 3160.0],
+            [60.0, 864.0, 864.0],
+            [18.0, 200.0, 200.0],
+        ],
+    }
+}
+
+priv fn lib_dct2x2() -> QuantEncoding {
+    QuantEncoding.Dct2 {
+        xyb_weights: [
+            [3840.0, 2560.0, 1280.0, 640.0, 480.0, 300.0],
+            [960.0, 640.0, 320.0, 180.0, 140.0, 120.0],
+            [640.0, 320.0, 128.0, 64.0, 32.0, 16.0],
+        ],
+    }
+}
+
+priv fn lib_dct4x4() -> QuantEncoding {
+    QuantEncoding.Dct4 {
+        params: make_dct_params(
+            [2200.0, 0.0, 0.0, 0.0],
+            [392.0, 0.0, 0.0, 0.0],
+            [112.0, -0.25, -0.25, -0.5],
+        ),
+        xyb_mul: [[1.0, 1.0], [1.0, 1.0], [1.0, 1.0]],
+    }
+}
+
+priv fn lib_dct16x16() -> QuantEncoding {
+    QuantEncoding.Dct {
+        params: make_dct_params(
+            [8996.8725711814115328, -1.3000777393353804, -0.49424529824571225, -0.439093774457103443, -0.6350101832695744, -0.90177264050827612, -1.6162099239887414],
+            [3191.48366296844234752, -0.67424582104194355, -0.80745813428471001, -0.44925837484843441, -0.35865440981033403, -0.31322389111877305, -0.37615025315725483],
+            [1157.50408145487200256, -2.0531423165804414, -1.4, -0.50687130033378396, -0.42708730624733904, -1.4856834539296244, -4.9209142884401604],
+        ),
+    }
+}
+
+priv fn lib_dct32x32() -> QuantEncoding {
+    QuantEncoding.Dct {
+        params: make_dct_params(
+            [15718.40830982518931456, -1.025, -0.98, -0.9012, -0.4, -0.48819395464, -0.421064, -0.27],
+            [7305.7636810695983104, -0.8041958212306401, -0.7633036457487539, -0.55660379990111464, -0.49785304658857626, -0.43699592683512467, -0.40180866526242109, -0.27321683125358037],
+            [3803.53173721215041536, -3.060733579805728, -2.0413270132490346, -2.0235650159727417, -0.5495389509954993, -0.4, -0.4, -0.3],
+        ),
+    }
+}
+
+// dct16x8
+priv fn lib_dct8x16() -> QuantEncoding {
+    QuantEncoding.Dct {
+        params: make_dct_params(
+            [7240.7734393502, -0.7, -0.7, -0.2, -0.2, -0.2, -0.5],
+            [1448.15468787004, -0.5, -0.5, -0.5, -0.2, -0.2, -0.2],
+            [506.854140754517, -1.4, -0.2, -0.5, -0.5, -1.5, -3.6],
+        ),
+    }
+}
+
+// dct32x8
+priv fn lib_dct8x32() -> QuantEncoding {
+    QuantEncoding.Dct {
+        params: make_dct_params(
+            [16283.2494710648897, -1.7812845336559429, -1.6309059012653515, -1.0382179034313539, -0.85, -0.7, -0.9, -1.2360638576849587],
+            [5089.15750884921511936, -0.320049391452786891, -0.35362849922161446, -0.30340000000000003, -0.61, -0.5, -0.5, -0.6],
+            [3397.77603275308720128, -0.321327362693153371, -0.34507619223117997, -0.70340000000000003, -0.9, -1.0, -1.0, -1.1754605576265209],
+        ),
+    }
+}
+
+// dct32x16
+priv fn lib_dct16x32() -> QuantEncoding {
+    QuantEncoding.Dct {
+        params: make_dct_params(
+            [13844.97076442300573, -0.97113799999999995, -0.658, -0.42026, -0.22712, -0.2206, -0.226, -0.6],
+            [4798.964084220744293, -0.61125308982767057, -0.83770786552491361, -0.79014862079498627, -0.2692727459704829, -0.38272769465388551, -0.22924222653091453, -0.20719098826199578],
+            [1807.236946760964614, -1.2, -1.2, -0.7, -0.7, -0.7, -0.4, -0.5],
+        ),
+    }
+}
+
+// dct8x4
+priv fn lib_dct4x8() -> QuantEncoding {
+    QuantEncoding.Dct4x8 {
+        params: make_dct_params(
+            [2198.050556016380522, -0.96269623020744692, -0.76194253026666783, -0.6551140670773547],
+            [764.3655248643528689, -0.92630200888366945, -0.9675229603596517, -0.27845290869168118],
+            [527.107573587542228, -1.4594385811273854, -1.450082094097871593, -1.5843722511996204],
+        ),
+        xyb_mul: [1.0, 1.0, 1.0],
+    }
+}
+
+// AFV
+priv fn lib_afv0() -> QuantEncoding {
+    let params4x8: DctQuantWeightParams = DctQuantWeightParams {
+        params: [[0.0; 17]; 3],
+        num_bands: 4,
+    }
+    match lib_dct4x8() {
+        .Dct4x8 { params: p, .. } => { params4x8 = p }
+        _ => {}
+    }
+    let params4x4: DctQuantWeightParams = DctQuantWeightParams {
+        params: [[0.0; 17]; 3],
+        num_bands: 4,
+    }
+    match lib_dct4x4() {
+        .Dct4 { params: p, .. } => { params4x4 = p }
+        _ => {}
+    }
+    QuantEncoding.Afv {
+        params4x8,
+        params4x4,
+        weights: [
+            [3072.0, 3072.0, 256.0, 256.0, 256.0, 414.0, 0.0, 0.0, 0.0],
+            [1024.0, 1024.0, 50.0, 50.0, 50.0, 58.0, 0.0, 0.0, 0.0],
+            [384.0, 384.0, 12.0, 12.0, 12.0, 22.0, -0.25, -0.25, -0.25],
+        ],
+    }
+}
+
+priv fn lib_dct64x64() -> QuantEncoding {
+    QuantEncoding.Dct {
+        params: make_dct_params(
+            [0.9 * 26629.073922049845, -1.025, -0.78, -0.65012, -0.19041574084286472, -0.20819395464, -0.421064, -0.32733845535848671],
+            [0.9 * 9311.3238710010046, -0.3041958212306401, -0.3633036457487539, -0.35660379990111464, -0.3443074455424403, -0.33699592683512467, -0.30180866526242109, -0.27321683125358037],
+            [0.9 * 4992.2486445538634, -1.2, -1.2, -0.8, -0.7, -0.7, -0.4, -0.5],
+        ),
+    }
+}
+
+// dct64x32
+priv fn lib_dct32x64() -> QuantEncoding {
+    QuantEncoding.Dct {
+        params: make_dct_params(
+            [0.65 * 23629.073922049845, -1.025, -0.78, -0.65012, -0.19041574084286472, -0.20819395464, -0.421064, -0.32733845535848671],
+            [0.65 * 8611.3238710010046, -0.3041958212306401, -0.3633036457487539, -0.35660379990111464, -0.3443074455424403, -0.33699592683512467, -0.30180866526242109, -0.27321683125358037],
+            [0.65 * 4492.2486445538634, -1.2, -1.2, -0.8, -0.7, -0.7, -0.4, -0.5],
+        ),
+    }
+}
+
+priv fn lib_dct128x128() -> QuantEncoding {
+    QuantEncoding.Dct {
+        params: make_dct_params(
+            [1.8 * 26629.073922049845, -1.025, -0.78, -0.65012, -0.19041574084286472, -0.20819395464, -0.421064, -0.32733845535848671],
+            [1.8 * 9311.3238710010046, -0.3041958212306401, -0.3633036457487539, -0.35660379990111464, -0.3443074455424403, -0.33699592683512467, -0.30180866526242109, -0.27321683125358037],
+            [1.8 * 4992.2486445538634, -1.2, -1.2, -0.8, -0.7, -0.7, -0.4, -0.5],
+        ),
+    }
+}
+
+// dct128x64
+priv fn lib_dct64x128() -> QuantEncoding {
+    QuantEncoding.Dct {
+        params: make_dct_params(
+            [1.3 * 23629.073922049845, -1.025, -0.78, -0.65012, -0.19041574084286472, -0.20819395464, -0.421064, -0.32733845535848671],
+            [1.3 * 8611.3238710010046, -0.3041958212306401, -0.3633036457487539, -0.35660379990111464, -0.3443074455424403, -0.33699592683512467, -0.30180866526242109, -0.27321683125358037],
+            [1.3 * 4492.2486445538634, -1.2, -1.2, -0.8, -0.7, -0.7, -0.4, -0.5],
+        ),
+    }
+}
+
+priv fn lib_dct256x256() -> QuantEncoding {
+    QuantEncoding.Dct {
+        params: make_dct_params(
+            [3.6 * 26629.073922049845, -1.025, -0.78, -0.65012, -0.19041574084286472, -0.20819395464, -0.421064, -0.32733845535848671],
+            [3.6 * 9311.3238710010046, -0.3041958212306401, -0.3633036457487539, -0.35660379990111464, -0.3443074455424403, -0.33699592683512467, -0.30180866526242109, -0.27321683125358037],
+            [3.6 * 4992.2486445538634, -1.2, -1.2, -0.8, -0.7, -0.7, -0.4, -0.5],
+        ),
+    }
+}
+
+// dct256x128
+priv fn lib_dct128x256() -> QuantEncoding {
+    QuantEncoding.Dct {
+        params: make_dct_params(
+            [2.6 * 23629.073922049845, -1.025, -0.78, -0.65012, -0.19041574084286472, -0.20819395464, -0.421064, -0.32733845535848671],
+            [2.6 * 8611.3238710010046, -0.3041958212306401, -0.3633036457487539, -0.35660379990111464, -0.3443074455424403, -0.33699592683512467, -0.30180866526242109, -0.27321683125358037],
+            [2.6 * 4492.2486445538634, -1.2, -1.2, -0.8, -0.7, -0.7, -0.4, -0.5],
+        ),
+    }
+}
+
+priv fn get_library_encoding(idx: u64) -> QuantEncoding {
+    if idx == 0 { return lib_dct() }
+    if idx == 1 { return lib_id() }
+    if idx == 2 { return lib_dct2x2() }
+    if idx == 3 { return lib_dct4x4() }
+    if idx == 4 { return lib_dct16x16() }
+    if idx == 5 { return lib_dct32x32() }
+    if idx == 6 { return lib_dct8x16() }
+    if idx == 7 { return lib_dct8x32() }
+    if idx == 8 { return lib_dct16x32() }
+    if idx == 9 { return lib_dct4x8() }
+    if idx == 10 { return lib_afv0() }
+    if idx == 11 { return lib_dct64x64() }
+    if idx == 12 { return lib_dct32x64() }
+    // Same default for large transforms (128+) as for 64x* transforms.
+    if idx == 13 { return lib_dct128x128() }
+    if idx == 14 { return lib_dct64x128() }
+    if idx == 15 { return lib_dct256x256() }
+    lib_dct128x256()
+}
+
+// ===== Table computation =====
+
+priv fn mult(v: f32) -> f32 {
+    if v > 0.0 {
+        1.0 + v
+    } else {
+        1.0 / (1.0 - v)
+    }
+}
+
+priv fn interpolate_vec(scaled_pos: f32, array: [f32]) -> f32 {
+    let idxf32: f32 = std.f32.floor(scaled_pos)
+    let frac: f32 = scaled_pos - idxf32
+    let idx: u64 = idxf32.to_u64()
+    let a: f32 = array[idx]
+    let b: f32 = array[idx + 1]
+    std.f32.pow(b / a, frac) * a
+}
+
+priv fn interpolate(pos: f32, max: f32, array: [f32]) -> f32 {
+    let scaled_pos: f32 = pos * (array.len() - 1).to_f32() / max
+    let idx: u64 = scaled_pos.to_u64()
+    let a: f32 = array[idx]
+    let b: f32 = array[idx + 1]
+    a * std.f32.pow(b / a, scaled_pos - idx.to_f32())
+}
+
+priv fn get_quant_weights(rows: u64, cols: u64, distance_bands: DctQuantWeightParams, mut out: Vec<f32>) fails { Error } {
+    for c in 0..3 {
+        let bands: [f32; 17] = [0.0; 17]
+        bands[0] = distance_bands.params[c][0]
+        if bands[0] < QW_ALMOST_ZERO {
+            fail Error.Other
+        }
+        for i in 1..distance_bands.num_bands {
+            bands[i] = bands[i - 1] * mult(distance_bands.params[c][i])
+            if bands[i] < QW_ALMOST_ZERO {
+                fail Error.Other
+            }
+        }
+        let scale: f32 = (distance_bands.num_bands - 1).to_f32() / (QW_SQRT_2 + 1e-6)
+        let rcpcol: f32 = scale / (cols - 1).to_f32()
+        let rcprow: f32 = scale / (rows - 1).to_f32()
+        for y in 0..rows {
+            let dy: f32 = y.to_f32() * rcprow
+            let dy2: f32 = dy * dy
+            for x in 0..cols {
+                let dx: f32 = x.to_f32() * rcpcol
+                let scaled_distance: f32 = std.f32.sqrt(dx * dx + dy2)
+                let weight: f32 = if distance_bands.num_bands == 1 {
+                    bands[0]
+                } else {
+                    interpolate_vec(scaled_distance, bands)
+                }
+                out[c * cols * rows + y * cols + x] = weight
+            }
+        }
+    }
+}
+
+priv fn compute_table(encoding: QuantEncoding, table_idx: u64) -> Vec<f32> fails { Error } {
+    let wrows: u64 = 8 * QUANT_REQUIRED_SIZE_X[table_idx]
+    let wcols: u64 = 8 * QUANT_REQUIRED_SIZE_Y[table_idx]
+    let num: u64 = wrows * wcols
+    let weights: Vec<f32> = Vec.with_capacity(3 * num)
+    for _ in 0..(3 * num) { weights.push(0.0) }
+
+    match encoding {
+        .Library => {
+            // Library encoding should be resolved by the caller.
+            fail Error.InvalidQuantEncoding
+        },
+        .Identity { xyb_weights } => {
+            for c in 0..3 {
+                for i in 0..64 {
+                    weights[64 * c + i] = xyb_weights[c][0]
+                }
+                weights[64 * c + 1] = xyb_weights[c][1]
+                weights[64 * c + 8] = xyb_weights[c][1]
+                weights[64 * c + 9] = xyb_weights[c][2]
+            }
+        },
+        .Dct2 { xyb_weights } => {
+            for c in 0..3 {
+                let start: u64 = c * 64
+                weights[start] = 2989.0 // 0xBAD as f32
+                weights[start + 1] = xyb_weights[c][0]
+                weights[start + 8] = xyb_weights[c][0]
+                weights[start + 9] = xyb_weights[c][1]
+                for y in 0..2 {
+                    for x in 0..2 {
+                        weights[start + y * 8 + x + 2] = xyb_weights[c][2]
+                        weights[start + (y + 2) * 8 + x] = xyb_weights[c][2]
+                    }
+                }
+                for y in 0..2 {
+                    for x in 0..2 {
+                        weights[start + (y + 2) * 8 + x + 2] = xyb_weights[c][3]
+                    }
+                }
+                for y in 0..4 {
+                    for x in 0..4 {
+                        weights[start + y * 8 + x + 4] = xyb_weights[c][4]
+                        weights[start + (y + 4) * 8 + x] = xyb_weights[c][4]
+                    }
+                }
+                for y in 0..4 {
+                    for x in 0..4 {
+                        weights[start + (y + 4) * 8 + x + 4] = xyb_weights[c][5]
+                    }
+                }
+            }
+        },
+        .Dct4 { params, xyb_mul } => {
+            let weights4x4: Vec<f32> = Vec.with_capacity(3 * 4 * 4)
+            for _ in 0..48u64 { weights4x4.push(0.0) }
+            get_quant_weights(4, 4, params, mut weights4x4)?
+            for c in 0..3 {
+                for y in 0..BLOCK_DIM {
+                    for x in 0..BLOCK_DIM {
+                        weights[c * num + y * BLOCK_DIM + x] = weights4x4[c * 16 + (y / 2) * 4 + (x / 2)]
+                    }
+                }
+                weights[c * num + 1] /= xyb_mul[c][0]
+                weights[c * num + BLOCK_DIM] /= xyb_mul[c][0]
+                weights[c * num + BLOCK_DIM + 1] /= xyb_mul[c][1]
+            }
+        },
+        .Dct4x8 { params, xyb_mul } => {
+            let weights4x8: Vec<f32> = Vec.with_capacity(3 * 4 * 8)
+            for _ in 0..96u64 { weights4x8.push(0.0) }
+            get_quant_weights(4, 8, params, mut weights4x8)?
+            for c in 0..3 {
+                for y in 0..BLOCK_DIM {
+                    for x in 0..BLOCK_DIM {
+                        weights[c * num + y * BLOCK_DIM + x] = weights4x8[c * 32 + (y / 2) * 8 + x]
+                    }
+                }
+                weights[c * num + BLOCK_DIM] /= xyb_mul[c]
+            }
+        },
+        .Dct { params } => {
+            get_quant_weights(wrows, wcols, params, mut weights)?
+        },
+        .Raw { qtable, qtable_den } => {
+            if qtable.len() != 3 * num {
+                fail Error.Other
+            }
+            for i in 0..(3 * num) {
+                weights[i] = 1.0 / (qtable_den * qtable[i].to_f32())
+            }
+        },
+        .Afv { params4x8, params4x4, weights: afv_weights } => {
+            let freqs: [f32; 16] = [
+                2989.0, 2989.0, 0.8517778890324296, 5.37778436506804,
+                2989.0, 2989.0, 4.734747904497923, 5.449245381693219,
+                1.6598270267479331, 4.0, 7.275749096817861, 10.423227632456525,
+                2.662932286148962, 7.630657783650829, 8.962388608184032, 12.97166202570235,
+            ]
+            let weights4x8: Vec<f32> = Vec.with_capacity(3 * 4 * 8)
+            for _ in 0..96u64 { weights4x8.push(0.0) }
+            get_quant_weights(4, 8, params4x8, mut weights4x8)?
+            let weights4x4: Vec<f32> = Vec.with_capacity(3 * 4 * 4)
+            for _ in 0..48u64 { weights4x4.push(0.0) }
+            get_quant_weights(4, 4, params4x4, mut weights4x4)?
+            let lo: f32 = 0.8517778890324296
+            let hi: f32 = 12.97166202570235 - lo + 1e-6
+            for c in 0..3 {
+                let bands: [f32; 4] = [0.0; 4]
+                bands[0] = afv_weights[c][5]
+                if bands[0] < QW_ALMOST_ZERO {
+                    fail Error.Other
+                }
+                for i in 1..4 {
+                    bands[i] = bands[i - 1] * mult(afv_weights[c][i + 5])
+                    if bands[i] < QW_ALMOST_ZERO {
+                        fail Error.Other
+                    }
+                }
+
+                let start: u64 = c * 64
+                weights[start] = 1.0
+                weights[start + 1 * 8 + 0] = afv_weights[c][0]
+                weights[start + 0 * 8 + 1] = afv_weights[c][1]
+                weights[start + 2 * 8 + 0] = afv_weights[c][2]
+                weights[start + 0 * 8 + 2] = afv_weights[c][3]
+                weights[start + 2 * 8 + 2] = afv_weights[c][4]
+
+                for y in 0..4 {
+                    for x in 0..4 {
+                        if x < 2 && y < 2 {
+                            continue
+                        }
+                        let val: f32 = interpolate(freqs[y * 4 + x] - lo, hi, bands)
+                        weights[start + (2 * y) * 8 + 2 * x] = val
+                    }
+                }
+
+                for y in 0..(BLOCK_DIM / 2) {
+                    for x in 0..BLOCK_DIM {
+                        if x == 0 && y == 0 {
+                            continue
+                        }
+                        weights[c * num + (2 * y + 1) * BLOCK_DIM + x] =
+                            weights4x8[c * 32 + y * 8 + x]
+                    }
+                }
+
+                for y in 0..(BLOCK_DIM / 2) {
+                    for x in 0..(BLOCK_DIM / 2) {
+                        if x == 0 && y == 0 {
+                            continue
+                        }
+                        weights[c * num + (2 * y) * BLOCK_DIM + 2 * x + 1] =
+                            weights4x4[c * 16 + y * 4 + x]
+                    }
+                }
+            }
+        },
+    }
+
+    // Convert weights in place to the final table format (1.0 / weight)
+    for i in 0..weights.len() {
+        let weight: f32 = weights[i]
+        if !(weight >= QW_ALMOST_ZERO && weight <= 1.0 / QW_ALMOST_ZERO) {
+            fail Error.Other
+        }
+        weights[i] = 1.0 / weight
+    }
+    weights
+}
+
+priv fn table_from_encoding(encoding: QuantEncoding, table_idx: u64) -> Vec<f32> fails { Error } {
+    match encoding {
+        .Library => {
+            let lib: QuantEncoding = get_library_encoding(table_idx)
+            compute_table(lib, table_idx)?
+        },
+        _ => compute_table(encoding, table_idx)?,
+    }
+}
+
+// ===== DequantMatrices =====
+
+pub struct DequantMatrices {
+    /// 17 separate tables, one per QuantTable type; each holds the 3 channels
+    /// (channel c at c * size .. (c + 1) * size), row-major within a channel.
+    pub tables: Vec<Vec<f32>>,
+}
+
+pub fn DequantMatrices.matrix(m: DequantMatrices, quant_kind: HfTransformType, c: u64) -> [f32] {
+    let qt_idx: u64 = quant_table_index_for_strategy(quant_kind)
+    let table: [f32] = m.tables[qt_idx]
+    let num: u64 = QUANT_REQUIRED_SIZE_X[qt_idx] * QUANT_REQUIRED_SIZE_Y[qt_idx] * QW_BLOCK_SIZE
+    let start: u64 = c * num
+    table[start..start + num]
+}
+
+pub fn DequantMatrices.decode(
+    frame_header: FrameHeader,
+    quant_params: QuantizerParams,
+    lf_quant: LfQuantFactors,
+    global_tree: Option<Tree>,
+    mut br: BitReader,
+) -> DequantMatrices fails { Error } {
+    let all_default: bool = br.read(1)? == 1
+
+    let tables: Vec<Vec<f32>> = Vec.with_capacity(17)
+    if all_default {
+        for i in 0..17 {
+            let table: Vec<f32> = table_from_encoding(QuantEncoding.Library, i)?
+            tables.push(table)
+        }
+    } else {
+        for i in 0..17 {
+            let required_size_x: u64 = QUANT_REQUIRED_SIZE_X[i]
+            let required_size_y: u64 = QUANT_REQUIRED_SIZE_Y[i]
+            let encoding: QuantEncoding = decode_quant_encoding(
+                required_size_x,
+                required_size_y,
+                i,
+                frame_header,
+                quant_params,
+                lf_quant,
+                global_tree,
+                mut br,
+            )?
+            let table: Vec<f32> = table_from_encoding(encoding, i)?
+            tables.push(table)
+        }
+    }
+    DequantMatrices { tables }
+}
+
+// Test helper: all library tables, eagerly resolved.
+priv fn library_matrices() -> DequantMatrices fails { Error } {
+    let tables: Vec<Vec<f32>> = Vec.with_capacity(17)
+    for i in 0..17 {
+        let table: Vec<f32> = table_from_encoding(QuantEncoding.Library, i)?
+        tables.push(table)
+    }
+    DequantMatrices { tables }
+}

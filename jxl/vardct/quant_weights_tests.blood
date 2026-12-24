@@ -1,0 +1,349 @@
+namespace jxl
+
+// Tests for dequantization matrices.
+// Port of jxl-rs jxl/src/frame/quant_weights.rs tests
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+priv const SUM_REQUIRED_X_Y: u64 = 2056
+
+// Golden data produced by libjxl (jxl-rs quant_weights.rs `target_table`).
+priv const TARGET_TABLE: [f32; 891] = [
+    0.000317, 0.000629, 0.000457, 0.000367, 0.000378, 0.000709, 0.000593, 0.000566, 0.000629, 0.001192,
+    0.000943, 0.001786, 0.003042, 0.002372, 0.001998, 0.002044, 0.003341, 0.002907, 0.002804, 0.003042,
+    0.004229, 0.003998, 0.001953, 0.011969, 0.011719, 0.007886, 0.008374, 0.015337, 0.011719, 0.011719,
+    0.011969, 0.032080, 0.025368, 0.003571, 0.003571, 0.003571, 0.003571, 0.003571, 0.003571, 0.003571,
+    0.003571, 0.003571, 0.003571, 0.003571, 0.016667, 0.016667, 0.016667, 0.016667, 0.016667, 0.016667,
+    0.016667, 0.016667, 0.016667, 0.016667, 0.016667, 0.055556, 0.055556, 0.055556, 0.055556, 0.055556,
+    0.055556, 0.055556, 0.055556, 0.055556, 0.055556, 0.055556, 0.000335, 0.002083, 0.002083, 0.001563,
+    0.000781, 0.002083, 0.003333, 0.002083, 0.002083, 0.003333, 0.003333, 0.000335, 0.007143, 0.007143,
+    0.005556, 0.003125, 0.007143, 0.008333, 0.007143, 0.007143, 0.008333, 0.008333, 0.000335, 0.031250,
+    0.031250, 0.015625, 0.007812, 0.031250, 0.062500, 0.031250, 0.031250, 0.062500, 0.062500, 0.000455,
+    0.000455, 0.000455, 0.000455, 0.000455, 0.000455, 0.000455, 0.000455, 0.000455, 0.000455, 0.000455,
+    0.002551, 0.002551, 0.002551, 0.002551, 0.002551, 0.002551, 0.002551, 0.002551, 0.002551, 0.002551,
+    0.002551, 0.008929, 0.014654, 0.012241, 0.011161, 0.010455, 0.015352, 0.013951, 0.012706, 0.014654,
+    0.020926, 0.017433, 0.000111, 0.000469, 0.000258, 0.000640, 0.000388, 0.001007, 0.000566, 0.001880,
+    0.000946, 0.000886, 0.001880, 0.000313, 0.001168, 0.000531, 0.001511, 0.000962, 0.001959, 0.001399,
+    0.002531, 0.001908, 0.001850, 0.002531, 0.000864, 0.007969, 0.002684, 0.010653, 0.006434, 0.015981,
+    0.009743, 0.040354, 0.014631, 0.013468, 0.040354, 0.000064, 0.000135, 0.000279, 0.000521, 0.000760,
+    0.001145, 0.000502, 0.000647, 0.000911, 0.001286, 0.001685, 0.000137, 0.000257, 0.000464, 0.000739,
+    0.001126, 0.001645, 0.000706, 0.000959, 0.001327, 0.001839, 0.002404, 0.000263, 0.001155, 0.003800,
+    0.010779, 0.016740, 0.024003, 0.010258, 0.014299, 0.019509, 0.026824, 0.035546, 0.000138, 0.000515,
+    0.000425, 0.000333, 0.000362, 0.000559, 0.000507, 0.000500, 0.000538, 0.000686, 0.000666, 0.000691,
+    0.002504, 0.001785, 0.001353, 0.001443, 0.002721, 0.002469, 0.002432, 0.002617, 0.003340, 0.003241,
+    0.001973, 0.010000, 0.006529, 0.005339, 0.005497, 0.012033, 0.009689, 0.009374, 0.011033, 0.031220,
+    0.026814, 0.000138, 0.000515, 0.000425, 0.000333, 0.000362, 0.000559, 0.000507, 0.000500, 0.000538,
+    0.000686, 0.000666, 0.000691, 0.002504, 0.001785, 0.001353, 0.001443, 0.002721, 0.002469, 0.002432,
+    0.002617, 0.003340, 0.003241, 0.001973, 0.010000, 0.006529, 0.005339, 0.005497, 0.012033, 0.009689,
+    0.009374, 0.011033, 0.031220, 0.026814, 0.000061, 0.001686, 0.000890, 0.000539, 0.000524, 0.003058,
+    0.002221, 0.001956, 0.002130, 0.002809, 0.007926, 0.000196, 0.000734, 0.000453, 0.000376, 0.000372,
+    0.001148, 0.000906, 0.000822, 0.000877, 0.001084, 0.002058, 0.000294, 0.001684, 0.000872, 0.000599,
+    0.000587, 0.003612, 0.002411, 0.002042, 0.002282, 0.003276, 0.009683, 0.000061, 0.001686, 0.000890,
+    0.000539, 0.000524, 0.003058, 0.002221, 0.001956, 0.002130, 0.002809, 0.007926, 0.000196, 0.000734,
+    0.000453, 0.000376, 0.000372, 0.001148, 0.000906, 0.000822, 0.000877, 0.001084, 0.002058, 0.000294,
+    0.001684, 0.000872, 0.000599, 0.000587, 0.003612, 0.002411, 0.002042, 0.002282, 0.003276, 0.009683,
+    0.000072, 0.000339, 0.000172, 0.000429, 0.000308, 0.000552, 0.000422, 0.000388, 0.000557, 0.000496,
+    0.000935, 0.000208, 0.001118, 0.000422, 0.001498, 0.000958, 0.002133, 0.001464, 0.001310, 0.002154,
+    0.001903, 0.002817, 0.000553, 0.004679, 0.001639, 0.008626, 0.003998, 0.015372, 0.008305, 0.006659,
+    0.015623, 0.012761, 0.026404, 0.000072, 0.000339, 0.000172, 0.000429, 0.000308, 0.000552, 0.000422,
+    0.000388, 0.000557, 0.000496, 0.000935, 0.000208, 0.001118, 0.000422, 0.001498, 0.000958, 0.002133,
+    0.001464, 0.001310, 0.002154, 0.001903, 0.002817, 0.000553, 0.004679, 0.001639, 0.008626, 0.003998,
+    0.015372, 0.008305, 0.006659, 0.015623, 0.012761, 0.026404, 0.000455, 0.001419, 0.001007, 0.000853,
+    0.000733, 0.001530, 0.001456, 0.001211, 0.001672, 0.002347, 0.001967, 0.001308, 0.004385, 0.002909,
+    0.002409, 0.002080, 0.004796, 0.004518, 0.003629, 0.005108, 0.006026, 0.005529, 0.001897, 0.009714,
+    0.005643, 0.004386, 0.003585, 0.010940, 0.010108, 0.007561, 0.012828, 0.024294, 0.017414, 0.000455,
+    0.001419, 0.001007, 0.000853, 0.000733, 0.001530, 0.001456, 0.001211, 0.001672, 0.002347, 0.001967,
+    0.001308, 0.004385, 0.002909, 0.002409, 0.002080, 0.004796, 0.004518, 0.003629, 0.005108, 0.006026,
+    0.005529, 0.001897, 0.009714, 0.005643, 0.004386, 0.003585, 0.010940, 0.010108, 0.007561, 0.012828,
+    0.024294, 0.017414, 1.000000, 0.002415, 0.001007, 0.003906, 0.000733, 0.001530, 0.002415, 0.001211,
+    0.002415, 0.002415, 0.001967, 1.000000, 0.017241, 0.002909, 0.020000, 0.002080, 0.004796, 0.017241,
+    0.003629, 0.017241, 0.017241, 0.005529, 1.000000, 0.058364, 0.005643, 0.083333, 0.003585, 0.010940,
+    0.064815, 0.007561, 0.050237, 0.088778, 0.017414, 1.000000, 0.002415, 0.001007, 0.003906, 0.000733,
+    0.001530, 0.002415, 0.001211, 0.002415, 0.002415, 0.001967, 1.000000, 0.017241, 0.002909, 0.020000,
+    0.002080, 0.004796, 0.017241, 0.003629, 0.017241, 0.017241, 0.005529, 1.000000, 0.058364, 0.005643,
+    0.083333, 0.003585, 0.010940, 0.064815, 0.007561, 0.050237, 0.088778, 0.017414, 1.000000, 0.002415,
+    0.001007, 0.003906, 0.000733, 0.001530, 0.002415, 0.001211, 0.002415, 0.002415, 0.001967, 1.000000,
+    0.017241, 0.002909, 0.020000, 0.002080, 0.004796, 0.017241, 0.003629, 0.017241, 0.017241, 0.005529,
+    1.000000, 0.058364, 0.005643, 0.083333, 0.003585, 0.010940, 0.064815, 0.007561, 0.050237, 0.088778,
+    0.017414, 1.000000, 0.002415, 0.001007, 0.003906, 0.000733, 0.001530, 0.002415, 0.001211, 0.002415,
+    0.002415, 0.001967, 1.000000, 0.017241, 0.002909, 0.020000, 0.002080, 0.004796, 0.017241, 0.003629,
+    0.017241, 0.017241, 0.005529, 1.000000, 0.058364, 0.005643, 0.083333, 0.003585, 0.010940, 0.064815,
+    0.007561, 0.050237, 0.088778, 0.017414, 0.000042, 0.000152, 0.000298, 0.000128, 0.000268, 0.000407,
+    0.000268, 0.000364, 0.000299, 0.000380, 0.000623, 0.000119, 0.000213, 0.000391, 0.000195, 0.000328,
+    0.000571, 0.000329, 0.000525, 0.000393, 0.000542, 0.000803, 0.000223, 0.001090, 0.003367, 0.000867,
+    0.002454, 0.006359, 0.002462, 0.005715, 0.003396, 0.005943, 0.010539, 0.000065, 0.000136, 0.000249,
+    0.000399, 0.000481, 0.000616, 0.000394, 0.000449, 0.000528, 0.000700, 0.000944, 0.000179, 0.000237,
+    0.000329, 0.000453, 0.000619, 0.000836, 0.000444, 0.000554, 0.000714, 0.000920, 0.001172, 0.000342,
+    0.000788, 0.001774, 0.003270, 0.005731, 0.009499, 0.003143, 0.004679, 0.007422, 0.010736, 0.015538,
+    0.000065, 0.000136, 0.000249, 0.000399, 0.000481, 0.000616, 0.000394, 0.000449, 0.000528, 0.000700,
+    0.000944, 0.000179, 0.000237, 0.000329, 0.000453, 0.000619, 0.000836, 0.000444, 0.000554, 0.000714,
+    0.000920, 0.001172, 0.000342, 0.000788, 0.001774, 0.003270, 0.005731, 0.009499, 0.003143, 0.004679,
+    0.007422, 0.010736, 0.015538, 0.000021, 0.000148, 0.000127, 0.000094, 0.000083, 0.000212, 0.000175,
+    0.000163, 0.000159, 0.000164, 0.000329, 0.000060, 0.000194, 0.000149, 0.000122, 0.000113, 0.000294,
+    0.000251, 0.000224, 0.000217, 0.000228, 0.000420, 0.000111, 0.001651, 0.001032, 0.000701, 0.000605,
+    0.003305, 0.002650, 0.002162, 0.002031, 0.002222, 0.005691, 0.000033, 0.000120, 0.000234, 0.000104,
+    0.000213, 0.000334, 0.000214, 0.000303, 0.000236, 0.000315, 0.000521, 0.000089, 0.000161, 0.000297,
+    0.000148, 0.000254, 0.000444, 0.000255, 0.000412, 0.000299, 0.000424, 0.000638, 0.000171, 0.000850,
+    0.002654, 0.000698, 0.002002, 0.005130, 0.002014, 0.004672, 0.002695, 0.004847, 0.008953, 0.000033,
+    0.000120, 0.000234, 0.000104, 0.000213, 0.000334, 0.000214, 0.000303, 0.000236, 0.000315, 0.000521,
+    0.000089, 0.000161, 0.000297, 0.000148, 0.000254, 0.000444, 0.000255, 0.000412, 0.000299, 0.000424,
+    0.000638, 0.000171, 0.000850, 0.002654, 0.000698, 0.002002, 0.005130, 0.002014, 0.004672, 0.002695,
+    0.004847, 0.008953, 0.000010, 0.000062, 0.000026, 0.000077, 0.000055, 0.000106, 0.000076, 0.000069,
+    0.000108, 0.000087, 0.000165, 0.000030, 0.000072, 0.000044, 0.000103, 0.000067, 0.000147, 0.000101,
+    0.000086, 0.000149, 0.000124, 0.000211, 0.000056, 0.000487, 0.000166, 0.000920, 0.000424, 0.001655,
+    0.000897, 0.000664, 0.001683, 0.001291, 0.002862, 0.000016, 0.000115, 0.000099, 0.000073, 0.000065,
+    0.000164, 0.000136, 0.000127, 0.000124, 0.000128, 0.000256, 0.000045, 0.000144, 0.000111, 0.000091,
+    0.000084, 0.000219, 0.000187, 0.000168, 0.000162, 0.000171, 0.000314, 0.000086, 0.001260, 0.000790,
+    0.000537, 0.000465, 0.002528, 0.002026, 0.001657, 0.001560, 0.001709, 0.004355, 0.000016, 0.000115,
+    0.000099, 0.000073, 0.000065, 0.000164, 0.000136, 0.000127, 0.000124, 0.000128, 0.000256, 0.000045,
+    0.000144, 0.000111, 0.000091, 0.000084, 0.000219, 0.000187, 0.000168, 0.000162, 0.000171, 0.000314,
+    0.000086, 0.001260, 0.000790, 0.000537, 0.000465, 0.002528, 0.002026, 0.001657, 0.001560, 0.001709,
+    0.004355,
+]
+
+priv fn qw_assert_close(left: f32, right: f32, max_abs: f32) {
+    let left_f64: f64 = left.to_f64()
+    let right_f64: f64 = right.to_f64()
+    let abs_err: f64 = std.f64.abs(left_f64 - right_f64)
+    assert abs_err <= max_abs.to_f64()
+}
+
+priv fn dummy_frame_header() -> FrameHeader {
+    FrameHeader {
+        frame_type: FrameType.RegularFrame,
+        encoding: Encoding.VarDCT,
+        flags: 0,
+        do_ycbcr: false,
+        jpeg_upsampling: [0, 0, 0],
+        upsampling: 1,
+        ec_upsampling: Vec.new(),
+        group_size_shift: 1,
+        x_qm_scale: 3,
+        b_qm_scale: 2,
+        passes: Passes.default(),
+        lf_level: 0,
+        have_crop: false,
+        x0: 0,
+        y0: 0,
+        frame_width: 0,
+        frame_height: 0,
+        full_frame: true,
+        blending_info: BlendingInfo.default(),
+        ec_blending_info: Vec.new(),
+        duration: 0,
+        timecode: 0,
+        is_last: true,
+        save_as_reference: 0,
+        can_be_referenced: false,
+        save_before_ct: false,
+        name: Vec.new(),
+        restoration_filter: RestorationFilter.default(),
+        width: 8,
+        height: 8,
+        maxhs: 0,
+        maxvs: 0,
+        num_extra_channels: 0,
+        postprocessed: false,
+    }
+}
+
+test "check_required_x_y" {
+    let sum: u64 = 0
+    for i in 0..17 {
+        sum += QUANT_REQUIRED_SIZE_X[i] * QUANT_REQUIRED_SIZE_Y[i]
+    }
+    assert sum == SUM_REQUIRED_X_Y
+    assert QUANT_REQUIRED_SIZE_X.len() == 17
+    assert QUANT_REQUIRED_SIZE_Y.len() == 17
+}
+
+test "check_dequant_matrix_correctness" {
+    let matrices: DequantMatrices = library_matrices()?
+    let target_table_index: u64 = 0
+    for i in 0..27u32 {
+        let hf_type: HfTransformType = hf_transform_from_u32(i)?
+        let qt_idx: u64 = quant_table_index_for_strategy(hf_type)
+        let size: u64 = QUANT_REQUIRED_SIZE_X[qt_idx] * QUANT_REQUIRED_SIZE_Y[qt_idx] * 64
+        let step: u64 = size / 10
+        for c in 0..3 {
+            let table: [f32] = matrices.matrix(hf_type, c)
+            assert table.len() == size
+            let j: u64 = 0
+            while j < size {
+                qw_assert_close(table[j], TARGET_TABLE[target_table_index], 1e-5)
+                target_table_index += 1
+                j += step
+            }
+        }
+    }
+    assert target_table_index == 891
+}
+
+test "matrix returns the correct channel slice for every strategy" {
+    let matrices: DequantMatrices = library_matrices()?
+    let types: [HfTransformType; 27] = [
+        HfTransformType.Dct,
+        HfTransformType.Identity,
+        HfTransformType.Dct2x2,
+        HfTransformType.Dct4x4,
+        HfTransformType.Dct16x16,
+        HfTransformType.Dct32x32,
+        HfTransformType.Dct16x8,
+        HfTransformType.Dct8x16,
+        HfTransformType.Dct32x8,
+        HfTransformType.Dct8x32,
+        HfTransformType.Dct32x16,
+        HfTransformType.Dct16x32,
+        HfTransformType.Dct4x8,
+        HfTransformType.Dct8x4,
+        HfTransformType.Afv0,
+        HfTransformType.Afv1,
+        HfTransformType.Afv2,
+        HfTransformType.Afv3,
+        HfTransformType.Dct64x64,
+        HfTransformType.Dct64x32,
+        HfTransformType.Dct32x64,
+        HfTransformType.Dct128x128,
+        HfTransformType.Dct128x64,
+        HfTransformType.Dct64x128,
+        HfTransformType.Dct256x256,
+        HfTransformType.Dct256x128,
+        HfTransformType.Dct128x256,
+    ]
+    for t in types {
+        let qt_idx: u64 = quant_table_index_for_strategy(t)
+        assert matrices.tables.len() == 17
+        let expected_len: u64 = QUANT_REQUIRED_SIZE_X[qt_idx] * QUANT_REQUIRED_SIZE_Y[qt_idx] * 64
+        assert matrices.tables[qt_idx].len() == 3 * expected_len
+        for c in 0..3 {
+            let table: [f32] = matrices.matrix(t, c)
+            assert table.len() == expected_len
+            for j in 0..expected_len {
+                assert table[j] == matrices.tables[qt_idx][c * expected_len + j]
+            }
+        }
+    }
+}
+
+test "decode all_default builds the library tables" {
+    let br: BitReader = BitReader.new([1u8])
+    let matrices: DequantMatrices = DequantMatrices.decode(
+        dummy_frame_header(),
+        QuantizerParams { global_scale: 1, quant_lf: 16 },
+        LfQuantFactors.default(),
+        .None,
+        mut br,
+    )?
+    assert br.total_bits_read() == 1
+    assert matrices.tables.len() == 17
+    let expected: DequantMatrices = library_matrices()?
+    assert matrices.matrix(HfTransformType.Dct, 0)[0] == expected.matrix(HfTransformType.Dct, 0)[0]
+    assert matrices.matrix(HfTransformType.Dct128x256, 2)[0] == expected.matrix(HfTransformType.Dct128x256, 2)[0]
+}
+
+test "decode non-default with all Library modes matches library tables" {
+    let data: [u8; 7] = [0, 0, 0, 0, 0, 0, 0]
+    let br: BitReader = BitReader.new(data)
+    let matrices: DequantMatrices = DequantMatrices.decode(
+        dummy_frame_header(),
+        QuantizerParams { global_scale: 1, quant_lf: 16 },
+        LfQuantFactors.default(),
+        .None,
+        mut br,
+    )?
+    assert br.total_bits_read() == 1 + 17 * 3
+    let expected: DequantMatrices = library_matrices()?
+    for t in [HfTransformType.Dct, HfTransformType.Identity, HfTransformType.Afv0, HfTransformType.Dct256x256] {
+        let m0: [f32] = matrices.matrix(t, 0)
+        let e0: [f32] = expected.matrix(t, 0)
+        for j in 0..m0.len() {
+            assert m0[j] == e0[j]
+        }
+    }
+}
+
+test "decode mode 6 reads DctQuantWeightParams" {
+    let data: [u8; 7] = [6, 0, 30, 0, 30, 0, 30]
+    let br: BitReader = BitReader.new(data)
+    let enc: QuantEncoding = decode_quant_encoding(
+        1,
+        1,
+        0,
+        dummy_frame_header(),
+        QuantizerParams { global_scale: 1, quant_lf: 16 },
+        LfQuantFactors.default(),
+        .None,
+        mut br,
+    )?
+    match enc {
+        .Dct { params } => {
+            assert params.num_bands == 1
+            assert params.params[0][0] == 64.0
+            assert params.params[1][0] == 64.0
+            assert params.params[2][0] == 64.0
+        },
+        _ => assert false,
+    }
+}
+
+test "decode mode 1 reads Identity weights" {
+    let data: [u8; 19] = [1, 224, 1, 224, 1, 224, 1, 224, 1, 224, 1, 224, 1, 224, 1, 224, 1, 224, 1]
+    let br: BitReader = BitReader.new(data)
+    let enc: QuantEncoding = decode_quant_encoding(
+        1,
+        1,
+        1,
+        dummy_frame_header(),
+        QuantizerParams { global_scale: 1, quant_lf: 16 },
+        LfQuantFactors.default(),
+        .None,
+        mut br,
+    )?
+    match enc {
+        .Identity { xyb_weights } => {
+            for c in 0..3 {
+                for i in 0..3 {
+                    assert xyb_weights[c][i] == 64.0
+                }
+            }
+        },
+        _ => assert false,
+    }
+}
+
+test "decode rejects mode 1 on a multi-block table" {
+    let data: [u8; 1] = [1u8]
+    let br: BitReader = BitReader.new(data)
+    let rejected: bool = try {
+        let _ = decode_quant_encoding(
+            2,
+            2,
+            4,
+            dummy_frame_header(),
+            QuantizerParams { global_scale: 1, quant_lf: 16 },
+            LfQuantFactors.default(),
+            .None,
+            mut br,
+        )?
+        false
+    } catch { Error.InvalidQuantEncoding => true, _ => ? }
+    assert rejected
+}
+
+test "decode rejects too-small HF quant factor" {
+    let data: [u8; 19] = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let br: BitReader = BitReader.new(data)
+    let rejected: bool = try {
+        let _ = decode_quant_encoding(
+            1,
+            1,
+            0,
+            dummy_frame_header(),
+            QuantizerParams { global_scale: 1, quant_lf: 16 },
+            LfQuantFactors.default(),
+            .None,
+            mut br,
+        )?
+        false
+    } catch { Error.HfQuantFactorTooSmall => true, _ => ? }
+    assert rejected
+}
