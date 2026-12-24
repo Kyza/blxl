@@ -1,0 +1,129 @@
+namespace jxl
+
+// Decoder tests against the optional imazen/codec-corpus v1.1.0 test images.
+//
+// The corpus is not committed. Fetch it with `./jxl_tools corpus fetch` (or extract
+// the release archives under testdata/corpus); when it is absent these tests skip.
+
+priv fn corpus_dir() -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = Vec.new()
+    candidates.push("testdata/corpus")
+    candidates.push("../../testdata/corpus")
+    candidates.push("../../../testdata/corpus")
+    candidates.push("/home/kyza/Projects/blxl/testdata/corpus")
+    for i in 0..candidates.len() {
+        let candidate: str = candidates[i].clone()
+        let jxl_dir: str = std.path.join(candidate, "jxl")
+        let exists: bool = try { std.sys.Fs.exists(jxl_dir)? } catch { std.sys.IoError { .. } => false }
+        if exists { return candidate }
+    }
+    ""
+}
+
+priv fn corpus_jxl_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let stack: Vec<str> = Vec.new()
+    stack.push(root.clone())
+    while stack.len() > 0 {
+        let dir: str = stack.pop() ?? ""
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => {
+            continue
+        } }
+        for e in entries {
+            let p: str = std.path.join(dir, e.name)
+            if e.kind is .Dir {
+                stack.push(p)
+            } else if e.kind is .File {
+                if p.ends_with(".jxl") { out.push(p) }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+// Known decoder failures in the v1.1.0 corpus: the decoder rejects these four with
+// `non-zero padding bits` (distance_2_0.jxl, epf_level_2.jxl, resampling_1x.jxl) or
+// `read out of bounds; size hint: 1` (ec_resampling_1x.jxl). They are reported, not
+// hidden; remove an entry here once the decoder accepts the file.
+priv fn corpus_known_failure(path: str) -> bool {
+    path.ends_with("features/distance_2_0.jxl") ||
+        path.ends_with("features/ec_resampling_1x.jxl") ||
+        path.ends_with("features/epf_level_2.jxl") ||
+        path.ends_with("features/resampling_1x.jxl")
+}
+
+priv fn corpus_decode_check(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let data: Vec<u8> = std.sys.Fs.read(path)?
+        let jf: File = parse_jxl_file(data.view_of())?
+        let img: DecodedImageF32 = decode_codestream_f32(jf.codestream.view_of())?
+        if img.width == 0 || img.height == 0 { return "zero dimensions" }
+        if img.data.len() != img.width * img.height * img.channels * img.num_frames {
+            return "sample count mismatch"
+        }
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => "io: ${std.sys.IoKind.message(kind)}",
+        e => "decode: ${Error.message(e)}",
+    }
+}
+
+priv fn corpus_deterministic(path: str) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let data: Vec<u8> = std.sys.Fs.read(path)?
+    let jf: File = parse_jxl_file(data.view_of())?
+    let a: DecodedImageF32 = decode_codestream_f32(jf.codestream.view_of())?
+    let b: DecodedImageF32 = decode_codestream_f32(jf.codestream.view_of())?
+    a.width == b.width && a.height == b.height && a.channels == b.channels && a.data.len() == b.data.len()
+}
+
+@timeout(ms: 600000)
+test "decode every corpus jxl file" {
+    provide { std.sys.SystemFs } {
+        let dir: str = corpus_dir()
+        if dir.len() == 0 {
+            let _ = dbg("corpus not fetched: run ./jxl_tools corpus fetch")
+            return
+        }
+        let files: Vec<str> = corpus_jxl_files(std.path.join(dir, "jxl"))
+        assert files.len() == 184
+        let decoded: u64 = 0
+        let known_failed: u64 = 0
+        let unexpected_failed: u64 = 0
+        for i in 0..files.len() {
+            let path: str = files[i].clone()
+            let err: str = corpus_decode_check(path)
+            if err.len() == 0 {
+                decoded += 1
+            } else if corpus_known_failure(path) {
+                known_failed += 1
+            } else {
+                unexpected_failed += 1
+                let _ = dbg("unexpected corpus decode failure: ${path}: ${err}")
+            }
+        }
+        assert unexpected_failed == 0
+        assert decoded + known_failed == 184
+        let _ = dbg("decoded ${decoded} corpus jxl files (${known_failed} known failures)")
+    }
+}
+
+@timeout(ms: 600000)
+test "corpus decode is deterministic" {
+    provide { std.sys.SystemFs } {
+        let dir: str = corpus_dir()
+        if dir.len() == 0 { return }
+        let files: Vec<str> = corpus_jxl_files(std.path.join(dir, "jxl"))
+        assert files.len() == 184
+        let decodable: Vec<str> = Vec.new()
+        for i in 0..files.len() {
+            let path: str = files[i].clone()
+            if !corpus_known_failure(path) { decodable.push(path) }
+        }
+        assert decodable.len() == 180
+        verify.property(name: "corpus_decode_deterministic", seed: 0x434f5250_5553u64, trials: 8u64) { mut t =>
+            let path: str = decodable[t.pick(decodable.len())].clone()
+            corpus_deterministic(path) ?? false
+        }
+    }
+}

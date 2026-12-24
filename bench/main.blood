@@ -3,18 +3,35 @@ namespace bench
 // Benchmark harness: compares the Blood decoder with libjxl (djxl) and jxl-rs (jxl_cli).
 //
 // usage: bench FILE.jxl [--djxl PATH] [--jxl-cli PATH] [--reps N]
+//        bench DIR [--reps N]
+//        bench --corpus [DIR] [--reps N]     (default DIR: testdata/corpus/jxl)
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env } {
     let args: Vec<str> = std.os.args()
     if args.len() < 1 {
         std.sys.Stdio.eprintln("usage: bench FILE.jxl [--djxl PATH] [--jxl-cli PATH] [--reps N]")
+        std.sys.Stdio.eprintln("       bench DIR [--reps N]")
+        std.sys.Stdio.eprintln("       bench --corpus [DIR] [--reps N]")
         return 1
     }
     let file: str = args[0]
+    let corpus_mode: bool = false
+    let first_flag: u64 = 1
+    if args[0] == "--corpus" {
+        corpus_mode = true
+        if args.len() >= 2 && !args[1].starts_with("--") {
+            file = args[1]
+            first_flag = 2
+        } else {
+            file = "testdata/corpus/jxl"
+        }
+    } else if is_directory(file) {
+        corpus_mode = true
+    }
     let djxl_path: str = "djxl"
     let jxl_cli_path: str = "jxl_cli"
     let reps: u64 = 3
-    let i: u64 = 1
+    let i: u64 = first_flag
     while i < args.len() {
         if args[i] == "--djxl" && i + 1 < args.len() {
             djxl_path = args[i + 1]
@@ -29,6 +46,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.
             i += 1
         }
     }
+    if corpus_mode { return bench_corpus(file, reps) }
 
     let data: Vec<u8> = try { std.sys.Fs.read(file)? } catch { e => {
         std.sys.Stdio.eprintln("error: cannot read ${file}")
@@ -115,4 +133,111 @@ priv fn time_command(program: str, file: str, out_path: str, reps: u64) -> u64 n
         total += (t1 - t0)
     }
     total
+}
+
+@derive(Copy)
+pub struct FileTiming {
+    pub ns: u64,
+    pub megapixels: f64,
+}
+
+/// Benchmarks every `.jxl` file under `dir` (recursively) with the Blood decoder.
+pub fn bench_corpus(dir: str, reps: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    if !is_directory(dir) {
+        std.sys.Stdio.eprintln("error: corpus not fetched: run ./jxl_tools corpus fetch")
+        return 1
+    }
+    let files: Vec<str> = collect_jxl_files(dir)
+    if files.len() == 0 {
+        std.sys.Stdio.eprintln("error: no .jxl files in ${dir}")
+        return 1
+    }
+    let total_ns: u64 = 0
+    let total_mp: f64 = 0.0
+    let times: Vec<u64> = Vec.new()
+    let failures: u64 = 0
+    for i in 0..files.len() {
+        let path: str = files[i].clone()
+        let timing: Option<FileTiming> = bench_blood_file(path, reps)
+        if timing is .Some(t) {
+            let ms: f64 = t.ns.to_f64() / 1e6
+            let mps: f64 = if t.ns > 0 { t.megapixels / (t.ns.to_f64() * 1e-9) } else { 0.0 }
+            std.sys.Stdio.eprintln("${path}  ${fmt_f2(ms)} ms  ${fmt_f3(mps)} MP/s  ${fmt_f2(t.megapixels)} MP")
+            total_ns += t.ns
+            total_mp += t.megapixels
+            times.push(t.ns)
+        } else {
+            failures += 1
+        }
+    }
+    times.sort()
+    let n: u64 = times.len()
+    let median_ns: u64 = if n == 0 {
+        0
+    } else if n % 2 == 1 {
+        times[n / 2]
+    } else {
+        (times[n / 2 - 1] + times[n / 2]) / 2
+    }
+    let total_ms: f64 = total_ns.to_f64() / 1e6
+    let mean_ms: f64 = if n > 0 { total_ms / n.to_f64() } else { 0.0 }
+    let median_ms: f64 = median_ns.to_f64() / 1e6
+    let mean_speed: f64 = if total_ns > 0 { total_mp / (total_ns.to_f64() * 1e-9) } else { 0.0 }
+    std.sys.Stdio.eprintln("files: ${n}  total: ${fmt_f2(total_ms)} ms  mean: ${fmt_f2(mean_ms)} ms  median: ${fmt_f2(median_ms)} ms  total MP: ${fmt_f2(total_mp)}  mean speed: ${fmt_f3(mean_speed)} MP/s")
+    if failures > 0 {
+        std.sys.Stdio.eprintln("error: ${failures} file(s) failed to decode and are excluded from the summary")
+    }
+    if n == 0 { return 1 }
+    0
+}
+
+pub fn bench_blood_file(path: str, reps: u64) -> Option<FileTiming> needs { std.sys.Stdio, std.sys.Fs } {
+    let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("error: cannot read ${path}")
+        return .None
+    } }
+    let jf: jxl.File = try { jxl.parse_jxl_file(data.view_of())? } catch { e => {
+        std.sys.Stdio.eprintln("error: ${path}: ${jxl.Error.message(e)}")
+        return .None
+    } }
+    let total_ns: u64 = 0
+    let megapixels: f64 = 0.0
+    for rep in 0..reps {
+        let t0: u64 = std.perf.now_ns()
+        let img: jxl.DecodedImageF32 = try { jxl.decode_codestream_f32(jf.codestream.view_of())? } catch { e => {
+            std.sys.Stdio.eprintln("error: ${path}: ${jxl.Error.message(e)}")
+            return .None
+        } }
+        let t1: u64 = std.perf.now_ns()
+        total_ns += (t1 - t0)
+        megapixels = img.width.to_f64() * img.height.to_f64() * 1e-6
+    }
+    .Some(FileTiming { ns: total_ns / reps, megapixels })
+}
+
+pub fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    st.kind is .Dir
+}
+
+pub fn collect_jxl_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let stack: Vec<str> = Vec.new()
+    stack.push(root.clone())
+    while stack.len() > 0 {
+        let dir: str = stack.pop() ?? ""
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => {
+            continue
+        } }
+        for e in entries {
+            let p: str = std.path.join(dir, e.name)
+            if e.kind is .Dir {
+                stack.push(p)
+            } else if e.kind is .File {
+                if p.ends_with(".jxl") { out.push(p) }
+            }
+        }
+    }
+    out.sort()
+    out
 }

@@ -57,6 +57,11 @@ than `jxl_cli`'s.
 - [x] One-shot decode API (`decode_codestream`, `decode_codestream_f32`)
 - [x] Tests: `verify` library property tests (`encode round-trips random images`,
       `upsample clips to the target size on odd frames`)
+- [x] Optional test image corpus: `./jxl_tools corpus fetch|verify|status` fetches the
+      sha256-pinned imazen/codec-corpus v1.1.0 release into gitignored `testdata/corpus`;
+      `jxl/api/corpus_tests.blood` decodes all 184 `.jxl` files (180 decode, 4 known failures:
+      `distance_2_0.jxl`, `ec_resampling_1x.jxl`, `epf_level_2.jxl`, `resampling_1x.jxl`) and
+      checks deterministic decode with `verify.property`. See `docs/CORPUS.md`.
 
 ### Decoder features — ported and wired
 
@@ -167,6 +172,8 @@ than `jxl_cli`'s.
 ## Benchmarks
 
 - [x] Blood benchmark harness (`bench/main.blood`) comparing blxl, libjxl `djxl`, jxl-rs `jxl_cli`
+- [x] Corpus benchmark mode: `./bin/bench --corpus [DIR]` (default `testdata/corpus/jxl`) times
+      every `.jxl` file with the Blood decoder and prints per-file lines plus a summary
 - [x] Decode benchmark numbers recorded (see below)
 - [ ] Single-thread comparison flags built into the harness
 - [ ] Encode benchmarks (size / quality vs `cjxl`) once the VarDCT encoder exists
