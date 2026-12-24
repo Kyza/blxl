@@ -1,0 +1,388 @@
+namespace jxl
+
+// ANS code decoding (ISO/IEC 18181-1 4.1.4).
+// Port of jxl-rs `jxl/src/entropy_coding/ans.rs`
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+priv const LOG_SUM_PROBS: u32 = 12
+priv const SUM_PROBS: u16 = 4096
+priv const RLE_MARKER_SYM: u16 = 13
+
+@derive(Copy, Eq)
+pub struct Bucket {
+    pub alias_symbol: u8,
+    pub alias_cutoff: u8,
+    pub dist: u16,
+    pub alias_offset: u16,
+    pub alias_dist_xor: u16,
+}
+
+@derive(Copy, Eq)
+priv struct WorkingBucket {
+    dist: u16,
+    alias_symbol: u16,
+    alias_offset: u16,
+    alias_cutoff: u16,
+}
+
+@derive(Copy, Eq)
+pub struct AnsHistogramInfo {
+    pub single_symbol: Option<u8>,
+    pub alphabet_size: u16,
+}
+
+priv fn ans_read_u8(mut br: BitReader) -> u8 fails { Error } {
+    if br.read(1)? != 0 {
+        let n: u32 = br.read(3)?.to_u32()
+        return ((1u32 << n) + br.read(n)?.to_u32()).to_u8()
+    }
+    0
+}
+
+priv const PREFIX_SYM: [u8; 128] = [10, 12, 7, 3, 6, 8, 9, 5, 10, 4, 7, 1, 6, 8, 9, 2, 10, 0, 7, 3, 6, 8, 9, 5, 10, 4, 7, 1, 6, 8, 9, 2, 10, 11, 7, 3, 6, 8, 9, 5, 10, 4, 7, 1, 6, 8, 9, 2, 10, 0, 7, 3, 6, 8, 9, 5, 10, 4, 7, 1, 6, 8, 9, 2, 10, 13, 7, 3, 6, 8, 9, 5, 10, 4, 7, 1, 6, 8, 9, 2, 10, 0, 7, 3, 6, 8, 9, 5, 10, 4, 7, 1, 6, 8, 9, 2, 10, 11, 7, 3, 6, 8, 9, 5, 10, 4, 7, 1, 6, 8, 9, 2, 10, 0, 7, 3, 6, 8, 9, 5, 10, 4, 7, 1, 6, 8, 9, 2]
+priv const PREFIX_BITS: [u8; 128] = [3, 7, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4, 3, 5, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4, 3, 6, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4, 3, 5, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4, 3, 7, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4, 3, 5, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4, 3, 6, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4, 3, 5, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4]
+
+priv fn ans_read_prefix(mut br: BitReader) -> u16 fails { Error } {
+    let index: u64 = br.peek(7)
+    br.consume(PREFIX_BITS[index].to_u32())?
+    PREFIX_SYM[index].to_u16()
+}
+
+priv fn decode_dist_two_symbols(mut br: BitReader, mut dist: Vec<u16>) -> u64 fails { Error } {
+    let table_size: u64 = dist.len()
+    let v0: u64 = ans_read_u8(mut br)?.to_u64()
+    let v1: u64 = ans_read_u8(mut br)?.to_u64()
+    if v0 == v1 { fail Error.InvalidAnsHistogram }
+    let maxv: u64 = if v0 > v1 { v0 } else { v1 }
+    let alphabet_size: u64 = maxv + 1
+    if alphabet_size > table_size { fail Error.InvalidAnsHistogram }
+    let prob: u16 = br.read(LOG_SUM_PROBS)?.to_u16()
+    dist[v0] = prob
+    dist[v1] = SUM_PROBS - prob
+    alphabet_size
+}
+
+priv fn decode_dist_single_symbol(mut br: BitReader, mut dist: Vec<u16>) -> u64 fails { Error } {
+    let table_size: u64 = dist.len()
+    let val: u64 = ans_read_u8(mut br)?.to_u64()
+    let alphabet_size: u64 = val + 1
+    if alphabet_size > table_size { fail Error.InvalidAnsHistogram }
+    dist[val] = SUM_PROBS
+    alphabet_size
+}
+
+priv fn decode_dist_evenly_distributed(mut br: BitReader, mut dist: Vec<u16>) -> u64 fails { Error } {
+    let table_size: u64 = dist.len()
+    let alphabet_size: u64 = ans_read_u8(mut br)?.to_u64() + 1
+    if alphabet_size > table_size { fail Error.InvalidAnsHistogram }
+    let base: u64 = SUM_PROBS.to_u64() / alphabet_size
+    let remainder: u64 = SUM_PROBS.to_u64() % alphabet_size
+    for i in 0..remainder { dist[i] = (base + 1).to_u16() }
+    for i in remainder..alphabet_size { dist[i] = base.to_u16() }
+    alphabet_size
+}
+
+priv fn decode_dist_complex(mut br: BitReader, mut dist: Vec<u16>) -> u64 fails { Error } {
+    let table_size: u64 = dist.len()
+    let len: u32 = 0
+    while len < 3 {
+        if br.read(1)? != 0 { len += 1 } else { break }
+    }
+    let shift: i32 = (br.read(len)?.to_i32() + (1u32 << len).to_i32()) - 1
+    if shift > 13 { fail Error.InvalidAnsHistogram }
+    let alphabet_size: u64 = ans_read_u8(mut br)?.to_u64() + 3
+    if alphabet_size > table_size { fail Error.InvalidAnsHistogram }
+
+    let repeat_starts: Vec<u64> = Vec.new()
+    let repeat_ends: Vec<u64> = Vec.new()
+    let has_omit: bool = false
+    let omit_log: u16 = 0
+    let omit_pos: u64 = 0
+    let idx: u64 = 0
+    while idx < alphabet_size {
+        let code: u16 = ans_read_prefix(mut br)?
+        dist[idx] = code
+        if code == RLE_MARKER_SYM {
+            let repeat_count: u64 = ans_read_u8(mut br)?.to_u64() + 4
+            if idx + repeat_count > alphabet_size { fail Error.InvalidAnsHistogram }
+            repeat_starts.push(idx)
+            repeat_ends.push(idx + repeat_count)
+            idx += repeat_count
+            continue
+        }
+        if has_omit {
+            if code > omit_log {
+                omit_log = code
+                omit_pos = idx
+            }
+        } else {
+            has_omit = true
+            omit_log = code
+            omit_pos = idx
+        }
+        idx += 1
+    }
+    if !has_omit { fail Error.InvalidAnsHistogram }
+    if omit_pos + 1 < table_size {
+        if dist[omit_pos + 1] == RLE_MARKER_SYM { fail Error.InvalidAnsHistogram }
+    }
+
+    let repeat_range_idx: u64 = 0
+    let acc: u32 = 0
+    let prev_dist: u16 = 0
+    for i in 0..table_size {
+        if repeat_range_idx < repeat_starts.len() && repeat_ends[repeat_range_idx] == i {
+            repeat_range_idx += 1
+        }
+        if repeat_range_idx < repeat_starts.len() && repeat_starts[repeat_range_idx] <= i {
+            dist[i] = prev_dist
+            acc += dist[i].to_u32()
+            if acc >= SUM_PROBS.to_u32() { fail Error.InvalidAnsHistogram }
+            continue
+        }
+        let code: u16 = dist[i]
+        if code == 0 {
+            prev_dist = 0
+            continue
+        }
+        if i == omit_pos {
+            prev_dist = 0
+            continue
+        }
+        if code > 1 {
+            let zeros: i32 = (code - 1).to_i32()
+            let raw: i32 = (LOG_SUM_PROBS.to_i32() - zeros) >> 1
+            let bitcount: i32 = shift - raw
+            if bitcount < 0 { bitcount = 0 }
+            if bitcount > zeros { bitcount = zeros }
+            let base: u16 = (1u32 << zeros.to_u32()).to_u16()
+            let bits: u16 = br.read(bitcount.to_u32())?.to_u16()
+            dist[i] = base + (bits.to_u32() << (zeros - bitcount).to_u32()).to_u16()
+        }
+        prev_dist = dist[i]
+        acc += dist[i].to_u32()
+        if acc >= SUM_PROBS.to_u32() { fail Error.InvalidAnsHistogram }
+    }
+    dist[omit_pos] = (SUM_PROBS.to_u32() - acc).to_u16()
+    alphabet_size
+}
+
+priv fn build_alias_map(
+    alphabet_size: u64,
+    log_bucket_size: u32,
+    dist: [u16],
+    mut buckets: Vec<WorkingBucket>,
+    mut out: Vec<Bucket>,
+    out_base: u64,
+) -> () fails { Error } {
+    let table_size: u64 = dist.len()
+    let bucket_size: u16 = (1u32 << log_bucket_size).to_u16()
+    for i in 0..table_size {
+        let d: u16 = dist[i]
+        buckets[i] = WorkingBucket {
+            dist: d,
+            alias_symbol: if i < alphabet_size { i.to_u16() } else { 0 },
+            alias_offset: 0,
+            alias_cutoff: d,
+        }
+    }
+    let underfull: Vec<u8> = Vec.with_capacity(256)
+    for _ in 0..256 { underfull.push(0) }
+    let underfull_len: u64 = 0
+    let overfull: Vec<u8> = Vec.with_capacity(256)
+    for _ in 0..256 { overfull.push(0) }
+    let overfull_len: u64 = 0
+    for i in 0..table_size {
+        let d: u16 = buckets[i].dist
+        if d < bucket_size {
+            underfull[underfull_len] = i.to_u8()
+            underfull_len += 1
+        } else if d > bucket_size {
+            overfull[overfull_len] = i.to_u8()
+            overfull_len += 1
+        }
+    }
+    while underfull_len > 0 && overfull_len > 0 {
+        overfull_len -= 1
+        let o: u64 = overfull[overfull_len].to_u64()
+        underfull_len -= 1
+        let u: u64 = underfull[underfull_len].to_u64()
+        let by: u16 = bucket_size - buckets[u].alias_cutoff
+        buckets[o].alias_cutoff -= by
+        buckets[u].alias_symbol = o.to_u16()
+        buckets[u].alias_offset = buckets[o].alias_cutoff
+        if buckets[o].alias_cutoff < bucket_size {
+            underfull[underfull_len] = o.to_u8()
+            underfull_len += 1
+        } else if buckets[o].alias_cutoff > bucket_size {
+            overfull[overfull_len] = o.to_u8()
+            overfull_len += 1
+        }
+    }
+    if overfull_len != 0 || underfull_len != 0 { fail Error.InvalidAnsHistogram }
+    for i in 0..table_size {
+        let b: WorkingBucket = buckets[i]
+        if b.alias_cutoff == bucket_size {
+            out[out_base + i] = Bucket {
+                dist: b.dist,
+                alias_symbol: i.to_u8(),
+                alias_offset: 0,
+                alias_cutoff: 0,
+                alias_dist_xor: 0,
+            }
+        } else {
+            if b.alias_offset < b.alias_cutoff { fail Error.InvalidAnsHistogram }
+            if b.alias_symbol.to_u64() >= table_size { fail Error.InvalidAnsHistogram }
+            out[out_base + i] = Bucket {
+                dist: b.dist,
+                alias_symbol: b.alias_symbol.to_u8(),
+                alias_offset: b.alias_offset - b.alias_cutoff,
+                alias_cutoff: b.alias_cutoff.to_u8(),
+                alias_dist_xor: b.dist ^ buckets[b.alias_symbol.to_u64()].dist,
+            }
+        }
+    }
+}
+
+priv fn decode_histogram(
+    mut br: BitReader,
+    log_alpha_size: u32,
+    mut working_buckets: Vec<WorkingBucket>,
+    mut buckets_out: Vec<Bucket>,
+    out_base: u64,
+) -> AnsHistogramInfo fails { Error } {
+    let table_size: u64 = 1u64 << log_alpha_size
+    let log_bucket_size: u32 = LOG_SUM_PROBS - log_alpha_size
+    let bucket_size: u16 = (1u32 << log_bucket_size).to_u16()
+
+    let dist: Vec<u16> = Vec.with_capacity(table_size)
+    for _ in 0..table_size { dist.push(0) }
+    let alphabet_size: u64 = if br.read(1)? != 0 {
+        if br.read(1)? != 0 {
+            decode_dist_two_symbols(mut br, mut dist)?
+        } else {
+            decode_dist_single_symbol(mut br, mut dist)?
+        }
+    } else if br.read(1)? != 0 {
+        decode_dist_evenly_distributed(mut br, mut dist)?
+    } else {
+        decode_dist_complex(mut br, mut dist)?
+    }
+
+    let single_symbol: Option<u32> = .None
+    for i in 0..table_size {
+        if dist[i] == SUM_PROBS {
+            single_symbol = .Some(i.to_u32())
+            break
+        }
+    }
+    if single_symbol is .Some(single_sym_idx) {
+        for i in 0..table_size {
+            let d: u16 = dist[i]
+            buckets_out[out_base + i] = Bucket {
+                dist: d,
+                alias_symbol: single_sym_idx.to_u8(),
+                alias_offset: (bucket_size.to_u32() * i.to_u32()).to_u16(),
+                alias_cutoff: 0,
+                alias_dist_xor: d ^ SUM_PROBS,
+            }
+        }
+    } else {
+        build_alias_map(alphabet_size, log_bucket_size, dist.view_of(), mut working_buckets, mut buckets_out, out_base)?
+    }
+    AnsHistogramInfo {
+        single_symbol: if single_symbol is .Some(v) { .Some(v.to_u8()) } else { .None },
+        alphabet_size: alphabet_size.to_u16(),
+    }
+}
+
+pub struct AnsCodes {
+    pub buckets: Vec<Bucket>,
+    pub histogram_info: Vec<AnsHistogramInfo>,
+    pub log_alpha_size: u32,
+    pub log_bucket_size: u32,
+    pub bucket_mask: u32,
+}
+
+pub fn AnsCodes.decode(num: u64, log_alpha_size: u32, mut br: BitReader) -> AnsCodes fails { Error } {
+    if log_alpha_size < 5 || log_alpha_size > 8 { fail Error.InvalidAnsHistogram }
+    let log_bucket_size: u32 = LOG_SUM_PROBS - log_alpha_size
+    let bucket_mask: u32 = (1u32 << log_bucket_size) - 1
+    let table_size: u64 = 1u64 << log_alpha_size
+    let total: u64 = num * table_size
+    let buckets: Vec<Bucket> = Vec.with_capacity(total)
+    for _ in 0..total {
+        buckets.push(Bucket { alias_symbol: 0, alias_cutoff: 0, dist: 0, alias_offset: 0, alias_dist_xor: 0 })
+    }
+    let working_buckets: Vec<WorkingBucket> = Vec.with_capacity(256)
+    for _ in 0..256 {
+        working_buckets.push(WorkingBucket { dist: 0, alias_symbol: 0, alias_offset: 0, alias_cutoff: 0 })
+    }
+    let histogram_info: Vec<AnsHistogramInfo> = Vec.with_capacity(num)
+    for i in 0..num {
+        let info: AnsHistogramInfo = decode_histogram(mut br, log_alpha_size, mut working_buckets, mut buckets, i * table_size)?
+        histogram_info.push(info)
+    }
+    AnsCodes { buckets, histogram_info, log_alpha_size, log_bucket_size, bucket_mask }
+}
+
+pub fn AnsCodes.single_symbol(c: AnsCodes, ctx: u64) -> Option<u32> {
+    if ctx >= c.histogram_info.len() { return .None }
+    let info: AnsHistogramInfo = c.histogram_info[ctx]
+    if info.single_symbol is .Some(v) { return .Some(v.to_u32()) }
+    .None
+}
+
+pub fn AnsCodes.max_symbol_for_cluster(c: AnsCodes, cluster: u64) -> u32 {
+    if cluster >= c.histogram_info.len() { return 0 }
+    c.histogram_info[cluster].alphabet_size.to_u32().saturating_sub(1)
+}
+
+/// Decodes one ANS symbol, returning `(symbol, new_state)`.
+@overflow(wrap)
+pub fn AnsCodes.read(c: AnsCodes, mut br: BitReader, state: u32, ctx: u64) -> (u32, u32) fails { Error } {
+    let idx: u32 = state & 0xfff
+    let i: u64 = (idx >> c.log_bucket_size).to_u64()
+    let pos: u32 = idx & c.bucket_mask
+    let bidx: u64 = (ctx << c.log_alpha_size) | i
+    if bidx >= c.buckets.len() { fail Error.InvalidAnsHistogram }
+    let bucket: Bucket = c.buckets[bidx]
+    let alias_symbol: u32 = bucket.alias_symbol.to_u32()
+    let alias_cutoff: u32 = bucket.alias_cutoff.to_u32()
+    let dist: u32 = bucket.dist.to_u32()
+    let map_to_alias: u32 = if pos >= alias_cutoff { 1 } else { 0 }
+    let offset: u32 = bucket.alias_offset.to_u32() * map_to_alias
+    let dist_xor: u32 = bucket.alias_dist_xor.to_u32() * map_to_alias
+    let dist: u32 = dist ^ dist_xor
+    let symbol: u32 = (alias_symbol * map_to_alias) | (i.to_u32() * (1 - map_to_alias))
+    let offset: u32 = offset + pos
+    let next_state: u32 = (state >> LOG_SUM_PROBS) * dist + offset
+    let select_appended: u32 = if next_state < (1 << 16) { 1 } else { 0 }
+    let appended_state: u32 = (next_state << 16) | br.peek(16).to_u32()
+    let new_state: u32 = (appended_state * select_appended) | (next_state * (1 - select_appended))
+    br.consume(16 * select_appended)?
+    (symbol, new_state)
+}
+
+pub struct AnsReader {
+    pub state: u32,
+}
+
+pub fn AnsReader.new_unused() -> AnsReader {
+    AnsReader { state: 0x130000 }
+}
+
+pub fn AnsReader.init(mut br: BitReader) -> AnsReader fails { Error } {
+    let initial_state: u32 = br.read(32)?.to_u32()
+    AnsReader { state: initial_state }
+}
+
+pub fn AnsReader.read(mut r: AnsReader, codes: AnsCodes, mut br: BitReader, ctx: u64) -> u32 fails { Error } {
+    let pair: (u32, u32) = codes.read(mut br, r.state, ctx)?
+    r.state = pair.1
+    pair.0
+}
+
+pub fn AnsReader.check_final_state(r: AnsReader) -> () fails { Error } {
+    if r.state != 0x130000 { fail Error.AnsChecksumMismatch }
+}

@@ -1,0 +1,417 @@
+namespace jxl
+
+// Huffman code decoding (ISO/IEC 18181-1 4.1.4).
+// Port of jxl-rs `jxl/src/entropy_coding/huffman.rs`
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+pub const HUFFMAN_MAX_BITS: u32 = 15
+priv const TABLE_BITS: u32 = 8
+priv const TABLE_SIZE: u64 = 256
+priv const CODE_LENGTHS_CODE: u64 = 18
+priv const DEFAULT_CODE_LENGTH: u8 = 8
+priv const CODE_LENGTH_REPEAT_CODE: u8 = 16
+
+@derive(Copy, Eq)
+pub struct TableEntry {
+    pub bits: u8,
+    pub value: u16,
+}
+
+pub struct HuffmanTable {
+    pub entries: Vec<TableEntry>,
+}
+
+/// Returns reverse(reverse(key, len) + 1, len): the next canonical code key.
+@overflow(wrap)
+priv fn get_next_key(key: u32, len: u32) -> u32 {
+    let step: u32 = 1u32 << (len - 1)
+    while (key & step) != 0 {
+        step = step >> 1
+    }
+    (key & (step - 1)) + step
+}
+
+/// Stores `value` in table[start], table[start + step], ...
+priv fn replicate_value(mut table: Vec<TableEntry>, start: u64, step: u64, value: TableEntry) {
+    if step == 0 { return }
+    let i: u64 = start
+    while i < table.len() {
+        table[i] = value
+        i += step
+    }
+}
+
+/// Table width of the next 2nd level table.
+priv fn next_table_bit_size(count: [u32], start_len: u32, root_bits: u32) -> u32 {
+    let len: u32 = start_len
+    let left: u32 = 1u32 << (start_len - root_bits)
+    while len < HUFFMAN_MAX_BITS {
+        let c: u32 = count[len.to_u64()]
+        if left <= c { break }
+        left -= c
+        len += 1
+        left <<= 1
+    }
+    len - root_bits
+}
+
+/// Builds a fast Huffman lookup table with `root_bits` first-level bits.
+priv fn build_table(root_bits: u32, code_lengths: [u8]) -> Vec<TableEntry> fails { Error } {
+    if code_lengths.len() > (1u64 << HUFFMAN_MAX_BITS) { fail Error.InvalidHuffman }
+    let counts: Vec<u32> = Vec.with_capacity(16)
+    for _ in 0..16 { counts.push(0) }
+    for v in code_lengths {
+        if v > 15u8 { fail Error.InvalidHuffman }
+        counts[v.to_u64()] += 1
+    }
+    let sorted: Vec<u16> = Vec.with_capacity(code_lengths.len())
+    for _ in 0..code_lengths.len() { sorted.push(0) }
+    let offset: Vec<u32> = Vec.with_capacity(16)
+    for _ in 0..16 { offset.push(0) }
+    let max_length: u32 = 1
+    let sum: u32 = 0
+    for len in 1..=HUFFMAN_MAX_BITS {
+        offset[len.to_u64()] = sum
+        if counts[len.to_u64()] != 0 {
+            sum += counts[len.to_u64()]
+            max_length = len
+        }
+    }
+    for symbol in 0..code_lengths.len() {
+        let len: u8 = code_lengths[symbol]
+        if len != 0 {
+            sorted[offset[len.to_u64()].to_u64()] = symbol.to_u16()
+            offset[len.to_u64()] += 1
+        }
+    }
+    let table_bits: u32 = root_bits
+    let table_size: u64 = 1u64 << table_bits
+    let table_pos: u64 = 0
+    let table: Vec<TableEntry> = Vec.with_capacity(table_size)
+    for _ in 0..table_size {
+        table.push(TableEntry { bits: 0, value: 0 })
+    }
+    // Special case: a code with only one symbol.
+    if offset[HUFFMAN_MAX_BITS.to_u64()] == 1 {
+        let sym: u16 = sorted[0]
+        for i in 0..table.len() {
+            table[i] = TableEntry { bits: 0, value: sym }
+        }
+        return table
+    }
+    if table_bits > max_length {
+        table_bits = max_length
+        table_size = 1u64 << table_bits
+    }
+    let key: u32 = 0
+    let symbol: u64 = 0
+    let bits: u32 = 1
+    let step: u32 = 2
+    loop {
+        loop {
+            if counts[bits.to_u64()] == 0 { break }
+            let value: u16 = sorted[symbol]
+            symbol += 1
+            replicate_value(mut table, key.to_u64(), step.to_u64(), TableEntry { bits: bits.to_u8(), value })
+            key = get_next_key(key, bits)
+            counts[bits.to_u64()] -= 1
+        }
+        step <<= 1
+        bits += 1
+        if bits > table_bits { break }
+    }
+    // If root_bits != table_bits we only created one fraction of the table; replicate it.
+    while table.len() != table_size {
+        let cur: u64 = table_size
+        for i in 0..cur {
+            if i + cur < table.len() {
+                table[i + cur] = table[i]
+            }
+        }
+        table_size = cur << 1
+    }
+    // Fill in 2nd level tables and add pointers to the root table.
+    let mask: u32 = (table.len() - 1).to_u32()
+    let low: u32 = 0xFFFFFFFF
+    let step2: u32 = 2
+    for len in (root_bits + 1)..=max_length {
+        while counts[len.to_u64()] != 0 {
+            if (key & mask) != low {
+                table_pos += table_size
+                let tbits: u32 = next_table_bit_size(counts.view_of(), len, root_bits)
+                table_size = 1u64 << tbits
+                low = key & mask
+                if table_pos < low.to_u64() { fail Error.InvalidHuffman }
+                let root_idx: u64 = low.to_u64()
+                if root_idx >= table.len() { fail Error.InvalidHuffman }
+                table[root_idx].bits = (tbits + root_bits).to_u8()
+                table[root_idx].value = (table_pos - root_idx).to_u16()
+                if table.len() < table_pos + table_size {
+                    let need: u64 = table_pos + table_size - table.len()
+                    for _ in 0..need {
+                        table.push(TableEntry { bits: 0, value: 0 })
+                    }
+                }
+            }
+            counts[len.to_u64()] -= 1
+            let bits2: u32 = len - root_bits
+            if symbol >= sorted.len() { fail Error.InvalidHuffman }
+            let value: u16 = sorted[symbol]
+            symbol += 1
+            let pos: u64 = table_pos + (key.to_u64() >> root_bits)
+            replicate_value(mut table, pos, step2.to_u64(), TableEntry { bits: bits2.to_u8(), value })
+            key = get_next_key(key, len)
+        }
+        step2 <<= 1
+    }
+    table
+}
+
+/// Decodes a simple (1-4 symbol) Huffman table.
+priv fn decode_simple_table(al_size: u64, mut br: BitReader) -> Vec<TableEntry> fails { Error } {
+    let max_bits: u32 = ceil_log2_u64(al_size).to_u32()
+    let num_symbols: u64 = br.read(2)? + 1
+    let symbols: Vec<u16> = Vec.with_capacity(4)
+    for _ in 0..4 { symbols.push(0) }
+    for i in 0..num_symbols {
+        let sym: u64 = br.read(max_bits)?
+        if sym >= al_size { fail Error.InvalidHuffman }
+        symbols[i] = sym.to_u16()
+    }
+    for i in 0..num_symbols - 1 {
+        for k in 0..=i {
+            if symbols[k] == symbols[i + 1] { fail Error.InvalidHuffman }
+        }
+    }
+    let special_4_symbols: bool = if num_symbols == 4 { br.read(1)? != 0 } else { false }
+    let ret: Vec<TableEntry> = Vec.with_capacity(TABLE_SIZE)
+    if num_symbols == 1 {
+        let e: TableEntry = TableEntry { bits: 0, value: symbols[0] }
+        for _ in 0..TABLE_SIZE { ret.push(e) }
+        return ret
+    }
+    if num_symbols == 2 {
+        if symbols[0] > symbols[1] {
+            let t: u16 = symbols[0]
+            symbols[0] = symbols[1]
+            symbols[1] = t
+        }
+        for _ in 0..(TABLE_SIZE >> 1) {
+            ret.push(TableEntry { bits: 1, value: symbols[0] })
+            ret.push(TableEntry { bits: 1, value: symbols[1] })
+        }
+        return ret
+    }
+    if num_symbols == 3 {
+        if symbols[1] > symbols[2] {
+            let t: u16 = symbols[1]
+            symbols[1] = symbols[2]
+            symbols[2] = t
+        }
+        for _ in 0..(TABLE_SIZE >> 2) {
+            ret.push(TableEntry { bits: 1, value: symbols[0] })
+            ret.push(TableEntry { bits: 2, value: symbols[1] })
+            ret.push(TableEntry { bits: 1, value: symbols[0] })
+            ret.push(TableEntry { bits: 2, value: symbols[2] })
+        }
+        return ret
+    }
+    if !special_4_symbols {
+        sort_u16_range(mut symbols, 0, 4)
+        for _ in 0..(TABLE_SIZE >> 2) {
+            ret.push(TableEntry { bits: 2, value: symbols[0] })
+            ret.push(TableEntry { bits: 2, value: symbols[2] })
+            ret.push(TableEntry { bits: 2, value: symbols[1] })
+            ret.push(TableEntry { bits: 2, value: symbols[3] })
+        }
+        return ret
+    }
+    if symbols[2] > symbols[3] {
+        let t: u16 = symbols[2]
+        symbols[2] = symbols[3]
+        symbols[3] = t
+    }
+    for _ in 0..(TABLE_SIZE >> 3) {
+        ret.push(TableEntry { bits: 1, value: symbols[0] })
+        ret.push(TableEntry { bits: 2, value: symbols[1] })
+        ret.push(TableEntry { bits: 1, value: symbols[0] })
+        ret.push(TableEntry { bits: 3, value: symbols[2] })
+        ret.push(TableEntry { bits: 1, value: symbols[0] })
+        ret.push(TableEntry { bits: 2, value: symbols[1] })
+        ret.push(TableEntry { bits: 1, value: symbols[0] })
+        ret.push(TableEntry { bits: 3, value: symbols[3] })
+    }
+    ret
+}
+
+priv fn sort_u16_range(mut v: Vec<u16>, from: u64, to: u64) {
+    for i in from..to {
+        let j: u64 = i
+        while j > from && v[j - 1] > v[j] {
+            let t: u16 = v[j - 1]
+            v[j - 1] = v[j]
+            v[j] = t
+            j -= 1
+        }
+    }
+}
+
+/// Decodes the code lengths using the code-length code table.
+priv fn decode_huffman_code_lengths(
+    code_length_code_lengths: [u8],
+    al_size: u64,
+    mut br: BitReader,
+) -> Vec<u8> fails { Error } {
+    let table: Vec<TableEntry> = build_table(5, code_length_code_lengths)?
+    let symbol: u64 = 0
+    let prev_code_len: u8 = DEFAULT_CODE_LENGTH
+    let repeat: u64 = 0
+    let repeat_code_len: u8 = 0
+    let space: u64 = 1u64 << 15
+    let code_lengths: Vec<u8> = Vec.with_capacity(al_size)
+    for _ in 0..al_size { code_lengths.push(0) }
+    while symbol < al_size && space > 0 {
+        let idx: u64 = br.peek(5)
+        let entry: TableEntry = table[idx]
+        br.consume(entry.bits.to_u32())?
+        let code_len: u8 = entry.value.to_u8()
+        if code_len < CODE_LENGTH_REPEAT_CODE {
+            repeat = 0
+            code_lengths[symbol] = code_len
+            symbol += 1
+            if code_len != 0 {
+                prev_code_len = code_len
+                let sub: u64 = 32768u64 >> code_len.to_u32()
+                if sub > space { fail Error.InvalidHuffman }
+                space -= sub
+            }
+        } else {
+            let extra_bits: u32 = (code_len - 14).to_u32()
+            let new_len: u8 = if code_len == CODE_LENGTH_REPEAT_CODE { prev_code_len } else { 0 }
+            if repeat_code_len != new_len {
+                repeat = 0
+                repeat_code_len = new_len
+            }
+            let old_repeat: u64 = repeat
+            if repeat > 0 {
+                repeat -= 2
+                repeat <<= extra_bits
+            }
+            repeat += br.read(extra_bits)? + 3
+            let repeat_delta: u64 = repeat - old_repeat
+            if symbol + repeat_delta > al_size { fail Error.InvalidHuffman }
+            for i in 0..repeat_delta {
+                code_lengths[symbol + i] = repeat_code_len
+            }
+            symbol += repeat_delta
+            if repeat_code_len != 0 {
+                let sub: u64 = repeat_delta << (15 - repeat_code_len.to_u32())
+                if sub > space { fail Error.InvalidHuffman }
+                space -= sub
+            }
+        }
+    }
+    if space != 0 { fail Error.InvalidHuffman }
+    code_lengths
+}
+
+pub fn HuffmanTable.decode(al_size: u64, mut br: BitReader) -> HuffmanTable fails { Error } {
+    let entries: Vec<TableEntry> = Vec.new()
+    if al_size == 1 {
+        for _ in 0..TABLE_SIZE {
+            entries.push(TableEntry { bits: 0, value: 0 })
+        }
+        return HuffmanTable { entries }
+    }
+    if al_size > (1u64 << HUFFMAN_MAX_BITS) { fail Error.InvalidHuffman }
+    let simple_code_or_skip: u64 = br.read(2)?
+    if simple_code_or_skip == 1 {
+        entries = decode_simple_table(al_size, mut br)?
+    } else {
+        let STATIC_HUFF_BITS: [u8; 16] = [2, 2, 2, 3, 2, 2, 2, 4, 2, 2, 2, 3, 2, 2, 2, 4]
+        let STATIC_HUFF_VALS: [u8; 16] = [0, 4, 3, 2, 0, 4, 3, 1, 0, 4, 3, 2, 0, 4, 3, 5]
+        let CODE_LENGTH_CODE_ORDER: [u8; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        let code_length_code_lengths: Vec<u8> = Vec.with_capacity(CODE_LENGTHS_CODE)
+        for _ in 0..CODE_LENGTHS_CODE { code_length_code_lengths.push(0) }
+        let space: i32 = 32
+        let num_codes: u32 = 0
+        for i in simple_code_or_skip..CODE_LENGTHS_CODE {
+            if space <= 0 { break }
+            let idx: u64 = br.peek(4)
+            br.consume(STATIC_HUFF_BITS[idx].to_u32())?
+            let v: u8 = STATIC_HUFF_VALS[idx]
+            code_length_code_lengths[CODE_LENGTH_CODE_ORDER[i].to_u64()] = v
+            if v != 0 {
+                space -= (32u32 >> v.to_u32()).to_i32()
+                num_codes += 1
+            }
+        }
+        if num_codes != 1 && space != 0 { fail Error.InvalidHuffman }
+        let code_lengths: Vec<u8> = decode_huffman_code_lengths(code_length_code_lengths.view_of(), al_size, mut br)?
+        entries = build_table(TABLE_BITS, code_lengths.view_of())?
+    }
+    HuffmanTable { entries }
+}
+
+pub fn HuffmanTable.read(t: HuffmanTable, mut br: BitReader) -> u32 fails { Error } {
+    let pos: u64 = br.peek(TABLE_BITS)
+    if pos >= t.entries.len() { fail Error.InvalidHuffman }
+    let n_bits: u32 = t.entries[pos].bits.to_u32()
+    let final_pos: u64 = pos
+    if n_bits > TABLE_BITS {
+        br.consume(TABLE_BITS)?
+        final_pos += t.entries[pos].value.to_u64()
+        final_pos += br.peek(n_bits - TABLE_BITS)
+    }
+    if final_pos >= t.entries.len() { fail Error.InvalidHuffman }
+    let entry: TableEntry = t.entries[final_pos]
+    br.consume(entry.bits.to_u32())?
+    entry.value.to_u32()
+}
+
+pub struct HuffmanCodes {
+    pub tables: Vec<HuffmanTable>,
+    pub alphabet_sizes: Vec<u64>,
+}
+
+pub fn HuffmanCodes.decode(num: u64, mut br: BitReader) -> HuffmanCodes fails { Error } {
+    let alphabet_sizes: Vec<u64> = Vec.with_capacity(num)
+    for _ in 0..num {
+        alphabet_sizes.push(decode_varint16(mut br)?.to_u64() + 1)
+    }
+    let max: u64 = 0
+    for sz in alphabet_sizes {
+        if sz > max { max = sz }
+    }
+    if max > (1u64 << HUFFMAN_MAX_BITS) { fail Error.AlphabetTooLargeHuff }
+    let tables: Vec<HuffmanTable> = Vec.with_capacity(num)
+    for i in 0..alphabet_sizes.len() {
+        tables.push(HuffmanTable.decode(alphabet_sizes[i], mut br)?)
+    }
+    HuffmanCodes { tables, alphabet_sizes }
+}
+
+pub fn HuffmanCodes.read(c: HuffmanCodes, mut br: BitReader, ctx: u64) -> u32 fails { Error } {
+    if ctx >= c.tables.len() { fail Error.InvalidHuffman }
+    c.tables[ctx].read(mut br)?
+}
+
+pub fn HuffmanCodes.single_symbol(c: HuffmanCodes, ctx: u64) -> Option<u32> {
+    if ctx >= c.tables.len() { return .None }
+    if c.tables[ctx].entries.len() == 0 { return .None }
+    let e: TableEntry = c.tables[ctx].entries[0]
+    if e.bits == 0 { return .Some(e.value.to_u32()) }
+    .None
+}
+
+pub fn HuffmanCodes.max_symbol_for_cluster(c: HuffmanCodes, cluster: u64) -> u32 {
+    if cluster >= c.alphabet_sizes.len() { return 0 }
+    c.alphabet_sizes[cluster].saturating_sub(1).to_u32()
+}
+
+pub fn HuffmanCodes.table(c: HuffmanCodes, ctx: u64) -> HuffmanTable {
+    if ctx >= c.tables.len() {
+        return HuffmanTable { entries: Vec.new() }
+    }
+    c.tables[ctx].clone()
+}

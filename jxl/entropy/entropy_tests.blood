@@ -1,0 +1,389 @@
+namespace jxl
+
+// Ports of jxl-rs entropy coding tests and LZ77/RLE cases.
+
+priv fn byte_histogram() -> HuffmanCodes fails { Error } {
+    let data: [u8] = [0b11101111, 0b00111111, 0, 1, 0, 0b10100000, 0b0110]
+    let br: BitReader = BitReader.new(data)
+    HuffmanCodes.decode(1, mut br)?
+}
+
+priv fn single_symbol_huff(sym: u16) -> HuffmanCodes {
+    let entries: Vec<TableEntry> = Vec.with_capacity(256)
+    for _ in 0..256 {
+        entries.push(TableEntry { bits: 0, value: sym })
+    }
+    let tables: Vec<HuffmanTable> = Vec.new()
+    tables.push(HuffmanTable { entries })
+    let alphabet_sizes: Vec<u64> = Vec.new()
+    alphabet_sizes.push(sym.to_u64() + 1)
+    HuffmanCodes { tables, alphabet_sizes }
+}
+
+priv fn validate_ans_buckets(buckets: [Bucket]) -> bool {
+    let sum: u32 = 0
+    for b in buckets {
+        sum += b.dist.to_u32()
+    }
+    sum == 4096
+}
+
+@overflow(wrap)
+priv fn lcg_next(state: u64) -> u64 {
+    state * 6364136223846793005 + 1442695040888963407
+}
+
+priv fn make_histograms(
+    lz77_enabled: bool,
+    min_symbol: u32,
+    min_length: u32,
+    lz_dist_cluster: u8,
+    lz_dist_cluster_only: bool,
+    uint_config: HybridUint,
+    move uint_configs: Vec<HybridUint>,
+    move context_map: Vec<u8>,
+    move codes: Codes,
+) -> Histograms {
+    Histograms {
+        lz77_params: Lz77Params { enabled: lz77_enabled, min_symbol, min_length },
+        lz77_length_uint: if lz77_enabled { .Some(uint_config) } else { .None },
+        context_map,
+        lz_dist_cluster,
+        lz_dist_cluster_only,
+        log_alpha_size: 15,
+        uint_configs,
+        codes,
+    }
+}
+
+// ── HybridUint ──────────────────────────────────────────────────────────────────────────────
+
+test "hybrid uint max bits for symbol" {
+    let config420: HybridUint = HybridUint.new(4, 2, 0)
+    assert config420.max_bits_for_symbol(0) == 0
+    assert config420.max_bits_for_symbol(1) == 1
+    assert config420.max_bits_for_symbol(15) == 4
+    assert config420.max_bits_for_symbol(16) == 5
+    assert config420.max_bits_for_symbol(19) == 5
+    assert config420.max_bits_for_symbol(20) == 6
+}
+
+test "hybrid uint read config n00 matches generic" {
+    let data: [u8] = [0x5a, 0xa5, 0x3c, 0xc3, 0xf0, 0x0f, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf1, 0x23, 0x45]
+    for exp in [0u32, 4u32] {
+        let cfg: HybridUint = HybridUint.new(exp, 0, 0)
+        assert cfg.is_config_n00(exp)
+        assert !cfg.is_config_n00(exp ^ 4)
+        for sym in 0..64u32 {
+            let br_ref: BitReader = BitReader.new(data)
+            let br_fast: BitReader = BitReader.new(data)
+            let fast: u32 = hybrid_read_config_n00(exp, sym, mut br_fast)?
+            let reference: u32 = cfg.read(sym, mut br_ref)?
+            assert fast == reference
+            assert br_fast.total_bits_read() == br_ref.total_bits_read()
+        }
+    }
+}
+
+test "hybrid uint decode invalid does not trap" {
+    let data: [u8] = [10, 75, 10, 75, 168, 139, 132, 255, 244]
+    let br: BitReader = BitReader.new(data)
+    br.skip_bits(1)?
+    let result: u32 = try {
+        let uint: HybridUint = HybridUint.decode(mut br, 15)?
+        uint.read(1022, mut br)?
+    } catch {
+        Error.InvalidUintConfig => 0,
+        Error.OutOfBounds { bytes: _ } => 0,
+        _ => 0,
+    }
+    assert result + 1 > 0
+}
+
+// ── Huffman ─────────────────────────────────────────────────────────────────────────────────
+
+test "huffman byte histogram" {
+    let codes: HuffmanCodes = byte_histogram()?
+    assert codes.max_symbol_for_cluster(0) == 255
+    let expected: [u8; 8] = [8, 13, 21, 34, 55, 89, 144, 233]
+    let bits: Vec<u8> = Vec.with_capacity(8)
+    for v in expected {
+        bits.push(v.reverse_bits())
+    }
+    let br: BitReader = BitReader.new(bits.view_of())
+    for e in expected {
+        assert codes.read(mut br, 0)? == e.to_u32()
+    }
+}
+
+test "huffman long code builds" {
+    let code: Vec<u8> = [
+        3u8, 6u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 7u8, 8u8, 7u8, 8u8, 7u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 9u8, 9u8, 8u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+        9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+        9u8, 9u8, 9u8, 9u8, 9u8, 8u8, 9u8, 9u8, 8u8, 9u8, 9u8, 9u8, 9u8, 9u8, 8u8, 9u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8,
+        8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8,
+        8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 7u8, 7u8, 7u8, 7u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 7u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8, 8u8,
+        8u8, 8u8, 8u8, 8u8, 8u8, 9u8, 8u8, 9u8, 8u8, 8u8, 8u8, 8u8, 9u8, 9u8, 9u8, 9u8, 8u8, 8u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 8u8, 9u8, 9u8, 9u8, 9u8,
+        9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+        9u8, 9u8, 9u8, 9u8, 9u8, 10u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 10u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+        9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 8u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 6u8, 10u8, 7u8, 9u8, 9u8, 11u8, 12u8, 12u8]
+    let table: Vec<TableEntry> = build_table(8, code.view_of())?
+    assert table.len() == 414
+}
+
+test "huffman simple table duplicate symbols rejected" {
+    let data: [u8] = [0b00000101, 0b00000000, 0b00000000]
+    let br: BitReader = BitReader.new(data)
+    let rejected: bool = try {
+        let _ = HuffmanTable.decode(256, mut br)?
+        false
+    } catch { Error.InvalidHuffman => true, _ => false }
+    assert rejected
+}
+
+test "huffman code lengths underflow does not trap" {
+    let lengths: [u8] = [2, 0, 0, 0, 0, 4, 3, 4, 3, 0, 0, 4, 4, 4, 0, 0, 4, 3]
+    let data: [u8] = [0xff, 0xff, 0x7f, 0x7a]
+    let br: BitReader = BitReader.new(data)
+    let ran: bool = try {
+        let _ = decode_huffman_code_lengths(lengths, 1791, mut br)?
+        true
+    } catch { _ => true }
+    assert ran
+}
+
+// ── ANS ─────────────────────────────────────────────────────────────────────────────────────
+
+test "ans single symbol" {
+    let data: [u8] = [0b00100101, 0b01]
+    let br: BitReader = BitReader.new(data)
+    let codes: AnsCodes = AnsCodes.decode(1, 5, mut br)?
+    assert validate_ans_buckets(codes.buckets.view_of())
+    assert codes.buckets[20].dist == 4096u16
+    assert codes.single_symbol(0) is .Some(20)
+
+    let data2: [u8] = [0b00101101, 0b000]
+    let br2: BitReader = BitReader.new(data2)
+    let rejected: bool = try {
+        let _ = AnsCodes.decode(1, 5, mut br2)?
+        false
+    } catch { Error.InvalidAnsHistogram => true, _ => false }
+    assert rejected
+}
+
+test "ans two symbols" {
+    let data: [u8] = [0b10011111, 0b10010010, 0b00000000, 0b00010]
+    let br: BitReader = BitReader.new(data)
+    let codes: AnsCodes = AnsCodes.decode(1, 5, mut br)?
+    assert validate_ans_buckets(codes.buckets.view_of())
+    assert codes.buckets[10].dist == 256u16
+    assert codes.buckets[20].dist == 3840u16
+}
+
+test "ans decode arbitrary bytes does not trap" {
+    let state: u64 = 0x12345678
+    let validated: u32 = 0
+    for _ in 0..32 {
+        state = lcg_next(state)
+        let len: u64 = (state % 32) + 1
+        let buf: Vec<u8> = Vec.with_capacity(len)
+        for _ in 0..len {
+            state = lcg_next(state)
+            buf.push((state >> 33).to_u8())
+        }
+        let br: BitReader = BitReader.new(buf.view_of())
+        for _ in 0..16 {
+            let outcome: u32 = try {
+                let codes: AnsCodes = AnsCodes.decode(1, 8, mut br)?
+                assert validate_ans_buckets(codes.buckets.view_of())
+                validated += 1
+                0
+            } catch {
+                Error.OutOfBounds { bytes: _ } => 2,
+                _ => 1,
+            }
+            if outcome == 2 { break }
+        }
+    }
+    assert validated > 0
+}
+
+// ── Context map ─────────────────────────────────────────────────────────────────────────────
+
+test "context map simple" {
+    let data: [u8] = [0x25, 0x07]
+    let br: BitReader = BitReader.new(data)
+    let scratch: Vec<u32> = Vec.new()
+    let map: Vec<u8> = decode_context_map(4, mut br, mut scratch)?
+    assert map.len() == 4
+    assert map[0] == 0 && map[1] == 1 && map[2] == 2 && map[3] == 3
+}
+
+test "context map hole rejected" {
+    let data: [u8] = [0x45, 0x00]
+    let br: BitReader = BitReader.new(data)
+    let scratch: Vec<u32> = Vec.new()
+    let rejected: bool = try {
+        let _ = decode_context_map(2, mut br, mut scratch)?
+        false
+    } catch { Error.InvalidContextMapHole => true, _ => false }
+    assert rejected
+}
+
+// ── Histograms / LZ77 / RLE ─────────────────────────────────────────────────────────────────
+
+test "histograms max num bits" {
+    let uint_config: HybridUint = HybridUint.new(4, 2, 0)
+    let cmap: Vec<u8> = Vec.new()
+    cmap.push(0)
+    let uconfigs: Vec<HybridUint> = Vec.new()
+    uconfigs.push(uint_config)
+    let huff: HuffmanCodes = byte_histogram()?
+    let h: Histograms = make_histograms(false, 0, 0, 0, false, uint_config, move uconfigs, move cmap, Codes.Huffman(huff))
+    assert h.max_num_bits() == 32
+
+    // With LZ77 enabled and min_symbol = 16, non-LZ symbols are restricted to < 16.
+    let cmap2: Vec<u8> = Vec.new()
+    cmap2.push(0)
+    cmap2.push(0)
+    let uconfigs2: Vec<HybridUint> = Vec.new()
+    uconfigs2.push(uint_config)
+    uconfigs2.push(uint_config)
+    let huff2: HuffmanCodes = byte_histogram()?
+    let h2: Histograms = make_histograms(true, 16, 3, 1, true, uint_config, move uconfigs2, move cmap2, Codes.Huffman(huff2))
+    assert h2.max_num_bits() == 4
+
+    // If the distance cluster is shared with data contexts, it must not be skipped.
+    h2.lz_dist_cluster = 0
+    h2.lz_dist_cluster_only = false
+    let uconfigs3: Vec<HybridUint> = Vec.new()
+    uconfigs3.push(uint_config)
+    h2.uint_configs = uconfigs3
+    assert h2.max_num_bits() == 4
+}
+
+test "lz77 row run exceeding window size" {
+    let uint_config: HybridUint = HybridUint.new(4, 2, 0)
+    let cmap: Vec<u8> = Vec.new()
+    cmap.push(0)
+    cmap.push(0)
+    let uconfigs: Vec<HybridUint> = Vec.new()
+    uconfigs.push(uint_config)
+    let huff: HuffmanCodes = byte_histogram()?
+    let h: Histograms = make_histograms(true, 16, 3, 0, false, uint_config, move uconfigs, move cmap, Codes.Huffman(huff))
+
+    let bits: Vec<u8> = [6u8.reverse_bits(), 8u8.reverse_bits()]
+    let br: BitReader = BitReader.new(bits.view_of())
+    let reader: SymbolReader = SymbolReader {
+        lz77_enabled: true,
+        lz77: Lz77State {
+            min_symbol: 16,
+            min_length: 3,
+            dist_multiplier: 0,
+            window: [4u32],
+            num_to_copy: LZ77_WINDOW_SIZE.to_u32() + 5,
+            copy_pos: 0,
+            num_decoded: 1,
+        },
+        ans_reader: AnsReader.new_unused(),
+        arithmetic_overflow: false,
+    }
+    let row: Vec<i32> = Vec.with_capacity(LZ77_WINDOW_SIZE + 7)
+    for _ in 0..(LZ77_WINDOW_SIZE + 7) { row.push(0) }
+    reader.read_signed_clustered_row(h, mut br, 0, mut row.view_of_mut())?
+    for i in 0..(LZ77_WINDOW_SIZE + 5) {
+        assert row[i] == 2
+    }
+    assert row[LZ77_WINDOW_SIZE + 5] == 3
+    assert row[LZ77_WINDOW_SIZE + 6] == 4
+}
+
+test "lz77 apply copy and pull symbol" {
+    let s: Lz77State = Lz77State {
+        min_symbol: 16,
+        min_length: 3,
+        dist_multiplier: 0,
+        window: Vec.new(),
+        num_to_copy: 0,
+        copy_pos: 0,
+        num_decoded: 0,
+    }
+    s.push_decoded_symbol(10)
+    s.push_decoded_symbol(20)
+    s.push_decoded_symbol(30)
+    assert s.num_decoded == 3
+    s.apply_copy(0, 2)
+    assert s.num_to_copy == 2
+    assert s.copy_pos == 2
+    let sym1: u32 = s.pull_symbol() ?? 0
+    assert sym1 == 30
+    s.push_decoded_symbol(sym1)
+    let sym2: u32 = s.pull_symbol() ?? 0
+    assert sym2 == 30
+    s.push_decoded_symbol(sym2)
+    assert s.pull_symbol() is .None
+    assert s.num_to_copy == 0
+}
+
+test "histograms is rle" {
+    let uint_config: HybridUint = HybridUint.new(0, 0, 0)
+    let cmap: Vec<u8> = Vec.new()
+    cmap.push(0)
+    cmap.push(0)
+    let uconfigs: Vec<HybridUint> = Vec.new()
+    uconfigs.push(uint_config)
+    let huff: HuffmanCodes = single_symbol_huff(1)
+    let h: Histograms = make_histograms(true, 16, 3, 0, false, uint_config, move uconfigs, move cmap, Codes.Huffman(huff))
+    assert h.is_rle()
+    h.lz77_params = Lz77Params { enabled: false, min_symbol: 0, min_length: 0 }
+    assert !h.is_rle()
+}
+
+test "histograms decode huffman and symbol reader" {
+    let data: [u8] = [0x7e, 0x28, 0x05]
+    let br: BitReader = BitReader.new(data)
+    let scratch: Vec<u32> = Vec.new()
+    let h: Histograms = Histograms.decode(1, mut br, false, mut scratch)?
+    assert h.codes_kind() == 0
+    assert h.num_histograms() == 1
+    assert h.map_context_to_cluster(0) == 0
+    assert h.uint(0).split_exponent == 15
+    assert h.uint(0).split_token == 32768
+    assert h.can_use_config_420_fast_path() == false
+    let reader: SymbolReader = SymbolReader.new(h, mut br, .None, mut scratch)?
+    assert !reader.has_lz77()
+    assert reader.read_unsigned(h, mut br, 0)? == 0
+    assert reader.read_unsigned(h, mut br, 0)? == 1
+    reader.check_final_state(h, mut br)?
+}
+
+test "histograms decode ans and symbol reader" {
+    let data: [u8] = [0xd0, 0x92, 0x00, 0x00, 0x26, 0x00, 0x00, 0x00]
+    let br: BitReader = BitReader.new(data)
+    let scratch: Vec<u32> = Vec.new()
+    let h: Histograms = Histograms.decode(1, mut br, false, mut scratch)?
+    assert h.codes_kind() == 1
+    assert h.num_histograms() == 1
+    assert h.single_symbol(0) is .Some(20)
+    assert h.uint(0).split_exponent == 5
+    let reader: SymbolReader = SymbolReader.new(h, mut br, .None, mut scratch)?
+    assert reader.read_unsigned(h, mut br, 0)? == 20
+}
+
+test "decode varint16" {
+    let data0: [u8] = [0x00]
+    let br0: BitReader = BitReader.new(data0)
+    assert decode_varint16(mut br0)? == 0
+    let data1: [u8] = [0x01]
+    let br1: BitReader = BitReader.new(data1)
+    assert decode_varint16(mut br1)? == 1
+}
