@@ -1,0 +1,672 @@
+namespace jxl
+
+// Compressed ICC profile decoding (ISO/IEC 18181-2 Annex C).
+// Port of jxl-rs `jxl/src/icc/{mod.rs,header.rs,stream.rs,tag.rs}`
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+//
+// jxl-rs uses `std::io::Cursor`/`Read`/`Write` over byte buffers; this port
+// uses `IccStream` over a byte slice with explicit big-endian shifts.
+
+priv const ICC_CONTEXTS: u64 = 41
+priv const ICC_HEADER_SIZE: u64 = 128
+priv const PREAMBLE_SIZE: u64 = 20
+
+// 4-character ICC tag signatures ("rTRC", "rXYZ", ...).
+priv const ICC_COMMON_TAGS: [[u8; 4]; 19] = [
+    ['r', 'T', 'R', 'C'],
+    ['r', 'X', 'Y', 'Z'],
+    ['c', 'p', 'r', 't'],
+    ['w', 't', 'p', 't'],
+    ['b', 'k', 'p', 't'],
+    ['r', 'X', 'Y', 'Z'],
+    ['g', 'X', 'Y', 'Z'],
+    ['b', 'X', 'Y', 'Z'],
+    ['k', 'X', 'Y', 'Z'],
+    ['r', 'T', 'R', 'C'],
+    ['g', 'T', 'R', 'C'],
+    ['b', 'T', 'R', 'C'],
+    ['k', 'T', 'R', 'C'],
+    ['c', 'h', 'a', 'd'],
+    ['d', 'e', 's', 'c'],
+    ['c', 'h', 'r', 'm'],
+    ['d', 'm', 'n', 'd'],
+    ['d', 'm', 'd', 'd'],
+    ['l', 'u', 'm', 'i'],
+]
+
+// 4-character ICC data type signatures ("XYZ ", "desc", ...).
+priv const ICC_COMMON_DATA: [[u8; 4]; 8] = [
+    ['X', 'Y', 'Z', ' '],
+    ['d', 'e', 's', 'c'],
+    ['t', 'e', 'x', 't'],
+    ['m', 'l', 'u', 'c'],
+    ['p', 'a', 'r', 'a'],
+    ['c', 'u', 'r', 'v'],
+    ['s', 'f', '3', '2'],
+    ['g', 'b', 'd', ' '],
+]
+
+priv const ICC_MNTR_RGB_XYZ: [u8; 12] = ['m', 'n', 't', 'r', 'R', 'G', 'B', ' ', 'X', 'Y', 'Z', ' ']
+priv const ICC_ACSP: [u8; 4] = ['a', 'c', 's', 'p']
+
+/// Level 5 allows ICC profiles of up to 2^22 bytes, Level 10 up to 2^28.
+priv fn icc_max_icc_size(level5_limits: bool) -> u64 {
+    if level5_limits { 1u64 << 22 } else { 1u64 << 28 }
+}
+
+/// A read cursor over an ICC byte buffer.
+/// Port of jxl-rs `jxl/src/icc/stream.rs` `IccStream`.
+pub struct IccStream {
+    data: [u8],
+    bytes_read: u64,
+}
+
+pub fn IccStream.new(data: [u8]) -> IccStream {
+    IccStream { data, bytes_read: 0 }
+}
+
+pub fn IccStream.len(s: IccStream) -> u64 {
+    s.data.len()
+}
+
+pub fn IccStream.bytes_read(s: IccStream) -> u64 {
+    s.bytes_read
+}
+
+pub fn IccStream.remaining_bytes(s: IccStream) -> u64 {
+    s.len() - s.bytes_read
+}
+
+pub fn IccStream.read_one(mut s: IccStream) -> u8 fails { Error } {
+    if s.remaining_bytes() == 0 {
+        fail Error.IccEndOfStream
+    }
+    s.bytes_read += 1
+    s.data[s.bytes_read - 1]
+}
+
+pub fn IccStream.read_exact(mut s: IccStream, mut buf: [u8]) -> () fails { Error } {
+    if buf.len() > s.remaining_bytes() {
+        fail Error.IccEndOfStream
+    }
+    for i in 0..buf.len() {
+        buf[i] = s.read_one()?
+    }
+}
+
+pub fn IccStream.read_to_vec_exact(mut s: IccStream, len: u64) -> Vec<u8> fails { Error } {
+    if len > s.remaining_bytes() {
+        fail Error.IccEndOfStream
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len {
+        out.push(s.read_one()?)
+    }
+    out
+}
+
+pub fn IccStream.copy_bytes(mut s: IccStream, mut writer: Vec<u8>, len: u64) -> () fails { Error } {
+    if len > s.remaining_bytes() {
+        fail Error.IccEndOfStream
+    }
+    for _ in 0..len {
+        let b: u8 = s.read_one()?
+        writer.push(b)
+    }
+}
+
+pub fn IccStream.read_varint(mut s: IccStream) -> u64 fails { Error } {
+    icc_read_varint_from_reader(mut s)?
+}
+
+/// Checks that every byte of the stream was consumed.
+/// Port of jxl-rs `jxl/src/icc/stream.rs` `IccStream::finalize`.
+pub fn IccStream.finalize(s: IccStream) -> () fails { Error } {
+    if s.bytes_read != s.len() {
+        fail Error.InvalidIccStream
+    }
+}
+
+/// Reads a variable-length unsigned integer (7 bits per byte, 0x80 continues).
+/// Port of jxl-rs `jxl/src/icc/stream.rs` `read_varint_from_reader`.
+pub fn icc_read_varint_from_reader(mut stream: IccStream) -> u64 fails { Error } {
+    let value: u64 = 0
+    let shift: u32 = 0
+    while shift <= 56 {
+        let b: u8 = stream.read_one()?
+        value |= (b & 0x7f).to_u64() << shift
+        if (b & 0x80) == 0 {
+            return value
+        }
+        shift += 7
+    }
+    fail Error.InvalidIccStream
+}
+
+/// Port of jxl-rs `jxl/src/icc/mod.rs` `check_preamble`.
+///
+/// jxl-rs reports `Error::LevelLimitExceeded` when `output_size > max_size`;
+/// `jxl.Error` has no such variant, so this port reports `InvalidIccStream`.
+priv fn icc_check_preamble(
+    output_size: u64,
+    commands_size: u64,
+    bytes_read: u64,
+    total_len: u64,
+    level5_limits: bool,
+) -> () fails { Error } {
+    if bytes_read.saturating_add(commands_size) > total_len
+        || output_size.saturating_add(65536) < total_len {
+        fail Error.InvalidIccStream
+    }
+    let max_size: u64 = icc_max_icc_size(level5_limits)
+    if output_size > max_size {
+        fail Error.InvalidIccStream
+    }
+}
+
+priv fn icc_is_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn icc_is_digit_dot_comma(b: u8) -> bool {
+    (b >= '0' && b <= '9') || b == '.' || b == ','
+}
+
+/// Port of jxl-rs `jxl/src/icc/mod.rs` `IncrementalIccReader::get_icc_ctx`.
+priv fn icc_get_ctx(out_len: u64, prev_bytes: [u8; 2]) -> u64 {
+    if out_len <= ICC_HEADER_SIZE {
+        return 0
+    }
+    let b1: u8 = prev_bytes[0]
+    let b2: u8 = prev_bytes[1]
+
+    let p1: u64 = if icc_is_alpha(b1) {
+        0
+    } else if icc_is_digit_dot_comma(b1) {
+        1
+    } else if b1 <= 1 {
+        2 + b1.to_u64()
+    } else if b1 <= 15 {
+        4
+    } else if b1 >= 241 && b1 <= 254 {
+        5
+    } else if b1 == 255 {
+        6
+    } else {
+        7
+    }
+    let p2: u64 = if icc_is_alpha(b2) {
+        0
+    } else if icc_is_digit_dot_comma(b2) {
+        1
+    } else if b2 <= 15 {
+        2
+    } else if b2 >= 241 {
+        3
+    } else {
+        4
+    }
+
+    1 + p1 + 8 * p2
+}
+
+/// Port of jxl-rs `jxl/src/icc/header.rs` `predict_header`.
+priv fn icc_predict_header(idx: u64, output_size: u32, header: [u8]) -> u8 {
+    if idx <= 3 {
+        let shift: u32 = ((3 - idx) * 8).to_u32()
+        return ((output_size >> shift) & 0xff).to_u8()
+    }
+    if idx == 8 {
+        return 4
+    }
+    if idx >= 12 && idx <= 23 {
+        return ICC_MNTR_RGB_XYZ[idx - 12]
+    }
+    if idx >= 36 && idx <= 39 {
+        return ICC_ACSP[idx - 36]
+    }
+    // APPL
+    if (idx == 41 || idx == 42) && header[40] == 'A' {
+        return 'P'
+    }
+    if idx == 43 && header[40] == 'A' {
+        return 'L'
+    }
+    // MSFT
+    if idx == 41 && header[40] == 'M' {
+        return 'S'
+    }
+    if idx == 42 && header[40] == 'M' {
+        return 'F'
+    }
+    if idx == 43 && header[40] == 'M' {
+        return 'T'
+    }
+    // SGI_
+    if idx == 42 && header[40] == 'S' && header[41] == 'G' {
+        return 'I'
+    }
+    if idx == 43 && header[40] == 'S' && header[41] == 'G' {
+        return ' '
+    }
+    // SUNW
+    if idx == 42 && header[40] == 'S' && header[41] == 'U' {
+        return 'N'
+    }
+    if idx == 43 && header[40] == 'S' && header[41] == 'U' {
+        return 'W'
+    }
+    if idx == 70 {
+        return 246
+    }
+    if idx == 71 {
+        return 214
+    }
+    if idx == 73 {
+        return 1
+    }
+    if idx == 78 {
+        return 211
+    }
+    if idx == 79 {
+        return 45
+    }
+    if idx >= 80 && idx <= 83 {
+        return header[4 + idx - 80]
+    }
+    0
+}
+
+/// Port of jxl-rs `jxl/src/icc/header.rs` `read_header`.
+priv fn icc_read_header(mut data_stream: IccStream, output_size: u64) -> Vec<u8> fails { Error } {
+    let header_size: u64 = if output_size < ICC_HEADER_SIZE { output_size } else { ICC_HEADER_SIZE }
+    let header_data: Vec<u8> = data_stream.read_to_vec_exact(header_size)?
+
+    let profile: Vec<u8> = Vec.with_capacity(header_size)
+    for idx in 0..header_size {
+        let p: u8 = icc_predict_header(idx, output_size.to_u32(), header_data.view_of())
+        let sum: u32 = p.to_u32() + header_data[idx].to_u32()
+        profile.push((sum & 0xff).to_u8())
+    }
+    profile
+}
+
+priv fn icc_push_u32_be(mut v: Vec<u8>, x: u32) {
+    v.push(((x >> 24) & 0xff).to_u8())
+    v.push(((x >> 16) & 0xff).to_u8())
+    v.push(((x >> 8) & 0xff).to_u8())
+    v.push((x & 0xff).to_u8())
+}
+
+priv fn icc_push_tag(mut v: Vec<u8>, tag: [u8; 4]) {
+    v.push(tag[0])
+    v.push(tag[1])
+    v.push(tag[2])
+    v.push(tag[3])
+}
+
+priv fn icc_tag_is(tag: [u8; 4], a: u8, b: u8, c: u8, d: u8) -> bool {
+    tag[0] == a && tag[1] == b && tag[2] == c && tag[3] == d
+}
+
+/// Port of jxl-rs `jxl/src/icc/tag.rs` `read_tag_list`.
+priv fn icc_read_tag_list(
+    mut data_stream: IccStream,
+    mut commands_stream: IccStream,
+    mut decoded_profile: Vec<u8>,
+    num_tags: u32,
+    output_size: u64,
+) -> () fails { Error } {
+    // num_tags.checked_mul(12).and_then(|v| v.checked_add(ICC_HEADER_SIZE))
+    let prev_tagstart_u64: u64 = num_tags.to_u64() * 12 + ICC_HEADER_SIZE
+    if prev_tagstart_u64 > 4294967295 {
+        fail Error.InvalidIccStream
+    }
+    let prev_tagstart: u32 = prev_tagstart_u64.to_u32()
+    let prev_tagsize: u32 = 0
+
+    while commands_stream.remaining_bytes() > 0 {
+        let command: u8 = commands_stream.read_one()?
+        let tagcode: u8 = command & 63
+        if tagcode == 0 {
+            return
+        }
+
+        let tag: [u8; 4] = if tagcode == 1 {
+            let t: [u8; 4] = [0, 0, 0, 0]
+            data_stream.read_exact(mut t)?
+            t
+        } else if tagcode >= 2 && tagcode <= 20 {
+            ICC_COMMON_TAGS[tagcode - 2]
+        } else {
+            fail Error.InvalidIccStream
+        }
+
+        let tagstart: u32 = if (command & 64) == 0 {
+            let sum: u64 = prev_tagstart.to_u64() + prev_tagsize.to_u64()
+            if sum > 4294967295 {
+                fail Error.InvalidIccStream
+            }
+            sum.to_u32()
+        } else {
+            let v: u64 = icc_read_varint_from_reader(mut commands_stream)?
+            if v > 4294967295 {
+                fail Error.InvalidIccStream
+            }
+            v.to_u32()
+        }
+
+        let tagsize: u32 = if (command & 128) != 0 {
+            let v: u64 = icc_read_varint_from_reader(mut commands_stream)?
+            if v > 4294967295 {
+                fail Error.InvalidIccStream
+            }
+            v.to_u32()
+        } else if icc_tag_is(tag, 'r', 'X', 'Y', 'Z')
+            || icc_tag_is(tag, 'g', 'X', 'Y', 'Z')
+            || icc_tag_is(tag, 'b', 'X', 'Y', 'Z')
+            || icc_tag_is(tag, 'k', 'X', 'Y', 'Z')
+            || icc_tag_is(tag, 'w', 't', 'p', 't')
+            || icc_tag_is(tag, 'b', 'k', 'p', 't')
+            || icc_tag_is(tag, 'l', 'u', 'm', 'i') {
+            20
+        } else {
+            prev_tagsize
+        }
+
+        if tagstart.to_u64() + tagsize.to_u64() > output_size {
+            fail Error.InvalidIccStream
+        }
+
+        prev_tagstart = tagstart
+        prev_tagsize = tagsize
+
+        let tagstart_plus_size: u32 = (tagstart.to_u64() + tagsize.to_u64()).to_u32()
+        let tagstart_plus_size_x2: u32 = (tagstart.to_u64() + tagsize.to_u64() * 2).to_u32()
+
+        icc_push_tag(mut decoded_profile, tag)
+        icc_push_u32_be(mut decoded_profile, tagstart)
+        icc_push_u32_be(mut decoded_profile, tagsize)
+        if tagcode == 2 {
+            icc_push_tag(mut decoded_profile, ['g', 'T', 'R', 'C'])
+            icc_push_u32_be(mut decoded_profile, tagstart)
+            icc_push_u32_be(mut decoded_profile, tagsize)
+            icc_push_tag(mut decoded_profile, ['b', 'T', 'R', 'C'])
+            icc_push_u32_be(mut decoded_profile, tagstart)
+            icc_push_u32_be(mut decoded_profile, tagsize)
+        } else if tagcode == 3 {
+            icc_push_tag(mut decoded_profile, ['g', 'X', 'Y', 'Z'])
+            icc_push_u32_be(mut decoded_profile, tagstart_plus_size)
+            icc_push_u32_be(mut decoded_profile, tagsize)
+            icc_push_tag(mut decoded_profile, ['b', 'X', 'Y', 'Z'])
+            icc_push_u32_be(mut decoded_profile, tagstart_plus_size_x2)
+            icc_push_u32_be(mut decoded_profile, tagsize)
+        }
+
+        if decoded_profile.len() > output_size {
+            fail Error.InvalidIccStream
+        }
+    }
+}
+
+/// Port of jxl-rs `jxl/src/icc/tag.rs` `shuffle_w2`.
+priv fn icc_shuffle_w2(bytes: [u8]) -> Vec<u8> {
+    let len: u64 = bytes.len()
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let height: u64 = len / 2
+    let odd: u64 = len % 2
+    for idx in 0..height {
+        out.push(bytes[idx])
+        out.push(bytes[idx + height + odd])
+    }
+    if odd != 0 {
+        out.push(bytes[height])
+    }
+    out
+}
+
+/// Port of jxl-rs `jxl/src/icc/tag.rs` `shuffle_w4`.
+priv fn icc_shuffle_w4(bytes: [u8]) -> Vec<u8> {
+    let len: u64 = bytes.len()
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let step: u64 = len / 4
+    let wide_count: u64 = len % 4
+    for idx in 0..step {
+        let base: u64 = idx
+        for _ in 0..wide_count {
+            out.push(bytes[base])
+            base += step + 1
+        }
+        for _ in wide_count..4 {
+            out.push(bytes[base])
+            base += step
+        }
+    }
+    for idx in 0..wide_count {
+        let k: u64 = idx + 1
+        out.push(bytes[(step + 1) * k - 1])
+    }
+    out
+}
+
+/// Port of jxl-rs `jxl/src/icc/tag.rs` `read_single_command`, command 4.
+priv fn icc_read_single_command_4(
+    mut data_stream: IccStream,
+    mut commands_stream: IccStream,
+    mut decoded_profile: Vec<u8>,
+) -> () fails { Error } {
+    let flags: u8 = try {
+        commands_stream.read_one()?
+    } catch {
+        _ => fail Error.InvalidIccStream
+    }
+    let width: u64 = ((flags & 3) + 1).to_u64()
+    let order: u32 = ((flags >> 2) & 3).to_u32()
+    if width == 3 || order == 3 {
+        fail Error.InvalidIccStream
+    }
+
+    let stride: u64 = if (flags & 16) == 0 {
+        width
+    } else {
+        let s: u64 = icc_read_varint_from_reader(mut commands_stream)?
+        if s < width {
+            fail Error.InvalidIccStream
+        }
+        s
+    }
+    let stride_x4: u64 = stride.saturating_mul(4)
+    if stride_x4 >= decoded_profile.len() {
+        fail Error.InvalidIccStream
+    }
+
+    let num: u64 = icc_read_varint_from_reader(mut commands_stream)?
+    let raw: Vec<u8> = data_stream.read_to_vec_exact(num)?
+    let bytes: Vec<u8> = if width == 1 {
+        raw
+    } else if width == 2 {
+        icc_shuffle_w2(raw.view_of())
+    } else {
+        icc_shuffle_w4(raw.view_of())
+    }
+
+    let i: u64 = 0
+    while i < num {
+        let base_position: u64 = decoded_profile.len()
+
+        let prev: [u32; 3] = [0, 0, 0]
+        let count: u64 = order.to_u64() + 1
+        for j in 0..count {
+            let offset: u64 = base_position - stride * (j + 1)
+            let val: u32 = 0
+            for k in 0..width {
+                val = (val << 8) | decoded_profile[offset + k].to_u32()
+            }
+            prev[j] = val
+        }
+
+        let p: u32 = if order == 0 {
+            prev[0]
+        } else if order == 1 {
+            prev[0].wrapping_add(prev[0]).wrapping_sub(prev[1])
+        } else {
+            let diff: u32 = prev[0].wrapping_sub(prev[1])
+            diff.wrapping_add(diff).wrapping_add(diff).wrapping_add(prev[2])
+        }
+
+        let limit: u64 = if width < num - i { width } else { num - i }
+        for j in 0..limit {
+            let shift: u32 = ((width - 1 - j) * 8).to_u32()
+            let val: u32 = bytes[i + j].to_u32().wrapping_add(p >> shift)
+            decoded_profile.push((val & 0xff).to_u8())
+        }
+        i += width
+    }
+}
+
+/// Port of jxl-rs `jxl/src/icc/tag.rs` `read_single_command`.
+priv fn icc_read_single_command(
+    mut data_stream: IccStream,
+    mut commands_stream: IccStream,
+    mut decoded_profile: Vec<u8>,
+    command: u8,
+) -> () fails { Error } {
+    if command == 1 {
+        let num: u64 = icc_read_varint_from_reader(mut commands_stream)?
+        data_stream.copy_bytes(mut decoded_profile, num)?
+    } else if command == 2 || command == 3 {
+        let num: u64 = icc_read_varint_from_reader(mut commands_stream)?
+        let raw: Vec<u8> = data_stream.read_to_vec_exact(num)?
+        let bytes: Vec<u8> = if command == 2 {
+            icc_shuffle_w2(raw.view_of())
+        } else {
+            icc_shuffle_w4(raw.view_of())
+        }
+        for b in bytes {
+            decoded_profile.push(b)
+        }
+    } else if command == 4 {
+        icc_read_single_command_4(mut data_stream, mut commands_stream, mut decoded_profile)?
+    } else if command == 10 {
+        let tail: Vec<u8> = data_stream.read_to_vec_exact(12)?
+        icc_push_tag(mut decoded_profile, ['X', 'Y', 'Z', ' '])
+        for _ in 0..4 {
+            decoded_profile.push(0)
+        }
+        for b in tail {
+            decoded_profile.push(b)
+        }
+    } else if command >= 16 && command <= 23 {
+        let data: [u8; 4] = ICC_COMMON_DATA[command - 16]
+        icc_push_tag(mut decoded_profile, data)
+        for _ in 0..4 {
+            decoded_profile.push(0)
+        }
+    } else {
+        fail Error.InvalidIccStream
+    }
+}
+
+/// Port of jxl-rs `jxl/src/icc/mod.rs` `read_icc_inner`.
+priv fn icc_read_icc_inner(mut stream: IccStream, level5_limits: bool) -> Vec<u8> fails { Error } {
+    let output_size: u64 = stream.read_varint()?
+    let commands_size: u64 = stream.read_varint()?
+    icc_check_preamble(output_size, commands_size, stream.bytes_read(), stream.len(), level5_limits)?
+
+    // Extract command stream first.
+    let commands: Vec<u8> = stream.read_to_vec_exact(commands_size)?
+    let commands_stream: IccStream = IccStream.new(commands)
+    // `stream` contains the data stream from here.
+
+    // Decode ICC profile header.
+    let decoded_profile: Vec<u8> = icc_read_header(mut stream, output_size)?
+    if output_size <= ICC_HEADER_SIZE {
+        if commands_size != 0 {
+            fail Error.InvalidIccStream
+        }
+        return decoded_profile
+    }
+
+    // Decode tag list.
+    let v: u64 = icc_read_varint_from_reader(mut commands_stream)?
+    if v >= 1 {
+        let num_tags: u64 = v - 1
+        if (output_size - ICC_HEADER_SIZE) / 12 < num_tags {
+            fail Error.InvalidIccStream
+        }
+        icc_push_u32_be(mut decoded_profile, num_tags.to_u32())
+        icc_read_tag_list(mut stream, mut commands_stream, mut decoded_profile, num_tags.to_u32(), output_size)?
+    }
+
+    // Decode tag data. Does not run if the command stream ended during the tag list.
+    while commands_stream.remaining_bytes() > 0 {
+        let command: u8 = commands_stream.read_one()?
+        icc_read_single_command(mut stream, mut commands_stream, mut decoded_profile, command)?
+        if decoded_profile.len() > output_size {
+            fail Error.InvalidIccStream
+        }
+    }
+
+    // Validate output size.
+    if decoded_profile.len() != output_size {
+        fail Error.InvalidIccStream
+    }
+    decoded_profile
+}
+
+/// Checks the preamble decoded into the first `PREAMBLE_SIZE` bytes of `out_buf`.
+/// Port of jxl-rs `jxl/src/icc/mod.rs` `IncrementalIccReader::check_preamble`.
+priv fn icc_check_out_buf_preamble(out_buf: [u8], total_len: u64, level5_limits: bool) -> () fails { Error } {
+    let stream: IccStream = IccStream.new(out_buf)
+    let output_size: u64 = icc_read_varint_from_reader(mut stream) catch {
+        _ => fail Error.InvalidIccStream
+    }
+    let commands_size: u64 = icc_read_varint_from_reader(mut stream) catch {
+        _ => fail Error.InvalidIccStream
+    }
+    icc_check_preamble(output_size, commands_size, stream.bytes_read(), total_len, level5_limits)?
+}
+
+/// Decodes a compressed ICC profile from the bitstream (ISO/IEC 18181-2 Annex C).
+///
+/// One-shot equivalent of jxl-rs `IncrementalIccReader::new`, followed by
+/// `read_one` for every byte, then `finalize`.
+/// Port of jxl-rs `jxl/src/icc/mod.rs`
+/// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+/// The caller is responsible for byte-aligning `br` afterwards.
+pub fn decode_icc_profile(mut br: BitReader, level5_limits: bool) -> Vec<u8> fails { Error } {
+    let len: u64 = read_varint(mut br)?
+    if len > icc_max_icc_size(false) + 65536 {
+        fail Error.InvalidIccStream
+    }
+
+    let lz77_scratch: Vec<u32> = Vec.new()
+    let histograms: Histograms = Histograms.decode(ICC_CONTEXTS, mut br, true, mut lz77_scratch)?
+    let reader: SymbolReader = SymbolReader.new(histograms, mut br, .None, mut lz77_scratch)?
+
+    let initial_alloc: u64 = if len < 65536 { len } else { 65536 }
+    let out_buf: Vec<u8> = Vec.with_capacity(initial_alloc)
+    let prev_bytes: [u8; 2] = [0, 0]
+
+    for _ in 0..len {
+        let ctx: u64 = icc_get_ctx(out_buf.len(), prev_bytes)
+        let sym: u32 = reader.read_unsigned(histograms, mut br, ctx)?
+        reader.check_for_error()?
+        if sym >= 256 {
+            fail Error.InvalidIccStream
+        }
+        let b: u8 = sym.to_u8()
+        out_buf.push(b)
+        prev_bytes = [b, prev_bytes[0]]
+        if len > PREAMBLE_SIZE && out_buf.len() == PREAMBLE_SIZE {
+            icc_check_out_buf_preamble(out_buf.view_of(), len, level5_limits)?
+        }
+    }
+
+    reader.check_final_state(histograms, mut br)?
+
+    let stream: IccStream = IccStream.new(out_buf)
+    let profile: Vec<u8> = icc_read_icc_inner(mut stream, level5_limits)?
+    stream.finalize()?
+    profile
+}

@@ -1,0 +1,598 @@
+namespace jxl
+
+// Tests for the compressed ICC profile decoder ported from jxl-rs `jxl/src/icc/`.
+
+test "icc read varint from reader small values" {
+    let data0: [u8] = [0x00]
+    let s0: IccStream = IccStream.new(data0)
+    assert icc_read_varint_from_reader(mut s0)? == 0
+    assert s0.bytes_read() == 1
+
+    let data1: [u8] = [0x05]
+    let s1: IccStream = IccStream.new(data1)
+    assert icc_read_varint_from_reader(mut s1)? == 5
+    assert s1.bytes_read() == 1
+
+    let data2: [u8] = [0x7f]
+    let s2: IccStream = IccStream.new(data2)
+    assert icc_read_varint_from_reader(mut s2)? == 127
+    assert s2.bytes_read() == 1
+
+    let data3: [u8] = [0x81, 0x01]
+    let s3: IccStream = IccStream.new(data3)
+    assert icc_read_varint_from_reader(mut s3)? == 129
+    assert s3.bytes_read() == 2
+
+    let data4: [u8] = [0xac, 0x02]
+    let s4: IccStream = IccStream.new(data4)
+    assert icc_read_varint_from_reader(mut s4)? == 300
+    assert s4.bytes_read() == 2
+
+    // Consecutive varints in one stream.
+    let data5: [u8] = [0x05, 0x81, 0x01]
+    let s5: IccStream = IccStream.new(data5)
+    assert icc_read_varint_from_reader(mut s5)? == 5
+    assert icc_read_varint_from_reader(mut s5)? == 129
+    assert s5.remaining_bytes() == 0
+}
+
+test "icc read varint from reader limits and errors" {
+    // Maximum shift: 9 bytes, last contributes bits 56..62.
+    let max_data: [u8] = [0x81, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01]
+    let s: IccStream = IccStream.new(max_data)
+    assert icc_read_varint_from_reader(mut s)? == 72057594037927937
+    assert s.bytes_read() == 9
+
+    // More than 9 continuation bytes runs past shift 56 and is rejected.
+    let too_long: [u8] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00]
+    let s2: IccStream = IccStream.new(too_long)
+    let rejected: bool = try {
+        let _ = icc_read_varint_from_reader(mut s2)?
+        false
+    } catch {
+        Error.InvalidIccStream => true,
+        _ => false
+    }
+    assert(rejected)
+
+    // A truncated varint reports IccEndOfStream.
+    let truncated: [u8] = [0x81]
+    let s3: IccStream = IccStream.new(truncated)
+    let truncated_err: bool = try {
+        let _ = icc_read_varint_from_reader(mut s3)?
+        false
+    } catch {
+        Error.IccEndOfStream => true,
+        _ => false
+    }
+    assert(truncated_err)
+}
+
+test "icc stream read helpers and finalize" {
+    let data: [u8] = [1, 2, 3, 4, 5]
+    let s: IccStream = IccStream.new(data)
+    assert s.len() == 5
+    assert s.remaining_bytes() == 5
+
+    let head: Vec<u8> = s.read_to_vec_exact(2)?
+    assert head.len() == 2 && head[0] == 1 && head[1] == 2
+    assert s.read_one()? == 3
+
+    let buf: [u8; 2] = [0, 0]
+    s.read_exact(mut buf)?
+    assert buf[0] == 4 && buf[1] == 5
+    assert s.remaining_bytes() == 0
+    s.finalize()?
+
+    // Finalize fails when bytes remain.
+    let s2: IccStream = IccStream.new(data)
+    let unconsumed: bool = try {
+        s2.finalize()?
+        false
+    } catch {
+        Error.InvalidIccStream => true,
+        _ => false
+    }
+    assert(unconsumed)
+
+    // Reading past the end reports IccEndOfStream.
+    let s3: IccStream = IccStream.new(data)
+    let past_end: bool = try {
+        let _ = s3.read_to_vec_exact(6)?
+        false
+    } catch {
+        Error.IccEndOfStream => true,
+        _ => false
+    }
+    assert(past_end)
+
+    // copy_bytes appends the requested prefix.
+    let out: Vec<u8> = Vec.new()
+    let s4: IccStream = IccStream.new(data)
+    s4.copy_bytes(mut out, 3)?
+    assert out.len() == 3 && out[0] == 1 && out[1] == 2 && out[2] == 3
+}
+
+test "icc get context from previous bytes" {
+    let zero: [u8; 2] = [0, 0]
+    // Context 0 for the first 129 output bytes (out_buf.len() <= 128).
+    assert icc_get_ctx(0, zero) == 0
+    assert icc_get_ctx(128, zero) == 0
+    // b1=0 -> p1=2, b2=0 -> p2=2.
+    assert icc_get_ctx(129, zero) == 19
+
+    // Letters.
+    let letters: [u8; 2] = ['a', 'Z']
+    assert icc_get_ctx(200, letters) == 1
+    assert icc_get_ctx(200, ['z', 'A']) == 1
+
+    // Digits, '.' and ','.
+    let digits: [u8; 2] = ['0', '.']
+    assert icc_get_ctx(200, digits) == 10
+    assert icc_get_ctx(200, [',', '9']) == 10
+
+    // b1=1 -> p1=3; b1=2..=15 -> p1=4.
+    assert icc_get_ctx(200, [1, 0]) == 1 + 3 + 8 * 2
+    assert icc_get_ctx(200, [2, 15]) == 1 + 4 + 8 * 2
+    assert icc_get_ctx(200, [15, 16]) == 1 + 4 + 8 * 4
+
+    // b1=241..=254 -> p1=5; 255 -> p1=6; other -> p1=7.
+    assert icc_get_ctx(200, [241, 241]) == 1 + 5 + 8 * 3
+    assert icc_get_ctx(200, [254, 255]) == 1 + 5 + 8 * 3
+    assert icc_get_ctx(200, [255, 255]) == 1 + 6 + 8 * 3
+    assert icc_get_ctx(200, [16, 16]) == 1 + 7 + 8 * 4
+    assert icc_get_ctx(200, [240, 240]) == 1 + 7 + 8 * 4
+}
+
+test "icc predict header fields" {
+    let header: [u8] = [10, 20, 30, 40, 50, 60, 70, 80]
+    assert icc_predict_header(0, 0x12345678, header) == 0x12
+    assert icc_predict_header(1, 0x12345678, header) == 0x34
+    assert icc_predict_header(2, 0x12345678, header) == 0x56
+    assert icc_predict_header(3, 0x12345678, header) == 0x78
+    assert icc_predict_header(4, 0x12345678, header) == 0
+    assert icc_predict_header(8, 0x12345678, header) == 4
+    assert icc_predict_header(12, 0x12345678, header) == 'm'
+    assert icc_predict_header(23, 0x12345678, header) == ' '
+    assert icc_predict_header(36, 0x12345678, header) == 'a'
+    assert icc_predict_header(39, 0x12345678, header) == 'p'
+    assert icc_predict_header(70, 0x12345678, header) == 246
+    assert icc_predict_header(71, 0x12345678, header) == 214
+    assert icc_predict_header(73, 0x12345678, header) == 1
+    assert icc_predict_header(78, 0x12345678, header) == 211
+    assert icc_predict_header(79, 0x12345678, header) == 45
+    assert icc_predict_header(80, 0x12345678, header) == 50
+    assert icc_predict_header(83, 0x12345678, header) == 80
+
+    // Vendor strings mirror header[40] / header[41].
+    let appl: [u8] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'A']
+    assert icc_predict_header(41, 128, appl) == 'P'
+    assert icc_predict_header(42, 128, appl) == 'P'
+    assert icc_predict_header(43, 128, appl) == 'L'
+
+    let msft: [u8] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'M']
+    assert icc_predict_header(41, 128, msft) == 'S'
+    assert icc_predict_header(42, 128, msft) == 'F'
+    assert icc_predict_header(43, 128, msft) == 'T'
+
+    let sgi: [u8] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'S', 'G']
+    assert icc_predict_header(42, 128, sgi) == 'I'
+    assert icc_predict_header(43, 128, sgi) == ' '
+
+    let sunw: [u8] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'S', 'U']
+    assert icc_predict_header(42, 128, sunw) == 'N'
+    assert icc_predict_header(43, 128, sunw) == 'W'
+}
+
+test "icc shuffle w2 and w4" {
+    let b2: [u8] = [0, 1, 2, 3]
+    let s2: Vec<u8> = icc_shuffle_w2(b2)
+    assert s2.len() == 4
+    assert s2[0] == 0 && s2[1] == 2 && s2[2] == 1 && s2[3] == 3
+
+    let b2_odd: [u8] = [0, 1, 2, 3, 4]
+    let s2o: Vec<u8> = icc_shuffle_w2(b2_odd)
+    assert s2o.len() == 5
+    assert s2o[0] == 0 && s2o[1] == 3 && s2o[2] == 1 && s2o[3] == 4 && s2o[4] == 2
+
+    let b4: [u8] = [0, 1, 2, 3, 4, 5, 6, 7]
+    let s4: Vec<u8> = icc_shuffle_w4(b4)
+    assert s4.len() == 8
+    assert s4[0] == 0 && s4[1] == 2 && s4[2] == 4 && s4[3] == 6
+    assert s4[4] == 1 && s4[5] == 3 && s4[6] == 5 && s4[7] == 7
+
+    // len=5: step=1, wide_count=1.
+    let b4_5: [u8] = [0, 1, 2, 3, 4]
+    let s4_5: Vec<u8> = icc_shuffle_w4(b4_5)
+    assert s4_5.len() == 5
+    assert s4_5[0] == 0 && s4_5[1] == 2 && s4_5[2] == 3 && s4_5[3] == 4 && s4_5[4] == 1
+
+    // len=6: step=1, wide_count=2.
+    let b4_6: [u8] = [0, 1, 2, 3, 4, 5]
+    let s4_6: Vec<u8> = icc_shuffle_w4(b4_6)
+    assert s4_6.len() == 6
+    assert s4_6[0] == 0 && s4_6[1] == 2 && s4_6[2] == 4 && s4_6[3] == 5
+    assert s4_6[4] == 1 && s4_6[5] == 3
+}
+
+test "icc read tag list expands common tags" {
+    // num_tags=2 -> initial prev_tagstart = 2*12 + 128 = 152.
+    // command 0x03: rXYZ, tagstart=152, tagsize=20; expands to rXYZ/gXYZ/bXYZ.
+    // command 0x41: tagcode 1 with explicit tagstart; literal "abcd"; tagsize=prev_tagsize=20.
+    // command 0x83: tagcode 3 with explicit tagsize 4; tagstart=prev_tagstart+prev_tagsize=220.
+    // command 0x00: end of tag list.
+    let data: [u8] = ['a', 'b', 'c', 'd']
+    let commands: [u8] = [0x03, 0x41, 0xc8, 0x01, 0x83, 0x04, 0x00]
+    let profile: Vec<u8> = Vec.new()
+    let ds: IccStream = IccStream.new(data)
+    let cs: IccStream = IccStream.new(commands)
+    icc_read_tag_list(mut ds, mut cs, mut profile, 2, 1024)?
+
+    assert profile.len() == 84
+    // rXYZ record.
+    assert profile[0] == 'r' && profile[1] == 'X' && profile[2] == 'Y' && profile[3] == 'Z'
+    assert profile[4] == 0 && profile[5] == 0 && profile[6] == 0 && profile[7] == 152
+    assert profile[8] == 0 && profile[9] == 0 && profile[10] == 0 && profile[11] == 20
+    // gXYZ record.
+    assert profile[12] == 'g' && profile[13] == 'X' && profile[14] == 'Y' && profile[15] == 'Z'
+    assert profile[16] == 0 && profile[17] == 0 && profile[18] == 0 && profile[19] == 172
+    assert profile[20] == 0 && profile[21] == 0 && profile[22] == 0 && profile[23] == 20
+    // bXYZ record.
+    assert profile[24] == 'b' && profile[25] == 'X' && profile[26] == 'Y' && profile[27] == 'Z'
+    assert profile[28] == 0 && profile[29] == 0 && profile[30] == 0 && profile[31] == 192
+    assert profile[32] == 0 && profile[33] == 0 && profile[34] == 0 && profile[35] == 20
+    // Literal "abcd" record with explicit start 200 and inherited size 20.
+    assert profile[36] == 'a' && profile[37] == 'b' && profile[38] == 'c' && profile[39] == 'd'
+    assert profile[40] == 0 && profile[41] == 0 && profile[42] == 0 && profile[43] == 200
+    assert profile[44] == 0 && profile[45] == 0 && profile[46] == 0 && profile[47] == 20
+    // Explicit tagsize 4 for the next rXYZ.
+    assert profile[48] == 'r' && profile[49] == 'X' && profile[50] == 'Y' && profile[51] == 'Z'
+    assert profile[52] == 0 && profile[53] == 0 && profile[54] == 0 && profile[55] == 220
+    assert profile[56] == 0 && profile[57] == 0 && profile[58] == 0 && profile[59] == 4
+    assert profile[60] == 'g' && profile[72] == 'b'
+    assert ds.remaining_bytes() == 0
+}
+
+test "icc read single command data and copies" {
+    // Command 1: copy `num` bytes from the data stream.
+    let commands1: [u8] = [0x04]
+    let data1: [u8] = [9, 8, 7, 6, 5]
+    let out1: Vec<u8> = Vec.new()
+    let cs1: IccStream = IccStream.new(commands1)
+    let ds1: IccStream = IccStream.new(data1)
+    icc_read_single_command(mut ds1, mut cs1, mut out1, 1)?
+    assert out1.len() == 4
+    assert out1[0] == 9 && out1[1] == 8 && out1[2] == 7 && out1[3] == 6
+    assert ds1.remaining_bytes() == 1
+
+    // Command 2: shuffle w2.
+    let commands2: [u8] = [0x04]
+    let data2: [u8] = [1, 2, 3, 4]
+    let out2: Vec<u8> = Vec.new()
+    let cs2: IccStream = IccStream.new(commands2)
+    let ds2: IccStream = IccStream.new(data2)
+    icc_read_single_command(mut ds2, mut cs2, mut out2, 2)?
+    assert out2.len() == 4
+    assert out2[0] == 1 && out2[1] == 3 && out2[2] == 2 && out2[3] == 4
+
+    // Command 3: shuffle w4.
+    let commands3: [u8] = [0x08]
+    let data3: [u8] = [0, 1, 2, 3, 4, 5, 6, 7]
+    let out3: Vec<u8> = Vec.new()
+    let cs3: IccStream = IccStream.new(commands3)
+    let ds3: IccStream = IccStream.new(data3)
+    icc_read_single_command(mut ds3, mut cs3, mut out3, 3)?
+    assert out3.len() == 8
+    assert out3[0] == 0 && out3[1] == 2 && out3[2] == 4 && out3[3] == 6
+    assert out3[4] == 1 && out3[5] == 3 && out3[6] == 5 && out3[7] == 7
+
+    // Command 10: "XYZ " + 4 zero bytes + 12 data bytes.
+    let commands10: [u8] = [0]
+    let data10: [u8] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    let out10: Vec<u8> = Vec.new()
+    let cs10: IccStream = IccStream.new(commands10)
+    let ds10: IccStream = IccStream.new(data10)
+    icc_read_single_command(mut ds10, mut cs10, mut out10, 10)?
+    assert out10.len() == 20
+    assert out10[0] == 'X' && out10[1] == 'Y' && out10[2] == 'Z' && out10[3] == ' '
+    assert out10[4] == 0 && out10[5] == 0 && out10[6] == 0 && out10[7] == 0
+    assert out10[8] == 1 && out10[19] == 12
+
+    // Commands 16..=23: COMMON_DATA entries followed by 4 zero bytes.
+    let commands16: [u8] = [0]
+    let data16: [u8] = [0]
+    let out16: Vec<u8> = Vec.new()
+    let cs16: IccStream = IccStream.new(commands16)
+    let ds16: IccStream = IccStream.new(data16)
+    icc_read_single_command(mut ds16, mut cs16, mut out16, 16)?
+    assert out16.len() == 8
+    assert out16[0] == 'X' && out16[1] == 'Y' && out16[2] == 'Z' && out16[3] == ' '
+    assert out16[4] == 0 && out16[7] == 0
+
+    let out23: Vec<u8> = Vec.new()
+    let cs23: IccStream = IccStream.new(commands16)
+    let ds23: IccStream = IccStream.new(data16)
+    icc_read_single_command(mut ds23, mut cs23, mut out23, 23)?
+    assert out23.len() == 8
+    assert out23[0] == 'g' && out23[1] == 'b' && out23[2] == 'd' && out23[3] == ' '
+    assert out23[7] == 0
+
+    // Unknown command.
+    let out24: Vec<u8> = Vec.new()
+    let cs24: IccStream = IccStream.new(commands16)
+    let ds24: IccStream = IccStream.new(data16)
+    let invalid: bool = try {
+        icc_read_single_command(mut ds24, mut cs24, mut out24, 24)?
+        false
+    } catch {
+        Error.InvalidIccStream => true,
+        _ => false
+    }
+    assert(invalid)
+}
+
+test "icc read single command png filter (command 4)" {
+    // width=1, order=0, stride=width=1. flags=0.
+    // profile[7]=80 -> 1+80=81; then profile[8]=81 -> 2+81=83.
+    let commands: [u8] = [0x00, 0x02]
+    let data: [u8] = [1, 2]
+    let profile: Vec<u8> = [10, 20, 30, 40, 50, 60, 70, 80]
+    let cs: IccStream = IccStream.new(commands)
+    let ds: IccStream = IccStream.new(data)
+    icc_read_single_command(mut ds, mut cs, mut profile, 4)?
+    assert profile.len() == 10
+    assert profile[8] == 81
+    assert profile[9] == 83
+
+    // width=1, order=1: p = 2*200 - 0 = 400; 50 + 400 = 450 -> 194.
+    let commands2: [u8] = [0x04, 0x01]
+    let data2: [u8] = [50]
+    let profile2: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 200]
+    let cs2: IccStream = IccStream.new(commands2)
+    let ds2: IccStream = IccStream.new(data2)
+    icc_read_single_command(mut ds2, mut cs2, mut profile2, 4)?
+    assert profile2.len() == 9
+    assert profile2[8] == 194
+
+    // width=4, order=0: p = 0xffffffff; 1 + (p >> 24) = 256 -> 0.
+    let commands3: [u8] = [0x03, 0x01]
+    let data3: [u8] = [1]
+    let profile3: Vec<u8> = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        255, 255, 255, 255,
+    ]
+    let cs3: IccStream = IccStream.new(commands3)
+    let ds3: IccStream = IccStream.new(data3)
+    icc_read_single_command(mut ds3, mut cs3, mut profile3, 4)?
+    assert profile3.len() == 21
+    assert profile3[20] == 0
+
+    // width=3 is invalid (flags bits 0..1 = 2).
+    let commands_bad_w: [u8] = [0x02, 0x01]
+    let data_bad: [u8] = [0]
+    let profile_bad: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let cs_bad_w: IccStream = IccStream.new(commands_bad_w)
+    let ds_bad_w: IccStream = IccStream.new(data_bad)
+    let bad_width: bool = try {
+        icc_read_single_command(mut ds_bad_w, mut cs_bad_w, mut profile_bad, 4)?
+        false
+    } catch {
+        Error.InvalidIccStream => true,
+        _ => false
+    }
+    assert(bad_width)
+
+    // order=3 is invalid (flags bits 2..3 = 3 -> flags = 12).
+    let commands_bad_o: [u8] = [0x0c, 0x01]
+    let profile_bad_o: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let cs_bad_o: IccStream = IccStream.new(commands_bad_o)
+    let ds_bad_o: IccStream = IccStream.new(data_bad)
+    let bad_order: bool = try {
+        icc_read_single_command(mut ds_bad_o, mut cs_bad_o, mut profile_bad_o, 4)?
+        false
+    } catch {
+        Error.InvalidIccStream => true,
+        _ => false
+    }
+    assert(bad_order)
+
+    // Explicit stride smaller than width.
+    let commands_bad_s: [u8] = [0x10, 0x00, 0x01]
+    let profile_bad_s: Vec<u8> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let cs_bad_s: IccStream = IccStream.new(commands_bad_s)
+    let ds_bad_s: IccStream = IccStream.new(data_bad)
+    let bad_stride: bool = try {
+        icc_read_single_command(mut ds_bad_s, mut cs_bad_s, mut profile_bad_s, 4)?
+        false
+    } catch {
+        Error.InvalidIccStream => true,
+        _ => false
+    }
+    assert(bad_stride)
+
+    // stride * 4 >= decoded_profile.len().
+    let commands_small: [u8] = [0x00, 0x01]
+    let profile_small: Vec<u8> = [0, 0, 0, 0]
+    let cs_small: IccStream = IccStream.new(commands_small)
+    let ds_small: IccStream = IccStream.new(data_bad)
+    let profile_too_small: bool = try {
+        icc_read_single_command(mut ds_small, mut cs_small, mut profile_small, 4)?
+        false
+    } catch {
+        Error.InvalidIccStream => true,
+        _ => false
+    }
+    assert(profile_too_small)
+}
+
+test "icc read inner decodes header-only profile" {
+    // output_size=128, commands_size=0, then 128 zero header bytes.
+    let data: Vec<u8> = Vec.with_capacity(131)
+    data.push(0x80)
+    data.push(0x01)
+    data.push(0x00)
+    for _ in 0..128 {
+        data.push(0)
+    }
+    let stream: IccStream = IccStream.new(data)
+    let profile: Vec<u8> = icc_read_icc_inner(mut stream, false)?
+    assert profile.len() == 128
+    assert profile[0] == 0 && profile[1] == 0 && profile[2] == 0 && profile[3] == 128
+    assert profile[8] == 4
+    assert profile[12] == 'm' && profile[13] == 'n' && profile[14] == 't' && profile[15] == 'r'
+    assert profile[16] == 'R' && profile[17] == 'G' && profile[18] == 'B' && profile[19] == ' '
+    assert profile[20] == 'X' && profile[21] == 'Y' && profile[22] == 'Z' && profile[23] == ' '
+    assert profile[36] == 'a' && profile[37] == 'c' && profile[38] == 's' && profile[39] == 'p'
+    assert profile[70] == 246 && profile[71] == 214
+    assert profile[73] == 1
+    assert profile[78] == 211 && profile[79] == 45
+    stream.finalize()?
+}
+
+test "icc read inner rejects commands for header-only profile" {
+    // output_size=128, commands_size=1, one command byte, then 128 header bytes.
+    let data: Vec<u8> = Vec.with_capacity(133)
+    data.push(0x80)
+    data.push(0x01)
+    data.push(0x01)
+    data.push(0x00)
+    for _ in 0..128 {
+        data.push(0)
+    }
+    let stream: IccStream = IccStream.new(data)
+    let rejected: bool = try {
+        let _ = icc_read_icc_inner(mut stream, false)?
+        false
+    } catch {
+        Error.InvalidIccStream => true,
+        _ => false
+    }
+    assert(rejected)
+}
+
+test "icc read inner decodes tag list and copy command" {
+    // output_size=160, commands_size=5.
+    // Commands: num_tags varint 2 (1 tag), command 4 ("cprt"), command 0 (end tag list),
+    // command 1 (copy), num varint 16.
+    // Data stream: 128 header bytes + 16 payload bytes.
+    let data: Vec<u8> = Vec.with_capacity(152)
+    data.push(0xa0)
+    data.push(0x01)
+    data.push(0x05)
+    data.push(0x02)
+    data.push(0x04)
+    data.push(0x00)
+    data.push(0x01)
+    data.push(0x10)
+    for _ in 0..128 {
+        data.push(0)
+    }
+    for i in 0..16 {
+        data.push((0x10 + i).to_u8())
+    }
+    let stream: IccStream = IccStream.new(data)
+    let profile: Vec<u8> = icc_read_icc_inner(mut stream, false)?
+    assert profile.len() == 160
+    assert profile[0] == 0 && profile[1] == 0 && profile[2] == 0 && profile[3] == 160
+    // num_tags big-endian.
+    assert profile[128] == 0 && profile[129] == 0 && profile[130] == 0 && profile[131] == 1
+    // "cprt", start 140, size 0.
+    assert profile[132] == 'c' && profile[133] == 'p' && profile[134] == 'r' && profile[135] == 't'
+    assert profile[136] == 0 && profile[137] == 0 && profile[138] == 0 && profile[139] == 140
+    assert profile[140] == 0 && profile[141] == 0 && profile[142] == 0 && profile[143] == 0
+    // Copied payload.
+    assert profile[144] == 0x10 && profile[145] == 0x11 && profile[159] == 0x1f
+    stream.finalize()?
+}
+
+test "icc check preamble enforces size limits" {
+    icc_check_preamble(100, 0, 2, 102, false)?
+
+    // Level 5 limit is 2^22, Level 10 limit is 2^28.
+    let level5_ok: bool = try {
+        icc_check_preamble((1u64 << 22) + 1, 0, 2, (1u64 << 22) + 3, true)?
+        false
+    } catch {
+        Error.InvalidIccStream => true,
+        _ => false
+    }
+    assert(level5_ok)
+    icc_check_preamble((1u64 << 22) + 1, 0, 2, (1u64 << 22) + 3, false)?
+
+    // bytes_read + commands_size > total_len.
+    let too_many_commands: bool = try {
+        icc_check_preamble(100, 10, 91, 100, false)?
+        false
+    } catch {
+        Error.InvalidIccStream => true,
+        _ => false
+    }
+    assert(too_many_commands)
+
+    // output_size + 65536 < total_len.
+    let too_small_output: bool = try {
+        icc_check_preamble(100, 0, 2, 100 + 65537 + 2, false)?
+        false
+    } catch {
+        Error.InvalidIccStream => true,
+        _ => false
+    }
+    assert(too_small_output)
+}
+
+test "decode icc profile rejects empty and truncated bitstreams" {
+    let empty_data: [u8; 0] = []
+    let br0: BitReader = BitReader.new(empty_data)
+    let empty_failed: bool = try {
+        let _ = decode_icc_profile(mut br0, false)?
+        false
+    } catch {
+        _ => true
+    }
+    assert(empty_failed)
+
+    let zero_data: [u8] = [0x00]
+    let br1: BitReader = BitReader.new(zero_data)
+    let zero_failed: bool = try {
+        let _ = decode_icc_profile(mut br1, false)?
+        false
+    } catch {
+        _ => true
+    }
+    assert(zero_failed)
+
+    let one_data: [u8] = [0xff]
+    let br2: BitReader = BitReader.new(one_data)
+    let one_failed: bool = try {
+        let _ = decode_icc_profile(mut br2, true)?
+        false
+    } catch {
+        _ => true
+    }
+    assert(one_failed)
+
+    let zeros: [u8; 64] = [0; 64]
+    let br3: BitReader = BitReader.new(zeros)
+    let zeros_failed: bool = try {
+        let _ = decode_icc_profile(mut br3, false)?
+        false
+    } catch {
+        _ => true
+    }
+    assert(zeros_failed)
+}
+
+test "decode icc profile rejects oversized length" {
+    // JXL varint bits: selector 3, 12 zero bits, then three 0xff octets -> a
+    // value far above max_icc_size(false) + 65536.
+    let data: [u8] = [0x03, 0xc0, 0xff, 0xff, 0xff, 0x01]
+    let br: BitReader = BitReader.new(data)
+    let rejected: bool = try {
+        let _ = decode_icc_profile(mut br, false)?
+        false
+    } catch {
+        Error.InvalidIccStream => true,
+        _ => false
+    }
+    assert(rejected)
+}
