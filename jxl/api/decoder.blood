@@ -12,6 +12,8 @@ pub struct DecodedImage {
     pub channels: u64,
     pub bit_depth: u32,
     pub data: Vec<u8>,
+    /// Embedded ICC profile, if the codestream carried one.
+    pub icc: Vec<u8>,
 }
 
 /// A decoded image: interleaved float samples (1 = grayscale, 3 = RGB, 4 = RGBA).
@@ -21,6 +23,8 @@ pub struct DecodedImageF32 {
     pub channels: u64,
     pub bit_depth: u32,
     pub data: Vec<f32>,
+    /// Embedded ICC profile, if the codestream carried one.
+    pub icc: Vec<u8>,
 }
 
 /// Converts float samples to 8-bit samples using the JPEG XL blue-noise dither.
@@ -34,7 +38,7 @@ pub fn decoded_f32_to_u8(img: DecodedImageF32) -> DecodedImage {
             }
         }
     }
-    DecodedImage { width: img.width, height: img.height, channels: img.channels, bit_depth: img.bit_depth, data: out }
+    DecodedImage { width: img.width, height: img.height, channels: img.channels, bit_depth: img.bit_depth, data: out, icc: img.icc.clone() }
 }
 
 /// Builds the FrameHeaderContext for the main image or its preview.
@@ -118,7 +122,13 @@ pub fn decode_codestream(data: [u8]) -> DecodedImage fails { Error } {
 pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 fails { Error } {
     let br: BitReader = BitReader.new(data)
     let file: FileHeader = read_file_header(mut br)?
-    if file.image_metadata.color_encoding.want_icc { fail Error.Unsupported }
+    let icc: Vec<u8> = if file.image_metadata.color_encoding.want_icc {
+        let p: Vec<u8> = decode_icc_profile(mut br, true)?
+        br.jump_to_byte_boundary()?
+        p
+    } else {
+        Vec.new()
+    }
     if file.image_metadata.have_preview { fail Error.Unsupported }
     let ctx: FrameHeaderContext = frame_header_context(file, false)
     let fh: FrameHeader = read_frame_header(mut br, ctx)?
@@ -127,13 +137,16 @@ pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 fails { Error } {
     if !fh.is_last { fail Error.Unsupported }
 
     let spans: Vec<SectionSpan> = read_frame_sections(data, mut br, fh)?
-    if spans.len() == 1 {
+    let out: DecodedImageF32 = if spans.len() == 1 {
         let section: [u8] = data[spans[0].start..spans[0].start + spans[0].len]
         let sbr: BitReader = BitReader.new(section)
-        return decode_single_section_f32(mut sbr, file, fh)?
+        decode_single_section_f32(mut sbr, file, fh)?
+    } else {
+        if !(fh.encoding is .VarDCT) { fail Error.Unsupported }
+        decode_vardct_frame_f32(data, file, fh, spans)?
     }
-    if !(fh.encoding is .VarDCT) { fail Error.Unsupported }
-    decode_vardct_frame_f32(data, file, fh, spans)?
+    out.icc = icc
+    out
 }
 
 /// Decodes a single-section frame (num_groups == 1 and num_passes == 1) to float samples.
@@ -141,13 +154,11 @@ pub fn decode_single_section_f32(mut br: BitReader, file: FileHeader, fh: FrameH
     if !(fh.encoding is .Modular) {
         return decode_single_section_vardct_f32(mut br, file, fh)?
     }
-    if fh.upsampling != 1 { fail Error.Unsupported }
     if !fh.is444() { fail Error.Unsupported }
     if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
     if file.image_metadata.xyb_encoded { fail Error.Unsupported }
     if fh.do_ycbcr { fail Error.Unsupported }
     if fh.needs_blending() { fail Error.Unsupported }
-    if !(file.image_metadata.orientation is .Identity) { fail Error.Unsupported }
 
     let feat: FrameFeatures = read_frame_features(mut br, fh)?
     if feat.has_splines {
@@ -254,15 +265,14 @@ pub fn describe_modular_header(codestream: [u8]) -> str fails { Error } {
 
 /// Decodes a single-section VarDCT frame to float samples.
 pub fn decode_single_section_vardct_f32(mut br: BitReader, file: FileHeader, fh: FrameHeader) -> DecodedImageF32 fails { Error } {
-    if fh.upsampling != 1 { fail Error.Unsupported }
     if !fh.is444() { fail Error.Unsupported }
     if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
     if fh.do_ycbcr { fail Error.Unsupported }
     if fh.needs_blending() { fail Error.Unsupported }
-    if !(file.image_metadata.orientation is .Identity) { fail Error.Unsupported }
     if fh.passes.num_passes != 1 { fail Error.Unsupported }
     if fh.num_groups() != 1 { fail Error.Unsupported }
-    if !(file.image_metadata.color_encoding.color_space is .RGB) { fail Error.Unsupported }
+    let cs: ColorSpace = file.image_metadata.color_encoding.color_space
+    if !(cs is .RGB) && !(cs is .Gray) { fail Error.Unsupported }
 
     let metadata: ImageMetadata = file.image_metadata
 
@@ -332,10 +342,10 @@ pub fn decode_single_section_vardct_f32(mut br: BitReader, file: FileHeader, fh:
     }
 
     // ── HF group 0 ────────────────────────────────────────────────────────────────────────────
-    let (suw, suh) = fh.size_upsampled()
+    let (cw, ch_) = fh.size()
     let pixels: Vec<ImageF32> = Vec.new()
     for c in 0..3u64 {
-        pixels.push(ImageF32.new(suw >> fh.hshift(c).to_u32(), suh >> fh.vshift(c).to_u32()))
+        pixels.push(ImageF32.new(cw >> fh.hshift(c).to_u32(), ch_ >> fh.vshift(c).to_u32()))
     }
     let pass_bits: Vec<BitReader> = Vec.new()
     let last_br: BitReader = br.clone()
@@ -351,14 +361,13 @@ pub fn decode_single_section_vardct_f32(mut br: BitReader, file: FileHeader, fh:
 
 /// Decodes a multi-section VarDCT frame (single pass) to float samples.
 pub fn decode_vardct_frame_f32(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>) -> DecodedImageF32 fails { Error } {
-    if fh.upsampling != 1 { fail Error.Unsupported }
     if !fh.is444() { fail Error.Unsupported }
     if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
     if fh.do_ycbcr { fail Error.Unsupported }
     if fh.needs_blending() { fail Error.Unsupported }
-    if !(file.image_metadata.orientation is .Identity) { fail Error.Unsupported }
     if fh.passes.num_passes != 1 { fail Error.Unsupported }
-    if !(file.image_metadata.color_encoding.color_space is .RGB) { fail Error.Unsupported }
+    let cs2: ColorSpace = file.image_metadata.color_encoding.color_space
+    if !(cs2 is .RGB) && !(cs2 is .Gray) { fail Error.Unsupported }
 
     let metadata: ImageMetadata = file.image_metadata
     let num_lf_groups: u64 = fh.num_lf_groups()
@@ -438,10 +447,10 @@ pub fn decode_vardct_frame_f32(data: [u8], file: FileHeader, fh: FrameHeader, sp
     }
 
     // ── HF groups ─────────────────────────────────────────────────────────────────────────────
-    let (suw, suh) = fh.size_upsampled()
+    let (cw, ch_) = fh.size()
     let pixels: Vec<ImageF32> = Vec.new()
     for c in 0..3u64 {
-        pixels.push(ImageF32.new(suw >> fh.hshift(c).to_u32(), suh >> fh.vshift(c).to_u32()))
+        pixels.push(ImageF32.new(cw >> fh.hshift(c).to_u32(), ch_ >> fh.vshift(c).to_u32()))
     }
     let quant_biases: [f32; 4] = file.transform_data.opsin_inverse_matrix.quant_biases
     for g in 0..num_groups {

@@ -63,33 +63,55 @@ pub fn alpha_channel_index(metadata: ImageMetadata) -> i64 {
     -1
 }
 
-/// Interleaves f32 planes into a DecodedImageF32: color channels followed by the alpha channel.
+/// Maps a source pixel coordinate through an Orientation (jxl-rs `Orientation::display_pixel`).
+pub fn display_pixel(o: Orientation, x: u64, y: u64, w: u64, h: u64) -> (u64, u64) {
+    match o {
+        .Identity => (x, y),
+        .FlipHorizontal => (w - 1 - x, y),
+        .Rotate180 => (w - 1 - x, h - 1 - y),
+        .FlipVertical => (x, h - 1 - y),
+        .Transpose => (y, x),
+        .Rotate90Cw => (h - 1 - y, x),
+        .AntiTranspose => (h - 1 - y, w - 1 - x),
+        .Rotate90Ccw => (y, w - 1 - x),
+    }
+}
+
+/// Interleaves f32 planes into a DecodedImageF32: color channels followed by the alpha channel,
+/// applying the image orientation.
 pub fn interleave_frame(color: Vec<ImageF32>, extra: Vec<ImageF32>, metadata: ImageMetadata) -> DecodedImageF32 fails { Error } {
     let w: u64 = color[0].width
     let h: u64 = color[0].height
-    let color_channels: u64 = color.len()
+    let is_gray: bool = metadata.color_encoding.color_space is .Gray
+    let color_channels: u64 = if is_gray { 1 } else { color.len() }
     let alpha_idx: i64 = alpha_channel_index(metadata)
     let has_alpha: bool = alpha_idx >= 0 && extra.len() > alpha_idx.to_u64()
     let out_channels: u64 = color_channels + if has_alpha { 1 } else { 0 }
 
-    for c in 0..color_channels {
+    for c in 0..color.len() {
         if color[c].width != w || color[c].height != h { fail Error.Other }
     }
     if has_alpha {
         if extra[alpha_idx.to_u64()].width != w || extra[alpha_idx.to_u64()].height != h { fail Error.Other }
     }
 
-    let data: Vec<f32> = Vec.with_capacity(w * h * out_channels)
+    let transposing: bool = metadata.orientation.is_transposing()
+    let out_w: u64 = if transposing { h } else { w }
+    let out_h: u64 = if transposing { w } else { h }
+    let data: Vec<f32> = Vec.with_capacity(out_w * out_h * out_channels)
+    for _ in 0..(out_w * out_h * out_channels) { data.push(0.0) }
     for y in 0..h {
         for x in 0..w {
-            let idx: u64 = y * w + x
+            let (dx, dy) = display_pixel(metadata.orientation, x, y, w, h)
+            let src_idx: u64 = y * w + x
+            let dst: u64 = (dy * out_w + dx) * out_channels
             for c in 0..color_channels {
-                data.push(color[c].data[idx])
+                data[dst + c] = color[c].data[src_idx]
             }
             if has_alpha {
-                data.push(extra[alpha_idx.to_u64()].data[idx])
+                data[dst + color_channels] = extra[alpha_idx.to_u64()].data[src_idx]
             }
         }
     }
-    DecodedImageF32 { width: w, height: h, channels: out_channels, bit_depth: metadata.bit_depth.bits_per_sample, data }
+    DecodedImageF32 { width: out_w, height: out_h, channels: out_channels, bit_depth: metadata.bit_depth.bits_per_sample, data, icc: Vec.new() }
 }
