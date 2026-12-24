@@ -100,26 +100,11 @@ When the corpus is present:
 
 - `decode every corpus jxl file` decodes all 184 `.jxl` files with
   `jxl.parse_jxl_file` + `jxl.decode_codestream_f32`, asserting width/height > 0 and
-  `data.len() == width * height * channels * num_frames`.
+  `data.len() == width * height * channels * num_frames`, and asserts all 184 decode.
 - `corpus decode is deterministic` is a `verify.property` test over `std.Tape` that picks 8
   random corpus files and checks that two decodes have the same dimensions and sample count.
 
 Both tests carry `@timeout(ms: 600000)` because decoding the whole corpus is slow.
-
-### Known decoder failures in corpus v1.1.0
-
-Four `jxl/features/` files are currently rejected by the decoder and are listed explicitly in
-`corpus_known_failure` in `jxl/api/corpus_tests.blood`:
-
-| File | Error |
-|---|---|
-| `features/distance_2_0.jxl` | `non-zero padding bits` |
-| `features/ec_resampling_1x.jxl` | `read out of bounds; size hint: 1` |
-| `features/epf_level_2.jxl` | `non-zero padding bits` |
-| `features/resampling_1x.jxl` | `non-zero padding bits` |
-
-The test counts all 184 files: 180 decode and these 4 are accounted for as known failures; an
-unexpected failure fails the test. Remove an entry from the list once the decoder accepts it.
 
 ## Benchmarks
 

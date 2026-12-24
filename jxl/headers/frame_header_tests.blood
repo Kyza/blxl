@@ -1,0 +1,80 @@
+namespace jxl
+
+// Frame header tests against real and synthetic codestreams.
+
+test "all_default frame header consumes one bit" {
+    let data: [u8] = [0xff, 0x0a, 0x3a, 0x2f, 0x04, 0x09, 0xc5, 0x85, 0x4b]
+    let br: BitReader = BitReader.new(data)
+    let file: FileHeader = read_file_header(mut br)?
+    let ctx: FrameHeaderContext = frame_header_context(file, false)
+    let fh: FrameHeader = read_frame_header(mut br, ctx)?
+    assert br.total_bits_read() == 65
+    assert fh.width == 2268 && fh.height == 1512
+    assert fh.frame_type is .RegularFrame
+    assert fh.encoding is .VarDCT
+    assert fh.flags == 0
+    assert fh.upsampling == 1
+    assert fh.ec_upsampling.len() == 0
+    assert fh.passes.num_passes == 1
+    assert fh.lf_level == 0
+    assert fh.have_crop == false
+    assert fh.full_frame == true
+    assert fh.is_last == true
+    assert fh.save_as_reference == 0
+    assert fh.can_be_referenced == false
+    assert fh.save_before_ct == false
+    assert fh.blending_info.mode is .Replace
+    assert fh.name.len() == 0
+    assert fh.restoration_filter.gab == true
+    assert fh.restoration_filter.epf_iters == 2
+}
+
+test "all_default frame header ignores high bits of the next byte" {
+    let data: [u8] = [0xff, 0x0a, 0x3a, 0x2f, 0x04, 0x09, 0xc5, 0x85, 0x01, 0x00, 0x00, 0x00]
+    let br: BitReader = BitReader.new(data)
+    let file: FileHeader = read_file_header(mut br)?
+    let ctx: FrameHeaderContext = frame_header_context(file, false)
+    let fh: FrameHeader = read_frame_header(mut br, ctx)?
+    assert br.total_bits_read() == 65
+    assert fh.width == 2268 && fh.height == 1512
+    assert fh.upsampling == 1
+    assert fh.is_last == true
+    assert fh.save_as_reference == 0
+    assert fh.save_before_ct == false
+    assert fh.blending_info.mode is .Replace
+    assert fh.name.len() == 0
+    assert fh.restoration_filter.gab == true
+    assert fh.restoration_filter.epf_iters == 2
+}
+
+test "non-default frame header parses concrete fields" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/jxl-rs/3x3_srgb_lossless.jxl")?
+        let jf: File = parse_jxl_file(data.view_of())?
+        let br: BitReader = BitReader.new(jf.codestream.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        let ctx: FrameHeaderContext = frame_header_context(file, false)
+        let fh: FrameHeader = read_frame_header(mut br, ctx)?
+        assert fh.width == 3 && fh.height == 3
+        assert fh.frame_type is .RegularFrame
+        assert fh.encoding is .Modular
+        assert fh.flags == 0
+        assert fh.do_ycbcr == false
+        assert fh.upsampling == 1
+        assert fh.ec_upsampling.len() == 0
+        assert fh.group_size_shift == 2
+        assert fh.x_qm_scale == 3
+        assert fh.b_qm_scale == 2
+        assert fh.passes.num_passes == 1
+        assert fh.lf_level == 0
+        assert fh.have_crop == false
+        assert fh.full_frame == true
+        assert fh.is_last == true
+        assert fh.save_as_reference == 0
+        assert fh.save_before_ct == false
+        assert fh.blending_info.mode is .Replace
+        assert fh.name.len() == 0
+        assert fh.restoration_filter.gab == false
+        assert fh.restoration_filter.epf_iters == 0
+    }
+}
