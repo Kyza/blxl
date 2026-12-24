@@ -495,7 +495,6 @@ pub fn decode_modular_sections(mut img: ModularImage, data: [u8], fh: FrameHeade
 /// Decodes a modular frame (single or multi group) to frame planes.
 pub fn decode_modular_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
     if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
-    if file.image_metadata.xyb_encoded { fail Error.Unsupported }
 
     let s0: [u8] = data[spans[0].start..spans[0].start + spans[0].len]
     let br: BitReader = BitReader.new(s0)
@@ -505,7 +504,6 @@ pub fn decode_modular_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader
     }
 
     let lf_quant: LfQuantFactors = read_lf_quant_factors(mut br)?
-    let _ = lf_quant
 
     let is_gray: bool = !fh.do_ycbcr && !file.image_metadata.xyb_encoded && file.image_metadata.color_encoding.color_space is .Gray
     let color_channels: u64 = if is_gray { 1 } else { 3 }
@@ -529,11 +527,11 @@ pub fn decode_modular_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader
         decode_modular_sections(mut img, data, fh, spans, global_tree)?
     }
     finish_modular_image(mut img)
-    render_modular_planes(img, file, fh, mut feat, reference_frames, frame_counters)?
+    render_modular_planes(img, file, fh, mut feat, reference_frames, frame_counters, lf_quant)?
 }
 
 /// Converts the decoded modular output channels to frame planes, applying the filter pipeline.
-pub fn render_modular_planes(img: ModularImage, file: FileHeader, fh: FrameHeader, mut feat: FrameFeatures, reference_frames: Vec<ReferenceFrameInfo>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
+pub fn render_modular_planes(img: ModularImage, file: FileHeader, fh: FrameHeader, mut feat: FrameFeatures, reference_frames: Vec<ReferenceFrameInfo>, frame_counters: (u32, u32), lf_quant: LfQuantFactors) -> FramePlanes fails { Error } {
     let metadata: ImageMetadata = file.image_metadata
     let color_channels: u64 = img.num_color_channels
 
@@ -543,8 +541,30 @@ pub fn render_modular_planes(img: ModularImage, file: FileHeader, fh: FrameHeade
         let bid: u64 = img.output_buffers[c]
         let ch: ModularChannel = img.buffers[bid]
         let plane: ImageF32 = ImageF32.new(ch.width, ch.height)
-        for i in 0..ch.data.len() { plane.data[i] = ch.data[i].to_f32() * color_scale }
+        if metadata.xyb_encoded {
+            for i in 0..ch.data.len() { plane.data[i] = ch.data[i].to_f32() }
+        } else {
+            for i in 0..ch.data.len() { plane.data[i] = ch.data[i].to_f32() * color_scale }
+        }
         color.push(plane)
+    }
+    if metadata.xyb_encoded {
+        // jxl-rs ConvertModularXYBToF32Stage: modular order is [Y, X, B], output is [X, Y, B].
+        if color.len() != 3 { fail Error.InvalidChannelCount }
+        let w: u64 = color[0].width
+        let h: u64 = color[0].height
+        let out: Vec<ImageF32> = Vec.with_capacity(3)
+        for _ in 0..3 { out.push(ImageF32.new(w, h)) }
+        let qf: [f32; 3] = lf_quant.quant_factors
+        for i in 0..(w * h) {
+            let vy: f32 = color[0].data[i]
+            let vx: f32 = color[1].data[i]
+            let vb: f32 = color[2].data[i]
+            out[0].data[i] = vx * qf[0]
+            out[1].data[i] = vy * qf[1]
+            out[2].data[i] = (vb + vy) * qf[2]
+        }
+        color = out
     }
 
 // bandage-ignore-next-line code-duplication -- single-section and multi-section VarDCT paths mirror jxl-rs
