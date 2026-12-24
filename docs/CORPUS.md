@@ -124,8 +124,10 @@ unexpected failure fails the test. Remove an entry from the list once the decode
 ## Benchmarks
 
 `bench/main.blood` has two modes. The fair cross-decoder comparison for one file
-(`./bin/bench FILE.jxl`, hyperfine-based, all three tools run as whole processes with the
-same input and `.npy` output) is documented in the
+(`./bin/bench FILE.jxl`, hyperfine-based, all three decoders run as whole processes with the
+same input and `.npy` output) runs one block per thread mode by default (`--threads 1|max|both`,
+default `both`). The flags (`--threads`, `--blxl`, `--djxl`, `--jxl-cli`, `--hyperfine`,
+`--runs`, `--warmup`, `--reps`) and measured numbers are documented in the
 [README](../README.md#benchmarks). Corpus mode times every file in a directory with the
 Blood decoder only (in-process, no `djxl`/`jxl_cli`, no hyperfine):
 
@@ -137,7 +139,11 @@ blood build bench.main -o ./bin/bench
 ```
 
 `--runs N` (default 10) is the number of repetitions per file; `--reps N` is kept as an alias.
-Directory mode prints the blxl-only mode line, one line per file, plus a summary:
+`bench` declares the `.Scheduler` capability and `main` wraps the run in
+`provide { std.tasks.PoolTasks } { ... }`, so corpus mode's in-process decode inherits the
+Blood task pool (`BLOOD_THREADS` controls its width; `bench_blood_file` needs
+`std.tasks.Tasks`). Directory mode prints the blxl-only mode line, one line per file, plus a
+summary:
 
 ```
 mode: blxl in-process (Blood decoder only), reps: N
