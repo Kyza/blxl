@@ -162,7 +162,7 @@ pub fn decode_single_section_f32(mut br: BitReader, file: FileHeader, fh: FrameH
 
     let feat: FrameFeatures = read_frame_features(mut br, fh)?
     if feat.has_splines {
-        feat.splines.initialize_draw_cache(fh.width.to_u64(), fh.height.to_u64(), ColorCorrelationParams.default(), true, true, 0)?
+        feat.splines.initialize_draw_cache(fh.width.to_u64(), fh.height.to_u64(), ColorCorrelationParams.default(), DrawCacheOptions { high_precision: true, level5_limits: true })?
     }
 
     let lf_quant: LfQuantFactors = read_lf_quant_factors(mut br)?
@@ -185,7 +185,7 @@ pub fn decode_single_section_f32(mut br: BitReader, file: FileHeader, fh: FrameH
     let img: ModularImage = read_modular_image(mut br, fh, file.image_metadata, color_channels)?
     build_modular_image(mut img)?
     decode_modular_section0(mut img, global_tree, mut br)?
-    finish_modular_image(mut img)?
+    finish_modular_image(mut img)
     render_modular_output_f32(img, file, fh, mut feat)?
 }
 
@@ -219,13 +219,13 @@ pub fn render_modular_output_f32(img: ModularImage, file: FileHeader, fh: FrameH
 
     let sigma: SigmaSource = sigma_source_for_modular(fh)
     let ccp: ColorCorrelationParams = ColorCorrelationParams.default()
-    run_frame_pipeline(mut color, mut extra, file, fh, sigma, feat.noise, feat.has_noise, mut feat.splines, feat.has_splines, ccp)?
+    run_frame_pipeline(mut color, mut extra, file, fh, sigma, feat.noise, FramePipelineOptions { has_noise: feat.has_noise, has_splines: feat.has_splines }, mut feat.splines, ccp)?
     interleave_frame(color, extra, metadata)?
 }
 
 /// Finishes a modular image and converts its extra output channels to float planes.
-pub fn modular_to_extra_planes(mut img: ModularImage, metadata: ImageMetadata) -> Vec<ImageF32> fails { Error } {
-    finish_modular_image(mut img)?
+pub fn modular_to_extra_planes(mut img: ModularImage, metadata: ImageMetadata) -> Vec<ImageF32> {
+    finish_modular_image(mut img)
     let extra: Vec<ImageF32> = Vec.new()
     for i in 0..metadata.extra_channel_info.len() {
         let bid: u64 = img.output_buffers[3 + i]
@@ -286,7 +286,7 @@ pub fn decode_single_section_vardct_f32(mut br: BitReader, file: FileHeader, fh:
     let bctx: BlockContextMap = read_block_context_map(mut br, mut lz77)?
     let color_correlation: ColorCorrelationParams = read_color_correlation_params(mut br)?
     if feat.has_splines {
-        feat.splines.initialize_draw_cache(fh.width.to_u64(), fh.height.to_u64(), color_correlation, true, true, 0)?
+        feat.splines.initialize_draw_cache(fh.width.to_u64(), fh.height.to_u64(), color_correlation, DrawCacheOptions { high_precision: true, level5_limits: true })?
     }
 
     let global_tree: Option<Tree> = if br.read(1)? == 1 {
@@ -303,12 +303,11 @@ pub fn decode_single_section_vardct_f32(mut br: BitReader, file: FileHeader, fh:
     decode_modular_section0(mut modular_img, global_tree, mut br)?
 // bandage-ignore-next-line code-duplication -- single-section and multi-section VarDCT paths mirror jxl-rs
     if !modular_img.section0_only { fail Error.Unsupported }
-    let extra: Vec<ImageF32> = modular_to_extra_planes(mut modular_img, metadata)?
+    let extra: Vec<ImageF32> = modular_to_extra_planes(mut modular_img, metadata)
 
     // ── LF group 0 ────────────────────────────────────────────────────────────────────────────
     let (bw, bh) = fh.size_blocks()
-    let lf_image: Vec<ImageF32> = Vec.new()
-    for _ in 0..3 { lf_image.push(ImageF32.new(bw, bh)) }
+    let lf_image: Vec<ImageF32> = [ImageF32.new(bw, bh) for _ in 0..3]
     let quant_lf: ImageI32 = ImageI32.new(bw, bh)
     decode_vardct_lf_group(0, fh, metadata, global_tree, color_correlation, quant_params, lf_quant, bctx, mut lf_image, mut quant_lf, mut br)?
 
@@ -352,14 +351,13 @@ pub fn decode_single_section_vardct_f32(mut br: BitReader, file: FileHeader, fh:
         pixels.push(ImageF32.new(cw >> fh.hshift(c).to_u32(), ch_ >> fh.vshift(c).to_u32()))
     }
     let pass_bits: Vec<BitReader> = Vec.new()
-    let last_br: BitReader = br.clone()
-    pass_bits.push(move last_br)
+    pass_bits.push(move br)
     let quant_biases: [f32; 4] = file.transform_data.opsin_inverse_matrix.quant_biases
     decode_vardct_group(0, mut pass_bits, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, pass_data, num_histograms, quant_biases, mut pixels)?
 
     // ── Render ────────────────────────────────────────────────────────────────────────────────
     let sigma: SigmaSource = sigma_source_for_vardct(fh, quant_params, hf_meta.raw_quant_map, hf_meta.transform_map, hf_meta.epf_map)?
-    run_frame_pipeline(mut pixels, mut extra, file, fh, sigma, feat.noise, feat.has_noise, mut feat.splines, feat.has_splines, color_correlation)?
+    run_frame_pipeline(mut pixels, mut extra, file, fh, sigma, feat.noise, FramePipelineOptions { has_noise: feat.has_noise, has_splines: feat.has_splines }, mut feat.splines, color_correlation)?
     interleave_frame(pixels, extra, metadata)?
 }
 
@@ -387,7 +385,7 @@ pub fn decode_vardct_frame_f32(data: [u8], file: FileHeader, fh: FrameHeader, sp
     let bctx: BlockContextMap = read_block_context_map(mut br0, mut lz77)?
     let color_correlation: ColorCorrelationParams = read_color_correlation_params(mut br0)?
     if feat.has_splines {
-        feat.splines.initialize_draw_cache(fh.width.to_u64(), fh.height.to_u64(), color_correlation, true, true, 0)?
+        feat.splines.initialize_draw_cache(fh.width.to_u64(), fh.height.to_u64(), color_correlation, DrawCacheOptions { high_precision: true, level5_limits: true })?
     }
     let global_tree: Option<Tree> = if br0.read(1)? == 1 {
         let area: u64 = fh.width.to_u64() * fh.height.to_u64()
@@ -401,12 +399,11 @@ pub fn decode_vardct_frame_f32(data: [u8], file: FileHeader, fh: FrameHeader, sp
     build_modular_image(mut modular_img)?
     decode_modular_section0(mut modular_img, global_tree, mut br0)?
     if !modular_img.section0_only { fail Error.Unsupported }
-    let extra: Vec<ImageF32> = modular_to_extra_planes(mut modular_img, metadata)?
+    let extra: Vec<ImageF32> = modular_to_extra_planes(mut modular_img, metadata)
 
     // ── LF groups ─────────────────────────────────────────────────────────────────────────────
     let (bw, bh) = fh.size_blocks()
-    let lf_image: Vec<ImageF32> = Vec.new()
-    for _ in 0..3 { lf_image.push(ImageF32.new(bw, bh)) }
+    let lf_image: Vec<ImageF32> = [ImageF32.new(bw, bh) for _ in 0..3]
     let quant_lf: ImageI32 = ImageI32.new(bw, bh)
     let hf_meta: HfMetadata = HfMetadata.new(fh)
 
@@ -462,13 +459,12 @@ pub fn decode_vardct_frame_f32(data: [u8], file: FileHeader, fh: FrameHeader, sp
         let sec: [u8] = data[span.start..span.start + span.len]
         let gbr: BitReader = BitReader.new(sec)
         let pass_bits: Vec<BitReader> = Vec.new()
-        let last_br: BitReader = gbr.clone()
-        pass_bits.push(move last_br)
+        pass_bits.push(move gbr)
         decode_vardct_group(g, mut pass_bits, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, pass_data, num_histograms, quant_biases, mut pixels)?
     }
 
     // ── Render ────────────────────────────────────────────────────────────────────────────────
     let sigma: SigmaSource = sigma_source_for_vardct(fh, quant_params, hf_meta.raw_quant_map, hf_meta.transform_map, hf_meta.epf_map)?
-    run_frame_pipeline(mut pixels, mut extra, file, fh, sigma, feat.noise, feat.has_noise, mut feat.splines, feat.has_splines, color_correlation)?
+    run_frame_pipeline(mut pixels, mut extra, file, fh, sigma, feat.noise, FramePipelineOptions { has_noise: feat.has_noise, has_splines: feat.has_splines }, mut feat.splines, color_correlation)?
     interleave_frame(pixels, extra, metadata)?
 }

@@ -104,7 +104,7 @@ priv fn decode_quant_encoding(
         for c in 0..3 {
             for i in 0..3 {
                 let item: f32 = std.f16.from_bits(br.read(16)?.to_u16()).to_f32()
-                if std.f32.abs(item) < QW_ALMOST_ZERO { fail Error.HfQuantFactorTooSmall }
+                if item.abs() < QW_ALMOST_ZERO { fail Error.HfQuantFactorTooSmall }
                 xyb_weights[c][i] = item * 64.0
             }
         }
@@ -116,7 +116,7 @@ priv fn decode_quant_encoding(
         for c in 0..3 {
             for i in 0..6 {
                 let item: f32 = std.f16.from_bits(br.read(16)?.to_u16()).to_f32()
-                if std.f32.abs(item) < QW_ALMOST_ZERO { fail Error.HfQuantFactorTooSmall }
+                if item.abs() < QW_ALMOST_ZERO { fail Error.HfQuantFactorTooSmall }
                 xyb_weights[c][i] = item * 64.0
             }
         }
@@ -128,7 +128,7 @@ priv fn decode_quant_encoding(
         for c in 0..3 {
             for i in 0..2 {
                 let item: f32 = std.f16.from_bits(br.read(16)?.to_u16()).to_f32()
-                if std.f32.abs(item) < QW_ALMOST_ZERO { fail Error.HfQuantFactorTooSmall }
+                if item.abs() < QW_ALMOST_ZERO { fail Error.HfQuantFactorTooSmall }
                 xyb_mul[c][i] = item
             }
         }
@@ -140,7 +140,7 @@ priv fn decode_quant_encoding(
         let xyb_mul: [f32; 3] = [0.0; 3]
         for i in 0..3 {
             let item: f32 = std.f16.from_bits(br.read(16)?.to_u16()).to_f32()
-            if std.f32.abs(item) < QW_ALMOST_ZERO { fail Error.HfQuantFactorTooSmall }
+            if item.abs() < QW_ALMOST_ZERO { fail Error.HfQuantFactorTooSmall }
             xyb_mul[i] = item
         }
         let params: DctQuantWeightParams = decode_dct_weight_params(mut br)?
@@ -409,12 +409,12 @@ priv fn mult(v: f32) -> f32 {
 }
 
 priv fn interpolate_vec(scaled_pos: f32, array: [f32]) -> f32 {
-    let idxf32: f32 = std.f32.floor(scaled_pos)
+    let idxf32: f32 = scaled_pos.floor()
     let frac: f32 = scaled_pos - idxf32
     let idx: u64 = idxf32.to_u64()
     let a: f32 = array[idx]
     let b: f32 = array[idx + 1]
-    std.f32.pow(b / a, frac) * a
+    (b / a).pow(frac) * a
 }
 
 priv fn interpolate(pos: f32, max: f32, array: [f32]) -> f32 {
@@ -422,7 +422,7 @@ priv fn interpolate(pos: f32, max: f32, array: [f32]) -> f32 {
     let idx: u64 = scaled_pos.to_u64()
     let a: f32 = array[idx]
     let b: f32 = array[idx + 1]
-    a * std.f32.pow(b / a, scaled_pos - idx.to_f32())
+    a * (b / a).pow(scaled_pos - idx.to_f32())
 }
 
 priv fn get_quant_weights(rows: u64, cols: u64, distance_bands: DctQuantWeightParams, mut out: Vec<f32>) fails { Error } {
@@ -446,7 +446,7 @@ priv fn get_quant_weights(rows: u64, cols: u64, distance_bands: DctQuantWeightPa
             let dy2: f32 = dy * dy
             for x in 0..cols {
                 let dx: f32 = x.to_f32() * rcpcol
-                let scaled_distance: f32 = std.f32.sqrt(dx * dx + dy2)
+                let scaled_distance: f32 = (dx * dx + dy2).sqrt()
                 let weight: f32 = if distance_bands.num_bands == 1 {
                     bands[0]
                 } else {
@@ -458,13 +458,11 @@ priv fn get_quant_weights(rows: u64, cols: u64, distance_bands: DctQuantWeightPa
     }
 }
 
-// bandage-ignore-next-line high-complexity -- all 8 quant encoding modes in one match (mirrors jxl-rs)
 priv fn compute_table(encoding: QuantEncoding, table_idx: u64) -> Vec<f32> fails { Error } {
     let wrows: u64 = 8 * QUANT_REQUIRED_SIZE_X[table_idx]
     let wcols: u64 = 8 * QUANT_REQUIRED_SIZE_Y[table_idx]
     let num: u64 = wrows * wcols
-    let weights: Vec<f32> = Vec.with_capacity(3 * num)
-    for _ in 0..(3 * num) { weights.push(0.0) }
+    let weights: Vec<f32> = Vec.filled(3 * num, 0.0)
 
     match encoding {
         .Library => {
@@ -513,8 +511,7 @@ priv fn compute_table(encoding: QuantEncoding, table_idx: u64) -> Vec<f32> fails
             }
         },
         .Dct4 { params, xyb_mul } => {
-            let weights4x4: Vec<f32> = Vec.with_capacity(3 * 4 * 4)
-            for _ in 0..48u64 { weights4x4.push(0.0) }
+            let weights4x4: Vec<f32> = Vec.filled(48u64, 0.0)
             get_quant_weights(4, 4, params, mut weights4x4)?
             for c in 0..3 {
                 for y in 0..BLOCK_DIM {
@@ -528,8 +525,7 @@ priv fn compute_table(encoding: QuantEncoding, table_idx: u64) -> Vec<f32> fails
             }
         },
         .Dct4x8 { params, xyb_mul } => {
-            let weights4x8: Vec<f32> = Vec.with_capacity(3 * 4 * 8)
-            for _ in 0..96u64 { weights4x8.push(0.0) }
+            let weights4x8: Vec<f32> = Vec.filled(96u64, 0.0)
             get_quant_weights(4, 8, params, mut weights4x8)?
             for c in 0..3 {
                 for y in 0..BLOCK_DIM {
@@ -558,11 +554,9 @@ priv fn compute_table(encoding: QuantEncoding, table_idx: u64) -> Vec<f32> fails
                 1.6598270267479331, 4.0, 7.275749096817861, 10.423227632456525,
                 2.662932286148962, 7.630657783650829, 8.962388608184032, 12.97166202570235,
             ]
-            let weights4x8: Vec<f32> = Vec.with_capacity(3 * 4 * 8)
-            for _ in 0..96u64 { weights4x8.push(0.0) }
+            let weights4x8: Vec<f32> = Vec.filled(96u64, 0.0)
             get_quant_weights(4, 8, params4x8, mut weights4x8)?
-            let weights4x4: Vec<f32> = Vec.with_capacity(3 * 4 * 4)
-            for _ in 0..48u64 { weights4x4.push(0.0) }
+            let weights4x4: Vec<f32> = Vec.filled(48u64, 0.0)
             get_quant_weights(4, 4, params4x4, mut weights4x4)?
             let lo: f32 = 0.8517778890324296
             let hi: f32 = 12.97166202570235 - lo + 1e-6
@@ -621,12 +615,11 @@ priv fn compute_table(encoding: QuantEncoding, table_idx: u64) -> Vec<f32> fails
     }
 
     // Convert weights in place to the final table format (1.0 / weight)
-    for i in 0..weights.len() {
-        let weight: f32 = weights[i]
+    for weight in mut weights {
         if !(weight >= QW_ALMOST_ZERO && weight <= 1.0 / QW_ALMOST_ZERO) {
             fail Error.Other
         }
-        weights[i] = 1.0 / weight
+        weight = 1.0 / weight
     }
     weights
 }

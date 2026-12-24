@@ -22,8 +22,7 @@ pub fn adaptive_lf_smoothing_444(lf_image: Vec<ImageF32>, lf_factors: [f32; 3]) 
 
     let inv_dc: [f32; 3] = [1.0 / lf_factors[0], 1.0 / lf_factors[1], 1.0 / lf_factors[2]]
 
-    let out: Vec<ImageF32> = Vec.new()
-    for _ in 0..3 { out.push(ImageF32.new(xsize, ysize)) }
+    let out: Vec<ImageF32> = [ImageF32.new(xsize, ysize) for _ in 0..3]
 
     for gy in 0..ysize {
         if gy == 0 || gy == ysize - 1 {
@@ -52,15 +51,15 @@ pub fn adaptive_lf_smoothing_444(lf_image: Vec<ImageF32>, lf_factors: [f32; 3]) 
                 let br: f32 = lf_image[c].data[(gy + 1) * xsize + gx + 1]
                 let corner: f32 = (tl + tr) + (bl + br)
                 let side: f32 = (ml + mr) + (tc + bc)
-                let s: f32 = std.f32.fma(corner, ALF_W_CORNER, std.f32.fma(side, ALF_W_SIDE, mcv * ALF_W_CENTER))
+                let s: f32 = corner.fma(ALF_W_CORNER, side.fma(ALF_W_SIDE, mcv * ALF_W_CENTER))
                 mc[c] = mcv
                 sm[c] = s
-                let g: f32 = std.f32.abs((mcv - s) * inv_dc[c])
+                let g: f32 = ((mcv - s) * inv_dc[c]).abs()
                 if g > gap { gap = g }
             }
-            let factor: f32 = std.f32.max(3.0 - 4.0 * gap, 0.0)
+            let factor: f32 = (3.0 - 4.0 * gap).max(0.0)
             for c in 0..3 {
-                out[c].data[gy * xsize + gx] = std.f32.fma(sm[c] - mc[c], factor, mc[c])
+                out[c].data[gy * xsize + gx] = (sm[c] - mc[c]).fma(factor, mc[c])
             }
         }
     }
@@ -68,8 +67,7 @@ pub fn adaptive_lf_smoothing_444(lf_image: Vec<ImageF32>, lf_factors: [f32; 3]) 
 }
 
 test "adaptive lf smoothing leaves a small image unchanged" {
-    let lf: Vec<ImageF32> = Vec.new()
-    for _ in 0..3 { lf.push(ImageF32.new_with_value(2, 2, 0.5)) }
+    let lf: Vec<ImageF32> = [ImageF32.new_with_value(2, 2, 0.5) for _ in 0..3]
     let out: Vec<ImageF32> = adaptive_lf_smoothing_444(lf, [0.001, 0.002, 0.004])
     assert out[0].data[0] == 0.5
 }
@@ -87,8 +85,8 @@ test "adaptive lf smoothing keeps borders and smooths interior" {
     }
     let out: Vec<ImageF32> = adaptive_lf_smoothing_444(lf, [1.0, 1.0, 1.0])
     assert out[0].data[0] == 0.0
-    assert std.f32.abs(out[0].data[3] - 0.09) < 1e-6
-    assert std.f32.abs(out[0].data[12] - 0.09) < 1e-6
+    assert (out[0].data[3] - 0.09).abs() < 1e-6
+    assert (out[0].data[12] - 0.09).abs() < 1e-6
     // interior (1,1): smoothed with the 3x3 weighted kernel, differs from the input (0.02)
-    assert std.f32.abs(out[0].data[5] - 0.02) > 1e-4
+    assert (out[0].data[5] - 0.02).abs() > 1e-4
 }
