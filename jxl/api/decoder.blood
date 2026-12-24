@@ -453,10 +453,8 @@ pub fn decode_single_section_planes(mut br: BitReader, file: FileHeader, fh: Fra
     if !(fh.encoding is .Modular) {
         return decode_single_section_vardct_planes(mut br, file, fh, reference_frames, lf_frames, frame_counters)?
     }
-    if !fh.is444() { fail Error.Unsupported }
     if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
     if file.image_metadata.xyb_encoded { fail Error.Unsupported }
-    if fh.do_ycbcr { fail Error.Unsupported }
 
     let feat: FrameFeatures = read_frame_features(mut br, fh, reference_frames.clone())?
     if feat.has_splines {
@@ -563,9 +561,7 @@ pub fn describe_modular_header(codestream: [u8]) -> str fails { Error } {
 
 /// Decodes a single-section VarDCT frame to frame planes.
 pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, fh: FrameHeader, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
-    if !fh.is444() { fail Error.Unsupported }
     if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
-    if fh.do_ycbcr { fail Error.Unsupported }
     if fh.passes.num_passes != 1 { fail Error.Unsupported }
     if fh.num_groups() != 1 { fail Error.Unsupported }
     let cs: ColorSpace = file.image_metadata.color_encoding.color_space
@@ -615,6 +611,7 @@ pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, 
 
     let hf_meta: HfMetadata = HfMetadata.new(fh)
     decode_hf_metadata_group(0, fh, metadata, global_tree, mut hf_meta, mut br)?
+    hf_meta.quant_lf = quant_lf
 
     // ── HfGlobal ──────────────────────────────────────────────────────────────────────────────
     let dequant_matrices: DequantMatrices = DequantMatrices.decode(fh, quant_params, lf_quant, global_tree, mut br)?
@@ -650,7 +647,7 @@ pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, 
     let (cw, ch_) = fh.size()
     let pixels: Vec<ImageF32> = Vec.new()
     for c in 0..3u64 {
-        pixels.push(ImageF32.new(cw >> fh.hshift(c).to_u32(), ch_ >> fh.vshift(c).to_u32()))
+        pixels.push(ImageF32.new(shrc(cw, fh.hshift(c)), shrc(ch_, fh.vshift(c))))
     }
     let pass_bits: Vec<BitReader> = Vec.new()
     pass_bits.push(move br)
@@ -665,9 +662,7 @@ pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, 
 
 /// Decodes a multi-section VarDCT frame (single pass) to frame planes.
 pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes fails { Error } {
-    if !fh.is444() { fail Error.Unsupported }
     if file.image_metadata.bit_depth.floating_point_sample { fail Error.Unsupported }
-    if fh.do_ycbcr { fail Error.Unsupported }
     if fh.passes.num_passes != 1 { fail Error.Unsupported }
     let cs2: ColorSpace = file.image_metadata.color_encoding.color_space
     if !(cs2 is .RGB) && !(cs2 is .Gray) { fail Error.Unsupported }
@@ -722,6 +717,7 @@ pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader,
         }
         decode_hf_metadata_group(g, fh, metadata, global_tree, mut hf_meta, mut gbr)?
     }
+    hf_meta.quant_lf = quant_lf
 
     // ── HfGlobal ──────────────────────────────────────────────────────────────────────────────
     let hg: SectionSpan = spans[1 + num_lf_groups]
@@ -759,7 +755,7 @@ pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader,
     let (cw, ch_) = fh.size()
     let pixels: Vec<ImageF32> = Vec.new()
     for c in 0..3u64 {
-        pixels.push(ImageF32.new(cw >> fh.hshift(c).to_u32(), ch_ >> fh.vshift(c).to_u32()))
+        pixels.push(ImageF32.new(shrc(cw, fh.hshift(c)), shrc(ch_, fh.vshift(c))))
     }
     let quant_biases: [f32; 4] = file.transform_data.opsin_inverse_matrix.quant_biases
     for g in 0..num_groups {
