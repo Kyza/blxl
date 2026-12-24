@@ -129,7 +129,7 @@ bench/       benchmark harness (blxl vs libjxl vs jxl-rs)
 - Multi-group modular extra channels (tile decoding with borders) not implemented yet.
 - Patches and blending are ported but not wired into the frame pipeline.
 - No preview frames, animation/coalescing, or JPEG reconstruction yet.
-- `djxl --icc_out`, `--preview_out`, `--orig_icc_out` not written yet (metadata_out works for .npy).
+- `djxl --preview_out` and `--orig_icc_out` are parsed but not written yet (`--icc_out` writes the embedded ICC profile; `--metadata_out` works).
 
 ## Verified results
 
