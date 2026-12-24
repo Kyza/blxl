@@ -1,0 +1,823 @@
+namespace site.ui
+
+// The showcase page, drawn with the Blood native UI (`pkg/ui`) and rendered in the
+// browser by `ui.web.Surface` (see `site/ui/frame.blood`).
+//
+// Styling uses the Blood-native dark theme (`ui.Theme.dark()`), `ui.tokens` spacing /
+// radius / border scales and `ui.kit` widgets with the `.Dark` scheme.
+//
+// All page copy, layout, status formatting and stats formatting lives here; the browser
+// glue (`site/site.js`) only feeds files to the codec worker and mirrors results into
+// `site.Model`. See docs/SITE_SPEC.md.
+
+const BAND_PAD_Y: f32 = 48.0;
+const BAND_PAD_Y_COMPACT: f32 = 32.0;
+const BODY_GAP: f32 = 16.0;
+const RAIL_GAP: f32 = 32.0;
+const CONTENT_MAX_W: f32 = 1120.0;
+const RAIL_W: f32 = 220.0;
+const DANGER_INK: u32 = 0xfb9890u32;
+
+struct BandCopy {
+    label: str
+    explanation: str
+    instruction: str
+}
+
+// ---------------------------------------------------------------------------
+// Styles
+// ---------------------------------------------------------------------------
+
+priv fn ink(size: f32, face: u8, color: ui.Color) -> ui.Style {
+    ui.Style { font: ui.Font.sized(size, face), color: .Some(color) }
+}
+
+priv fn ink_center(size: f32, face: u8, color: ui.Color) -> ui.Style {
+    ui.Style { font: ui.Font.aligned(size, face, .Center), color: .Some(color) }
+}
+
+priv fn mono(size: f32, color: ui.Color) -> ui.Style {
+    ui.Style { font: ui.Font.sized(size, ui.FACE_MONO), color: .Some(color) }
+}
+
+priv fn bar_style(t: ui.Theme) -> ui.Style {
+    ui.Style {
+        bg: .Some(t.surface)
+        border_w: ui.tokens.BORDER_HAIRLINE
+        border: .Some(t.border)
+    }
+}
+
+priv fn gutter_for(narrow: bool) -> f32 {
+    if narrow { ui.tokens.SPACE_LG } else { ui.tokens.SPACE_XL }
+}
+
+// ---------------------------------------------------------------------------
+// View
+// ---------------------------------------------------------------------------
+
+pub fn draw(s: site.Model, mut v: ui.View<site.Msg>) {
+    let t = ui.Theme.dark()
+    let width: f32 = v.width()
+    let wide: bool = width >= 1000.0
+    let narrow: bool = width < 520.0
+    let gutter: f32 = gutter_for(narrow)
+    let page = v.style(ui.Style { bg: .Some(t.bg) })
+    let content_pad = v.style(ui.Style {
+        pad: ui.Insets { left: gutter, top: 0.0, right: gutter, bottom: 0.0 }
+    })
+    v.scroll("page", ui.Box { w: .Fill, h: .Fill, style: page }, |mut v| {
+        hero_band(t, width, narrow, mut v)
+        v.row("content-row", ui.Box { w: .Fill, justify: .Center }, |mut v| {
+            v.col("content", ui.Box { w: .Fill, max_w: CONTENT_MAX_W, style: content_pad }, |mut v| {
+                converter_band(s, t, wide, narrow, mut v)
+                results_band(t, wide, narrow, mut v)
+                benchmarks_band(t, wide, narrow, mut v)
+                decoder_band(t, wide, narrow, mut v)
+                encoder_band(t, wide, narrow, mut v)
+                interfaces_band(s, t, wide, narrow, mut v)
+                cleanroom_band(t, wide, narrow, mut v)
+                limits_band(t, wide, narrow, mut v)
+            })
+        })
+        footer_band(t, narrow, mut v)
+    })
+}
+
+priv fn rail(t: ui.Theme, mut v: ui.View<site.Msg>, label: str, explanation: str, instruction: str) {
+    let label_st = v.style(mono(11.5, t.subtle))
+    let exp_st = v.style(ink(13.5, ui.FACE_REGULAR, t.muted))
+    let instr_st = v.style(ink(13.5, ui.FACE_MEDIUM, t.text))
+    v.text_box("label", label, .Fill, .Hug, label_st)
+    v.text_box("explanation", explanation, .Fill, .Hug, exp_st)
+    if instruction != "" {
+        v.text_box("instruction", instruction, .Fill, .Hug, instr_st)
+    }
+}
+
+@inline
+priv fn band(
+    t: ui.Theme,
+    mut v: ui.View<site.Msg>,
+    key: str,
+    copy: BandCopy,
+    wide: bool,
+    narrow: bool,
+    body: |mut ui.View<site.Msg>| -> (),
+) {
+    ui.kit.divider_h(mut v, "rule-${key}", .Dark)
+    let pad_y: f32 = if narrow { BAND_PAD_Y_COMPACT } else { BAND_PAD_Y }
+    let band_st = v.style(ui.Style {
+        pad: ui.Insets { left: 0.0, top: pad_y, right: 0.0, bottom: pad_y }
+    })
+    let frame: ui.Group = if wide {
+        v.open_row(key, ui.Box { w: .Fill, gap: RAIL_GAP, style: band_st })
+    } else {
+        v.open_col(key, ui.Box { w: .Fill, gap: BODY_GAP, style: band_st })
+    }
+    let rail_w: ui.Sizing = if wide { ui.Sizing.Fixed { pt: RAIL_W } } else { ui.Sizing.Fill }
+    v.col("rail", ui.Box { w: rail_w, h: .Hug, gap: ui.tokens.SPACE_SM }, |mut v| {
+        rail(t, mut v, copy.label, copy.explanation, copy.instruction)
+    })
+    v.col("body", ui.Box { w: .Fill, gap: BODY_GAP }, |mut v| {
+        body(mut v)
+    })
+    v.end(move frame)
+}
+
+priv fn code_panel(t: ui.Theme, mut v: ui.View<site.Msg>, key: str, lines: [str]) {
+    let st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: ui.tokens.BORDER_HAIRLINE
+        border: .Some(t.border)
+        radius: ui.tokens.RADIUS_MD
+        pad: ui.Insets.all(ui.tokens.SPACE_MD)
+    })
+    let code_st = v.style(mono(12.5, t.text))
+    v.col(key, ui.Box { w: .Fill, h: .Hug, style: st, gap: 2.0 }, |mut v| {
+        for i in 0..lines.len() {
+            v.text_box("line-${i}", lines[i], .Fill, .Hug, code_st)
+        }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Hero
+// ---------------------------------------------------------------------------
+
+priv fn hero_band(t: ui.Theme, width: f32, narrow: bool, mut v: ui.View<site.Msg>) {
+    let band_st = v.style(bar_style(t))
+    let gutter: f32 = gutter_for(narrow)
+    let inner_st = v.style(ui.Style {
+        pad: ui.Insets { left: gutter, top: 40.0, right: gutter, bottom: 36.0 }
+    })
+    let wordmark = v.style(ink(if narrow { 40.0 } else { 56.0 }, ui.FACE_SEMIBOLD, t.text))
+    let pitch = v.style(ink(if narrow { 17.0 } else { 20.0 }, ui.FACE_REGULAR, t.text))
+    let sub = v.style(ink(15.0, ui.FACE_REGULAR, t.muted))
+    let caveat = v.style(ink(13.5, ui.FACE_REGULAR, t.muted))
+    let panel_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: ui.tokens.BORDER_HAIRLINE
+        border: .Some(t.border)
+        radius: ui.tokens.RADIUS_XL
+        pad: ui.Insets.all(ui.tokens.SPACE_MD)
+    })
+    let code_st = v.style(mono(12.5, t.text))
+    let panel_label = v.style(mono(11.5, t.subtle))
+    let badge_col: bool = width < 700.0
+    v.row("hero", ui.Box { w: .Fill, justify: .Center, style: band_st }, |mut v| {
+        v.col("hero-inner", ui.Box { w: .Fill, max_w: CONTENT_MAX_W, gap: ui.tokens.SPACE_LG, style: inner_st }, |mut v| {
+            v.text_box("wordmark", "blxl", .Fill, .Hug, wordmark)
+            v.text_box("pitch", "a JPEG XL codec written in Blood.", .Fill, .Hug, pitch)
+            v.text_box("sub", "decode and encode JPEG XL locally in your browser. the codec runs in WebAssembly on your machine; nothing is uploaded.", .Fill, .Hug, sub)
+            if badge_col {
+                v.col("badges", ui.Box { w: .Fill, gap: ui.tokens.SPACE_SM }, |mut v| {
+                    ui.kit.badge(mut v, "badge-alpha", "pre-alpha", .Accent, .Dark)
+                    ui.kit.badge(mut v, "badge-decoder", "decoder: full feature set", .Neutral, .Dark)
+                    ui.kit.badge(mut v, "badge-encoder", "encoder: lossless modular only", .Warn, .Dark)
+                    ui.kit.badge(mut v, "badge-blood", "Blood 0.0.22", .Link, .Dark)
+                })
+            } else {
+                v.row("badges", ui.Box { w: .Fill, gap: ui.tokens.SPACE_SM, align: .Center }, |mut v| {
+                    ui.kit.badge(mut v, "badge-alpha", "pre-alpha", .Accent, .Dark)
+                    ui.kit.badge(mut v, "badge-decoder", "decoder: full feature set", .Neutral, .Dark)
+                    ui.kit.badge(mut v, "badge-encoder", "encoder: lossless modular only", .Warn, .Dark)
+                    ui.kit.badge(mut v, "badge-blood", "Blood 0.0.22", .Link, .Dark)
+                })
+            }
+            v.text_box("caveat", "the decoder follows ISO/IEC 18181 and is checked against libjxl v0.13.0 djxl. the encoder writes lossless modular codestreams only; VarDCT lossy encoding is not implemented yet.", .Fill, .Hug, caveat)
+            v.col("build-panel", ui.Box { w: .Fill, h: .Hug, style: panel_st, gap: ui.tokens.SPACE_SM }, |mut v| {
+                v.text_box("build-title", "build and run", .Fill, .Hug, panel_label)
+                v.text_box("cmd-0", "blood build jxl_wasm.root --target wasm32-unknown-unknown --emit cdylib -o ./bin/codec.wasm", .Fill, .Hug, code_st)
+                v.text_box("cmd-1", "blood build site.ui --target wasm32-unknown-unknown --emit cdylib -o ./bin/surface.wasm", .Fill, .Hug, code_st)
+                v.text_box("cmd-2", "blood run site.main", .Fill, .Hug, code_st)
+                v.text_box("cmd-3", "cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1", .Fill, .Hug, code_st)
+                v.row("build-actions", ui.Box { w: .Fill, gap: ui.tokens.SPACE_SM, align: .Center }, |mut v| {
+                    ui.kit.button(mut v, "copy", "copy", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, site.Msg.CopyCommands)
+                    ui.kit.button(mut v, "github", "github.com/Kyza/blxl", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, site.Msg.OpenGitHub)
+                    ui.kit.button(mut v, "spec", "specification", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, site.Msg.OpenIso)
+                })
+            })
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Converter
+// ---------------------------------------------------------------------------
+
+priv fn converter_band(s: site.Model, t: ui.Theme, wide: bool, narrow: bool, mut v: ui.View<site.Msg>) {
+    band(
+        t, mut v,
+        "converter",
+        BandCopy {
+            label: "CONVERTER"
+            explanation: "decode a .jxl file to a png preview and download, or encode a png, jpeg or webp as a lossless JPEG XL file. the conversion runs in a web worker, so the page stays responsive."
+            instruction: "choose a file, drop one anywhere on this page, or try a bundled sample."
+        },
+        wide, narrow,
+        |mut v| {
+            let drop_st = v.style(ui.Style {
+                bg: .Some(t.surface)
+                border_w: ui.tokens.BORDER_HAIRLINE
+                border: .Some(t.border)
+                radius: ui.tokens.RADIUS_XL
+                pad: ui.Insets.all(ui.tokens.SPACE_XL)
+            })
+            let drop_text = v.style(ink_center(15.0, ui.FACE_REGULAR, t.text))
+            v.col("drop", ui.Box { w: .Fill, h: .Hug, style: drop_st, align: .Center, gap: ui.tokens.SPACE_MD }, |mut v| {
+                v.text_box("drop-hint", "drop a .jxl, png, jpeg or webp here", .Fill, .Hug, drop_text)
+                ui.kit.button(mut v, "choose-file", "choose file", ui.kit.ButtonStyle { kind: .Primary, size: .Lg, fill: narrow }, .Dark, site.Msg.PickFile)
+            })
+            let sample_label = v.style(ink(13.5, ui.FACE_MEDIUM, t.text))
+            v.col("samples", ui.Box { w: .Fill, gap: ui.tokens.SPACE_SM }, |mut v| {
+                v.text_box("samples-label", "try a sample:", .Fill, .Hug, sample_label)
+                if narrow {
+                    v.col("samples-col", ui.Box { w: .Fill, gap: ui.tokens.SPACE_SM }, |mut v| {
+                        ui.kit.button(mut v, "sample-lossless", "gradient_lossless.jxl", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, site.Msg.SampleGradientLossless)
+                        ui.kit.button(mut v, "sample-lossy", "gradient_lossy.jxl", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, site.Msg.SampleGradientLossy)
+                        ui.kit.button(mut v, "sample-orientation", "orientation2_flip_horizontal.jxl", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, site.Msg.SampleOrientation)
+                        ui.kit.button(mut v, "sample-permutation", "has_permutation.jxl", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, site.Msg.SampleHasPermutation)
+                    })
+                } else {
+                    v.row("samples-a", ui.Box { w: .Fill, gap: ui.tokens.SPACE_SM }, |mut v| {
+                        ui.kit.button(mut v, "sample-lossless", "gradient_lossless.jxl", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, site.Msg.SampleGradientLossless)
+                        ui.kit.button(mut v, "sample-lossy", "gradient_lossy.jxl", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, site.Msg.SampleGradientLossy)
+                    })
+                    v.row("samples-b", ui.Box { w: .Fill, gap: ui.tokens.SPACE_SM }, |mut v| {
+                        ui.kit.button(mut v, "sample-orientation", "orientation2_flip_horizontal.jxl", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, site.Msg.SampleOrientation)
+                        ui.kit.button(mut v, "sample-permutation", "has_permutation.jxl", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, site.Msg.SampleHasPermutation)
+                    })
+                }
+            })
+
+            let status_text: str = if s.status_text.len() == 0u64 { site.STATUS_IDLE } else { s.status_text }
+            let status_color: ui.Color = if s.status_error { ui.Color.from_rgb(DANGER_INK, 1.0) } else { t.text }
+            v.text_box("status", status_text, .Fill, .Hug, v.style(ink(13.5, ui.FACE_MEDIUM, status_color)))
+
+            let preview_st = v.style(ui.Style {
+                bg: .Some(t.surface)
+                border_w: ui.tokens.BORDER_HAIRLINE
+                border: .Some(t.border)
+                radius: ui.tokens.RADIUS_LG
+            })
+            let preview_title = v.style(ink_center(15.0, ui.FACE_MEDIUM, t.muted))
+            let preview_sub = v.style(ink_center(13.0, ui.FACE_REGULAR, t.subtle))
+            let preview_h: f32 = if wide { 260.0 } else { 220.0 }
+            v.col("preview-slot", ui.Box { w: .Fill, h: .Fixed { pt: preview_h }, style: preview_st, align: .Center, justify: .Center }, |mut v| {
+                v.on_click(site.Msg.PickFile)
+                v.text_box("preview-title", "Image preview", .Fill, .Hug, preview_title)
+            })
+            v.text_box("preview-sub", "choose a file to preview it here.", .Fill, .Hug, preview_sub)
+
+            let file_text: str = if s.has_result { s.file_name } else { "—" }
+            let in_text: str = if s.has_result { site.format_bytes(s.input_len) } else { "—" }
+            let out_text: str = if s.has_result { site.format_bytes(s.output_len) } else { "—" }
+            let time_text: str = if s.has_result { site.format_ms(s.elapsed_tenths_ms) } else { "—" }
+            v.col("stats", ui.Box { w: .Fill, gap: ui.tokens.SPACE_XS }, |mut v| {
+                stat_row(t, mut v, "file", "File", file_text)
+                stat_row(t, mut v, "input", "Input", in_text)
+                stat_row(t, mut v, "output", "Output", out_text)
+                stat_row(t, mut v, "time", "Time", time_text)
+            })
+            v.text_box("time-note", "time is measured inside the worker around the codec call only; it excludes file read, transfer, image decode, canvas and png encoding.", .Fill, .Hug, v.style(ink(11.5, ui.FACE_REGULAR, t.subtle)))
+            if s.has_result {
+                ui.kit.button(mut v, "download", "download ${s.output_name}", ui.kit.ButtonStyle { kind: .Primary, size: .Lg }, .Dark, site.Msg.Download)
+            }
+
+            code_panel(t, mut v, "worker-code", [
+                "// site/site.js (main thread)",
+                "worker.postMessage({ id, fileName, bytes }, [bytes])",
+                "// site/codec-worker.js (worker)",
+                "const t0 = performance.now()",
+                "const rc = codec.blxl_decode(inPtr, inLen, outPtr, outLen) >>> 0",
+                "const t1 = performance.now()",
+            ])
+            v.text_box("abi-note", "wasm exports: blxl_decode / blxl_encode", .Fill, .Hug, v.style(mono(12.5, t.muted)))
+        },
+    )
+}
+
+priv fn stat_row(t: ui.Theme, mut v: ui.View<site.Msg>, key: str, label: str, value: str) {
+    let label_st = v.style(mono(11.5, t.subtle))
+    let value_st = v.style(mono(13.0, t.text))
+    v.row(key, ui.Box { w: .Fill, gap: ui.tokens.SPACE_MD, align: .Center }, |mut v| {
+        v.text_box("label", label, .Fixed { pt: 72.0 }, .Hug, label_st)
+        v.text_box("value", value, .Fill, .Hug, value_st)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Results / conformance
+// ---------------------------------------------------------------------------
+
+struct BenchCells {
+    blxl: str
+    djxl: str
+    jxlrs: str
+}
+
+priv fn table_row3(
+    t: ui.Theme,
+    mut v: ui.View<site.Msg>,
+    ix: u64,
+    c0: str,
+    c1: str,
+    c2: str,
+    w1: f32,
+    w2: f32,
+    header_row: bool,
+) {
+    let cell_st = v.style(if header_row { mono(11.5, t.subtle) } else { mono(12.5, t.text) })
+    v.row("row-${ix}", ui.Box { w: .Fill, gap: ui.tokens.SPACE_MD, align: .Center }, |mut v| {
+        v.text_box("cell-0", c0, .Fill, .Hug, cell_st)
+        v.text_box("cell-1", c1, .Fixed { pt: w1 }, .Hug, cell_st)
+        v.text_box("cell-2", c2, .Fixed { pt: w2 }, .Hug, cell_st)
+    })
+}
+
+priv fn table_row4(
+    t: ui.Theme,
+    mut v: ui.View<site.Msg>,
+    ix: u64,
+    file: str,
+    cells: BenchCells,
+    header_row: bool,
+) {
+    let cell_st = v.style(if header_row { mono(11.5, t.subtle) } else { mono(12.5, t.text) })
+    v.row("bench-row-${ix}", ui.Box { w: .Fill, gap: ui.tokens.SPACE_MD, align: .Center }, |mut v| {
+        v.text_box("cell-0", file, .Fixed { pt: 200.0 }, .Hug, cell_st)
+        v.text_box("cell-1", cells.blxl, .Fill, .Hug, cell_st)
+        v.text_box("cell-2", cells.djxl, .Fill, .Hug, cell_st)
+        v.text_box("cell-3", cells.jxlrs, .Fill, .Hug, cell_st)
+    })
+}
+
+priv fn results_band(t: ui.Theme, wide: bool, narrow: bool, mut v: ui.View<site.Msg>) {
+    band(
+        t, mut v,
+        "results",
+        BandCopy {
+            label: "RESULTS"
+            explanation: "the decoder was measured against libjxl v0.13.0 djxl on the 120-file jxl-rs decoder corpus. 120 files decode; 113 match djxl within 6.1e-5 max absolute error."
+            instruction: ""
+        },
+        wide, narrow,
+        |mut v| {
+            let metric_st = v.style(mono(13.0, t.text))
+            v.col("metrics", ui.Box { w: .Fill, gap: ui.tokens.SPACE_XS }, |mut v| {
+                v.text_box("m0", "120 / 120 decode", .Fill, .Hug, metric_st)
+                v.text_box("m1", "113 / 120 within 6.1e-5", .Fill, .Hug, metric_st)
+                v.text_box("m2", "0 shape mismatches", .Fill, .Hug, metric_st)
+                v.text_box("m3", "38 / 38 conformance images decode", .Fill, .Hug, metric_st)
+                v.text_box("m4", "34 / 38 conformance images within 6.1e-5", .Fill, .Hug, metric_st)
+            })
+
+            let files: [str; 7] = [
+                "candle.jxl",
+                "tirr_photo.jxl",
+                "multiple_layers_noise_spline.jxl",
+                "conformance_test_images/bike.jxl",
+                "conformance_test_images/bike_5.jxl",
+                "conformance_test_images/animation_spline.jxl",
+                "conformance_test_images/animation_spline_5.jxl",
+            ]
+            let errors: [str; 7] = [
+                "0.00128174",
+                "0.00042462",
+                "0.000348091",
+                "0.000248387",
+                "0.000248387",
+                "7.7337e-05",
+                "7.7337e-05",
+            ]
+            let over: [str; 7] = ["602", "18314", "4458", "3", "3", "29", "29"]
+            let name_st = v.style(mono(12.5, t.text))
+            let small_st = v.style(mono(11.5, t.muted))
+            v.col("corpus", ui.Box { w: .Fill, gap: ui.tokens.SPACE_XS }, |mut v| {
+                if narrow {
+                    for i in 0..7u64 {
+                        v.col("file-${i}", ui.Box { w: .Fill, gap: 2.0 }, |mut v| {
+                            v.text_box("name", files[i].clone(), .Fill, .Hug, name_st)
+                            v.text_box("value", "max abs error ${errors[i]} · samples over 6.1e-5 ${over[i]}", .Fill, .Hug, small_st)
+                        })
+                    }
+                } else {
+                    table_row3(t, mut v, 0u64, "file", "max abs error vs djxl", "samples over 6.1e-5", 140.0, 130.0, true)
+                    for i in 0..7u64 {
+                        table_row3(t, mut v, i + 1u64, files[i].clone(), errors[i].clone(), over[i].clone(), 140.0, 130.0, false)
+                    }
+                }
+            })
+
+            let prose_st = v.style(ink(13.5, ui.FACE_REGULAR, t.muted))
+            v.text_box("jxl-cli-note", "jxl_cli also differs from djxl on these files (candle.jxl 0.00128, tirr_photo.jxl 0.2718, bike.jxl 0.000248, multiple_layers_noise_spline.jxl 0.000366, animation_spline.jxl 0.000154); blxl's tirr_photo.jxl output is closer to djxl than jxl_cli's.", .Fill, .Hug, prose_st)
+            v.text_box("how-measured", "decode with blxl and libjxl v0.13.0 djxl; compare image shape and normalized max absolute channel difference; tolerance 6.1e-5. measured 2026-12-24; numbers recorded in docs/CHECKLIST.md. the conformance report script is an open checklist item; per-file pixel diff is available with ./jxl_tools compare FILE.jxl.", .Fill, .Hug, prose_st)
+
+            code_panel(t, mut v, "gates", [
+                "blood check && blood test",
+                "bandage",
+                "blood lint jxl blxl djxl cjxl tools jxl_wasm site bench",
+            ])
+            let outcome_st = v.style(mono(12.5, t.muted))
+            v.col("gates-out", ui.Box { w: .Fill, gap: 2.0 }, |mut v| {
+                v.text_box("o0", "blood check → ok: check", .Fill, .Hug, outcome_st)
+                v.text_box("o1", "blood test → picked=284 executed=284 passed=284 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)", .Fill, .Hug, outcome_st)
+                v.text_box("o2", "bandage → no findings in 101 files (2.1% duplicated, 22 suppressed)", .Fill, .Hug, outcome_st)
+                v.text_box("o3", "blood lint jxl blxl djxl cjxl tools jxl_wasm site bench → ok: 0 lint findings", .Fill, .Hug, outcome_st)
+            })
+
+            code_panel(t, mut v, "decode-snippet", [
+                "let jf: jxl.File = try { jxl.parse_jxl_file(data)? } catch { e => {",
+                "    provide { std.Log.Null } { std.Log.error(jxl.Error.message(e)) }",
+                "    write_u32(mut out, 0, 1)",
+                "    return 0",
+                "} }",
+                "let img: jxl.DecodedImage = try { jxl.decode_codestream(jf.codestream.view_of())? } catch { e => {",
+                "    provide { std.Log.Null } { std.Log.error(jxl.Error.message(e)) }",
+                "    write_u32(mut out, 0, 1)",
+                "    return 0",
+                "} }",
+            ])
+            v.text_box("results-source", "source: docs/CHECKLIST.md, README.md (Output parity), jxl_wasm/main.blood", .Fill, .Hug, v.style(ink(11.5, ui.FACE_REGULAR, t.subtle)))
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Benchmarks
+// ---------------------------------------------------------------------------
+
+priv fn benchmarks_band(t: ui.Theme, wide: bool, narrow: bool, mut v: ui.View<site.Msg>) {
+    band(
+        t, mut v,
+        "benchmarks",
+        BandCopy {
+            label: "BENCHMARKS"
+            explanation: "single-threaded Blood decoder vs multithreaded libjxl v0.13.0 djxl and jxl-rs jxl_cli. reference timings include process startup. the Blood decoder is scalar and single-threaded; these are pre-optimization numbers and optimization work is in progress."
+            instruction: ""
+        },
+        wide, narrow,
+        |mut v| {
+            let files: [str; 4] = [
+                "zoltan_tasi_unsplash.jxl (896×1080, 20 groups)",
+                "green_queen_vardct_e3.jxl (438×589, 6 groups)",
+                "gradient_lossy.jxl (64×48)",
+                "gradient_lossless.jxl (64×48)",
+            ]
+            let blxl_col: [str; 4] = [
+                "84.2 ms · 11.50 MP/s",
+                "61.7 ms · 4.18 MP/s",
+                "10.2 ms · 0.30 MP/s",
+                "0.40 ms · 7.69 MP/s",
+            ]
+            let djxl_col: [str; 4] = [
+                "29.7 ms · 32.57 MP/s",
+                "14.9 ms · 17.31 MP/s",
+                "7.9 ms · 0.39 MP/s",
+                "4.6 ms · 0.67 MP/s",
+            ]
+            let jxlrs_col: [str; 4] = [
+                "13.4 ms · 72.51 MP/s",
+                "7.4 ms · 34.83 MP/s",
+                "2.9 ms · 1.04 MP/s",
+                "2.3 ms · 1.35 MP/s",
+            ]
+            let name_st = v.style(mono(12.5, t.text))
+            let small_st = v.style(mono(11.5, t.muted))
+            v.col("bench-table", ui.Box { w: .Fill, gap: ui.tokens.SPACE_XS }, |mut v| {
+                if narrow {
+                    for i in 0..4u64 {
+                        v.col("bench-${i}", ui.Box { w: .Fill, gap: 2.0 }, |mut v| {
+                            v.text_box("file", files[i].clone(), .Fill, .Hug, name_st)
+                            v.text_box("row", "blxl (Blood) ${blxl_col[i]} · libjxl (djxl) ${djxl_col[i]} · jxl-rs (jxl_cli) ${jxlrs_col[i]}", .Fill, .Hug, small_st)
+                        })
+                    }
+                } else {
+                    table_row4(t, mut v, 0u64, "file", BenchCells { blxl: "blxl (Blood)", djxl: "libjxl (djxl)", jxlrs: "jxl-rs (jxl_cli)" }, true)
+                    for i in 0..4u64 {
+                        table_row4(t, mut v, i + 1u64, files[i].clone(), BenchCells { blxl: blxl_col[i].clone(), djxl: djxl_col[i].clone(), jxlrs: jxlrs_col[i].clone() }, false)
+                    }
+                }
+            })
+            code_panel(t, mut v, "bench-commands", [
+                "blood build bench.main -o ./bin/bench",
+                "./bin/bench zoltan_tasi_unsplash.jxl --reps 3",
+                "./bin/bench green_queen_vardct_e3.jxl --reps 3",
+                "./bin/bench gradient_lossy.jxl --reps 3",
+                "./bin/bench gradient_lossless.jxl --reps 3",
+            ])
+            v.text_box("bench-source", "source: README.md (Benchmarks), docs/CHECKLIST.md (Benchmarks, 2026-12-24)", .Fill, .Hug, v.style(ink(11.5, ui.FACE_REGULAR, t.subtle)))
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Decoder
+// ---------------------------------------------------------------------------
+
+priv fn decoder_band(t: ui.Theme, wide: bool, narrow: bool, mut v: ui.View<site.Msg>) {
+    band(
+        t, mut v,
+        "decoder",
+        BandCopy {
+            label: "DECODER"
+            explanation: "the decoder implements the JPEG XL feature set tracked in docs/CHECKLIST.md: modular and VarDCT frames, entropy coding, transforms, rendering stages and multi-frame features."
+            instruction: ""
+        },
+        wide, narrow,
+        |mut v| {
+            let body_st = v.style(ink(13.5, ui.FACE_REGULAR, t.text))
+            v.col("features", ui.Box { w: .Fill, gap: ui.tokens.SPACE_SM }, |mut v| {
+                v.text_box("f0", "entropy: hybrid uint, huffman, ANS, context maps, LZ77", .Fill, .Hug, body_st)
+                v.text_box("f1", "modular: MA tree, predictors, RCT, palette, squeeze, multi-group tiles", .Fill, .Hug, body_st)
+                v.text_box("f2", "VarDCT: IDCT 2–256, rDCT, AFV, Hornuss, dequant matrices, block context map, colour correlation, coefficient order, LF/HF metadata, LF groups, groups, adaptive LF smoothing", .Fill, .Hug, body_st)
+                v.text_box("f3", "render: gaborish, EPF, upsampling, chroma upsampling 4:2:0/4:2:2/4:4:0, YCbCr, XYB→RGB, dither, orientation", .Fill, .Hug, body_st)
+                v.text_box("f4", "features: patches, splines, blending, noise synthesis", .Fill, .Hug, body_st)
+                v.text_box("f5", "frames: multi-frame/animation coalescing, 4 reference slots, LF frames, preview frames, multi-pass progressive VarDCT", .Fill, .Hug, body_st)
+                v.text_box("f6", "channels: extra channels (alpha, spot colour), compressed ICC profile parsing, 16-bit/32-bit float bit depths, want_icc linear-sRGB output rule", .Fill, .Hug, body_st)
+                v.text_box("f7", "api: decode_codestream, decode_codestream_f32, parse_jxl_file", .Fill, .Hug, body_st)
+            })
+            ui.kit.callout(mut v, "decoder-gap", .Warn, "not yet", "frame name/duration metadata, premultiplied alpha, general CMS/ICC transforms, JPEG reconstruction, output downsampling, incremental decoder API, official conformance suite, 7 files outside 6.1e-5.", .Dark)
+            v.text_box("try-it", "decode a sample above; gradient_lossy.jxl exercises the VarDCT path and gradient_lossless.jxl the modular path.", .Fill, .Hug, v.style(ink(13.5, ui.FACE_MEDIUM, t.text)))
+            code_panel(t, mut v, "decoder-commands", [
+                "./blxl info FILE.jxl",
+                "./blxl debug FILE.jxl",
+                "blood test",
+            ])
+            code_panel(t, mut v, "decoder-abi", [
+                "u32 status   0 = ok, 1 = decode/encode error, 2 = output buffer too small",
+                "u32 width    (decode) image width;  (encode) codestream byte length",
+                "u32 height   (decode) image height; (encode) 0",
+                "u32 channels (decode) 1..4;         (encode) 0",
+                "bytes         (decode) interleaved u8 samples; (encode) JPEG XL codestream",
+            ])
+            v.text_box("decoder-source", "source: README.md (What it does), docs/CHECKLIST.md, docs/PORT_MAP.md, jxl_wasm/main.blood", .Fill, .Hug, v.style(ink(11.5, ui.FACE_REGULAR, t.subtle)))
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Encoder
+// ---------------------------------------------------------------------------
+
+priv fn encoder_band(t: ui.Theme, wide: bool, narrow: bool, mut v: ui.View<site.Msg>) {
+    band(
+        t, mut v,
+        "encoder",
+        BandCopy {
+            label: "ENCODER"
+            explanation: "the encoder writes lossless modular JPEG XL: 1, 3 or 4 channels, 8- or 16-bit integer samples, multi-group tiles and optional ISOBMFF container wrapping. output round-trips through blxl, jxl_cli and djxl."
+            instruction: ""
+        },
+        wide, narrow,
+        |mut v| {
+            let body_st = v.style(ink(13.5, ui.FACE_REGULAR, t.text))
+            let muted_st = v.style(ink(13.5, ui.FACE_REGULAR, t.muted))
+            v.col("encoder-facts", ui.Box { w: .Fill, gap: ui.tokens.SPACE_SM }, |mut v| {
+                v.text_box("f0", "bit writer; gradient predictor; fixed canonical Huffman prefix codes; (4, 2, 0) hybrid uint", .Fill, .Hug, body_st)
+                v.text_box("f1", "group size 256 × 256 (group_size_shift=1), tested at 1500 × 1200", .Fill, .Hug, body_st)
+                v.text_box("f2", "YCoCg RCT (rct_type 6) for 3+ channels", .Fill, .Hug, body_st)
+                v.text_box("f3", "optional ISOBMFF container wrapping; cjxl --container=0/1", .Fill, .Hug, body_st)
+                v.text_box("f4", "not yet: VarDCT lossy encoding; palette/squeeze transforms; ANS entropy; better predictor/tree selection; container metadata boxes (ICC/Exif/XMP); 16-bit PNG input (16-bit PNM works)", .Fill, .Hug, muted_st)
+            })
+            ui.kit.callout(mut v, "encoder-callout", .Danger, "lossless modular only", "cjxl -d > 0 currently warns and writes a lossless modular codestream. cjxl options such as -e, --progressive_*, --resampling, --lossless_jpeg, --modular and --effort are parsed and ignored.", .Dark)
+            v.text_box("encoder-try", "use the converter above: choose a png, jpeg or webp and download the lossless .jxl.", .Fill, .Hug, v.style(ink(13.5, ui.FACE_MEDIUM, t.text)))
+            code_panel(t, mut v, "encoder-commands", [
+                "./cjxl photo.png photo.jxl -d 0",
+                "./blxl decode photo.jxl out.png",
+                "./djxl photo.jxl out.png",
+            ])
+            code_panel(t, mut v, "encoder-sigs", [
+                "pub fn encode_modular_lossless(width: u64, height: u64, channels: u64, samples: [u8]) -> Vec<u8> fails { Error }",
+                "pub fn encode_modular_lossless_samples(width: u64, height: u64, channels: u64, samples: [u32], bits_per_sample: u32) -> Vec<u8> fails { Error }",
+                "pub fn encode_modular_lossless_container(width: u64, height: u64, channels: u64, samples: [u32], bits_per_sample: u32, use_container: bool) -> Vec<u8> fails { Error }",
+            ])
+            v.text_box("encoder-source", "source: README.md (What it does), docs/CHECKLIST.md, docs/PORT_MAP.md, jxl/encode/modular.blood", .Fill, .Hug, v.style(ink(11.5, ui.FACE_REGULAR, t.subtle)))
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Interfaces (tabs)
+// ---------------------------------------------------------------------------
+
+priv fn interfaces_band(s: site.Model, t: ui.Theme, wide: bool, narrow: bool, mut v: ui.View<site.Msg>) {
+    band(
+        t, mut v,
+        "interfaces",
+        BandCopy {
+            label: "INTERFACES"
+            explanation: "one codec, four surfaces: a Blood library, a combined blxl cli, drop-in djxl and cjxl binaries, and a wasm converter that powers this page."
+            instruction: ""
+        },
+        wide, narrow,
+        |mut v| {
+            ui.kit.tabs(
+                mut v,
+                "surface-tabs",
+                ["library", "cli", "wasm"],
+                s.tab,
+                .Underline,
+                .Dark,
+                |i| if i == 1u64 { site.Msg.TabCli } else if i == 2u64 { site.Msg.TabWasm } else { site.Msg.TabLibrary },
+            )
+            if s.tab == 1u64 {
+                code_panel(t, mut v, "tab-cli", [
+                    "blood build blxl.main -o ./blxl",
+                    "blood build djxl.main -o ./djxl",
+                    "blood build cjxl.main -o ./cjxl",
+                    "./blxl info image.jxl",
+                    "./blxl decode image.jxl out.png",
+                    "./djxl image.jxl out.ppm",
+                    "./cjxl photo.png photo.jxl -d 0",
+                ])
+            } else if s.tab == 2u64 {
+                code_panel(t, mut v, "tab-wasm", [
+                    "blood build jxl_wasm.root --target wasm32-unknown-unknown --emit cdylib -o ./bin/codec.wasm",
+                    "// exports: blxl_decode, blxl_encode (see jxl_wasm/main.blood)",
+                ])
+                code_panel(t, mut v, "tab-wasm-abi", [
+                    "u32 status   0 = ok, 1 = decode/encode error, 2 = output buffer too small",
+                    "u32 width    (decode) image width;  (encode) codestream byte length",
+                    "u32 height   (decode) image height; (encode) 0",
+                    "u32 channels (decode) 1..4;         (encode) 0",
+                    "bytes         (decode) interleaved u8 samples; (encode) JPEG XL codestream",
+                ])
+            } else {
+                code_panel(t, mut v, "tab-library", [
+                    "jxl.parse_jxl_file(data)",
+                    "jxl.decode_codestream(codestream)",
+                    "jxl.decode_codestream_f32(codestream)",
+                    "jxl.encode_modular_lossless(width, height, channels, samples)",
+                    "jxl.encode_modular_lossless_samples(width, height, channels, samples, bits_per_sample)",
+                    "jxl.wrap_jxl_container(codestream)",
+                ])
+            }
+            v.text_box("surfaces", "surfaces: jxl library (namespace jxl); blxl combined CLI (info, decode, debug, djxl, cjxl, version, help); djxl drop-in (PNG/PPM/PGM/PAM/PFM/npy output, --metadata_out, --icc_out); cjxl drop-in (lossless modular, --container=0/1); jxl_wasm wasm32 cdylib exports blxl_decode, blxl_encode; bench benchmark harness; this showcase site (Blood UI wasm + codec wasm worker).", .Fill, .Hug, v.style(ink(13.5, ui.FACE_REGULAR, t.muted)))
+            v.text_box("interfaces-source", "source: README.md (Usage, Showcase site), blxl/main.blood, jxl_wasm/main.blood, docs/DEPLOY.md", .Fill, .Hug, v.style(ink(11.5, ui.FACE_REGULAR, t.subtle)))
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Cleanroom
+// ---------------------------------------------------------------------------
+
+priv fn link_button(mut v: ui.View<site.Msg>, key: str, label: str, move msg: site.Msg) {
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, move msg)
+}
+
+priv fn cleanroom_band(t: ui.Theme, wide: bool, narrow: bool, mut v: ui.View<site.Msg>) {
+    band(
+        t, mut v,
+        "cleanroom",
+        BandCopy {
+            label: "CLEANROOM"
+            explanation: "blxl is a cleanroom implementation of JPEG XL. it follows ISO/IEC 18181 and the Rust decoder jxl-rs (BSD-3-Clause). it has never copied libjxl C++ source; libjxl v0.13.0 is the black-box output oracle."
+            instruction: ""
+        },
+        wide, narrow,
+        |mut v| {
+            let fact_st = v.style(ink(13.5, ui.FACE_REGULAR, t.text))
+            v.col("cleanroom-facts", ui.Box { w: .Fill, gap: ui.tokens.SPACE_SM }, |mut v| {
+                v.text_box("f0", "ISO/IEC 18181-1:2024 — core coding system", .Fill, .Hug, fact_st)
+                v.text_box("f1", "ISO/IEC 18181-2:2026 — file format", .Fill, .Hug, fact_st)
+                v.text_box("f2", "ISO/IEC 18181-3:2025 — conformance testing", .Fill, .Hug, fact_st)
+                v.text_box("f3", "ISO/IEC 18181-4:2022 — reference software", .Fill, .Hug, fact_st)
+                v.text_box("f4", "the 2019 committee draft on arXiv (1908.03565) predates the final bitstream; the implementation follows the final standard.", .Fill, .Hug, fact_st)
+                v.text_box("f5", "Blood 0.0.22, pinned by workspace.blood (toolchain: \"0.0.22\")", .Fill, .Hug, fact_st)
+                v.text_box("f6", "jxl-rs is BSD-3-Clause, copyright the JPEG XL Project Authors; license and patent files are in licenses/ and NOTICE.md", .Fill, .Hug, fact_st)
+                v.text_box("f7", "the codec is pure Blood: no unsafe code, no FFI. the showcase UI uses pkg/ui and ui.web for the browser host.", .Fill, .Hug, fact_st)
+                v.text_box("f8", "every ported Blood file names its source file and the BSD-3-Clause license of the JPEG XL Project.", .Fill, .Hug, fact_st)
+            })
+            if narrow {
+                v.col("cleanroom-links", ui.Box { w: .Fill, gap: ui.tokens.SPACE_SM }, |mut v| {
+                    link_button(mut v, "link-blxl", "github.com/Kyza/blxl", site.Msg.OpenGitHub)
+                    link_button(mut v, "link-libjxl", "github.com/libjxl/libjxl", site.Msg.OpenLibjxl)
+                    link_button(mut v, "link-jxlrs", "github.com/libjxl/jxl-rs", site.Msg.OpenJxlrs)
+                    link_button(mut v, "link-blood", "github.com/anomalyco/blood", site.Msg.OpenBlood)
+                    link_button(mut v, "link-iso", "ISO/IEC 18181-1:2024", site.Msg.OpenIso)
+                })
+            } else {
+                v.col("cleanroom-links", ui.Box { w: .Fill, gap: ui.tokens.SPACE_SM }, |mut v| {
+                    v.row("links-a", ui.Box { w: .Fill, gap: ui.tokens.SPACE_SM, align: .Center }, |mut v| {
+                        link_button(mut v, "link-blxl", "github.com/Kyza/blxl", site.Msg.OpenGitHub)
+                        link_button(mut v, "link-libjxl", "github.com/libjxl/libjxl", site.Msg.OpenLibjxl)
+                        link_button(mut v, "link-jxlrs", "github.com/libjxl/jxl-rs", site.Msg.OpenJxlrs)
+                    })
+                    v.row("links-b", ui.Box { w: .Fill, gap: ui.tokens.SPACE_SM, align: .Center }, |mut v| {
+                        link_button(mut v, "link-blood", "github.com/anomalyco/blood", site.Msg.OpenBlood)
+                        link_button(mut v, "link-iso", "ISO/IEC 18181-1:2024", site.Msg.OpenIso)
+                    })
+                })
+            }
+            v.text_box("cleanroom-source", "source: README.md (Specification, License and provenance), NOTICE.md, licenses/*, AGENTS.md, docs/PORT_MAP.md", .Fill, .Hug, v.style(ink(11.5, ui.FACE_REGULAR, t.subtle)))
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Limits and roadmap
+// ---------------------------------------------------------------------------
+
+priv fn limits_band(t: ui.Theme, wide: bool, narrow: bool, mut v: ui.View<site.Msg>) {
+    band(
+        t, mut v,
+        "limits",
+        BandCopy {
+            label: "LIMITS"
+            explanation: "what blxl does not do yet, and what comes next."
+            instruction: ""
+        },
+        wide, narrow,
+        |mut v| {
+            let body_st = v.style(ink(13.5, ui.FACE_REGULAR, t.text))
+            let road_st = v.style(ink(13.5, ui.FACE_REGULAR, t.muted))
+            let label_st = v.style(mono(11.5, t.subtle))
+            v.col("limitations", ui.Box { w: .Fill, gap: ui.tokens.SPACE_SM }, |mut v| {
+                v.text_box("l0", "encoder: VarDCT lossy encoding is not implemented; cjxl -d > 0 warns and writes lossless modular; cjxl option semantics (-e, --progressive_*, --resampling, --lossless_jpeg, --modular, --effort, …) are parsed and ignored; no palette/squeeze transforms, no ANS entropy, no container metadata boxes (ICC/Exif/XMP), no 16-bit PNG input.", .Fill, .Hug, body_st)
+                v.text_box("l1", "decoder: 7 of 120 corpus files differ from djxl by more than 6.1e-5 (max 0.00128); conformance images 34/38 within 6.1e-5; not yet: frame name/duration metadata, premultiplied alpha, general CMS/ICC transforms, JPEG reconstruction, output downsampling, incremental decoder API, official conformance suite.", .Fill, .Hug, body_st)
+                v.text_box("l2", "cli flags parsed but ignored: --preview_out, --orig_icc_out, --downsampling, --num_threads, --alpha_blend, --background, --output_extra_channels, --output_frames, --allow_partial_files, --print_read_bytes.", .Fill, .Hug, body_st)
+                v.text_box("l3", "performance: scalar single-threaded decoder, no SIMD; benchmark numbers in this page are pre-optimization.", .Fill, .Hug, body_st)
+                v.text_box("l4", "site: no size limits are imposed by the page: the converter accepts any image the browser can decode and the wasm memory can hold (this is a test — to see how far the codec can be pushed); preview size is bounded by browser memory; the site is rebuilt automatically by the `.github/workflows/site.yml` GitHub Action on every push to trunk (GitHub Pages deploy runs only once the repository is public).", .Fill, .Hug, body_st)
+            })
+            ui.kit.divider_h(mut v, "roadmap-rule", .Dark)
+            v.col("roadmap", ui.Box { w: .Fill, gap: ui.tokens.SPACE_SM }, |mut v| {
+                v.text_box("roadmap-title", "ROADMAP", .Fill, .Hug, label_st)
+                v.text_box("r1", "1. optimize the decoder: parallelise independent groups/LF groups, SIMD hot loops, remove LoopTrap checks from hot loops (25 findings), cut allocation churn (169.4k heap allocs, 81.0k buffer copies per 1 MP decode); re-run ./bin/bench and record new numbers.", .Fill, .Hug, road_st)
+                v.text_box("r2", "2. VarDCT lossy encoder.", .Fill, .Hug, road_st)
+                v.text_box("r3", "3. encoder features: palette/squeeze, ANS entropy, metadata boxes, 16-bit PNG input.", .Fill, .Hug, road_st)
+                v.text_box("r4", "4. remaining decoder items: frame metadata, premultiplied alpha, CMS/ICC transforms, JPEG reconstruction, downsampling, incremental API, official conformance suite, 7 differing files.", .Fill, .Hug, road_st)
+            })
+            v.text_box("limits-source", "source: docs/CHECKLIST.md ([ ] items), docs/PORT_MAP.md (Known gaps), docs/DEPLOY.md", .Fill, .Hug, v.style(ink(11.5, ui.FACE_REGULAR, t.subtle)))
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Footer
+// ---------------------------------------------------------------------------
+
+priv fn footer_band(t: ui.Theme, narrow: bool, mut v: ui.View<site.Msg>) {
+    let band_st = v.style(bar_style(t))
+    let gutter: f32 = gutter_for(narrow)
+    let inner_st = v.style(ui.Style {
+        pad: ui.Insets { left: gutter, top: ui.tokens.SPACE_XL, right: gutter, bottom: ui.tokens.SPACE_XL }
+    })
+    let copy_st = v.style(ink(13.0, ui.FACE_REGULAR, t.muted))
+    v.row("footer", ui.Box { w: .Fill, justify: .Center, style: band_st }, |mut v| {
+        v.col("footer-inner", ui.Box { w: .Fill, max_w: CONTENT_MAX_W, gap: ui.tokens.SPACE_MD, style: inner_st }, |mut v| {
+            v.text_box("copy", "blxl 0.1.0 · Blood 0.0.22 · BSD-3-Clause (JPEG XL Project Authors)", .Fill, .Hug, copy_st)
+            if narrow {
+                v.col("footer-links", ui.Box { w: .Fill, gap: ui.tokens.SPACE_SM }, |mut v| {
+                    link_button(mut v, "f-blxl", "github.com/Kyza/blxl", site.Msg.OpenGitHub)
+                    link_button(mut v, "f-libjxl", "libjxl", site.Msg.OpenLibjxl)
+                    link_button(mut v, "f-jxlrs", "jxl-rs", site.Msg.OpenJxlrs)
+                    link_button(mut v, "f-blood", "Blood", site.Msg.OpenBlood)
+                    link_button(mut v, "f-iso", "ISO/IEC 18181-1:2024", site.Msg.OpenIso)
+                    ui.kit.button(mut v, "f-top", "back to top", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }, .Dark, site.Msg.ScrollTop)
+                })
+            } else {
+                v.row("footer-links-a", ui.Box { w: .Fill, gap: ui.tokens.SPACE_SM, align: .Center }, |mut v| {
+                    link_button(mut v, "f-blxl", "github.com/Kyza/blxl", site.Msg.OpenGitHub)
+                    link_button(mut v, "f-libjxl", "libjxl", site.Msg.OpenLibjxl)
+                    link_button(mut v, "f-jxlrs", "jxl-rs", site.Msg.OpenJxlrs)
+                })
+                v.row("footer-links-b", ui.Box { w: .Fill, gap: ui.tokens.SPACE_SM, align: .Center }, |mut v| {
+                    link_button(mut v, "f-blood", "Blood", site.Msg.OpenBlood)
+                    link_button(mut v, "f-iso", "ISO/IEC 18181-1:2024", site.Msg.OpenIso)
+                    ui.kit.button(mut v, "f-top", "back to top", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, .Dark, site.Msg.ScrollTop)
+                })
+            }
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Update
+// ---------------------------------------------------------------------------
+
+pub fn on(mut s: site.Model, move msg: site.Msg, move cmds: ui.Cmds<site.Msg>) -> ui.Cmds<site.Msg> {
+    match msg {
+        site.Msg.PickFile => s.action = site.ACTION_PICK
+        site.Msg.Download => if s.has_result { s.action = site.ACTION_DOWNLOAD }
+        site.Msg.OpenGitHub => s.action = site.ACTION_OPEN_BLXL
+        site.Msg.OpenBlood => s.action = site.ACTION_OPEN_BLOOD
+        site.Msg.OpenLibjxl => s.action = site.ACTION_OPEN_LIBJXL
+        site.Msg.OpenJxlrs => s.action = site.ACTION_OPEN_JXLRS
+        site.Msg.OpenIso => s.action = site.ACTION_OPEN_ISO
+        site.Msg.ScrollTop => s.action = site.ACTION_SCROLL_TOP
+        site.Msg.ScrollBottom => s.action = site.ACTION_SCROLL_BOTTOM
+        site.Msg.CopyCommands => s.action = site.ACTION_COPY_COMMANDS
+        site.Msg.SampleGradientLossless => s.action = site.ACTION_SAMPLE_GRADIENT_LOSSLESS
+        site.Msg.SampleGradientLossy => s.action = site.ACTION_SAMPLE_GRADIENT_LOSSY
+        site.Msg.SampleOrientation => s.action = site.ACTION_SAMPLE_ORIENTATION
+        site.Msg.SampleHasPermutation => s.action = site.ACTION_SAMPLE_HAS_PERMUTATION
+        site.Msg.TabLibrary => s.tab = 0u64
+        site.Msg.TabCli => s.tab = 1u64
+        site.Msg.TabWasm => s.tab = 2u64
+        site.Msg.Noop => ()
+    }
+    cmds
+}

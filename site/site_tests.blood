@@ -1,0 +1,103 @@
+namespace site
+
+// Tests for the pure helpers and model update of the showcase site.
+
+test "output_name swaps the last extension" {
+    assert output_name("photo.jxl", true) == "photo.png"
+    assert output_name("photo.png", false) == "photo.jxl"
+    assert output_name("archive.tar.gz", false) == "archive.tar.jxl"
+    assert output_name("noext", false) == "noext.jxl"
+    assert output_name("noext", true) == "noext.png"
+    assert output_name(".jxl", true) == ".png"
+}
+
+test "format_bytes prints B, KB and MB" {
+    assert format_bytes(0u64) == "0 B"
+    assert format_bytes(512u64) == "512 B"
+    assert format_bytes(1023u64) == "1023 B"
+    assert format_bytes(1024u64) == "1.0 KB"
+    assert format_bytes(1536u64) == "1.5 KB"
+    assert format_bytes(102400u64) == "100.0 KB"
+    assert format_bytes(1048576u64) == "1.00 MB"
+    assert format_bytes(1572864u64) == "1.50 MB"
+    assert format_bytes(1101004u64) == "1.05 MB"
+}
+
+test "format_ms prints one decimal" {
+    assert format_ms(0u64) == "0.0 ms"
+    assert format_ms(123u64) == "12.3 ms"
+    assert format_ms(1005u64) == "100.5 ms"
+}
+
+test "status text derives from dimensions" {
+    assert status_decoded(640u64, 480u64, 3u64) == "decoded 640 × 480 (3 channels)"
+    assert status_encoded(64u64, 48u64) == "encoded 64 × 48 lossless"
+}
+
+test "bytes_to_text reads UTF-8 file names" {
+    let bytes: Vec<u8> = std.bytes.of_str("café.jxl")
+    assert bytes_to_text(bytes.view_of()) == "café.jxl"
+}
+
+test "apply_result stores a decoded result" {
+    let m = Model {}
+    apply_result(mut m, KIND_DECODED, 640u32, 480u32, 3u32, "photo.jxl", 1000u64, 5000u64, 123u64, "")
+    assert m.has_result
+    assert !m.status_error
+    assert m.kind == KIND_DECODED
+    assert m.status_text == "decoded 640 × 480 (3 channels)"
+    assert m.file_name == "photo.jxl"
+    assert m.output_name == "photo.png"
+    assert m.input_len == 1000u64
+    assert m.output_len == 5000u64
+    assert m.elapsed_tenths_ms == 123u64
+}
+
+test "apply_result stores an encoded result" {
+    let m = Model {}
+    apply_result(mut m, KIND_ENCODED, 64u32, 48u32, 4u32, "photo.png", 2048u64, 512u64, 7u64, "")
+    assert m.has_result
+    assert !m.status_error
+    assert m.kind == KIND_ENCODED
+    assert m.status_text == "encoded 64 × 48 lossless"
+    assert m.output_name == "photo.jxl"
+}
+
+test "apply_result shows converting and clears a previous result" {
+    let m = Model {}
+    apply_result(mut m, KIND_DECODED, 640u32, 480u32, 3u32, "photo.jxl", 1000u64, 5000u64, 123u64, "")
+    apply_result(mut m, KIND_WORKING, 0u32, 0u32, 0u32, "", 0u64, 0u64, 0u64, "")
+    assert m.status_text == "converting…"
+    assert !m.status_error
+    assert !m.has_result
+    assert m.file_name == ""
+    assert m.output_name == ""
+}
+
+test "apply_result records an error and clears the result" {
+    let m = Model {}
+    apply_result(mut m, KIND_DECODED, 640u32, 480u32, 3u32, "photo.jxl", 1000u64, 5000u64, 123u64, "")
+    apply_result(mut m, KIND_ERROR, 0u32, 0u32, 0u32, "", 0u64, 0u64, 0u64, "the decoder could not read this jpeg xl file")
+    assert m.status_error
+    assert !m.has_result
+    assert m.status_text == "the decoder could not read this jpeg xl file"
+    assert m.file_name == ""
+    assert m.output_name == ""
+    assert m.input_len == 0u64
+    assert m.output_len == 0u64
+    assert m.elapsed_tenths_ms == 0u64
+}
+
+test "apply_result falls back for an empty error message" {
+    let m = Model {}
+    apply_result(mut m, KIND_ERROR, 0u32, 0u32, 0u32, "", 0u64, 0u64, 0u64, "")
+    assert m.status_error
+    assert m.status_text == "conversion failed"
+}
+
+test "apply_result handles a single-pixel result" {
+    let m = Model {}
+    apply_result(mut m, KIND_DECODED, 1u32, 1u32, 1u32, "a.jxl", 1u64, 1u64, 0u64, "")
+    assert m.status_text == "decoded 1 × 1 (1 channels)"
+    assert m.output_name == "a.png"
+}
