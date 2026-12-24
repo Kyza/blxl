@@ -585,8 +585,9 @@ interaction is, and what data/source it uses.
       pre-optimization.`
     - `site: no size limits are imposed by the page: the converter accepts any image the
       browser can decode and the wasm memory can hold (this is a test — to see how far the
-      codec can be pushed); preview size is bounded by browser memory; GitHub Pages
-      deployment is deferred (no automation yet).`
+      codec can be pushed); preview size is bounded by browser memory; the site is rebuilt
+      and deployed automatically by the `.github/workflows/site.yml` GitHub Action on every
+      push to trunk.`
   - Roadmap (ordered):
     1. `optimize the decoder: parallelise independent groups/LF groups, SIMD hot loops, remove
        LoopTrap checks from hot loops (25 findings), cut allocation churn (169.4k heap allocs,
@@ -596,7 +597,6 @@ interaction is, and what data/source it uses.
     4. `remaining decoder items: frame metadata, premultiplied alpha, CMS/ICC transforms, JPEG
        reconstruction, downsampling, incremental API, official conformance suite, 7 differing
        files.`
-    5. `deploy site/dist to gh-pages when GitHub Pages is enabled.`
 - **What it proves:** no overclaiming; the reader knows exactly what is missing.
 - **Interaction:** static list; no hidden content.
 - **Data/source:** `docs/CHECKLIST.md` (all `[ ]` items), `docs/PORT_MAP.md` "Known gaps",
@@ -782,6 +782,7 @@ message, but a simple drop-anywhere surface is enough.
 | `site/site.js` | Main-thread glue: captures the Blood host, polls actions, handles file input/drag-drop, posts bytes to worker, handles worker messages, draws preview canvas, creates PNG/JXL download blob, calls Blood model exports. No codec calls. |
 | `site/codec-worker.js` | Web Worker: lazily fetches/instantiates `codec.wasm`, runs `blxl_decode` / `blxl_encode`, measures codec time with `performance.now()`, handles image decode for PNG/JPEG/WebP input, returns buffers. |
 | `site/site_tests.blood` | Blood unit tests for pure helpers and model transitions (picked up by `blood test`). |
+| `.github/workflows/site.yml` | GitHub Action: rebuilds `codec.wasm`, `surface.wasm` and `site/dist` on every push to `trunk` (and `workflow_dispatch`), uploads the site artifact, and deploys `site/dist` to GitHub Pages. |
 | `jxl_wasm/main.blood` | Existing wasm ABI (`blxl_decode`, `blxl_encode`); do not change its ABI. |
 | `testdata/` | Source of the bundled `.jxl` samples. |
 | `bin/surface.wasm` | Built UI-only wasm (generated; not committed). |
@@ -806,6 +807,7 @@ editor.js
 samples/gradient_lossless.jxl
 samples/gradient_lossy.jxl
 samples/orientation2_flip_horizontal.jxl
+samples/has_permutation.jxl
 .nojekyll
 ```
 
@@ -1150,6 +1152,109 @@ Boundaries (must not be crossed):
 - **Codec wasm (`codec.wasm`)** is the existing `jxl_wasm` ABI, untouched. It has no imports
   and exports `blxl_decode`/`blxl_encode`.
 
+### 6.9 GitHub Actions automatic site rebuild (`.github/workflows/site.yml`)
+
+The site is rebuilt automatically on every push to `trunk` and on `workflow_dispatch`. The
+workflow file (exact):
+
+```yaml
+name: site
+
+on:
+  push:
+    branches: [trunk]
+    paths:
+      - "site/**"
+      - "jxl/**"
+      - "jxl_wasm/**"
+      - "testdata/**"
+      - "workspace.blood"
+      - "package.lock"
+      - ".github/workflows/site.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.22
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.22
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install clang and wasm-ld
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+
+      - name: Build codec wasm
+        env:
+          BLOOD_WASM_LD: /usr/bin/wasm-ld
+        run: blood build jxl_wasm.root --target wasm32-unknown-unknown --emit cdylib -o ./bin/codec.wasm
+
+      - name: Build site wasm
+        env:
+          BLOOD_WASM_LD: /usr/bin/wasm-ld
+        run: blood build site --target wasm32-unknown-unknown --emit cdylib -o ./bin/surface.wasm
+
+      - name: Generate site
+        run: blood run site.main -- --wasm ./bin/surface.wasm --codec ./bin/codec.wasm --out site/dist
+
+      - name: Upload site artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: site-dist
+          path: site/dist
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/dist
+
+  deploy:
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/trunk'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
+```
+
+- The `build` job always produces the `site-dist` artifact (the rebuilt `site/dist`) even if
+  Pages deployment is not available. The `deploy` job deploys `site/dist` to GitHub Pages on
+  `trunk` pushes; GitHub Pages must be enabled for the repository with Source = GitHub Actions
+  (`actions/configure-pages@v5` is called with `enablement: true`). The local server workflow
+  in 6.3 remains supported.
+- `BLOOD_WASM_LD: /usr/bin/wasm-ld` is the `wasm-ld` installed by Ubuntu's `lld` package (the
+  local equivalent is `$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/wasm-ld`).
+
 ---
 
 ## 7. Voice and copy guidelines
@@ -1251,8 +1356,10 @@ Examples:
 
 - No file upload, backend, server-side conversion, cookies, analytics, or telemetry. The
   file never leaves the browser.
-- No GitHub Pages automation in this change; deployment remains manual (`docs/DEPLOY.md`,
-  `gh api` step) and is deferred by kyza.
+- The GitHub Action (`.github/workflows/site.yml`, Section 6.9) rebuilds the site on every
+  push to `trunk` and deploys `site/dist` to GitHub Pages; the local server workflow
+  (`docs/DEPLOY.md`) remains supported. Deployment requires GitHub Pages to be enabled with
+  Source = GitHub Actions.
 - No fake or extrapolated benchmarks; no speed claims beyond the measured table; no
   "faster than libjxl" claim.
 - No VarDCT lossy encoder claims, no quality slider, no "lossy encode" label. The converter
@@ -1292,6 +1399,14 @@ verified in a real browser, not only by a DOM mock.
       ```
 - [ ] A6. `site/dist/samples/` contains the four sample files and their sizes match
       `159`, `458`, `52`, `2295` bytes respectively (`curl -s http://127.0.0.1:8765/samples/gradient_lossless.jxl | wc -c` → `159`).
+- [ ] A7. `.github/workflows/site.yml` exists and matches Section 6.9: triggers on push to
+      `trunk` and `workflow_dispatch`; installs Blood 0.0.22; installs `clang` and `lld`;
+      builds `bin/codec.wasm` and `bin/surface.wasm` with `BLOOD_WASM_LD: /usr/bin/wasm-ld`;
+      runs the site generator; uploads the `site-dist` artifact and the Pages artifact; the
+      `deploy` job (on `trunk` pushes) calls `actions/configure-pages@v5` with
+      `enablement: true` and `actions/deploy-pages@v4`. The YAML parses (e.g.
+      `python3 -c 'import yaml; yaml.safe_load(open(".github/workflows/site.yml"))'`). `docs/DEPLOY.md`
+      documents the workflow and how to enable Pages (Source = GitHub Actions).
 
 ### B. Serve and visual system
 
