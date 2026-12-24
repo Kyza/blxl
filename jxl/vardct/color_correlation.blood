@@ -1,0 +1,78 @@
+namespace jxl
+
+// Color correlation map: ISO/IEC 18181-1 Annex I.2.3.
+// Port of jxl-rs jxl/src/frame/color_correlation_map.rs
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+pub const COLOR_TILE_DIM: u64 = 64
+pub const COLOR_TILE_DIM_IN_BLOCKS: u64 = 8
+pub const DEFAULT_COLOR_FACTOR: u32 = 84
+
+@derive(Copy, Eq)
+pub struct ColorCorrelationParams {
+    pub color_factor: u32,
+    pub base_correlation_x: f32,
+    pub base_correlation_b: f32,
+    pub ytox_lf: i32,
+    pub ytob_lf: i32,
+}
+
+pub fn ColorCorrelationParams.default() -> ColorCorrelationParams {
+    ColorCorrelationParams {
+        color_factor: DEFAULT_COLOR_FACTOR,
+        base_correlation_x: 0.0,
+        base_correlation_b: 1.0,
+        ytox_lf: 0,
+        ytob_lf: 0,
+    }
+}
+
+pub fn read_color_correlation_params(mut br: BitReader) -> ColorCorrelationParams fails { Error } {
+    if br.read(1)? == 1 { return ColorCorrelationParams.default() }
+    let sel: u64 = br.read(2)?
+    let color_factor: u32 = if sel == 0 {
+        DEFAULT_COLOR_FACTOR
+    } else if sel == 1 {
+        256
+    } else if sel == 2 {
+        (br.read(8)? + 2).to_u32()
+    } else {
+        (br.read(16)? + 258).to_u32()
+    }
+    let val_x: f32 = std.f16.from_bits(br.read(16)?.to_u16()).to_f32()
+    let val_b: f32 = std.f16.from_bits(br.read(16)?.to_u16()).to_f32()
+    if !std.f32.is_finite(val_x) || !std.f32.is_finite(val_b) {
+        fail Error.FloatNaNOrInf
+    }
+    if std.f32.abs(val_x) > 4.0 || std.f32.abs(val_b) > 4.0 {
+        fail Error.InvalidColorEncoding
+    }
+    let ytox_lf: i32 = br.read(8)?.to_i32() - 128
+    let ytob_lf: i32 = br.read(8)?.to_i32() - 128
+    ColorCorrelationParams { color_factor, base_correlation_x: val_x, base_correlation_b: val_b, ytox_lf, ytob_lf }
+}
+
+pub fn ColorCorrelationParams.y_to_x(p: ColorCorrelationParams, factor: i32) -> f32 {
+    p.base_correlation_x + factor.to_f32() / p.color_factor.to_f32()
+}
+
+pub fn ColorCorrelationParams.y_to_x_lf(p: ColorCorrelationParams) -> f32 {
+    p.y_to_x(p.ytox_lf)
+}
+
+pub fn ColorCorrelationParams.y_to_b(p: ColorCorrelationParams, factor: i32) -> f32 {
+    p.base_correlation_b + factor.to_f32() / p.color_factor.to_f32()
+}
+
+pub fn ColorCorrelationParams.y_to_b_lf(p: ColorCorrelationParams) -> f32 {
+    p.y_to_b(p.ytob_lf)
+}
+
+test "color correlation default" {
+    let br = BitReader.new([1u8, 0u8])
+    let p: ColorCorrelationParams = read_color_correlation_params(mut br)?
+    assert p.color_factor == 84
+    assert p.base_correlation_b == 1.0
+    assert p.y_to_x_lf() == 0.0
+    assert p.y_to_b_lf() == 1.0
+}

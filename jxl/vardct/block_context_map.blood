@@ -1,0 +1,128 @@
+namespace jxl
+
+// Block context map: ISO/IEC 18181-1 Annex I.2.2.
+// Port of jxl-rs jxl/src/frame/block_context_map.rs
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+pub const NON_ZERO_BUCKETS: u64 = 37
+pub const ZERO_DENSITY_CONTEXT_COUNT: u64 = 458
+pub const ZERO_DENSITY_CONTEXT_LIMIT: u64 = 474
+
+pub const COEFF_FREQ_CONTEXT: [u64; 64] = [
+    0xBAD, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 30, 32, 32, 34, 34, 36, 36,
+    38, 38, 40, 40, 42, 42, 44, 44, 46, 46, 46, 46, 48, 48, 48, 48, 50, 50, 50, 50, 52, 52, 52, 52,
+    54, 54, 54, 54, 56, 56, 56, 56, 58, 58, 58, 58, 60, 60, 60, 60,
+]
+
+pub const COEFF_NUM_NONZERO_CONTEXT: [u64; 64] = [
+    0xBAD, 0, 62, 124, 124, 186, 186, 186, 186, 246, 246, 246, 246, 304, 304, 304, 304, 304, 304,
+    304, 304, 360, 360, 360, 360, 360, 360, 360, 360, 360, 360, 360, 360, 412, 412, 412, 412, 412,
+    412, 412, 412, 412, 412, 412, 412, 412, 412, 412, 412, 412, 412, 412, 412, 412, 412, 412, 412,
+    412, 412, 412, 412, 412, 412, 412,
+]
+
+pub struct BlockContextMap {
+    pub lf_thresholds: [Vec<i32>; 3],
+    pub qf_thresholds: Vec<u32>,
+    pub context_map: Vec<u8>,
+    pub num_lf_contexts: u64,
+    pub num_contexts: u64,
+}
+
+pub fn BlockContextMap.num_ac_contexts(m: BlockContextMap) -> u64 {
+    m.num_contexts * (NON_ZERO_BUCKETS + ZERO_DENSITY_CONTEXT_COUNT)
+}
+
+pub fn read_block_context_map(mut br: BitReader, mut lz77_scratch: Vec<u32>) -> BlockContextMap fails { Error } {
+    if br.read(1)? == 1 {
+        let context_map: Vec<u8> = [
+            0, 1, 2, 2, 3, 3, 4, 5, 6, 6, 6, 6, 6,
+            7, 8, 9, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14,
+            7, 8, 9, 9, 10, 11, 12, 13, 14, 14, 14, 14, 14,
+        ]
+        return BlockContextMap {
+            lf_thresholds: [Vec.new(), Vec.new(), Vec.new()],
+            qf_thresholds: Vec.new(),
+            context_map,
+            num_lf_contexts: 1,
+            num_contexts: 15,
+        }
+    }
+    let num_lf_contexts: u64 = 1
+    let lf_thresholds: [Vec<i32>; 3] = [Vec.new(), Vec.new(), Vec.new()]
+    for t in 0..3 {
+        let num_lf_thresholds: u64 = br.read(4)?
+        let v: Vec<i32> = Vec.with_capacity(num_lf_thresholds)
+        for _ in 0..num_lf_thresholds {
+            let sel: u64 = br.read(2)?
+            let uval: u64 = if sel == 0 {
+                br.read(4)?
+            } else if sel == 1 {
+                br.read(8)? + 16
+            } else if sel == 2 {
+                br.read(16)? + 272
+            } else {
+                br.read(32)? + 65808
+            }
+            v.push(unpack_signed(uval.to_u32()))
+        }
+        lf_thresholds[t] = v
+        num_lf_contexts *= num_lf_thresholds + 1
+    }
+    let num_qf_thresholds: u64 = br.read(4)?
+    let qf_thresholds: Vec<u32> = Vec.with_capacity(num_qf_thresholds)
+    for _ in 0..num_qf_thresholds {
+        let sel: u64 = br.read(2)?
+        let base: u64 = if sel == 0 {
+            br.read(2)?
+        } else if sel == 1 {
+            br.read(3)? + 4
+        } else if sel == 2 {
+            br.read(5)? + 12
+        } else {
+            br.read(8)? + 44
+        }
+        qf_thresholds.push((base + 1).to_u32())
+    }
+    if num_lf_contexts * (num_qf_thresholds + 1) > 64 {
+        fail Error.InvalidContextMap
+    }
+    let context_map_size: u64 = 3 * 13 * num_lf_contexts * (num_qf_thresholds + 1)
+    let context_map: Vec<u8> = decode_context_map(context_map_size, mut br, mut lz77_scratch)?
+    let num_contexts: u64 = 0
+    for i in 0..context_map.len() {
+        if context_map[i].to_u64() + 1 > num_contexts { num_contexts = context_map[i].to_u64() + 1 }
+    }
+    if num_contexts > 16 {
+        fail Error.InvalidContextMap
+    }
+    BlockContextMap { lf_thresholds, qf_thresholds, context_map, num_lf_contexts, num_contexts }
+}
+
+/// Which block context a block belongs to.
+pub fn BlockContextMap.block_context(m: BlockContextMap, lf_idx: u64, qf: u32, shape_id: u64, c: u64) -> u64 {
+    let qf_idx: u64 = 0
+    for i in 0..m.qf_thresholds.len() {
+        if qf > m.qf_thresholds[i] { qf_idx += 1 }
+    }
+    let cidx: u64 = if c < 2 { c ^ 1 } else { 2 }
+    let idx: u64 = cidx * 13 + shape_id
+    idx = idx * (m.qf_thresholds.len() + 1) + qf_idx
+    idx = idx * m.num_lf_contexts + lf_idx
+    m.context_map[idx].to_u64()
+}
+
+pub fn BlockContextMap.nonzero_context(m: BlockContextMap, nonzeros: u64, block_context: u64) -> u64 {
+    let context: u64 = if nonzeros < 8 {
+        nonzeros
+    } else if nonzeros < 64 {
+        4 + nonzeros / 2
+    } else {
+        36
+    }
+    context * m.num_contexts + block_context
+}
+
+pub fn BlockContextMap.zero_density_context_offset(m: BlockContextMap, block_context: u64) -> u64 {
+    m.num_contexts * NON_ZERO_BUCKETS + ZERO_DENSITY_CONTEXT_COUNT * block_context
+}

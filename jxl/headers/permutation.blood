@@ -81,7 +81,32 @@ pub fn decode_lehmer_code(code: [u32], permutation_slice: [u32]) -> Vec<u32> fai
     permuted
 }
 
-/// Reads a Permutation from the entropy stream (jxl-rs `Permutation::decode`).
+/// Decodes a permutation from an existing entropy reader (jxl-rs `Permutation::decode`).
+pub fn decode_permutation_with_reader(size: u32, skip: u32, histograms: Histograms, mut br: BitReader, mut reader: SymbolReader) -> Permutation fails { Error } {
+    if skip > size { fail Error.InvalidPermutation }
+    let end: u32 = reader.read_unsigned(histograms, mut br, permutation_context(size))?
+    if end.to_u64() > (size - skip).to_u64() {
+        fail Error.InvalidPermutation
+    }
+    let lehmer: Vec<u32> = Vec.with_capacity(end.to_u64())
+    let prev_val: u32 = 0
+    for idx in skip.to_u64()..(skip.to_u64() + end.to_u64()) {
+        let val: u32 = reader.read_unsigned(histograms, mut br, permutation_context(prev_val))?
+        if val.to_u64() >= size.to_u64() - idx {
+            fail Error.InvalidPermutation
+        }
+        lehmer.push(val)
+        prev_val = val
+    }
+    let permutation: Vec<u32> = range_u32(0, size)
+    let slice: Vec<u32> = Vec.with_capacity(size.to_u64())
+    for i in skip.to_u64()..size.to_u64() { slice.push(permutation[i]) }
+    let permuted_slice: Vec<u32> = decode_lehmer_code(lehmer.view_of(), slice.view_of())?
+    for i in 0..permuted_slice.len() { permutation[skip.to_u64() + i] = permuted_slice[i] }
+    Permutation { entries: permutation }
+}
+
+/// Reads a Permutation from the bitstream (jxl-rs `Permutation::decode`).
 /// Always finishes on a byte boundary (jxl-rs `impl UnconditionalCoder for Permutation`).
 pub fn read_permutation(mut br: BitReader, num_entries: u32, permuted: bool) -> Permutation fails { Error } {
     if !permuted {
@@ -92,29 +117,10 @@ pub fn read_permutation(mut br: BitReader, num_entries: u32, permuted: bool) -> 
     let lz77: Vec<u32> = Vec.new()
     let histograms: Histograms = Histograms.decode(num_contexts, mut br, true, mut lz77)?
     let reader: SymbolReader = SymbolReader.new(histograms, mut br, .None, mut lz77)?
-    let end: u32 = reader.read_unsigned(histograms, mut br, permutation_context(num_entries))?
-
-    if end.to_u64() > num_entries.to_u64() {
-        fail Error.InvalidPermutation
-    }
-    let lehmer: Vec<u32> = Vec.with_capacity(end.to_u64())
-    let prev_val: u32 = 0
-    for idx in 0..end.to_u64() {
-        let val: u32 = reader.read_unsigned(histograms, mut br, permutation_context(prev_val))?
-        if val.to_u64() >= num_entries.to_u64() - idx {
-            fail Error.InvalidPermutation
-        }
-        lehmer.push(val)
-        prev_val = val
-    }
-    let permutation: Vec<u32> = range_u32(0, num_entries)
-    let slice: Vec<u32> = Vec.with_capacity(num_entries.to_u64())
-    for i in 0..num_entries.to_u64() { slice.push(permutation[i]) }
-    let permuted_slice: Vec<u32> = decode_lehmer_code(lehmer.view_of(), slice.view_of())?
-    for i in 0..permuted_slice.len() { permutation[i] = permuted_slice[i] }
+    let permutation: Permutation = decode_permutation_with_reader(num_entries, 0, histograms, mut br, mut reader)?
     reader.check_final_state(histograms, mut br)?
     br.jump_to_byte_boundary()?
-    Permutation { entries: permutation }
+    permutation
 }
 
 /// Composes two permutations in place: `self[i] = self[other[i]]`.
