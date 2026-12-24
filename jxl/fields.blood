@@ -1,0 +1,111 @@
+namespace jxl
+
+/// A `u32` coder description: ISO/IEC 18181-1 `U32(d0, d1, d2, d3)` entry.
+/// Port of jxl-rs `headers/encodings.rs` `U32`/`U32Coder`.
+@derive(Copy, Eq)
+pub struct U32Coder {
+    kind: u32, // 0 = constant, 1 = Bits(n), 2 = Bits(n) + offset
+    bits: u32,
+    offset: u32,
+    val: u32,
+}
+
+/// A fixed value.
+pub fn U32Coder.constant(v: u32) -> U32Coder {
+    U32Coder { kind: 0, bits: 0, offset: 0, val: v }
+}
+
+/// `Bits(n)`.
+pub fn U32Coder.bits(n: u32) -> U32Coder {
+    U32Coder { kind: 1, bits: n, offset: 0, val: 0 }
+}
+
+/// `Bits(n) + offset`.
+pub fn U32Coder.bits_offset(n: u32, off: u32) -> U32Coder {
+    U32Coder { kind: 2, bits: n, offset: off, val: 0 }
+}
+
+@overflow(wrap)
+pub fn read_u32(mut br: BitReader, c: U32Coder) -> u32 fails { Error } {
+    if c.kind == 0 { return c.val }
+    let v: u32 = br.read(c.bits)?.to_u32()
+    if c.kind == 1 { return v }
+    v + c.offset
+}
+
+/// `1 + u2S(c0, c1, c2, c3)` style coder: 2-bit selector then the chosen coder.
+pub fn read_u32_select(mut br: BitReader, c0: U32Coder, c1: U32Coder, c2: U32Coder, c3: U32Coder) -> u32 fails { Error } {
+    let sel: u64 = br.read(2)?
+    if sel == 0 { return read_u32(mut br, c0)? }
+    if sel == 1 { return read_u32(mut br, c1)? }
+    if sel == 2 { return read_u32(mut br, c2)? }
+    read_u32(mut br, c3)?
+}
+
+/// Zig-zag decoding of a signed value: even u means u / 2, odd u means -(u + 1) / 2.
+pub fn unpack_signed(u: u32) -> i32 {
+    let half: u32 = u >> 1
+    if (u & 1) == 0 { half.to_i32() } else { (~half).to_i32() }
+}
+
+pub fn read_i32(mut br: BitReader, c: U32Coder) -> i32 fails { Error } {
+    unpack_signed(read_u32(mut br, c)?)
+}
+
+pub fn read_bool(mut br: BitReader) -> bool fails { Error } {
+    br.read(1)? != 0
+}
+
+/// `U64()` (ISO/IEC 18181-1 9.2.3, variable-length unsigned integer).
+pub fn read_varint(mut br: BitReader) -> u64 fails { Error } {
+    let selector: u64 = br.read(2)?
+    if selector == 0 { return 0 }
+    if selector == 1 { return 1 + br.read(4)? }
+    if selector == 2 { return 17 + br.read(8)? }
+    let result: u64 = br.read(12)?
+    let shift: u32 = 12
+    while br.read(1)? == 1 {
+        if shift >= 60 {
+            return result | (br.read(4)? << shift)
+        }
+        result |= br.read(8)? << shift
+        shift += 8
+    }
+    result
+}
+
+/// `F16()`: a finite half-precision float, as f32.
+pub fn read_f32(mut br: BitReader) -> f32 fails { Error } {
+    let bits: u16 = br.read(16)?.to_u16()
+    let ret: f32 = std.f16.from_bits(bits).to_f32()
+    if !std.f32.is_finite(ret) { fail Error.FloatNaNOrInf }
+    ret
+}
+
+/// A length-prefixed byte string (ISO/IEC 18181-1 B.2 `String`).
+pub fn read_bytes(mut br: BitReader) -> Vec<u8> fails { Error } {
+    let len: u32 = read_u32_select(mut br,
+        U32Coder.constant(0),
+        U32Coder.bits(4),
+        U32Coder.bits_offset(5, 16),
+        U32Coder.bits_offset(10, 48))?
+    let ret: Vec<u8> = Vec.with_capacity(len.to_u64())
+    for _ in 0..len {
+        ret.push(br.read(8)?.to_u8())
+    }
+    ret
+}
+
+/// `Extensions`: a 64-bit selector; for each set bit a varint size and skipped bits.
+pub fn read_extensions(mut br: BitReader) -> () fails { Error } {
+    let selector: u64 = read_varint(mut br)?
+    let total_size: u64 = 0
+    for i in 0..64 {
+        if (selector & (1u64 << i.to_u32())) != 0 {
+            let size: u64 = read_varint(mut br)?
+            let sum: u64 = total_size.checked_add(size) catch { std.Overflow { .. } => fail Error.SizeOverflow }
+            total_size = sum
+        }
+    }
+    br.skip_bits(total_size)?
+}

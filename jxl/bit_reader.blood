@@ -1,0 +1,129 @@
+namespace jxl
+
+/// Maximum number of bits one read may request.
+pub const MAX_BITS_PER_CALL: u32 = 56
+
+/// LSB-first bit reader over a byte slice.
+///
+/// Port of jxl-rs `jxl/src/bit_reader.rs` (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors),
+/// which implements ISO/IEC 18181-1 9.2.1 `u(n)`.
+pub struct BitReader {
+    data: [u8],
+    pos: u64,
+    bit_buf: u64,
+    bits_in_buf: u32,
+    initial_bytes: u64,
+    overread_bytes: u64,
+}
+
+pub fn BitReader.new(data: [u8]) -> BitReader {
+    let len: u64 = data.len()
+    BitReader { data, pos: 0, bit_buf: 0, bits_in_buf: 0, initial_bytes: len, overread_bytes: 0 }
+}
+
+/// Bytes not yet pulled into the bit buffer.
+pub fn BitReader.remaining(br: BitReader) -> u64 {
+    br.data.len() - br.pos
+}
+
+/// Reads `num` bits without consuming them (`num <= 56`).
+pub fn BitReader.peek(mut br: BitReader, num: u32) -> u64 {
+    if br.bits_in_buf < num { br.refill() }
+    br.bit_buf & ((1u64 << num) - 1)
+}
+
+/// Advances by `num` bits.
+pub fn BitReader.consume(mut br: BitReader, num: u32) -> () fails { Error } {
+    let overread_bits: u64 = br.overread_bytes * 8
+    if br.bits_in_buf.to_u64() < num.to_u64() + overread_bits {
+        let real_bits: u64 = br.bits_in_buf.to_u64().saturating_sub(overread_bits)
+        fail Error.OutOfBounds { bytes: (num.to_u64() - real_bits + 7) / 8 }
+    }
+    br.bit_buf >>= num
+    br.bits_in_buf -= num
+}
+
+/// Reads `num` bits (`num <= 56`).
+pub fn BitReader.read(mut br: BitReader, num: u32) -> u64 fails { Error } {
+    let ret: u64 = br.peek(num)
+    br.consume(num)?
+    ret
+}
+
+/// Returns the total number of bits read or skipped.
+pub fn BitReader.total_bits_read(br: BitReader) -> u64 {
+    (br.pos + br.overread_bytes) * 8 - br.bits_in_buf.to_u64()
+}
+
+/// Returns the total number of bits that can still be read or skipped.
+pub fn BitReader.total_bits_available(br: BitReader) -> u64 {
+    (br.remaining() * 8 + br.bits_in_buf.to_u64()).saturating_sub(br.overread_bytes * 8)
+}
+
+/// Skips `n` bits.
+pub fn BitReader.skip_bits(mut br: BitReader, n0: u64) -> () fails { Error } {
+    let n: u64 = n0
+    let overread_bits: u64 = br.overread_bytes * 8
+    let real_bits_in_buf: u64 = br.bits_in_buf.to_u64().saturating_sub(overread_bits)
+    if n <= real_bits_in_buf {
+        br.bits_in_buf -= n.to_u32()
+        br.bit_buf >>= n.to_u32()
+        return
+    }
+    n -= real_bits_in_buf
+    br.bit_buf = 0
+    br.bits_in_buf = 0
+    br.overread_bytes = 0
+    let bits_available: u64 = br.remaining() * 8
+    if n > bits_available {
+        br.pos = br.data.len()
+        fail Error.OutOfBounds { bytes: (n - bits_available + 7) / 8 }
+    }
+    br.pos += n / 8
+    n = n % 8
+    if n > 0 {
+        br.refill()
+        br.bit_buf >>= n.to_u32()
+        br.bits_in_buf -= n.to_u32()
+    }
+}
+
+/// Number of bits until the next byte boundary.
+pub fn BitReader.bits_to_next_byte(br: BitReader) -> u32 {
+    let total_read: u64 = br.total_bits_read()
+    let byte_boundary: u64 = ((total_read + 7) / 8) * 8
+    (byte_boundary - total_read).to_u32()
+}
+
+/// Jumps to the next byte boundary; skipped bits must be zero (`ZeroPadToByte()`).
+pub fn BitReader.jump_to_byte_boundary(mut br: BitReader) -> () fails { Error } {
+    let n: u32 = br.bits_to_next_byte()
+    if br.read(n)? != 0 { fail Error.NonZeroPadding }
+}
+
+pub fn BitReader.refill(mut br: BitReader) {
+    if br.remaining() >= 8 {
+        let bits: u64 = std.bytes.load_u64_le(br.data, br.pos)
+        br.bit_buf |= bits << br.bits_in_buf
+        let read_bytes: u64 = ((63 - br.bits_in_buf) >> 3).to_u64()
+        br.bits_in_buf |= 56
+        br.pos += read_bytes
+    } else {
+        br.refill_slow()
+    }
+}
+
+pub fn BitReader.refill_slow(mut br: BitReader) {
+    while br.bits_in_buf < 56 {
+        if br.pos >= br.data.len() {
+            let extra_bytes: u32 = (63 - br.bits_in_buf) >> 3
+            br.overread_bytes += extra_bytes.to_u64()
+            br.bits_in_buf |= 56
+            return
+        }
+        let b: u64 = br.data[br.pos].to_u64()
+        br.bit_buf |= b << br.bits_in_buf
+        br.bits_in_buf += 8
+        br.pos += 1
+    }
+}

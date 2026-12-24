@@ -1,0 +1,55 @@
+namespace jxl
+
+// Ports of jxl-rs `bit_reader.rs` tests.
+
+test "skip_bits on a fresh reader then read the rest of the byte" {
+    let data: [u8] = [0x12, 0x34, 0x56, 0x78]
+    let br = BitReader.new(data)
+    br.skip_bits(1)?
+    assert br.total_bits_read() == 1
+    let val: u64 = br.read(7)?
+    assert val == (0x12 >> 1)
+    assert br.total_bits_read() == 8
+}
+
+test "out of bounds reports bytes" {
+    let data: [u8] = [0xAA]
+    let br1 = BitReader.new(data)
+    let r1: bool = try { let _ = br1.skip_bits(9)?; false } catch { Error.OutOfBounds { bytes } => bytes == 1, _ => false }
+    assert r1
+    let br2 = BitReader.new(data)
+    let r2: bool = try { let _ = br2.skip_bits(17)?; false } catch { Error.OutOfBounds { bytes } => bytes == 2, _ => false }
+    assert r2
+    let br3 = BitReader.new(data)
+    let r3: bool = try { let _ = br3.read(9)?; false } catch { Error.OutOfBounds { bytes } => bytes == 1, _ => false }
+    assert r3
+    let br4 = BitReader.new(data)
+    let ok: bool = try { let v = br4.read(8)?; v == 0xAA } catch { Error.OutOfBounds { bytes: _ } => false, _ => false }
+    assert ok
+}
+
+test "read across bytes and byte boundary padding" {
+    let data: [u8] = [0x12, 0x30, 0x56, 0x78]
+    let br = BitReader.new(data)
+    assert br.read(8)? == 0x12
+    assert br.read(4)? == 0x0
+    br.jump_to_byte_boundary()?
+    assert br.total_bits_read() == 16
+    assert br.read(16)? == 0x7856
+}
+
+test "non-zero padding is rejected" {
+    let data: [u8] = [0xFF, 0xFF]
+    let br = BitReader.new(data)
+    let _ = br.read(4)?
+    let ok: bool = try { br.jump_to_byte_boundary()?; false } catch { Error.NonZeroPadding => true, _ => false }
+    assert ok
+}
+
+test "total bits available" {
+    let data: [u8] = [0xAA, 0xBB, 0xCC]
+    let br = BitReader.new(data)
+    assert br.total_bits_available() == 24
+    let _ = br.read(5)?
+    assert br.total_bits_available() == 19
+}
