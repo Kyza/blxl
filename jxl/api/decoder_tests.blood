@@ -982,12 +982,12 @@ test "passes_for_downsampling matches libjxl pause points" {
     assert passes_for_downsampling(single, 0) == 1
     assert passes_for_downsampling(single, 1) == 1
     assert passes_for_downsampling(single, 2) == 1
-    assert passes_for_downsampling(single, 8) == 1
+    assert passes_for_downsampling(single, 8) == 0
 
     let no_ds: Passes = Passes { num_passes: 4, num_ds: 0, shift: Vec.new(), downsample: Vec.new(), last_pass: Vec.new() }
     assert passes_for_downsampling(no_ds, 2) == 4
     assert passes_for_downsampling(no_ds, 4) == 4
-    assert passes_for_downsampling(no_ds, 8) == 4
+    assert passes_for_downsampling(no_ds, 8) == 0
 
     let ds_desc: Vec<u32> = Vec.new()
     ds_desc.push(8)
@@ -1073,16 +1073,21 @@ test "progressive_downsampling limits VarDCT passes and keeps full dimensions" {
     }
 }
 
-test "progressive_downsampling leaves non-progressive and modular frames unchanged" {
+test "progressive_downsampling pauses multi-section VarDCT and leaves single-section/modular frames unchanged" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Multi-group single-pass VarDCT: ds2 is unchanged, ds8 pauses at DC only.
         let hp: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("jxl-rs/has_permutation.jxl"))?
         let hjf: File = parse_jxl_file(hp.view_of())?
         let hfull: DecodedImageF32 = decode_codestream_f32(hjf.codestream.view_of())?
         let hds2: DecodedImageF32 = decode_codestream_f32_with_options(hjf.codestream.view_of(), DecodeOptions { progressive_downsampling: 2 })?
+        let hds8: DecodedImageF32 = decode_codestream_f32_with_options(hjf.codestream.view_of(), DecodeOptions { progressive_downsampling: 8 })?
         assert hfull.width == 2143 && hfull.height == 1050
         assert hds2.width == hfull.width && hds2.height == hfull.height
+        assert hds8.width == hfull.width && hds8.height == hfull.height
         assert !samples_differ(hfull.data.view_of(), hds2.data.view_of())
+        assert samples_differ(hfull.data.view_of(), hds8.data.view_of())
 
+        // Modular lossless: unchanged at every downsampling value.
         let gl: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("gradient_lossless.jxl"))?
         let gjf: File = parse_jxl_file(gl.view_of())?
         let gfull: DecodedImageF32 = decode_codestream_f32(gjf.codestream.view_of())?
@@ -1093,5 +1098,17 @@ test "progressive_downsampling leaves non-progressive and modular frames unchang
         assert gds8.width == gfull.width && gds8.height == gfull.height
         assert !samples_differ(gfull.data.view_of(), gds2.data.view_of())
         assert !samples_differ(gfull.data.view_of(), gds8.data.view_of())
+
+        // Single-section VarDCT (num_groups == 1 and num_passes == 1): libjxl does not pause.
+        let gldy: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("gradient_lossy.jxl"))?
+        let ljf: File = parse_jxl_file(gldy.view_of())?
+        let lfull: DecodedImageF32 = decode_codestream_f32(ljf.codestream.view_of())?
+        let lds2: DecodedImageF32 = decode_codestream_f32_with_options(ljf.codestream.view_of(), DecodeOptions { progressive_downsampling: 2 })?
+        let lds8: DecodedImageF32 = decode_codestream_f32_with_options(ljf.codestream.view_of(), DecodeOptions { progressive_downsampling: 8 })?
+        assert lfull.width == 64 && lfull.height == 48
+        assert lds2.width == lfull.width && lds2.height == lfull.height
+        assert lds8.width == lfull.width && lds8.height == lfull.height
+        assert !samples_differ(lfull.data.view_of(), lds2.data.view_of())
+        assert !samples_differ(lfull.data.view_of(), lds8.data.view_of())
     }
 }

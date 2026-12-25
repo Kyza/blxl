@@ -132,14 +132,16 @@ pub fn Passes.downsampling_target(p: Passes, num_p: u32) -> u32 {
 }
 
 /// Number of leading passes to decode for libjxl's `djxl --downsampling=MAX` hint.
-/// All passes are decoded for `MAX <= 1`, single-pass frames and frames without
-/// downsample points. Otherwise this follows libjxl's `kLastPasses` pause sequence: the DC
-/// pause (0 complete passes, target 8), then each sorted `last_pass[i] + 1` pause point.
-/// Returns the first pause count whose target is `<= MAX`, or all passes if none qualifies.
+/// The caller applies this only to frames libjxl pauses (multi-section VarDCT, no extra
+/// channels, not SkipProgressive). `MAX <= 1` decodes all passes. Otherwise this follows
+/// libjxl's `kLastPasses` pause sequence: first the DC pause (0 complete passes, target 8),
+/// then each sorted `last_pass[i] + 1` pause point. Returns the first pause count whose
+/// target is `<= MAX`, or all passes if none qualifies.
 pub fn passes_for_downsampling(p: Passes, max_downsampling: u32) -> u32 {
-    if max_downsampling <= 1 || p.num_passes <= 1 || p.num_ds == 0 { return p.num_passes }
+    if max_downsampling <= 1 { return p.num_passes }
     // libjxl's kLastPasses implies kDC: the pause after DC only has intended ratio 8.
     if max_downsampling >= 8 { return 0 }
+    if p.num_passes <= 1 || p.num_ds == 0 { return p.num_passes }
     let pause: Vec<u32> = Vec.with_capacity(p.num_ds.to_u64())
     for i in 0..p.num_ds.to_u64() {
         if i >= p.last_pass.len() { break }
