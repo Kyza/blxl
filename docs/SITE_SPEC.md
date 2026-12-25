@@ -240,7 +240,33 @@ provenance → limits → footer.
   moving 48 px grid), `.hero-ring` (32 s dashed orbit). Pipeline node and arrows pulse.
   The hero entrance uses a 340 ms `riseIn`.
 
-### 4.2 Converter + revealer
+### 4.2 Blocked on Blood (0.0.23)
+
+- `blockedBand()` is mounted immediately after `hero()` and before `converterBand()` in
+  `mount()`. It renders a band with id `blocked`, rail label `BLOCKED ON BLOOD`,
+  explanation `what Blood 0.0.23 does not expose yet.` and a `.callout.danger` titled
+  `Blocked on Blood (0.0.23)`.
+- The callout lists the three facts:
+  - `jxltran --brob=compress`: Blood 0.0.23 `pkg/brotli` exposes only decompression and
+    has no Brotli encoder. `jxltran` prints the reference-compatible error and exits
+    non-zero.
+  - Target-architecture conditional compilation: Blood 0.0.23 has no user-visible
+    `@cfg(target_arch)` or `target_arch` query. `@target_feature` is restricted to the
+    `std`/compiler realm and accepts only `avx512_v4`, `avx512_vnni`, `avx512_vbmi2` and
+    `avx512_bitalg`; `std.cpu` exposes only those four runtime probes (no `has_avx2`, no
+    `arch()`). As a result, the pure-Blood x86-AVX2 reciprocal parity shim in
+    `jxl/vardct/approx_rcp.blood` is compiled into all targets including wasm32 and ARM,
+    and wasm FMA parity falls back to software `fmaf`. Open Blood issues:
+    <https://github.com/anomalyco/blood/issues/270> and
+    <https://github.com/anomalyco/blood/issues/3049>, both linked in the callout.
+  - JPEG/GIF metadata passthrough: Blood 0.0.23 `pkg/image` decode returns pixels only,
+    so JPEG/GIF ICC/Exif/XMP metadata passthrough is unavailable. PNG metadata is parsed
+    directly by `blxl/input.blood`.
+- `LIMITATIONS` starts with a `blood` entry summarising the same three blocks, and
+  `ROADMAP` lists target-architecture conditional compilation (Blood issues #270 and
+  #3049) and JPEG/GIF metadata passthrough alongside its existing items.
+
+### 4.3 Converter + revealer
 
 - Rail: `CONVERTER`; `local wasm · worker · nothing uploaded.`; `drop a file, choose one,
   or try a sample.`
@@ -347,10 +373,9 @@ class `preview-gauge-loading`). It always shows:
      is `lossless ✓ · max Δ 0 · 0 pixels differ · vs original PNG` (format name from the
      extension) only when the round-trip is exact, or `max Δ N · P pixels differ · PSNR dB ·
      vs original PNG` otherwise. Color tone `good` when max Δ is 0, `warn` up to 2, `bad`
-     above. With the default encode command (VarDCT) the screenshot decode shows lossy stats
-     (`max Δ > 0`, e.g. `max Δ 169 · 2567146 pixels differ · PSNR 36.64 dB · vs original
-     PNG`); after changing the command to `./cjxl photo.png photo.jxl -d 0` the same image
-     shows `lossless ✓ · max Δ 0 · 0 pixels differ · vs original PNG`.
+     above. With the default encode command (VarDCT) an encode shows lossy stats (`max Δ > 0`);
+     after changing the command to `./cjxl photo.png photo.jxl -d 0` the same image shows
+     `lossless ✓ · max Δ 0 · 0 pixels differ · vs original PNG`.
    - Decode (sample or uploaded `.jxl`):
      - if `ui.jxlNative` and a native `<img>` render succeeds: compare against the native JXL
        render drawn to a canvas, label `vs native JXL render`;
@@ -465,7 +490,7 @@ reusable two-way comparison built with plain DOM + CSS (no library):
     (or native JXL `<img>`) is shown.
 - Each new result resets the slider to 50%. Old object URLs are revoked.
 
-### 4.3 Results
+### 4.4 Results
 
 - Rail: `RESULTS`; `120-file corpus vs libjxl v0.13.0 djxl.`
 - Stat tiles: `corpus decode` `120 / 120`, `within 6.1e-5` `120 / 120`,
@@ -501,7 +526,7 @@ reusable two-way comparison built with plain DOM + CSS (no library):
 - Code panel with the `jxl_wasm/main.blood (blxl_decode)` snippet (unchanged ABI).
 - Source caption: `source: docs/CHECKLIST.md · README.md · jxl_wasm/main.blood`.
 
-### 4.4 Benchmarks
+### 4.5 Benchmarks
 
 All benchmark data shown on the page comes from **`site/bench.json`**, produced separately
 by the bench tool's site-export mode. `site.main` never runs benchmarks:
@@ -732,7 +757,7 @@ gb82-sc) with suite, dimensions, bytes and a downloadable link whose href is the
 `corpus/<suite>/<name>` path, plus counts per suite and the `imazen/codec-corpus v1.1.0`
 credit and per-suite LICENSE links. If unavailable the page shows `corpus unavailable`.
 
-### 4.5 Decoder
+### 4.6 Decoder
 
 - Rail: `DECODER`; `ISO/IEC 18181 · modular + VarDCT.`
 - Feature cards (current):
@@ -753,7 +778,7 @@ credit and per-suite LICENSE links. If unavailable the page shows `corpus unavai
   'docs/reference/djxl-help.txt · -vv')`.
 - Source caption.
 
-### 4.6 Encoder
+### 4.7 Encoder
 
 - Rail: `Blood · blxl encoder (jxl_wasm) · modular + VarDCT · round-trips Blood · C++
   libjxl · Rust jxl-rs.`
@@ -1033,7 +1058,7 @@ and `Back To Top` (smooth scroll unless `prefers-reduced-motion: reduce`).
 |---|---|
 | `site/package.blood` | Package `site`, entry `site.main`; deps `jxl` and `blxl` (`.Path`), caps/test_caps `[.Fs, .Env, .Stdio, .Scheduler]`, batches `site` (`site/main.blood`) and `tests` (`site/site_tests.blood`, `site/site_crip_tests.blood`), test_dep crip v0.6.0 (`caps: [.Fs]`). |
 | `site/main.blood` | Native Blood site generator. Reads `site/*` assets and `site/bench.json`; copies `testdata/` samples; scans `testdata/corpus/{jxl,gb82,gb82-sc}`, copies images + LICENSE into `out/corpus/<suite>/...` and emits `out/corpus.json`; decodes each sample with `jxl.parse_jxl_file` + `jxl.decode_codestream` and writes `samples/<base>.png` via `blxl.png_bytes` / `png_bytes_rgb` / `png_bytes_gray_alpha` / `png_bytes_gray`; writes `.nojekyll` and `codec.wasm`. Exits 1 with an `error: ...` stderr line on failure. |
-| `site/bench.json` | Tracked `bench --site-json` export: every benchmark number and command the page shows (see Section 4.4). |
+| `site/bench.json` | Tracked `bench --site-json` export: every benchmark number and command the page shows (see Section 4.5). |
 | `site/index.html` | HTML shell: title `🐴 blxl — JPEG XL in Blood`, description, stylesheet, module script, `<div id="app">`, hidden file input. |
 | `site/style.css` | All styling, palette, animations, full-width revealer/preview, win-cell highlight, option suite, responsive rules. |
 | `site/site.js` | VanJS 1.5.2 app + main-thread glue + embedded option data; fetches `./bench.json` and `./corpus.json` at runtime and renders all benchmark/chart/table/sizes/modes/conformance/corpus blocks from them. No codec call and no hardcoded benchmark numbers. |
@@ -1156,8 +1181,7 @@ When `testdata/corpus` is absent, `corpus/**` is omitted and `corpus.json` conta
   image`. `elapsedMs` is strictly the final `blxl_encode_args` interval. With `-d 0`,
   uploading an opaque PNG through the site and decoding the produced JXL with `./bin/blxl
   decode` is pixel-exact (max diff 0); with the default VarDCT command the gauge reports
-  lossy differences (`max Δ 169 · 2567146 pixels differ · PSNR 36.64 dB · vs original PNG`
-  for the verification screenshot).
+  lossy differences (`max Δ > 0`).
 - Status 3 (CLI/option error): header field 4 is the message byte length and the UTF-8
   message is in the payload at offset 16. The worker replies
   `{ id, ok: false, kind: 0, error: message, cliError: true }`; `site.js` throws it as
@@ -1277,7 +1301,10 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   findings in 170 files`, `1.5% duplicated, 37 suppressed`, `bandage complexity → no findings
   in 170 files · 7 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
   cjxl_tiny`), `--num_threads is honored by djxl and cjxl`, and sa-4 features. It also
-  asserts the current hero badges/caveat, both `within 6.1e-5` tiles as `120 / 120`, the
+  asserts the upfront `blockedBand()` (`blocked`/`BLOCKED ON BLOOD`, mounted between
+  `hero()` and `converterBand()`, title `Blocked on Blood (0.0.23)`, the brotli, target-arch
+  and pkg/image facts, both Blood issue URLs, the matching `LIMITATIONS` entry and the new
+  `ROADMAP` items), the current hero badges/caveat, both `within 6.1e-5` tiles as `120 / 120`, the
   VarDCT encoder facts/callout (`modular + VarDCT`, `libjxl-tiny-derived`, alpha requires
   `-d 0`/`--modular=1`), the new encoder facts (input formats, `ICC / Exif / XMP / JUMBF
   (CLI and library API)`, `-x color_space / icc_pathname / exif / xmp / jumbf / strip`,
@@ -1336,8 +1363,8 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 
 - Initial load: `index.html` + `style.css` + `site.js` + `vendor/van-1.5.2.js`, then the
   two runtime data fetches `bench.json` and `corpus.json`. Measured: `index.html` 566 B,
-  `style.css` 46,020 B, `site.js` 157,049 B, `van-1.5.2.js` 4,864 B → 208,499 B
-  (~203.6 KiB) of code; `bench.json` 175,800 B (corpus.json 268 B when `testdata/corpus`
+  `style.css` 46,020 B, `site.js` 159,403 B, `van-1.5.2.js` 4,864 B → 210,853 B
+  (~205.9 KiB) of code; `bench.json` 175,800 B (corpus.json 268 B when `testdata/corpus`
   is absent, 31,331 B with the full corpus) fetched at mount. `codec.wasm` is fetched only
   inside the worker on first conversion.
 - `codec.wasm` is ~2.29 MB (2,405,735 B), lazy-loaded in the worker only; no codec call on
@@ -1505,10 +1532,9 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   render `—` with the explanatory title; winners are the fastest non-null tool.
 - B22. Live conversion gauge: uploading an opaque PNG with the default encode command
   (`./cjxl photo.png photo.jxl`) shows `.preview-gauge` inside the card with
-  `conversion quality: max Δ N · P pixels differ · PSNR ... dB · vs original PNG` (lossy;
-  the verification screenshot 2127×1521 shows `max Δ 169 · 2567146 pixels differ · PSNR
-  36.64 dB · vs original PNG`, status `encoded 2127 × 1521`); after setting the command to
-  `./cjxl photo.png photo.jxl -d 0` and clicking `Run In Converter` on the same input the
+  `conversion quality: max Δ N · P pixels differ · PSNR ... dB · vs original PNG` (lossy);
+  after setting the command to `./cjxl photo.png photo.jxl -d 0` and clicking
+  `Run In Converter` on the same input the
   gauge shows `lossless ✓ · max Δ 0 · 0 pixels differ · vs original PNG` (exact source
   pixels: `codec-worker.js` `readPixels` uses WebCodecs `ImageDecoder` + `VideoFrame.copyTo`
   first, then `createImageBitmap(blob, { colorSpaceConversion: 'none' })` + `OffscreenCanvas`
@@ -1538,3 +1564,8 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   diff in the native `<img>` render triggers the automatic canvas fallback, badge
   `render: canvas (native JXL mismatch)`, and a gauge note; all of this with zero console
   errors/warnings, zero idle mutations, and no horizontal overflow at 420×900.
+- B25. Upfront Blocked on Blood band: `#blocked` sits immediately after the hero and before
+  `#converter`; the `.callout.danger` is titled `Blocked on Blood (0.0.23)`, lists the
+  brotli, target-arch and pkg/image limits, and links
+  <https://github.com/anomalyco/blood/issues/270> and
+  <https://github.com/anomalyco/blood/issues/3049>.

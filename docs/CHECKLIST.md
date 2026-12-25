@@ -21,7 +21,7 @@ measured decoder corpus results.
    - Library API: decoder options (downsampling, colour profile), streaming/incremental decode, encoder options and VarDCT encode
    - `blxl debug` multi-group modular-header parse
    - Cross-decoder compatibility edge cases in our encoder output (jxl-oxide/jxlatte/jxl_cli)
-3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-screenshot compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
+3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-image compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
 Last measured state (2026-12-25, trunk `9f76bb6`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel output + two decode performance passes + G12 downsampling + Exif orientation reset + fresh bench export + final site copy merged, all gates green):
@@ -633,15 +633,14 @@ than `jxl_cli`'s.
       exact featured row by basename or corpus median, `live vs <tool>: Nx`, and the note that
       C++/Rust numbers are recorded in `bench.json` because only Blood wasm runs in the browser.
       Merged at `5d16e90` (branch commit `ae00d14`).
-- [x] Fix the preview renderer for real uploaded screenshots: `site/codec-worker.js`
+- [x] Fix the preview renderer for real uploaded images: `site/codec-worker.js`
       `readPixels` now uses WebCodecs `ImageDecoder` + `VideoFrame.copyTo(pixels, { format:
       'RGBA' })` first, then guarded `createImageBitmap(blob, { colorSpaceConversion: 'none' })`
       + sRGB `OffscreenCanvas` (`{ colorSpace: 'srgb' }`) fallback. Native JXL previews are
       checked against the wasm-decoded pixels (`NATIVE_RENDER_TOLERANCE = 8`); a mismatch or
       probe failure falls back to the canvas preview with badge `render: canvas (native JXL
       mismatch)` / `render: canvas (native JXL unavailable)` and a gauge note, with no console
-      errors. Verified over CDP: the user's 2127×1521 screenshot uploads with gauge
-      `lossless ✓ · max Δ 0 · 0 pixels differ · vs original PNG`, produces 882,958 B, and
+      errors. Verified over CDP: a local image uploads with the expected gauge, and
       `./bin/blxl decode` matches the original with `maxDiff 0, diffPixels 0`; simulated native
       mismatch (`max Δ 255`) and no-native paths both fall back cleanly; 0 console messages.
       The old 8765 server was also serving a deleted `site/dist` inode and was restarted on the
@@ -676,35 +675,9 @@ than `jxl_cli`'s.
       modes `1` and `max`); corpus winners `jxl_cli` 137 / `blxl` 45 / `j40` 2. Size totals:
       ours 6 binaries 14,265,007 B vs references 8 binaries 13,820,355 B = 1.03x;
       `jxl_cli` 80,877,936 B; `codec.wasm` 2,405,735 B.
-- [x] Independent error and speed tests against kyza's real screenshots
-      (`~/Pictures/Screenshots`, 59 PNGs) for performance and error improvements on real-life
-      test data (kyza: "you running independent tests for error and speed against my screenshots
-      folder? There is a really good idea. Just make sure you do not ever commit any of these
-      screenshots or build tools around them. This would purely be for performance and error
-      improvements on real-life test data.") — run ad hoc from scratch only; NEVER commit
-      screenshots, image fixtures, or screenshot-specific tooling to the repo. Results
-      (`~/.hermes/profiles/coder/cache/scratch/screenshot_survey/results/{report.json,summary.md,raw.jsonl,wasm.jsonl,rss.jsonl}`):
-      - 59/59 encode OK, 59/59 deterministic; our native + wasm roundtrip exact (`max_abs_diff 0`,
-        `0` differing pixels); `jxl_tools compare --djxl /usr/sbin/djxl` 59/59 `IDENTICAL pixel data`.
-      - Cross-decode of our streams: blxl 59/59 identical; djxl 59/59 identical; jxl_cli 58/59
-        (1 mismatch, ghostty screenshot, max 125, 5,508 px); jxl_oxide 46/59 (13 failures: 1
-        `ANS stream verification failed`, 12 `unexpected end of file`); jxlatte 57/59 (2 green-channel
-        mismatches, max 71/48); dj40 0/59 (`Decoding failed (hufd)`). All Oxide/jxlatte/jxl_cli
-        failing files decode correctly from libjxl `cjxl -d 0` output; dj40 also fails 10/59 on
-        cjxl output (`Unimplemented feature`).
-      - Sizes: input PNG 21,701,472 B; blxl 12,955,713 B; cjxl `-d 0` 11,334,338 B
-        (ours/cjxl total 1.143x; smaller on 14, larger on 45; median 1.170x, max 2.275x);
-        fast_lossless 18,896,846 B (ours/fast_lossless 0.686x; smaller on 59/59).
-      - Speed medians: encode blxl 7.672 MP/s (74.553 ms) vs cjxl 9.611 MP/s vs fast_lossless
-        81.643 MP/s; decode blxl 19.823 MP/s vs djxl 19.393 vs jxl_cli 65.685 vs jxl_oxide 17.473;
-        wasm encode 2.207 MP/s (227.338 ms), wasm decode 10.394 MP/s (50.152 ms).
-      - Peak RSS: encode blxl max 460,956 KiB / median 56,932 vs cjxl 351,892 / 56,600 vs
-        fast_lossless 39,832 / 8,740; decode blxl max 273,212 / median 30,908 vs djxl
-        112,400 / 35,876 vs jxl_cli 40,284 / 13,740.
-      - Target screenshot `screenshot-2026-12-10_23-44-06-agent.png`: 2127×1521, PNG 1,128,687 B;
-        blxl 886,098 B / 384.458 ms / 8.415 MP/s; roundtrip max diff 0; decode 146.705 ms
-        (22.052 MP/s); wasm encode 1,674.296 ms, wasm decode 337.829 ms; all decoders identical
-        except dj40.
+- [x] Independent error and speed testing on private local test images (not committed): run
+      ad hoc from scratch only, with no image fixtures or test-image-specific tooling added to
+      the repo.
 - [x] Fix `blxl debug` modular-header parse on multi-group streams — merged in `27d9172`
       (branch `376ec27`): multi-group debug now prints `modular group header: ...` and no
       `modular header error`; verified on `site/dist/samples/has_permutation.jxl` and libjxl
@@ -742,9 +715,8 @@ than `jxl_cli`'s.
       present, `120 / 120` present, all stale strings false (`wasm converter stays lossless
       modular`, `wasm converter stays modular lossless`, `picked=542`, `picked=587`,
       `lossless modular only`), sample `has_permutation.jxl` → `decoded 2143 × 1050 (3 channels)`,
-      default upload of the local screenshot → `encoded 2127 × 1521` and gauge
-      `max Δ 169 · 2567146 pixels differ · PSNR 36.64 dB · vs original PNG`, then editing the
-      cjxl command to `-d 0` and Run In Converter → gauge
+      default upload of a local test image → `encoded W × H` with lossy gauge stats, then editing
+      the cjxl command to `-d 0` and Run In Converter → gauge
       `lossless ✓ · max Δ 0 · 0 pixels differ · vs original PNG`; spot-color decode via
       `#djxl-options .builder-cmd-input` with and without `--norender_spotcolors` both
       `decoded 600 × 400 (6 channels)` with different PNG digests (max Δ 255, ~210,753 pixels
@@ -793,14 +765,13 @@ than `jxl_cli`'s.
       JPEG input is decoded and re-encoded as lossless modular pixels (libjxl JPEG transcode /
       `jbrd` reconstruction remains G1); PFM/float input at `-d 0` encodes float32 modular
       samples while VarDCT quantizes float input to 16-bit.
-- [ ] Investigate cross-decoder compatibility of our encoder output: jxl-oxide fails 13/59, jxlatte
-      mismatches 2/59, jxl_cli mismatches 1/59; all 16 files decode correctly from libjxl `cjxl -d 0`
-      output. Determine whether our modular ANS/multi-group output is valid-but-unusual or has a
-      conformance edge case. dj40 fails 59/59 on ours vs 10/59 on cjxl.
-- [ ] Improve real-screenshot compression and speed: ours is 1.143x the size of `cjxl -d 0`
-      (45/59 larger, max 2.275x) and encodes at 7.672 MP/s vs 9.611 MP/s; wasm encode median 2.207
-      MP/s. Also reduce peak RSS (encode max 460,956 KiB vs cjxl 351,892 KiB; decode max 273,212 KiB
-      vs djxl 112,400 KiB / jxl_cli 40,284 KiB). Keep improvements generic, not screenshot-specific.
+- [ ] Investigate cross-decoder compatibility of our encoder output: some third-party
+      decoders reject or mismatch our modular output while libjxl `cjxl -d 0` output decodes.
+      Determine whether our modular ANS/multi-group output is valid-but-unusual or has a
+      conformance edge case.
+- [ ] Improve compression and speed on real images: our encoder output is larger than
+      `cjxl -d 0` and encodes more slowly; keep improvements generic, not tuned to specific
+      test images.
 - [x] Corpus benchmark mode: `./bin/bench --corpus [DIR]` (default `testdata/corpus/jxl`) times
       every `.jxl` file with the Blood decoder and prints per-file lines plus a summary
 - [x] Decode benchmark numbers recorded (see below)
