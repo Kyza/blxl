@@ -598,7 +598,11 @@ than `jxl_cli`'s.
       default upload of the local screenshot → `encoded 2127 × 1521` and gauge
       `max Δ 169 · 2567146 pixels differ · PSNR 36.64 dB · vs original PNG`, then editing the
       cjxl command to `-d 0` and Run In Converter → gauge
-      `lossless ✓ · max Δ 0 · 0 pixels differ · vs original PNG`; console `[]`, failed `[]`.
+      `lossless ✓ · max Δ 0 · 0 pixels differ · vs original PNG`; spot-color decode via
+      `#djxl-options .builder-cmd-input` with and without `--norender_spotcolors` both
+      `decoded 600 × 400 (6 channels)` with different PNG digests (max Δ 255, ~210,753 pixels
+      differ); encode status now `encoded W × H` (no `lossless` suffix); console `[]`,
+      failed `[]`.
 - [x] `jxl_wasm` encoder/decoder parity — merged at `a3c5add` (branch `b660460` /
       `sa-0-8b8a2bb9`): `blxl_encode_args` routes `-d > 0` and `modular != 1` to
       `jxl.encode_vardct_srgb` (same as native `blxl/cjxl.blood`), expands grayscale to RGB,
