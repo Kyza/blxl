@@ -1,0 +1,222 @@
+namespace jxl
+
+// PFM reader tests: pure `parse_pfm` plus `read_pfm` under fault injection.
+
+priv fn pfm_build(rgb: bool, w: u64, h: u64, big_endian: bool, top_first: [f32]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    if rgb { b.push_str("PF") } else { b.push_str("Pf") }
+    b.push_byte(10)
+    b.push_str("${w} ${h}\n")
+    if big_endian { b.push_str("1.0") } else { b.push_str("-1.0") }
+    b.push_byte(10)
+    let channels: u64 = if rgb { 3 } else { 1 }
+    for r in 0..h {
+        let y: u64 = h - 1 - r
+        for x in 0..(w * channels) {
+            let v: f32 = top_first[y * w * channels + x]
+            if big_endian {
+                b.push_u32_be(std.f32.to_bits(v))
+            } else {
+                b.push_u32_le(std.f32.to_bits(v))
+            }
+        }
+    }
+    b.into_vec()
+}
+
+priv fn floats_match(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+// ── parse_pfm (pure) ───────────────────────────────────────────────────────────────────────────
+
+test "parse_pfm reads little-endian RGB and flips bottom-up rows" {
+    let top: Vec<f32> = [
+        0.0, 0.25, 0.5,
+        0.75, 1.0, -0.5,
+        2.0, -2.0, 0.125,
+        0.5, 0.5, 0.5,
+    ]
+    let bytes: Vec<u8> = pfm_build(true, 2, 2, false, top.view_of())
+    let img: PfmImage = parse_pfm(bytes.view_of())?
+    assert img.width == 2
+    assert img.height == 2
+    assert img.channels == 3
+    assert floats_match(img.data.view_of(), top.view_of())
+}
+
+test "parse_pfm reads big-endian grayscale" {
+    let top: Vec<f32> = [1.0, 0.0, 0.5, -0.25]
+    let bytes: Vec<u8> = pfm_build(false, 2, 2, true, top.view_of())
+    let img: PfmImage = parse_pfm(bytes.view_of())?
+    assert img.width == 2
+    assert img.height == 2
+    assert img.channels == 1
+    assert floats_match(img.data.view_of(), top.view_of())
+}
+
+test "parse_pfm accepts blank separators and ignores trailing bytes" {
+    let top: Vec<f32> = [0.125, 0.25, 0.375]
+    let bytes: Vec<u8> = [80u8, 70, 32, 49, 32, 49, 32, 45, 49, 46, 48, 32]
+    for v in top {
+        let raw: u32 = std.f32.to_bits(v)
+        for i in 0..4u32 {
+            bytes.push(((raw >> (i * 8)) & 0xffu32).to_u8())
+        }
+    }
+    bytes.push(255)
+    bytes.push(1)
+    let img: PfmImage = parse_pfm(bytes.view_of())?
+    assert img.width == 1
+    assert img.height == 1
+    assert img.channels == 3
+    assert floats_match(img.data.view_of(), top.view_of())
+}
+
+test "parse_pfm rejects malformed headers and truncated data" {
+    let bad_magic_bytes: Vec<u8> = [80u8, 88, 10, 49, 32, 49, 10, 45, 49, 46, 48, 10]
+    let bad_magic: bool = try {
+        let _ = parse_pfm(bad_magic_bytes.view_of())?
+        false
+    } catch { Error.InvalidSignature => true, e => fail e }
+    assert bad_magic
+    let empty: bool = try {
+        let empty_bytes: Vec<u8> = []
+        let _ = parse_pfm(empty_bytes.view_of())?
+        false
+    } catch { Error.InvalidSignature => true, e => fail e }
+    assert empty
+    let bad_scale_bytes: Vec<u8> = [80u8, 70, 10, 49, 32, 49, 10, 50, 46, 48, 10]
+    let bad_scale: bool = try {
+        let _ = parse_pfm(bad_scale_bytes.view_of())?
+        false
+    } catch { Error.Unsupported => true, e => fail e }
+    assert bad_scale
+    let zero_width_bytes: Vec<u8> = [80u8, 70, 10, 48, 32, 49, 10, 45, 49, 46, 48, 10]
+    let zero_width: bool = try {
+        let _ = parse_pfm(zero_width_bytes.view_of())?
+        false
+    } catch { Error.InvalidImageSize => true, e => fail e }
+    assert zero_width
+    let too_big_bytes: Vec<u8> = [80u8, 70, 10, 49, 48, 48, 48, 48, 48, 48, 48, 48, 48, 49, 32, 49, 10, 45, 49, 46, 48, 10]
+    let too_big: bool = try {
+        let _ = parse_pfm(too_big_bytes.view_of())?
+        false
+    } catch { Error.InvalidImageSize => true, e => fail e }
+    assert too_big
+    let truncated: bool = try {
+        let zeros: Vec<f32> = Vec.filled(12, 0.0f32)
+        let bytes: Vec<u8> = pfm_build(true, 2, 2, false, zeros.view_of())
+        let cut: Vec<u8> = Vec.with_capacity(bytes.len() - 4)
+        for i in 0..(bytes.len() - 4) { cut.push(bytes[i]) }
+        let _ = parse_pfm(cut.view_of())?
+        false
+    } catch { Error.OutOfBounds { .. } => true, e => fail e }
+    assert truncated
+}
+
+// ── read_pfm (std.sys.Fs, fault-injected with crip) ────────────────────────────────────────────
+
+@derive(Copy, crip.FsRival)
+priv struct PfmFoe {}
+
+priv fn pfm_scene() -> Option<str> needs { std.sys.Fs, crip.Plot } {
+    let rgb_top: Vec<f32> = [0.0, 0.25, 0.5, 0.75, 1.0, -0.5, 2.0, -2.0, 0.125, 0.5, 0.5, 0.5]
+    let gray_top: Vec<f32> = [1.0, 0.0, 0.5, -0.25]
+    let rgb_bytes: Vec<u8> = pfm_build(true, 2, 2, false, rgb_top.view_of())
+    let gray_bytes: Vec<u8> = pfm_build(false, 2, 2, true, gray_top.view_of())
+    let setup: bool = try {
+        std.sys.Fs.write("/tiny_rgb.pfm", rgb_bytes)?
+        std.sys.Fs.write("/tiny_gray.pfm", gray_bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !setup { return .Some("setup write failed") }
+    provide { PfmFoe.Fs } {
+        let ok_count: u64 = 0
+        let rgb_res: Option<PfmImage> = try {
+            .Some(read_pfm("/tiny_rgb.pfm")?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            e => {
+                let _ = Error.message(e)
+                .None
+            }
+        }
+        if rgb_res is .Some(img) {
+            if img.width != 2 || img.height != 2 || img.channels != 3 || img.data.len() != 12 {
+                return .Some("bad RGB dimensions")
+            }
+            if !floats_match(img.data.view_of(), rgb_top.view_of()) { return .Some("bad RGB samples") }
+            ok_count += 1
+        }
+        let gray_res: Option<PfmImage> = try {
+            .Some(read_pfm("/tiny_gray.pfm")?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            e => {
+                let _ = Error.message(e)
+                .None
+            }
+        }
+        if gray_res is .Some(img) {
+            if img.width != 2 || img.height != 2 || img.channels != 1 || img.data.len() != 4 {
+                return .Some("bad gray dimensions")
+            }
+            if !floats_match(img.data.view_of(), gray_top.view_of()) { return .Some("bad gray samples") }
+            ok_count += 1
+        }
+        let attacked: bool = crip.Plot.calls().any({ c => c.hit is .Some(_) })
+        if !attacked && ok_count != 2 { return .Some("untouched run did not read both files") }
+        crip.Plot.truce()
+        // A read never changes the file, and after the faults stop both files still read correctly.
+        let after_rgb: Vec<u8> = try {
+            std.sys.Fs.read("/tiny_rgb.pfm")?
+        } catch {
+            std.sys.IoError { .. } => Vec.new()
+        }
+        if after_rgb.len() != rgb_bytes.len() { return .Some("RGB file length changed") }
+        for i in 0..rgb_bytes.len() {
+            if after_rgb[i] != rgb_bytes[i] { return .Some("RGB file bytes changed") }
+        }
+        let after_gray: Vec<u8> = try {
+            std.sys.Fs.read("/tiny_gray.pfm")?
+        } catch {
+            std.sys.IoError { .. } => Vec.new()
+        }
+        if after_gray.len() != gray_bytes.len() { return .Some("gray file length changed") }
+        for i in 0..gray_bytes.len() {
+            if after_gray[i] != gray_bytes[i] { return .Some("gray file bytes changed") }
+        }
+        let again: Option<PfmImage> = try {
+            .Some(read_pfm("/tiny_rgb.pfm")?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            e => {
+                let _ = Error.message(e)
+                .None
+            }
+        }
+        if again is .None { return .Some("read after truce failed") }
+        if again is .Some(img) {
+            if !floats_match(img.data.view_of(), rgb_top.view_of()) { return .Some("read after truce returned bad samples") }
+        }
+        .None
+    }
+}
+
+test "read_pfm matches the file or fails cleanly under filesystem faults" {
+    provide { crip.Plot.Live } {
+        crip.assault("read_pfm", .{}) {
+            provide { std.sys.MemFs } {
+                pfm_scene()
+            }
+        }.assert_survived()
+    }
+}
+
