@@ -1,0 +1,324 @@
+namespace jxl_tools
+
+// Fault injection over jxl_tools' service boundaries: the corpus commands read and write
+// through std.sys.Fs, report through std.sys.Stdio, read std.sys.Env for the cache directory
+// and run curl/tar through std.sys.Process. Under every attack they must either succeed with a
+// consistent cache or report a non-zero status, never trap.
+
+@derive(Copy, crip.FsRival, crip.ProcessRival, crip.EnvRival, crip.StdioRival) priv struct Foe {}
+
+/// What the fake `curl` downloads and what the fake `tar` extracts.
+priv const FAKE_ARCHIVE: str = "fake archive bytes"
+priv const FAKE_EXTRACTED: str = "hello"
+
+/// The test suite's manifest: one 18-byte archive that extracts to one 5-byte file.
+priv fn test_manifest(digest: str) -> CorpusManifest {
+    let suite: CorpusSuite = CorpusSuite {
+        name: "jxl",
+        archive: "jxl.tar.gz",
+        url: "https://example.invalid/jxl.tar.gz",
+        bytes: 18,
+        sha256: digest.clone(),
+        extracted_bytes: 5,
+        files: 1,
+        images: 1,
+        license: "CC0-1.0",
+        license_url: "",
+        description: "test suite",
+    }
+    CorpusManifest {
+        source: "test",
+        release: "v1",
+        base_url: "https://example.invalid/",
+        cache_dir: "/manifest-cache",
+        total_archive_bytes: 18,
+        suites: [suite],
+    }
+}
+
+priv fn digest_of_archive() -> str {
+    std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(FAKE_ARCHIVE)))
+}
+
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// A fake `curl` and `tar`: `curl -o PATH ...` writes FAKE_ARCHIVE to PATH, and
+/// `tar -xzf ... -C DIR` extracts FAKE_EXTRACTED as DIR/jxl/image.jxl.
+priv layer Programs: std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program == "curl" {
+            let out_path: str = ""
+            for i in 0..cmd.args.len() {
+                if cmd.args[i] == "-o" && i + 1 < cmd.args.len() { out_path = cmd.args[i + 1] }
+            }
+            if out_path.len() > 0 {
+                std.sys.Fs.write(out_path, std.bytes.of_str(FAKE_ARCHIVE))?
+            }
+        } else if cmd.program == "tar" {
+            let cache: str = ""
+            for i in 0..cmd.args.len() {
+                if cmd.args[i] == "-C" && i + 1 < cmd.args.len() { cache = cmd.args[i + 1] }
+            }
+            if cache.len() > 0 {
+                let dir: str = std.path.join(cache, "jxl")
+                std.sys.Fs.make_dir_all(dir)?
+                std.sys.Fs.write(std.path.join(dir, "image.jxl"), std.bytes.of_str(FAKE_EXTRACTED))?
+            }
+        }
+        std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "/bin/me" }
+    fn pid() -> u32 { 7 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// Writes a valid cache for `manifest` into MemFs before the rivals are installed.
+priv fn write_cache(manifest: CorpusManifest) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("/cache/archives") ?? ()
+    std.sys.Fs.make_dir_all("/cache/jxl") ?? ()
+    std.sys.Fs.write("/cache/archives/jxl.tar.gz", std.bytes.of_str(FAKE_ARCHIVE)) ?? ()
+    std.sys.Fs.write("/cache/jxl/image.jxl", std.bytes.of_str(FAKE_EXTRACTED)) ?? ()
+    let marker: str = "suite=jxl\narchive=jxl.tar.gz\nsha256=${manifest.suites[0].sha256}\nextracted_bytes=5\nfiles=1\n"
+    std.sys.write_text("/cache/jxl/.complete", marker) ?? ()
+}
+
+/// Reads and parses the valid manifest at `/testdata/corpus.json`.
+priv fn manifest_scene(manifest: CorpusManifest) -> Option<str> needs { crip.Plot, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } {
+    let got: Option<CorpusManifest> = load_corpus_manifest("/testdata/corpus.json")
+    crip.Plot.restart()
+    let attacked: bool = crip.Plot.plan() != "no attack"
+    crip.Plot.truce()
+    if crip.Plot.crashed() {
+        return .None
+    }
+    if got is .Some(m) {
+        if m.source != manifest.source || m.release != manifest.release || m.suites.len() != 1 || m.suites[0].name != "jxl" {
+            return .Some("manifest parsed wrong")
+        }
+        .None
+    } else if !attacked {
+        .Some("untouched load_corpus_manifest returned None")
+    } else if (std.sys.Stdio.Capture.stderr_text() ?? "").len() == 0 {
+        .Some("load_corpus_manifest failed quietly")
+    } else {
+        .None
+    }
+}
+
+test "a fault at load_corpus_manifest never traps and a failure is reported" {
+    provide { crip.Plot.Live } {
+        let manifest: CorpusManifest = test_manifest(digest_of_archive())
+        let report = crip.assault("load manifest", .{ max_runs: 400 }) {
+            provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+                std.sys.Fs.make_dir_all("/testdata") ?? ()
+                std.sys.write_text("/testdata/corpus.json", std.json.encode(manifest)) ?? ()
+                provide { Foe.Fs } {
+                    manifest_scene(manifest)
+                }
+            }
+        }
+        report.assert_survived()
+    }
+}
+
+test "a fault at load_corpus_manifest with a missing file reports an error" {
+    provide { crip.Plot.Live } {
+        let report = crip.assault("load missing manifest", .{ max_runs: 400 }) {
+            provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+                provide { Foe.Fs } {
+                    let got: Option<CorpusManifest> = load_corpus_manifest("/testdata/corpus.json")
+                    crip.Plot.restart()
+                    crip.Plot.truce()
+                    if crip.Plot.crashed() {
+                        .None
+                    } else if got is .Some(_) {
+                        .Some("loaded a missing manifest")
+                    } else if (std.sys.Stdio.Capture.stderr_text() ?? "").len() == 0 {
+                        .Some("missing manifest failed quietly")
+                    } else {
+                        .None
+                    }
+                }
+            }
+        }
+        report.assert_survived()
+    }
+}
+
+/// Checks the cache is intact without any faults, after a successful verify.
+priv fn cache_intact(manifest: CorpusManifest) -> bool needs { std.sys.Fs } {
+    let archive: Vec<u8> = std.sys.Fs.read("/cache/archives/jxl.tar.gz") ?? Vec.new()
+    if !same_bytes(archive.view_of(), std.bytes.of_str(FAKE_ARCHIVE).view_of()) { return false }
+    let image: Vec<u8> = std.sys.Fs.read("/cache/jxl/image.jxl") ?? Vec.new()
+    if !same_bytes(image.view_of(), std.bytes.of_str(FAKE_EXTRACTED).view_of()) { return false }
+    let marker: str = std.sys.Fs.read_text("/cache/jxl/.complete") ?? ""
+    marker.contains("sha256=${manifest.suites[0].sha256}")
+}
+
+priv fn verify_scene(manifest: CorpusManifest) -> Option<str> needs { crip.Plot, std.sys.Fs, std.sys.Stdio } {
+    let rc: u8 = corpus_verify(manifest, "/cache")
+    crip.Plot.restart()
+    let attacked: bool = crip.Plot.plan() != "no attack"
+    crip.Plot.truce()
+    if crip.Plot.crashed() {
+        return .None
+    }
+    if rc == 0 {
+        if !cache_intact(manifest) { return .Some("verify said ok but the cache is not intact") }
+        .None
+    } else if !attacked {
+        .Some("untouched corpus_verify returned ${rc}")
+    } else {
+        .None
+    }
+}
+
+test "a fault at corpus_verify never traps and a success means an intact cache" {
+    provide { crip.Plot.Live } {
+        let manifest: CorpusManifest = test_manifest(digest_of_archive())
+        let report = crip.assault("verify", .{ max_runs: 400 }) {
+            provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+                write_cache(manifest)
+                provide { Foe.Fs } {
+                    verify_scene(manifest)
+                }
+            }
+        }
+        report.assert_survived()
+    }
+}
+
+test "a fault at corpus_status never traps and always returns zero" {
+    provide { crip.Plot.Live } {
+        let manifest: CorpusManifest = test_manifest(digest_of_archive())
+        let report = crip.assault("status", .{ max_runs: 400 }) {
+            provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+                write_cache(manifest)
+                provide { Foe.Fs, Foe.Stdio } {
+                    let rc: u8 = corpus_status(manifest, "/cache")
+                    crip.Plot.restart()
+                    crip.Plot.truce()
+                    if crip.Plot.crashed() {
+                        .None
+                    } else if rc != 0 {
+                        .Some("corpus_status returned ${rc}")
+                    } else {
+                        .None
+                    }
+                }
+            }
+        }
+        report.assert_survived()
+    }
+}
+
+priv fn fetch_scene(manifest: CorpusManifest) -> Option<str> needs { crip.Plot, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let rc: u8 = corpus_fetch(manifest, "/cache", "")
+    crip.Plot.restart()
+    let attacked: bool = crip.Plot.plan() != "no attack"
+    crip.Plot.truce()
+    if crip.Plot.crashed() {
+        return .None
+    }
+    if rc == 0 {
+        let verify_rc: u8 = corpus_verify(manifest, "/cache")
+        if verify_rc != 0 { return .Some("fetch said ok but verify returned ${verify_rc}") }
+        if !cache_intact(manifest) { return .Some("fetch said ok but the cache is not intact") }
+        .None
+    } else if !attacked {
+        .Some("untouched corpus_fetch returned ${rc}")
+    } else {
+        .None
+    }
+}
+
+test "a fault at corpus_fetch never traps and a success leaves a verified cache" {
+    provide { crip.Plot.Live } {
+        let manifest: CorpusManifest = test_manifest(digest_of_archive())
+        let report = crip.assault("fetch", .{ max_runs: 1000 }) {
+            provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+                provide { Programs } {
+                    provide { Foe.Fs, Foe.Process, Foe.Stdio } {
+                        fetch_scene(manifest)
+                    }
+                }
+            }
+        }
+        report.assert_survived()
+    }
+}
+
+priv fn cache_scene(manifest: CorpusManifest) -> Option<str> needs { crip.Plot, std.sys.Env } {
+    let chosen: str = resolve_corpus_cache(manifest, "")
+    let forced: str = resolve_corpus_cache(manifest, "/override")
+    crip.Plot.restart()
+    crip.Plot.truce()
+    if crip.Plot.crashed() {
+        return .None
+    }
+    if chosen != "from-env" && chosen != manifest.cache_dir {
+        return .Some("cache was \"${chosen}\"")
+    }
+    if forced != "/override" { return .Some("override was ignored: \"${forced}\"") }
+    .None
+}
+
+test "a fault at resolve_corpus_cache falls back to the manifest cache dir" {
+    provide { crip.Plot.Live } {
+        let manifest: CorpusManifest = test_manifest(digest_of_archive())
+        let report = crip.assault("resolve cache", .{ max_runs: 100 }) {
+            provide { std.sys.Env.Test, Foe.Env } {
+                std.sys.Env.Test.set("BLXL_CORPUS_DIR", "from-env")
+                cache_scene(manifest)
+            }
+        }
+        report.assert_survived()
+    }
+}
+
+priv fn command_scene(manifest: CorpusManifest) -> Option<str> needs { crip.Plot, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } {
+    let args: Vec<str> = ["jxl_tools", "status"]
+    let rc: u8 = corpus_command(args)
+    let usage_args: Vec<str> = ["jxl_tools"]
+    let usage_rc: u8 = corpus_command(usage_args)
+    crip.Plot.restart()
+    let attacked: bool = crip.Plot.plan() != "no attack"
+    crip.Plot.truce()
+    if crip.Plot.crashed() {
+        return .None
+    }
+    if usage_rc != 1 { return .Some("corpus_command with no subcommand returned ${usage_rc}") }
+    if rc == 0 {
+        .None
+    } else if !attacked {
+        .Some("untouched corpus_command status returned ${rc}")
+    } else {
+        .None
+    }
+}
+
+test "a fault at corpus_command never traps and reports failures" {
+    provide { crip.Plot.Live } {
+        let manifest: CorpusManifest = test_manifest(digest_of_archive())
+        let report = crip.assault("corpus command", .{ max_runs: 400 }) {
+            provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+                std.sys.Fs.make_dir_all("testdata") ?? ()
+                std.sys.write_text("testdata/corpus.json", std.json.encode(manifest)) ?? ()
+                provide { Programs } {
+                    provide { Foe.Fs, Foe.Stdio, Foe.Env, Foe.Process } {
+                        command_scene(manifest)
+                    }
+                }
+            }
+        }
+        report.assert_survived()
+    }
+}
