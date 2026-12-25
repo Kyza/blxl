@@ -249,7 +249,8 @@ provenance → limits → footer.
 - The callout lists the three facts:
   - `jxltran --brob=compress`: Blood 0.0.23 `pkg/brotli` exposes only decompression and
     has no Brotli encoder. `jxltran` prints the reference-compatible error and exits
-    non-zero.
+    non-zero. Open Blood issue: <https://github.com/anomalyco/blood/issues/2490> and open
+    PR: <https://github.com/anomalyco/blood/pull/3136>, both linked in the callout.
   - Target-architecture conditional compilation: Blood 0.0.23 has no user-visible
     `@cfg(target_arch)` or `target_arch` query. `@target_feature` is restricted to the
     `std`/compiler realm and accepts only `avx512_v4`, `avx512_vnni`, `avx512_vbmi2` and
@@ -261,7 +262,10 @@ provenance → limits → footer.
     <https://github.com/anomalyco/blood/issues/3049>, both linked in the callout.
   - JPEG/GIF metadata passthrough: Blood 0.0.23 `pkg/image` decode returns pixels only,
     so JPEG/GIF ICC/Exif/XMP metadata passthrough is unavailable. PNG metadata is parsed
-    directly by `blxl/input.blood`.
+    directly by `blxl/input.blood`. Open Blood issue:
+    <https://github.com/anomalyco/blood/issues/6064>, linked in the callout.
+- `URL_BLOOD_2490`, `URL_BLOOD_3136`, `URL_BLOOD_270`, `URL_BLOOD_3049` and
+  `URL_BLOOD_6064` are the link constants used by `blockedBand()`.
 - `LIMITATIONS` starts with a `blood` entry summarising the same three blocks, and
   `ROADMAP` lists target-architecture conditional compilation (Blood issues #270 and
   #3049) and JPEG/GIF metadata passthrough alongside its existing items.
@@ -1567,5 +1571,8 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 - B25. Upfront Blocked on Blood band: `#blocked` sits immediately after the hero and before
   `#converter`; the `.callout.danger` is titled `Blocked on Blood (0.0.23)`, lists the
   brotli, target-arch and pkg/image limits, and links
-  <https://github.com/anomalyco/blood/issues/270> and
-  <https://github.com/anomalyco/blood/issues/3049>.
+  <https://github.com/anomalyco/blood/issues/2490>,
+  <https://github.com/anomalyco/blood/pull/3136>,
+  <https://github.com/anomalyco/blood/issues/270>,
+  <https://github.com/anomalyco/blood/issues/3049> and
+  <https://github.com/anomalyco/blood/issues/6064>.

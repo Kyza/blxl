@@ -14,9 +14,9 @@ A Blood implementation of JPEG XL (ISO/IEC 18181): the codec library, drop-in co
 
 Three features are blocked by what Blood 0.0.23 exposes:
 
-- **`jxltran --brob=compress`**: Blood 0.0.23's `pkg/brotli` exposes only decompression and has no Brotli encoder. `jxltran` prints the reference-compatible error `jxltran: brotli compression is not available in this build; --brob=compress is not supported` and exits non-zero.
+- **`jxltran --brob=compress`**: Blood 0.0.23's `pkg/brotli` exposes only decompression and has no Brotli encoder. `jxltran` prints the reference-compatible error `jxltran: brotli compression is not available in this build; --brob=compress is not supported` and exits non-zero. Open Blood issue: [anomalyco/blood#2490](https://github.com/anomalyco/blood/issues/2490) and open PR: [anomalyco/blood#3136](https://github.com/anomalyco/blood/pull/3136).
 - **Target-architecture conditional compilation**: Blood 0.0.23 has no user-visible `@cfg(target_arch)` or `target_arch` query. `@target_feature` is restricted to the `std`/compiler realm and accepts only `avx512_v4`, `avx512_vnni`, `avx512_vbmi2` and `avx512_bitalg`; `std.cpu` exposes only those four runtime probes (no `has_avx2`, no `arch()`). As a result, the pure-Blood x86-AVX2 reciprocal parity shim in `jxl/vardct/approx_rcp.blood` is compiled into all targets including wasm32 and ARM, and wasm FMA parity falls back to software `fmaf`. Open Blood issues: [anomalyco/blood#270](https://github.com/anomalyco/blood/issues/270) and [anomalyco/blood#3049](https://github.com/anomalyco/blood/issues/3049).
-- **JPEG/GIF metadata passthrough**: Blood 0.0.23's `pkg/image` decode returns pixels only, so JPEG/GIF ICC/Exif/XMP metadata passthrough is unavailable. PNG metadata is parsed directly by `blxl/input.blood`.
+- **JPEG/GIF metadata passthrough**: Blood 0.0.23's `pkg/image` decode returns pixels only, so JPEG/GIF ICC/Exif/XMP metadata passthrough is unavailable. PNG metadata is parsed directly by `blxl/input.blood`. Open Blood issue: [anomalyco/blood#6064](https://github.com/anomalyco/blood/issues/6064).
 
 ## Quick start
 

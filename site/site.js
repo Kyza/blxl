@@ -9,8 +9,11 @@ const { state, derive } = van
 
 const URL_BLXL = 'https://github.com/Kyza/blxl'
 const URL_BLOOD = 'https://github.com/anomalyco/blood'
+const URL_BLOOD_2490 = 'https://github.com/anomalyco/blood/issues/2490'
+const URL_BLOOD_3136 = 'https://github.com/anomalyco/blood/pull/3136'
 const URL_BLOOD_270 = 'https://github.com/anomalyco/blood/issues/270'
 const URL_BLOOD_3049 = 'https://github.com/anomalyco/blood/issues/3049'
+const URL_BLOOD_6064 = 'https://github.com/anomalyco/blood/issues/6064'
 const URL_LIBJXL = 'https://github.com/libjxl/libjxl'
 const URL_JXLRS = 'https://github.com/libjxl/jxl-rs'
 const URL_ISO = 'https://www.iso.org/standard/85066.html'
@@ -1973,10 +1976,12 @@ function blockedBand() {
     div({ class: 'callout danger' },
       span({ class: 'callout-title' }, 'Blocked on Blood (0.0.23)'),
       ul({ class: 'list' },
-        li('jxltran --brob=compress: Blood 0.0.23 pkg/brotli exposes only decompression and has no Brotli encoder. jxltran prints the reference-compatible error and exits non-zero.'),
+        li('jxltran --brob=compress: Blood 0.0.23 pkg/brotli exposes only decompression and has no Brotli encoder. jxltran prints the reference-compatible error and exits non-zero. Open Blood issue: ',
+          a({ href: URL_BLOOD_2490 }, URL_BLOOD_2490), ', open PR: ', a({ href: URL_BLOOD_3136 }, URL_BLOOD_3136), '.'),
         li('Target-architecture conditional compilation: Blood 0.0.23 has no user-visible @cfg(target_arch) or target_arch query. @target_feature is restricted to the std/compiler realm and accepts only avx512_v4, avx512_vnni, avx512_vbmi2 and avx512_bitalg; std.cpu exposes only those four runtime probes (no has_avx2, no arch()). As a result, the pure-Blood x86-AVX2 reciprocal parity shim in jxl/vardct/approx_rcp.blood is compiled into all targets including wasm32 and ARM, and wasm FMA parity falls back to software fmaf. Open Blood issues: ',
           a({ href: URL_BLOOD_270 }, URL_BLOOD_270), ', ', a({ href: URL_BLOOD_3049 }, URL_BLOOD_3049), '.'),
-        li('JPEG/GIF metadata passthrough: Blood 0.0.23 pkg/image decode returns pixels only, so JPEG/GIF ICC/Exif/XMP metadata passthrough is unavailable. PNG metadata is parsed directly by blxl/input.blood.'),
+        li('JPEG/GIF metadata passthrough: Blood 0.0.23 pkg/image decode returns pixels only, so JPEG/GIF ICC/Exif/XMP metadata passthrough is unavailable. PNG metadata is parsed directly by blxl/input.blood. Open Blood issue: ',
+          a({ href: URL_BLOOD_6064 }, URL_BLOOD_6064), '.'),
       ),
     ),
     p({ class: 'caption' }, 'source: README.md · docs/CHECKLIST.md · docs/SITE_SPEC.md'),
