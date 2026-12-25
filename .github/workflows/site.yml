@@ -41,13 +41,22 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld
+          sudo apt-get install -y lld-23 || true
+          WASM_LD=""
+          if [ -x /usr/bin/wasm-ld-23 ]; then WASM_LD=/usr/bin/wasm-ld-23; fi
+          if [ -z "$WASM_LD" ] && command -v rustc >/dev/null 2>&1; then
+            RUST_WASM_LD="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/wasm-ld"
+            if [ -x "$RUST_WASM_LD" ]; then WASM_LD="$RUST_WASM_LD"; fi
+          fi
+          if [ -z "$WASM_LD" ]; then WASM_LD="$(ls /usr/bin/wasm-ld-* 2>/dev/null | sort -V | tail -1)"; fi
+          if [ -z "$WASM_LD" ]; then WASM_LD=/usr/bin/wasm-ld; fi
+          "$WASM_LD" --version
+          echo "BLOOD_WASM_LD=$WASM_LD" >> "$GITHUB_ENV"
 
       - name: Fetch packages
         run: blood pkg fetch
 
       - name: Build codec wasm
-        env:
-          BLOOD_WASM_LD: /usr/bin/wasm-ld
         run: blood build jxl_wasm.root --target wasm32-unknown-unknown --emit cdylib -o ./bin/codec.wasm
 
       - name: Generate site
