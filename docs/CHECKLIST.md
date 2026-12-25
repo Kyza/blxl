@@ -324,6 +324,43 @@ means libjxl produced a smaller file:
 - All 35 outputs decode pixel-exactly with `djxl`, `jxl_cli` and `blxl`; repeated encodes are
   byte-identical.
 
+## Fault injection (crip)
+
+Integrate [crip](https://github.com/drj613/crip) (`github:drj613/crip@v0.6.0`) systematic fault
+injection into all tests. crip turns Blood's services against the code one call at a time
+(`refuse`, `lie`, `twist`, `repeat`, `outage`, `crash`, `cut`, `meanwhile`), with rivals for
+Blood's own services (`FsRival`, `EnvRival`, `ProcessRival`, `StdioRival`, `ClockRival`,
+`RandomRival`, `NetRival`, `SqlRival`, `HttpRival`, ...). It needs no capabilities, supports
+Blood 0.0.22, and runs only on the native engine (not `--engine vm`/`--fuzz`).
+Reference clone and docs: `~/Projects/.reference/crip` (`README.md`, `examples/checkout`,
+`examples/orders`, `tests/`). Dependency line for `test_deps`:
+`Dep { name: "crip", source: .Git { url: "https://github.com/drj613/crip.git", tag: "v0.6.0" } }`
+(`blood pkg add github:drj613/crip@v0.6.0 --test` then `blood pkg lock`).
+
+- [ ] Add crip as a test dependency in the workspace (`test_deps` + pinned entry in
+      `package.lock`, commit `ef666030ebbe4524acfe01cb148c046081204cb0` for v0.6.0)
+- [ ] jxl: crip fault-injection tests around Fs/service boundaries
+      (e.g. `jxl/api/crip_tests.blood`: `FsRival` over `std.sys.MemFs` reading a bundled fixture,
+      graceful errors, no traps)
+- [ ] blxl: crip fault-injection tests for the CLI (`decode_command`, `djxl_run`, `cjxl_run`)
+      over Fs/Env/Stdio rivals
+- [ ] jxl_tools: crip fault-injection tests for corpus fetch/verify/status over Fs/Env/Process/
+      Stdio rivals with a fake Process layer
+- [ ] bench: crip fault-injection tests for file/process/env helpers over
+      Fs/Env/Stdio/Process rivals
+- [ ] site: crip fault-injection tests for the site generator over an Fs rival
+- [ ] Every new test suite added by the tiny encoder / jxltran / bench / checklist work uses
+      crip where it exercises services
+- [ ] All crip tests pass under `BLOOD_NO_VERDICT_CACHE=1 blood test` (paste counts), with
+      `blood check`, `bandage` and `blood lint` green
+
+crip usage rules for this repo: `provide { crip.Plot.Live } { crip.assault("name", .{ ... }) {
+provide { <fakes>, <rivals> } { ...work...; crip.Plot.truce(); <check rules> } }
+.assert_survived() }`; provide your fakes inside the scene; call `crip.Plot.truce()` before
+checking state; single-threaded scenes (provide `std.tasks.Tasks.Deterministic` when code starts
+tasks); `blood test`'s 30 s default timeout per test applies, so use `target`, `max_runs`,
+`skip`, `honest`, or `blood test --timeout`.
+
 ## Code quality — idiomatic Blood
 
 - [x] `blood lint` clean: `blood lint jxl blxl djxl cjxl tools jxl_wasm site bench` →
