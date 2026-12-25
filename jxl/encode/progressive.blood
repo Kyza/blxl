@@ -1,0 +1,228 @@
+namespace jxl
+
+// Progressive AC/DC and center-first group order helpers.
+// Mirrors libjxl lib/jxl/enc_frame.cc SetProgressiveMode / PermuteGroups,
+// lib/jxl/frame_header.cc Passes::VisitFields and lib/jxl/enc_toc.cc.
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors)
+
+/// One AC pass of a progressive frame.
+@derive(Copy, Eq)
+pub struct ProgressivePass {
+    /// Side of the square of coefficients kept in this pass (ignored by modular).
+    pub num_coefficients: u64,
+    /// Right-shift applied to the coefficients of this pass.
+    pub shift: u32,
+}
+
+/// The progressive pass layout of a frame.
+pub struct ProgressiveSpec {
+    pub passes: Vec<ProgressivePass>,
+    pub num_downsample: u32,
+    pub downsample: Vec<u32>,
+    pub last_pass: Vec<u32>,
+}
+
+pub fn ProgressiveSpec.default() -> ProgressiveSpec {
+    let passes: Vec<ProgressivePass> = Vec.with_capacity(1)
+    passes.push(ProgressivePass { num_coefficients: 8, shift: 0 })
+    ProgressiveSpec { passes, num_downsample: 0, downsample: Vec.new(), last_pass: Vec.new() }
+}
+
+/// `SetProgressiveMode`: qprogressive_ac uses 2 passes (shift 1 then 0, downsample 2);
+/// progressive_ac uses 3 passes (2x2, then 3x3, then full, all shift 0; downsamples 4, 2).
+priv fn progressive_spec(progressive_ac: bool, qprogressive_ac: bool) -> ProgressiveSpec {
+    if qprogressive_ac {
+        let passes: Vec<ProgressivePass> = Vec.with_capacity(2)
+        passes.push(ProgressivePass { num_coefficients: 8, shift: 1 })
+        passes.push(ProgressivePass { num_coefficients: 8, shift: 0 })
+        let downsample: Vec<u32> = Vec.with_capacity(1)
+        downsample.push(2)
+        let last_pass: Vec<u32> = Vec.with_capacity(1)
+        last_pass.push(0)
+        return ProgressiveSpec { passes, num_downsample: 1, downsample, last_pass }
+    }
+    if progressive_ac {
+        let passes: Vec<ProgressivePass> = Vec.with_capacity(3)
+        passes.push(ProgressivePass { num_coefficients: 2, shift: 0 })
+        passes.push(ProgressivePass { num_coefficients: 3, shift: 0 })
+        passes.push(ProgressivePass { num_coefficients: 8, shift: 0 })
+        let downsample: Vec<u32> = Vec.with_capacity(2)
+        downsample.push(4)
+        downsample.push(2)
+        let last_pass: Vec<u32> = Vec.with_capacity(2)
+        last_pass.push(0)
+        last_pass.push(1)
+        return ProgressiveSpec { passes, num_downsample: 2, downsample, last_pass }
+    }
+    ProgressiveSpec.default()
+}
+
+/// `Passes` value matching `ProgressiveSpec`.
+pub fn progressive_passes(spec: ProgressiveSpec) -> Passes {
+    let n: u32 = spec.passes.len().to_u32()
+    let shift: Vec<u32> = Vec.with_capacity(spec.passes.len())
+    for i in 0..spec.passes.len() {
+        if i + 1 < spec.passes.len() {
+            shift.push(spec.passes[i].shift)
+        }
+    }
+    if n <= 1 {
+        return Passes { num_passes: 1, num_ds: 0, shift: Vec.new(), downsample: Vec.new(), last_pass: Vec.new() }
+    }
+    Passes {
+        num_passes: n,
+        num_ds: spec.num_downsample,
+        shift,
+        downsample: spec.downsample.clone(),
+        last_pass: spec.last_pass.clone(),
+    }
+}
+
+/// Writes the `Passes` block of a FrameHeader (FrameHeader.cc Passes::VisitFields).
+pub fn write_passes(mut w: BitWriter, spec: ProgressiveSpec) {
+    let n: u64 = spec.passes.len()
+    if n <= 1 {
+        w.write(0, 2) // num_passes = 1
+        return
+    }
+    if n == 2 {
+        w.write(1, 2)
+    } else if n == 3 {
+        w.write(2, 2)
+    } else {
+        w.write(3, 2)
+        w.write(n - 3, 4)
+    }
+    let nds: u64 = spec.num_downsample.to_u64()
+    if nds == 0 {
+        w.write(0, 2)
+    } else if nds == 1 {
+        w.write(1, 2)
+    } else if nds == 2 {
+        w.write(2, 2)
+    } else {
+        w.write(3, 2)
+        w.write(nds - 1, 3)
+    }
+    for i in 0..(n - 1) {
+        w.write(spec.passes[i].shift.to_u64(), 2)
+    }
+    for j in 0..nds {
+        let d: u32 = spec.downsample[j]
+        if d == 1 { w.write(0, 2) } else if d == 2 { w.write(1, 2) } else if d == 4 { w.write(2, 2) } else { w.write(3, 2) }
+    }
+    for j in 0..nds {
+        let lp: u32 = spec.last_pass[j]
+        if lp == 0 {
+            w.write(0, 2)
+        } else if lp == 1 {
+            w.write(1, 2)
+        } else if lp == 2 {
+            w.write(2, 2)
+        } else {
+            w.write(3, 2)
+            w.write(lp.to_u64(), 3)
+        }
+    }
+}
+
+const PROG_PI: f64 = 3.1415926535897932384626433832795
+
+priv fn prog_fmod(a: f64, b: f64) -> f64 {
+    a - (a / b).trunc() * b
+}
+
+priv fn prog_remainder(a: f64, b: f64) -> f64 {
+    a - (a / b).round_ties_even() * b
+}
+
+/// Center-first AC group order (libjxl PermuteGroups): returns the group ids in stream order.
+pub fn center_first_ac_order(xsize: u64, ysize: u64, group_dim: u64, xsize_groups: u64, num_groups: u64, center_x: i64, center_y: i64) -> Vec<u64> {
+    if num_groups <= 1 || xsize_groups == 0 || group_dim == 0 {
+        let out: Vec<u64> = Vec.with_capacity(num_groups)
+        for g in 0..num_groups { out.push(g) }
+        return out
+    }
+    let imag_cx: i64 = if center_x >= 0 && center_x.to_u64() < xsize { center_x } else { (xsize / 2).to_i64() }
+    let imag_cy: i64 = if center_y >= 0 && center_y.to_u64() < ysize { center_y } else { (ysize / 2).to_i64() }
+    let gd: i64 = group_dim.to_i64()
+    let cx: i64 = (imag_cx / gd) * gd + gd / 2
+    let cy: i64 = (imag_cy / gd) * gd + gd / 2
+    let direction: f64 = -((imag_cy - cy).to_f64().atan2((imag_cx - cx).to_f64()))
+    let side_d: f64 = prog_fmod(direction + 5.0 * PROG_PI / 4.0, 2.0 * PROG_PI) * 2.0 / PROG_PI
+    let side: i64 = side_d.to_i64()
+    let dist_max: Vec<i64> = Vec.with_capacity(num_groups)
+    let angles: Vec<f64> = Vec.with_capacity(num_groups)
+    for gid in 0..num_groups {
+        let gx: u64 = gid % xsize_groups
+        let gy: u64 = gid / xsize_groups
+        // bandage-ignore-next-line code-duplication -- center-first sort mirrors jxl/jxltran/transforms.blood (libjxl PermuteGroups)
+        let gcx: i64 = (gx * group_dim).to_i64() + gd / 2
+        let gcy: i64 = (gy * group_dim).to_i64() + gd / 2
+        let dx: i64 = gcx - cx
+        let dy: i64 = gcy - cy
+        let adx: i64 = if dx >= 0 { dx } else { -dx }
+        let ady: i64 = if dy >= 0 { dy } else { -dy }
+        dist_max.push(if adx > ady { adx } else { ady })
+        angles.push(prog_remainder(dy.to_f64().atan2(dx.to_f64()) + PROG_PI / 4.0 + side.to_f64() * (PROG_PI / 2.0), 2.0 * PROG_PI))
+    }
+    let order: Vec<u64> = Vec.with_capacity(num_groups)
+    for gid in 0..num_groups { order.push(gid) }
+    order.sort_by { a, b => {
+        if dist_max[a] != dist_max[b] { return dist_max[a].cmp(dist_max[b]) }
+        if angles[a] < angles[b] { return std.Ordering.Less }
+        if angles[a] > angles[b] { return std.Ordering.Greater }
+        std.Ordering.Equal
+    } }
+    order
+}
+
+/// Builds the TOC permutation (`permutation[logical_section] = stream_slot`) for the whole
+/// frame body: LfGlobal, LF groups and HfGlobal keep logical order (libjxl: "Don't permute
+/// global DC/AC or DC"); HF groups of every pass are reordered center-first.
+/// Returns an empty list when the frame needs no permutation (single-pass single-group).
+pub fn center_first_permutation(
+    num_dc_groups: u64,
+    num_groups: u64,
+    num_passes: u64,
+    xsize: u64,
+    ysize: u64,
+    group_dim: u64,
+    xsize_groups: u64,
+    center_x: i64,
+    center_y: i64,
+) -> Vec<u64> {
+    if num_passes <= 1 && num_groups <= 1 {
+        return Vec.new()
+    }
+    let base: u64 = num_dc_groups + 2
+    let total: u64 = base + num_passes * num_groups
+    let ac_order: Vec<u64> = center_first_ac_order(xsize, ysize, group_dim, xsize_groups, num_groups, center_x, center_y)
+    let inv_ac: Vec<u64> = Vec.filled(num_groups, 0)
+    for i in 0..ac_order.len() {
+        inv_ac[ac_order[i]] = i
+    }
+    let perm: Vec<u64> = Vec.with_capacity(total)
+    for i in 0..base { perm.push(i) }
+    for pass in 0..num_passes {
+        let pass_start: u64 = perm.len()
+        for gid in 0..num_groups {
+            perm.push(pass_start + inv_ac[gid])
+        }
+    }
+    perm
+}
+
+/// Writes the TOC permutation prefix: `permuted` flag, and when set the ANS-coded Lehmer
+/// code of `permutation` (`permutation[logical] = stream_slot`). The caller pads to a byte
+/// boundary before writing the TOC entry sizes in stream order.
+pub fn write_toc_permutation(mut w: BitWriter, permutation: [u64]) {
+    if permutation.len() == 0 {
+        w.write(0, 1)
+        return
+    }
+    w.write(1, 1)
+    let p: Vec<u32> = Vec.with_capacity(permutation.len())
+    for v in permutation { p.push(v.to_u32()) }
+    let _ = jxt_write_toc_permutation_ans(mut w, p.view_of())
+}
