@@ -26,7 +26,7 @@ jxl/
   icc/       icc, icc_tests
   render/    gaborish, epf, upsample, chroma_upsample, ycbcr, xyb, dither, frame_render, tests
   features/  patches, splines, blending, noise (+ tests)
-  encode/    bit_writer, modular, encode_tests
+  encode/    bit_writer, ans_writer, modular, encode_tests
   api/       box, decoder, decoder_tests
 blxl/        main (combined CLI), djxl (drop-in djxl), cjxl (drop-in cjxl), output, input,
               djxl_help, cjxl_help
@@ -104,7 +104,8 @@ bench/       benchmark harness (blxl vs libjxl vs jxl-rs)
 | Blood file | Ports | Status |
 |---|---|---|
 | `jxl/encode/bit_writer.blood` | new | done |
-| `jxl/encode/modular.blood` | new (modular lossless, 1..16-bit, multi-group, YCoCg RCT, optional container, Gradient predictor, fixed Huffman) | done |
+| `jxl/encode/ans_writer.blood` | new (12-bit normalized ANS histograms, `(4,2,0)` hybrid uint, context map) | done |
+| `jxl/encode/modular.blood` | new (modular lossless, 1..16-bit, multi-group, per-image RCT op selection, palette ≤70,000 colours, ANS + MA tree on stream/channel/local-gradient properties, per-class predictors from 14, opt-in forward squeeze, optional container) | done |
 | VarDCT encoder | `libjxl/lib/jxl/enc_*.cc` | not implemented yet |
 
 ### CLIs and tools

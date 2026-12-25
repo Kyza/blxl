@@ -166,7 +166,11 @@ than `jxl_cli`'s.
 - [ ] `djxl --preview_out`
 - [ ] `djxl --orig_icc_out`
 - [ ] `djxl --downsampling` (parsed, ignored today)
-- [ ] `djxl --num_threads` (parsed, ignored today; no parallel decode)
+- [x] Parallel decode (`std.tasks.PoolTasks`; `BLOOD_THREADS=1` forces one thread; `blxl`/`djxl`
+      parallelize VarDCT HF groups, modular HF tiles/groups and render stages)
+- [ ] `djxl --num_threads`: parsed and validated, but the value does not change the decode pool
+      width (the pool reads `BLOOD_THREADS` from the process environment at startup; `bench
+      --threads 1` sets `BLOOD_THREADS=1` for blxl)
 - [ ] `djxl --alpha_blend` / `--background`
 - [ ] `djxl --output_extra_channels`, `--output_frames`, `--allow_partial_files`, `--print_read_bytes`
 - [ ] Library API: decoder options (downsampling, colour profile), streaming/incremental decode,
@@ -191,7 +195,9 @@ than `jxl_cli`'s.
 - [x] Matched thread modes in the hyperfine harness: `--threads 1|max|both` (default `both`)
 - [x] Peak memory (peak RSS, MiB) reported for all three decoders in both thread modes, parsed
       from hyperfine's `summary.memory_peak_resident` in the same JSON run
-- [ ] Encode benchmarks (size / quality vs `cjxl`) once the VarDCT encoder exists
+- [x] Encode benchmarks vs libjxl `cjxl` (`./bin/bench --encode FILE`, both thread modes, time,
+      peak RSS, output size, bpp and size ratio; see README and below) — encode mode covers
+      modular lossless `-d 0`; VarDCT lossy encoding is still open in the Encoder section
 - [ ] Conformance report script (decode every conformance testcase, diff against reference images)
 
 ## Performance (SIMD / parallelism)
@@ -200,79 +206,96 @@ than `jxl_cli`'s.
 - [x] Parallelize independent groups with `std.tasks.par_for_chunks_mut` /
       `par_map_dynamic` (VarDCT HF groups, modular HF tiles, modular groups; LF group/HF metadata
       stays serial)
-- [ ] SIMD hot loops with `std.simd.*`: `float_to_u8`/dither, EPF, gaborish, XYB conversion,
-      upsampling, IDCT
-- [ ] Remove `LoopTrap` bounds/overflow checks from hot loops (25 findings, e.g.
-      `compute_table` 84, `decode_vardct_lf_group` 42, `decode_vardct_group` 41, `apply_palette` 34,
-      `idct_32` 33, `reinterpreting_dct_32` 33, `afv_transform_to_pixels` 32, `epf_stage` 32)
-- [ ] Cut allocation churn (profile: 169.4k heap allocs, 81.0k buffer copies per 1 MP decode)
+- [x] SIMD hot loops with `std.simd.*`: `float_to_u8`/dither, EPF (step 0/1/2), gaborish, XYB
+      conversion/`linear_to_srgb`/`bt709`, upsampling, IDCT 8×8/32×32, noise synthesis, dequant,
+      fixed-leaf modular decoding, blending
+- [ ] Remove `LoopTrap` bounds/overflow checks from hot loops (`blood profile` on zoltan still
+      reports 15 findings / 71 objects, e.g. LoopTrap `build_classes` 72, `compute_table` 65,
+      `epf_scalar_row` 51)
+- [x] Cut allocation churn (profile now: 1.5k heap allocs, 2 buffer copies per 1 MP decode;
+      was 169.4k heap allocs, 81.0k buffer copies)
 - [x] Re-run `./bin/bench` (hyperfine) and record the new numbers
 
 ### SIMD / speed diagnosis (saved per kyza's request)
 
-The decoder is **scalar and single-threaded**: it does not use `std.simd.*` and does not use
-`std.tasks` workers. That is the main reason benchmarks look slow.
+The decoder uses `std.simd.*` kernels and `std.tasks` worker parallelism (parallel VarDCT HF
+groups, modular HF tiles and modular groups; parallel EPF/Gaborish/XYB/noise/convert stages),
+with scalar tails for SIMD borders and small images. `BLOOD_THREADS=1` forces a single thread;
+the CLIs provide `std.tasks.PoolTasks`.
 
 Benchmark harness (`./bin/bench FILE.jxl [--runs N] [--warmup N] [--threads 1|max|both]`;
 hyperfine 2.0.0 runs blxl, libjxl `djxl` and jxl-rs `jxl_cli` as whole processes with identical
 input and `.npy` output; default `--threads both` prints one block per thread mode; numbers below
 are mean ms / MP/s with ratio vs blxl in parentheses and peak RSS in MiB as mean (max), parsed
-from the same hyperfine JSON's `summary.memory_peak_resident`, `runs: 10, warmup: 3`):
+from the same hyperfine JSON's `summary.memory_peak_resident`, `runs: 20, warmup: 3`, measured on
+trunk `603789b`):
 
 `threads: 1 (matched)`:
 
 | File | blxl (Blood) | libjxl `djxl` | jxl-rs `jxl_cli` | blxl RSS (MiB) | djxl RSS (MiB) | jxl_cli RSS (MiB) |
 |---|---:|---:|---:|---:|---:|---:|
-| `zoltan_tasi_unsplash.jxl` (896×1080) | 49.74 ms · 19.455 MP/s (1.00x) | 43.73 ms · 22.128 MP/s (1.14x) | 35.10 ms · 27.572 MP/s (1.42x) | 39.23 (max 39.36) | 43.86 (max 43.92) | 19.86 (max 19.99) |
-| `green_queen_vardct_e3.jxl` (438×589) | 16.36 ms · 15.773 MP/s (1.00x) | 13.31 ms · 19.382 MP/s (1.23x) | 9.89 ms · 26.080 MP/s (1.65x) | 10.95 (max 11.05) | 19.14 (max 19.30) | 10.50 (max 10.58) |
-| `gradient_lossy.jxl` (64×48) | 4.87 ms · 0.631 MP/s (1.00x) | 2.55 ms · 1.206 MP/s (1.91x) | 1.31 ms · 2.338 MP/s (3.71x) | 4.97 (max 5.05) | 9.56 (max 9.69) | 6.60 (max 6.79) |
-| `gradient_lossless.jxl` (64×48) | 1.90 ms · 1.620 MP/s (1.00x) | 2.76 ms · 1.114 MP/s (0.69x) | 1.44 ms · 2.138 MP/s (1.32x) | 3.94 (max 4.02) | 9.20 (max 9.27) | 5.89 (max 6.06) |
+| `zoltan_tasi_unsplash.jxl` (896×1080) | 33.54 ms · 28.849 MP/s (1.00x) | 43.22 ms · 22.388 MP/s (0.78x) | 34.45 ms · 28.088 MP/s (0.97x) | 17.12 (max 17.24) | 43.81 (max 43.90) | 19.85 (max 19.97) |
+| `green_queen_vardct_e3.jxl` (438×589) | 8.48 ms · 30.427 MP/s (1.00x) | 12.85 ms · 20.076 MP/s (0.66x) | 9.91 ms · 26.044 MP/s (0.86x) | 7.40 (max 7.68) | 19.14 (max 19.27) | 10.49 (max 10.62) |
+| `gradient_lossy.jxl` (64×48) | 0.83 ms · 3.694 MP/s (1.00x) | 2.51 ms · 1.225 MP/s (0.33x) | 1.28 ms · 2.406 MP/s (0.65x) | 3.91 (max 4.04) | 9.53 (max 9.63) | 6.62 (max 6.91) |
+| `gradient_lossless.jxl` (64×48) | 1.05 ms · 2.922 MP/s (1.00x) | 2.78 ms · 1.104 MP/s (0.38x) | 1.43 ms · 2.142 MP/s (0.73x) | 3.88 (max 3.96) | 9.17 (max 9.24) | 5.91 (max 6.11) |
 
 `threads: max (machine default)`:
 
 | File | blxl (Blood) | libjxl `djxl` | jxl-rs `jxl_cli` | blxl RSS (MiB) | djxl RSS (MiB) | jxl_cli RSS (MiB) |
 |---|---:|---:|---:|---:|---:|---:|
-| `zoltan_tasi_unsplash.jxl` (896×1080) | 25.88 ms · 37.395 MP/s (1.00x) | 24.36 ms · 39.726 MP/s (1.06x) | 16.69 ms · 57.997 MP/s (1.55x) | 55.78 (max 56.80) | 52.59 (max 53.26) | 31.66 (max 32.37) |
-| `green_queen_vardct_e3.jxl` (438×589) | 12.73 ms · 20.258 MP/s (1.00x) | 8.89 ms · 29.007 MP/s (1.43x) | 7.24 ms · 35.649 MP/s (1.76x) | 15.53 (max 16.12) | 20.64 (max 20.85) | 12.44 (max 12.69) |
-| `gradient_lossy.jxl` (64×48) | 5.30 ms · 0.579 MP/s (1.00x) | 3.85 ms · 0.798 MP/s (1.38x) | 1.86 ms · 1.649 MP/s (2.85x) | 4.93 (max 5.07) | 9.53 (max 9.73) | 6.84 (max 6.97) |
-| `gradient_lossless.jxl` (64×48) | 1.86 ms · 1.651 MP/s (1.00x) | 3.59 ms · 0.856 MP/s (0.52x) | 1.84 ms · 1.673 MP/s (1.01x) | 3.91 (max 4.08) | 9.51 (max 9.65) | 6.12 (max 6.22) |
+| `zoltan_tasi_unsplash.jxl` (896×1080) | 15.87 ms · 60.975 MP/s (1.00x) | 24.07 ms · 40.208 MP/s (0.66x) | 16.30 ms · 59.353 MP/s (0.97x) | 39.27 (max 40.10) | 52.79 (max 53.35) | 31.84 (max 32.25) |
+| `green_queen_vardct_e3.jxl` (438×589) | 5.96 ms · 43.303 MP/s (1.00x) | 9.08 ms · 28.420 MP/s (0.66x) | 7.46 ms · 34.559 MP/s (0.80x) | 11.80 (max 12.18) | 20.67 (max 21.12) | 12.48 (max 12.84) |
+| `gradient_lossy.jxl` (64×48) | 0.95 ms · 3.230 MP/s (1.00x) | 3.23 ms · 0.951 MP/s (0.29x) | 1.87 ms · 1.643 MP/s (0.51x) | 3.91 (max 4.00) | 9.51 (max 9.71) | 6.80 (max 7.00) |
+| `gradient_lossless.jxl` (64×48) | 1.10 ms · 2.785 MP/s (1.00x) | 3.52 ms · 0.874 MP/s (0.31x) | 1.92 ms · 1.601 MP/s (0.57x) | 3.93 (max 4.07) | 9.51 (max 9.64) | 6.14 (max 6.33) |
 
-Optimized decoder (`runs: 20, warmup: 3`, after the decode optimization pass; mean ms · MP/s):
+Corpus sweep (`./bin/bench --corpus testdata/corpus/jxl --reps 1`, 184 files, 353.63 MP, all
+decode): serial 14953.84 ms · 23.648 MP/s; parallel 5082.44 ms · 69.579 MP/s (2.94x from threads).
+Baseline on trunk `9b1b43f` before the optimization pass was 35532.63 ms serial · 9.952 MP/s and
+12253.14 ms parallel · 28.860 MP/s. Known remaining corpus holes vs `jxl_cli` (fair hyperfine,
+reference faster than blxl): `conformance/progressive.jxl` (1.46x t1 / 1.81x max),
+`conformance/grayscale_public_university.jxl` (1.20x / 2.51x), `conformance/blendmodes.jxl`
+(1.74x / 1.61x), `features/multiple_layers_noise_spline.jxl` (1.50x / 1.29x),
+`conformance/bike.jxl` (1.36x / 1.34x), `features/photon_noise_iso400.jxl` and
+`features/noise_1.jxl` (1.34–1.47x / 1.80x), `conformance/animation_newtons_cradle.jxl`
+(1.29x / 1.18x), `conformance/alpha_nonpremultiplied.jxl` (1.52x / 1.52x),
+`conformance/spot.jxl` (1.21x / 1.37x), `features/modular_group_size_3.jxl` (1.10x / 1.15x),
+`features/green_queen_modular_e3.jxl` (1.48x / 1.46x).
 
-`threads: 1 (matched)`:
+Profile (`blood profile blxl.main --release --lines -- decode zoltan_tasi_unsplash.jxl out.ppm`
+with `BLOOD_THREADS=1`, perf 7.3.7-1, `perf_event_paranoid=2` → `--all-user --user-callchains`):
 
-| File | blxl (Blood) | libjxl `djxl` | jxl-rs `jxl_cli` |
-|---|---:|---:|---:|
-| `zoltan_tasi_unsplash.jxl` (896×1080) | 33.51 ms · 28.875 MP/s | 44.25 ms · 21.866 MP/s (0.76x) | 34.33 ms · 28.184 MP/s (0.98x) |
-| `green_queen_vardct_e3.jxl` (438×589) | 8.95 ms · 28.824 MP/s | 13.04 ms · 19.791 MP/s (0.69x) | 9.92 ms · 26.015 MP/s (0.90x) |
-| `gradient_lossy.jxl` (64×48) | 0.79 ms · 3.879 MP/s | 2.62 ms · 1.174 MP/s (0.30x) | 1.55 ms · 1.988 MP/s (0.51x) |
-| `gradient_lossless.jxl` (64×48) | 0.98 ms · 3.133 MP/s | 2.72 ms · 1.128 MP/s (0.36x) | 1.39 ms · 2.212 MP/s (0.71x) |
-
-`threads: max (machine default)`:
-
-| File | blxl (Blood) | libjxl `djxl` | jxl-rs `jxl_cli` |
-|---|---:|---:|---:|
-| `zoltan_tasi_unsplash.jxl` (896×1080) | 16.32 ms · 59.285 MP/s | 24.54 ms · 39.435 MP/s (0.67x) | 16.69 ms · 57.981 MP/s (0.98x) |
-| `green_queen_vardct_e3.jxl` (438×589) | 5.89 ms · 43.818 MP/s | 9.03 ms · 28.582 MP/s (0.65x) | 7.35 ms · 35.110 MP/s (0.80x) |
-| `gradient_lossy.jxl` (64×48) | 1.01 ms · 3.043 MP/s | 3.21 ms · 0.957 MP/s (0.31x) | 1.82 ms · 1.692 MP/s (0.56x) |
-| `gradient_lossless.jxl` (64×48) | 1.11 ms · 2.779 MP/s | 3.44 ms · 0.894 MP/s (0.32x) | 1.91 ms · 1.605 MP/s (0.58x) |
-
-Corpus sweep (`./bin/bench --corpus testdata/corpus/jxl --reps 1`, 184 files, 353.63 MP):
-serial 17251.43 ms · 20.499 MP/s; parallel 5591.20 ms · 63.248 MP/s (3.09x from threads).
-
-Profile (`blood profile blxl.main --release -- decode zoltan_tasi_unsplash.jxl out.ppm`, SIGPROF
-fallback; `perf` is not installed):
-
-- wall 119.2 ms (median of 6); 2.48B instructions; 588.9M cycles; IPC 4.21; `COMPUTE_BOUND`;
-  169.4k heap allocations; 81.0k buffer copies.
-- hot functions: `jxl.float_to_u8` 17.3%, `jxl.plus_sad` (EPF) 10.9%, `std.pow_pos64_norm` 8.2%,
-  `jxl.read_token` 7.3%, `jxl.epf_stage` 6.4%.
-- 25 `LoopTrap` findings (bounds/overflow checks inside hot loops), including `compute_table` 84,
-  `decode_vardct_lf_group` 42, `decode_vardct_group` 41, `apply_palette` 34, `idct_32` 33,
-  `reinterpreting_dct_32` 33, `afv_transform_to_pixels` 32, `epf_stage` 32, `apply_hsqueeze` 31,
-  `decode_hf_metadata_group` 30.
-- Blood 0.0.22 provides both `std.tasks` (`par_for_chunks_mut`, `par_map_dynamic`) and
+- wall 37.53 ms (median of 6); 338.35M instructions; 86.96M cycles; IPC 3.89; `COMPUTE_BOUND`;
+  1.5k heap allocations; 2 buffer copies; RSS 27.0 MiB.
+- hot functions: `std.simd.f32x8.to_i32` via `jxl.decoded_row_to_u8` 15.6%,
+  `jxl.decode_channel_coeffs_ans` 11.1% (28.9% incl.), `[unknown]` via `blxl.decode_command`
+  6.7%, `jxl.AnsCodes.read` 6.7%, `jxl.WeightedPredictorState.predict_and_property` 6.7%.
+- 15 `LoopTrap` findings (71 objects), including `build_classes` 72, `compute_table` 65,
+  `epf_scalar_row` 51.
+- Blood 0.0.22 provides both `std.tasks` (`par_for_chunks_mut`, `par_map`, `par_map_dynamic`) and
   `std.simd.*` (`load_slice`/`store_slice`, `f32x8`, `i32x8`, …).
+
+### Encode benchmark
+
+`./bin/bench --encode FILE --cjxl cjxl`, hyperfine 10 runs, 3 warmup, `-d 0` modular lossless;
+ratio vs blxl is reference speed / blxl speed (>1 means the reference is faster), size vs blxl <1
+means libjxl produced a smaller file:
+
+- `testdata/corpus/gb82/flowers-lossless.png` (576×576):
+  - threads 1: blxl 189.43 ± 2.74 ms · 19.77 MiB RSS · 470,913 B (11.355 bpp); libjxl cjxl
+    311.54 ± 5.52 ms · 26.96 MiB · 445,655 B (10.746 bpp, 0.61x speed, 0.95x size)
+  - threads max: blxl 188.94 ± 2.04 ms · 19.81 MiB; libjxl cjxl 91.08 ± 4.26 ms · 41.20 MiB
+    (2.07x speed), same sizes
+- `testdata/corpus/gb82-sc/codec_wiki.png` (2560×1664):
+  - threads 1: blxl 979.20 ± 11.81 ms · 165.54 MiB · 236,933 B (0.445 bpp); libjxl cjxl
+    757.50 ± 6.15 ms · 132.08 MiB · 199,164 B (0.374 bpp, 1.29x speed, 0.84x size)
+  - threads max: blxl 975.44 ± 9.61 ms · 165.53 MiB; libjxl cjxl 121.66 ± 4.77 ms · 163.01 MiB
+    (8.02x speed)
+- 35 corpus PNGs (25 photos + 10 screen images, one run each): blxl 10,731,144 B vs libjxl
+  `cjxl --num_threads=0` 9,459,644 B = 1.134x larger (photos 1.065x, screen 1.352x); the
+  previous equal-length-Huffman encoder produced 81,099,194 B (8.573x, and failed on
+  `windows95.png`). Total encode time 15.97 s vs 12.26 s for libjxl single-thread.
+- All 35 outputs decode pixel-exactly with `djxl`, `jxl_cli` and `blxl`; repeated encodes are
+  byte-identical.
 
 ## Code quality — idiomatic Blood
 
