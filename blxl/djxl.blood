@@ -174,6 +174,29 @@ pub fn to_u8_out(img: jxl.DecodedImageF32, maxval: u32, out_channels: u64) -> Ve
     out
 }
 
+/// Encodes the first frame as JPEG via the Blood `image` package's baseline 4:4:4 encoder.
+/// Grayscale output is expanded to RGB because `pkg/image` has no 1-component JPEG encoder
+/// (libjxl writes a grayscale JPEG for grayscale JXL input). Quality 0 is clamped to 1 like
+/// libjpeg; quality above 100 fails here and the caller reports "Encode failed".
+pub fn jpeg_from_image(img: jxl.DecodedImageF32, quality: u64) -> Vec<u8> {
+    if quality > 100 { return Vec.new() }
+    let rgb: Vec<u8> = to_u8_out(img, 255, 3)
+    let npix: u64 = rgb.len() / 3
+    let rgba: Vec<u8> = Vec.with_capacity(npix * 4)
+    for i in 0..npix {
+        rgba.push(rgb[i * 3])
+        rgba.push(rgb[i * 3 + 1])
+        rgba.push(rgb[i * 3 + 2])
+        rgba.push(255)
+    }
+    let q: u32 = if quality == 0 { 1 } else { quality.to_u32() }
+    try {
+        image.jpeg_encode(image.Image { w: img.width.to_u32(), h: img.height.to_u32(), pixels: rgba }, q)?
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => Vec.new()
+    }
+}
+
 /// 16-bit big-endian samples for `out_channels` channels.
 pub fn to_u16_out(img: jxl.DecodedImageF32, maxval: u32, out_channels: u64) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(img.width * img.height * out_channels * 2)
@@ -834,14 +857,26 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     let is_exr: bool = extension == ".exr"
     let is_pgx: bool = extension == ".pgx"
 
-    let supported: bool = is_png || is_pnm || is_npy || is_exif || is_xmp || is_jumbf || is_pgx
+    // JPEG output is only real when we are actually writing a file (libjxl forces the
+    // codec to kJPG only when `filename_out` is non-empty, except for -J below).
+    let jpeg_output: bool = is_jpeg && options.have_out && !options.disable_output
+
+    // `-J` checks from tools/djxl_main.cc, before the encoder/extension lookup.
+    if options.reconstruct_jpeg {
+        if !is_jpeg && options.have_out && !options.disable_output {
+            std.sys.Stdio.eprintln("Error: --reconstruct_jpeg requires output format to be JPEG.")
+            return 1
+        }
+        if options.pixels_to_jpeg || options.jpeg_quality_matched {
+            std.sys.Stdio.eprintln("Error: --pixels_to_jpeg and --jpeg_quality cannot be used with --reconstruct_jpeg.")
+            return 1
+        }
+    }
+
+    let supported: bool = is_png || is_pnm || is_npy || is_exif || is_xmp || is_jumbf || is_pgx || is_jpeg
     if options.have_out && !options.disable_output && !supported {
         if is_exr {
             std.sys.Stdio.eprintln("can't decode to the file extension '${extension}'.")
-            return 1
-        }
-        if is_jpeg {
-            std.sys.Stdio.eprintln("Error: this output format is not supported yet: ${extension}")
             return 1
         }
         if extension.len() == 0 {
@@ -852,8 +887,12 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         return 1
     }
 
-    // `--num_reps=0` decodes nothing; libjxl then fails to encode the empty image.
+    // `--num_reps=0` decodes nothing; libjxl then fails to encode the empty image,
+    // except on the JPEG reconstruction path where the reconstruction loop never runs.
     if options.num_reps == 0 {
+        if jpeg_output && !options.pixels_to_jpeg && !options.jpeg_quality_matched {
+            return 0
+        }
         if !options.quiet { std.sys.Stdio.eprintln("Decoded to pixels.") }
         if options.print_read_bytes { std.sys.Stdio.eprintln("Decoded bytes: 0") }
         if options.have_out && !options.disable_output {
@@ -861,6 +900,23 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
             return 1
         }
         return 0
+    }
+
+    // Lossless JPEG reconstruction from the `jbrd` box is not implemented yet; with `-J`
+    // this is a hard error (libjxl prints the same line when reconstruction fails).
+    if options.reconstruct_jpeg {
+        std.sys.Stdio.eprintln("Error: could not decode losslessly to JPEG.")
+        return 1
+    }
+
+    // Without -j/-q, libjxl first tries lossless reconstruction and falls back to pixel
+    // decode with this warning. Reconstruction is not implemented, so we always fall back.
+    // `--use_sjpeg` only selects libjxl's alternative JPEG encoder; `pkg/image` has none,
+    // so both settings use the normal encoder.
+    if jpeg_output && !options.pixels_to_jpeg && !options.jpeg_quality_matched {
+        if !options.quiet {
+            std.sys.Stdio.eprintln("Warning: could not decode losslessly to JPEG. Retrying with --pixels_to_jpeg...")
+        }
     }
 
     // Decode (`--num_reps=N` decodes N times, like libjxl's SpeedStats loop).
@@ -1207,6 +1263,9 @@ pub fn encode_output_ex(options: blxl_cli.DjxlOptions, img: jxl.DecodedImageF32,
             16
         }
         return pgx_from_image(img, bits)
+    }
+    if extension == ".jpg" || extension == ".jpeg" {
+        return jpeg_from_image(img, options.jpeg_quality)
     }
     if extension == ".npy" {
         return npy_bytes_f32(img.width, img.height, img.channels, img.num_frames, img.data.view_of())
