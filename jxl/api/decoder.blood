@@ -73,6 +73,8 @@ pub struct DecodeOptions {
     /// Worker limit, matching libjxl's `--num_threads=N`: -1 = machine default, 0 = do not
     /// use multithreading (1 worker), N > 0 = at most N workers.
     pub num_threads: i64 = -1,
+    /// Output downsampling shift (0..=3): render at 1/2^shift resolution.
+    pub downsampling_shift: u64 = 0,
 }
 
 pub fn DecodeOptions.default() -> DecodeOptions {
@@ -285,11 +287,11 @@ pub struct FrameFeatures {
 }
 
 /// Reads the frame features at the start of LfGlobal (patches, splines, noise).
-pub fn read_frame_features(mut br: BitReader, fh: FrameHeader, reference_frames: Vec<ReferenceFrameInfo>) -> FrameFeatures fails { Error } {
+pub fn read_frame_features(mut br: BitReader, fh: FrameHeader, reference_frames: Vec<ReferenceFrameInfo>, additional_feature_shift: u64) -> FrameFeatures fails { Error } {
     let patches: PatchesDictionary = if fh.has_patches() {
         let (pw, ph) = fh.size_padded()
         let lz: Vec<u32> = Vec.new()
-        read_patches(mut br, pw, ph, fh.num_extra_channels.to_u64(), 0, reference_frames, true, mut lz)?
+        read_patches(mut br, pw, ph, fh.num_extra_channels.to_u64(), additional_feature_shift, reference_frames, true, mut lz)?
     } else {
         PatchesDictionary.default(fh.num_extra_channels.to_u64())
     }
@@ -366,6 +368,7 @@ pub struct DecodeState {
     pub height: u64,
     pub channels: u64,
     pub frames: Vec<FrameMetadata>,
+    pub downsampling_shift: u64,
 }
 
 /// Decodes a bare JPEG XL codestream into 8-bit samples (first visible frame).
@@ -376,6 +379,11 @@ pub fn decode_codestream(data: [u8]) -> DecodedImage needs { std.tasks.Tasks } f
 
 /// Decodes every visible frame of a bare JPEG XL codestream into coalesced float samples.
 pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+    decode_codestream_f32_shifted(data, 0)?
+}
+
+/// Decodes every visible frame at 1/2^downsampling_shift resolution.
+priv fn decode_codestream_f32_shifted(data: [u8], downsampling_shift: u64) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
     let br: BitReader = BitReader.new(data)
     let file: FileHeader = read_file_header(mut br)?
     let icc: Vec<u8> = if file.image_metadata.color_encoding.want_icc {
@@ -411,6 +419,7 @@ pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Ta
         height: 0,
         channels: 0,
         frames: Vec.with_capacity(1),
+        downsampling_shift,
     }
 
     while true {
@@ -421,7 +430,7 @@ pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Ta
         let cur_counters: (u32, u32) = if fh.is_visible() { (frame_counters.0 + 1, 0) } else { (frame_counters.0, frame_counters.1 + 1) }
         frame_counters = cur_counters
         let pf_refs: Vec<ReferenceFrameInfo> = if fh.has_patches() { patch_reference_infos(st.refs) } else { Vec.new() }
-        let planes: FramePlanes = decode_frame_planes(data, file, fh, spans, pf_refs, st.lf_frames, cur_counters)?
+        let planes: FramePlanes = decode_frame_planes(data, file, fh, spans, pf_refs, st.lf_frames, cur_counters, downsampling_shift)?
         pf_refs = Vec.new()
         // The last frame needs no reference frames after patches were applied; release them
         // before color conversion / output allocation to keep peak memory down.
@@ -471,14 +480,15 @@ pub fn unpremultiply_alpha_image(move img: DecodedImageF32, color_channels: u64,
 }
 
 /// Decodes a bare JPEG XL codestream with explicit options (alpha unpremultiplication,
-/// matching libjxl's default `JxlDecoderSetUnpremultiplyAlpha(false)`, and a `num_threads`
-/// worker limit like `--num_threads`).
+/// matching libjxl's default `JxlDecoderSetUnpremultiplyAlpha(false)`, a `num_threads`
+/// worker limit like `--num_threads`, and output downsampling by 2^`downsampling_shift`).
 pub fn decode_codestream_f32_with_options(data: [u8], options: DecodeOptions) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+    if options.downsampling_shift > 3 { fail Error.DownsampleTooHigh }
     let img: DecodedImageF32 = if options.num_threads < 0 {
-        decode_codestream_f32(data)?
+        decode_codestream_f32_shifted(data, options.downsampling_shift)?
     } else {
         let limit: u64 = effective_worker_limit(options.num_threads, std.tasks.Tasks.width())
-        provide { LimitedTasks(limit) } { decode_codestream_f32(data)? }
+        provide { LimitedTasks(limit) } { decode_codestream_f32_shifted(data, options.downsampling_shift)? }
     }
     if !options.unpremultiply_alpha || !img.alpha_premultiplied { return img }
     let br: BitReader = BitReader.new(data)
@@ -509,7 +519,7 @@ pub fn decode_preview_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks
     let lf_frames: Vec<Vec<ImageF32>> = Vec.with_capacity(4)
     for _ in 0..4 { lf_frames.push(Vec.new()) }
     let pf_refs: Vec<ReferenceFrameInfo> = if pfh.has_patches() { patch_reference_infos(refs) } else { Vec.new() }
-    let planes: FramePlanes = decode_frame_planes(data, file, pfh, spans, pf_refs, lf_frames, (1, 0))?
+    let planes: FramePlanes = decode_frame_planes(data, file, pfh, spans, pf_refs, lf_frames, (1, 0), 0)?
     let st: DecodeState = DecodeState {
         refs,
         lf_frames: Vec.new(),
@@ -519,6 +529,7 @@ pub fn decode_preview_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks
         height: 0,
         channels: 0,
         frames: Vec.with_capacity(1),
+        downsampling_shift: 0,
     }
     for _ in 0..4 { st.lf_frames.push(Vec.new()) }
     finish_frame(file, pfh, mut planes, mut st)?
@@ -591,7 +602,7 @@ pub fn decode_codestream_f32_xyb_rows(data: [u8], sink: |u64, [f32]| -> ()) -> (
     let lf_frames: Vec<Vec<ImageF32>> = Vec.with_capacity(4)
     for _ in 0..4 { lf_frames.push(Vec.new()) }
     let pf_refs: Vec<ReferenceFrameInfo> = patch_reference_infos(refs)
-    let planes: FramePlanes = decode_frame_planes(data, file, fh, spans, pf_refs, lf_frames, (1, 0))?
+    let planes: FramePlanes = decode_frame_planes(data, file, fh, spans, pf_refs, lf_frames, (1, 0), 0)?
     let info: OutputColorInfo = output_color_info_from_header(file)?
     let w: u64 = planes.color[0].width
     let h: u64 = planes.color[0].height
@@ -612,16 +623,16 @@ pub fn decode_codestream_f32_xyb_rows(data: [u8], sink: |u64, [f32]| -> ()) -> (
 
 /// Decodes one frame's planes (after filters, before the colour transform) and dispatches on
 /// the frame encoding and the number of sections.
-pub fn decode_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
+pub fn decode_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32), downsampling_shift: u64) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
     if fh.encoding is .Modular {
-        return decode_modular_frame_planes(data, file, fh, spans, reference_frames, lf_frames, frame_counters)?
+        return decode_modular_frame_planes(data, file, fh, spans, reference_frames, lf_frames, frame_counters, downsampling_shift)?
     }
     if spans.len() == 1 {
         let section: [u8] = data[spans[0].start..spans[0].start + spans[0].len]
         let sbr: BitReader = BitReader.new(section)
-        return decode_single_section_vardct_planes(mut sbr, file, fh, reference_frames, lf_frames, frame_counters)?
+        return decode_single_section_vardct_planes(mut sbr, file, fh, reference_frames, lf_frames, frame_counters, downsampling_shift)?
     }
-    decode_vardct_frame_planes(data, file, fh, spans, reference_frames, lf_frames, frame_counters)?
+    decode_vardct_frame_planes(data, file, fh, spans, reference_frames, lf_frames, frame_counters, downsampling_shift)?
 }
 
 priv fn sample_plane(plane: ImageF32, x: i64, y: u64) -> f32 {
@@ -634,13 +645,15 @@ priv fn sample_plane(plane: ImageF32, x: i64, y: u64) -> f32 {
 
 /// Blends the current frame onto a full-size canvas (extending with the reference where the
 /// frame is cropped), following jxl-rs `BlendingStage` + `ExtendToImageDimensionsStage`.
-priv fn blend_frame_onto_canvas(move current_color: Vec<ImageF32>, move current_extra: Vec<ImageF32>, fh: FrameHeader, metadata: ImageMetadata, image_w: u64, image_h: u64, refs: Vec<ReferenceFrame>) -> (Vec<ImageF32>, Vec<ImageF32>) fails { Error } {
+priv fn blend_frame_onto_canvas(move current_color: Vec<ImageF32>, move current_extra: Vec<ImageF32>, fh: FrameHeader, metadata: ImageMetadata, image_w: u64, image_h: u64, refs: Vec<ReferenceFrame>, shift: u64) -> (Vec<ImageF32>, Vec<ImageF32>) fails { Error } {
     let num_ec: u64 = metadata.extra_channel_info.len()
     let total: u64 = 3 + num_ec
     let cur_color: Vec<ImageF32> = ensure_three_color_owned(move current_color)
-    let (fw, fh_px) = fh.size_upsampled()
-    let x0: i64 = fh.x0.to_i64()
-    let y0: i64 = fh.y0.to_i64()
+    let (raw_fw, raw_fh) = fh.size_upsampled()
+    let fw: u64 = shrc(raw_fw, shift)
+    let fh_px: u64 = shrc(raw_fh, shift)
+    let x0: i64 = align_origin_i64(fh.x0.to_i64(), shift)
+    let y0: i64 = align_origin_i64(fh.y0.to_i64(), shift)
     let full_frame: bool = x0 == 0 && y0 == 0 && fw == image_w && fh_px == image_h
 
     for info in fh.ec_blending_info {
@@ -810,6 +823,15 @@ priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes,
         save_pre_ct_reference(mut st, slot, planes.color, planes.extra)?
     }
 
+    // Frames that must render features/noise at full resolution are downsampled here, right
+    // before the colour transform and blending (jxl-rs `add_downsampling_stage`).
+    let late_shift: u64 = output_shift_for_frame(fh, st.downsampling_shift)
+    if late_shift > 0 && (needs_full_resolution_save(fh) || needs_full_resolution_blending(fh, metadata)) {
+        let (down_color, down_extra) = box_downsample_frame_planes(planes.color, planes.extra, fh, metadata, late_shift)
+        planes.color = down_color
+        planes.extra = down_extra
+    }
+
     let visible: bool = fh.is_visible()
     let save_after_ct: bool = fh.can_be_referenced && !fh.save_before_ct
     // Fused XYB conversion + interleave: identity orientation, 3 colour channels, no extra
@@ -830,7 +852,9 @@ priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes,
         let planes_color: Vec<ImageF32> = std.mem.replace(mut planes.color, Vec.new())
         let planes_extra: Vec<ImageF32> = std.mem.replace(mut planes.extra, Vec.new())
         let (canvas_color, canvas_extra) = if fh.needs_blending() {
-            blend_frame_onto_canvas(move planes_color, move planes_extra, fh, metadata, file.size.xsize.to_u64(), file.size.ysize.to_u64(), st.refs)?
+            let canvas_w: u64 = shrc(file.size.xsize.to_u64(), st.downsampling_shift)
+            let canvas_h: u64 = shrc(file.size.ysize.to_u64(), st.downsampling_shift)
+            blend_frame_onto_canvas(move planes_color, move planes_extra, fh, metadata, canvas_w, canvas_h, st.refs, st.downsampling_shift)?
         } else {
             (ensure_three_color_owned(move planes_color), move planes_extra)
         }
@@ -917,13 +941,14 @@ pub fn decode_modular_sections(mut img: ModularImage, data: [u8], fh: FrameHeade
 }
 
 /// Decodes a modular frame (single or multi group) to frame planes.
-pub fn decode_modular_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
+pub fn decode_modular_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32), downsampling_shift: u64) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
 
     let s0: [u8] = data[spans[0].start..spans[0].start + spans[0].len]
     let br: BitReader = BitReader.new(s0)
-    let feat: FrameFeatures = read_frame_features(mut br, fh, reference_frames.clone())?
+    let additional: u64 = additional_feature_shift(fh, file.image_metadata, downsampling_shift)
+    let feat: FrameFeatures = read_frame_features(mut br, fh, reference_frames.clone(), additional)?
     if feat.has_splines {
-        feat.splines.initialize_draw_cache(fh.width.to_u64(), fh.height.to_u64(), ColorCorrelationParams.default(), DrawCacheOptions { high_precision: true, level5_limits: true })?
+        feat.splines.initialize_draw_cache(fh.width.to_u64(), fh.height.to_u64(), ColorCorrelationParams.default(), DrawCacheOptions { high_precision: true, level5_limits: true, feature_shift: additional })?
     }
 
     let lf_quant: LfQuantFactors = read_lf_quant_factors(mut br)?
@@ -950,7 +975,7 @@ pub fn decode_modular_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader
         decode_modular_sections(mut img, data, fh, spans, global_tree)?
     }
     finish_modular_image(mut img)
-    render_modular_planes(img, file, fh, mut feat, reference_frames, frame_counters, lf_quant)?
+    render_modular_planes_shifted(img, file, fh, mut feat, reference_frames, frame_counters, lf_quant, downsampling_shift)?
 }
 
 /// Converts one modular channel into a float plane, hoisting the integer-to-float scale.
@@ -1018,13 +1043,25 @@ priv fn custom_float_sample_to_f32(f_in: u32, bits: u32, exp_bits: u32) -> f32 {
 
 /// Converts the decoded modular output channels to frame planes, applying the filter pipeline.
 pub fn render_modular_planes(img: ModularImage, file: FileHeader, fh: FrameHeader, mut feat: FrameFeatures, reference_frames: Vec<ReferenceFrameInfo>, frame_counters: (u32, u32), lf_quant: LfQuantFactors) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
+    render_modular_planes_shifted(img, file, fh, mut feat, reference_frames, frame_counters, lf_quant, 0)?
+}
+
+/// Like `render_modular_planes`, decoding at 1/2^`downsampling_shift` resolution.
+priv fn render_modular_planes_shifted(img: ModularImage, file: FileHeader, fh: FrameHeader, mut feat: FrameFeatures, reference_frames: Vec<ReferenceFrameInfo>, frame_counters: (u32, u32), lf_quant: LfQuantFactors, downsampling_shift: u64) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
     let metadata: ImageMetadata = file.image_metadata
     let color_channels: u64 = img.num_color_channels
+    let additional: u64 = additional_feature_shift(fh, metadata, downsampling_shift)
+    let intermediate: u64 = intermediate_shift_for_frame(fh, metadata, downsampling_shift)
 
     let color: Vec<ImageF32> = Vec.new()
     for c in 0..color_channels {
         let bid: u64 = img.output_buffers[c]
         let ch: ModularChannel = img.buffers[bid]
+        if additional > 0 {
+            ch.data = box_downsample_i32(ch.data, ch.width, ch.height, additional)
+            ch.width = shrc(ch.width, additional)
+            ch.height = shrc(ch.height, additional)
+        }
         let plane: ImageF32 = ImageF32.new(ch.width, ch.height)
         if metadata.xyb_encoded {
             for i in 0..ch.data.len() { plane.data[i] = ch.data[i].to_f32() }
@@ -1057,6 +1094,13 @@ pub fn render_modular_planes(img: ModularImage, file: FileHeader, fh: FrameHeade
     for i in 0..metadata.extra_channel_info.len() {
         let bid: u64 = img.output_buffers[3 + i]
         let ch: ModularChannel = img.buffers[bid]
+        let ec_shift: u64 = if i < fh.ec_upsampling.len() { ceil_log2_u32(fh.ec_upsampling[i]).to_u64() } else { 0 }
+        let additional_ec: u64 = if intermediate > ec_shift { intermediate - ec_shift } else { 0 }
+        if additional_ec > 0 {
+            ch.data = box_downsample_i32(ch.data, ch.width, ch.height, additional_ec)
+            ch.width = shrc(ch.width, additional_ec)
+            ch.height = shrc(ch.height, additional_ec)
+        }
         let bd: BitDepth = metadata.extra_channel_info[i].bit_depth
         let plane: ImageF32 = ImageF32.new(ch.width, ch.height)
         fill_modular_plane(mut plane, ch.data, bd)
@@ -1065,17 +1109,26 @@ pub fn render_modular_planes(img: ModularImage, file: FileHeader, fh: FrameHeade
 
     let sigma: SigmaSource = sigma_source_for_modular(fh)
     let ccp: ColorCorrelationParams = ColorCorrelationParams.default()
-    run_frame_pipeline_filters(mut color, mut extra, file, fh, sigma, feat.noise, FramePipelineOptions { has_noise: feat.has_noise, has_splines: feat.has_splines, has_patches: feat.has_patches }, mut feat.splines, ccp, frame_counters, feat.patches, reference_frames)?
+    run_frame_pipeline_filters(mut color, mut extra, file, fh, sigma, feat.noise, FramePipelineOptions { has_noise: feat.has_noise, has_splines: feat.has_splines, has_patches: feat.has_patches, downsampling_shift, pre_downsampled_color: true, pre_downsampled_extra: true }, mut feat.splines, ccp, frame_counters, feat.patches, reference_frames)?
     FramePlanes { color, extra }
 }
 
-/// Finishes a modular image and converts its extra output channels to float planes.
-pub fn modular_to_extra_planes(mut img: ModularImage, metadata: ImageMetadata) -> Vec<ImageF32> {
+/// Finishes a modular image and converts its extra output channels to float planes, applying
+/// integer-space downsampling when the frame is decoded at reduced resolution.
+pub fn modular_to_extra_planes(mut img: ModularImage, metadata: ImageMetadata, fh: FrameHeader, downsampling_shift: u64) -> Vec<ImageF32> {
     finish_modular_image(mut img)
+    let intermediate: u64 = intermediate_shift_for_frame(fh, metadata, downsampling_shift)
     let extra: Vec<ImageF32> = Vec.new()
     for i in 0..metadata.extra_channel_info.len() {
         let bid: u64 = img.output_buffers[3 + i]
         let ch: ModularChannel = img.buffers[bid]
+        let ec_shift: u64 = if i < fh.ec_upsampling.len() { ceil_log2_u32(fh.ec_upsampling[i]).to_u64() } else { 0 }
+        let additional_ec: u64 = if intermediate > ec_shift { intermediate - ec_shift } else { 0 }
+        if additional_ec > 0 {
+            ch.data = box_downsample_i32(ch.data, ch.width, ch.height, additional_ec)
+            ch.width = shrc(ch.width, additional_ec)
+            ch.height = shrc(ch.height, additional_ec)
+        }
         let bd: BitDepth = metadata.extra_channel_info[i].bit_depth
         let plane: ImageF32 = ImageF32.new(ch.width, ch.height)
         fill_modular_plane(mut plane, ch.data, bd)
@@ -1122,20 +1175,21 @@ priv fn initial_lf_image(fh: FrameHeader, lf_frames: Vec<Vec<ImageF32>>) -> Vec<
 }
 
 /// Decodes a single-section VarDCT frame to frame planes.
-pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, fh: FrameHeader, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
+pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, fh: FrameHeader, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32), downsampling_shift: u64) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
     if fh.num_groups() != 1 { fail Error.Unsupported }
 
     let metadata: ImageMetadata = file.image_metadata
 
     // ── LfGlobal ──────────────────────────────────────────────────────────────────────────────
-    let feat: FrameFeatures = read_frame_features(mut br, fh, reference_frames.clone())?
+    let additional: u64 = additional_feature_shift(fh, metadata, downsampling_shift)
+    let feat: FrameFeatures = read_frame_features(mut br, fh, reference_frames.clone(), additional)?
     let lf_quant: LfQuantFactors = read_lf_quant_factors(mut br)?
     let quant_params: QuantizerParams = read_quantizer_params(mut br)?
     let lz77: Vec<u32> = Vec.new()
     let bctx: BlockContextMap = read_block_context_map(mut br, mut lz77)?
     let color_correlation: ColorCorrelationParams = read_color_correlation_params(mut br)?
     if feat.has_splines {
-        feat.splines.initialize_draw_cache(fh.width.to_u64(), fh.height.to_u64(), color_correlation, DrawCacheOptions { high_precision: true, level5_limits: true })?
+        feat.splines.initialize_draw_cache(fh.width.to_u64(), fh.height.to_u64(), color_correlation, DrawCacheOptions { high_precision: true, level5_limits: true, feature_shift: additional })?
     }
 
     let global_tree: Option<Tree> = if br.read(1)? == 1 {
@@ -1151,7 +1205,7 @@ pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, 
     build_modular_image(mut modular_img)?
     decode_modular_section0(mut modular_img, global_tree, mut br)?
     if !modular_img.section0_only { fail Error.Unsupported }
-    let extra: Vec<ImageF32> = modular_to_extra_planes(mut modular_img, metadata)
+    let extra: Vec<ImageF32> = modular_to_extra_planes(mut modular_img, metadata, fh, downsampling_shift)
 
     // ── LF group 0 ────────────────────────────────────────────────────────────────────────────
     let (bw, bh) = fh.size_blocks()
@@ -1209,7 +1263,7 @@ pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, 
 
     // ── Render ────────────────────────────────────────────────────────────────────────────────
     let sigma: SigmaSource = sigma_source_for_vardct(fh, quant_params, hf_meta.raw_quant_map, hf_meta.transform_map, hf_meta.epf_map)?
-    run_frame_pipeline_filters(mut pixels, mut extra, file, fh, sigma, feat.noise, FramePipelineOptions { has_noise: feat.has_noise, has_splines: feat.has_splines, has_patches: feat.has_patches }, mut feat.splines, color_correlation, frame_counters, feat.patches, reference_frames)?
+    run_frame_pipeline_filters(mut pixels, mut extra, file, fh, sigma, feat.noise, FramePipelineOptions { has_noise: feat.has_noise, has_splines: feat.has_splines, has_patches: feat.has_patches, downsampling_shift, pre_downsampled_extra: true }, mut feat.splines, color_correlation, frame_counters, feat.patches, reference_frames)?
     FramePlanes { color: pixels, extra }
 }
 
@@ -1281,7 +1335,7 @@ priv fn decode_vardct_modular_tiles_staged(modular_img: ModularImage, modular_hf
 }
 
 /// Decodes a multi-section VarDCT frame (single pass) to frame planes.
-pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
+pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32), downsampling_shift: u64) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
 
     let metadata: ImageMetadata = file.image_metadata
     let num_lf_groups: u64 = fh.num_lf_groups()
@@ -1290,14 +1344,15 @@ pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader,
     // ── LfGlobal ──────────────────────────────────────────────────────────────────────────────
     let s0: [u8] = data[spans[0].start..spans[0].start + spans[0].len]
     let br0: BitReader = BitReader.new(s0)
-    let feat: FrameFeatures = read_frame_features(mut br0, fh, reference_frames.clone())?
+    let additional: u64 = additional_feature_shift(fh, metadata, downsampling_shift)
+    let feat: FrameFeatures = read_frame_features(mut br0, fh, reference_frames.clone(), additional)?
     let lf_quant: LfQuantFactors = read_lf_quant_factors(mut br0)?
     let quant_params: QuantizerParams = read_quantizer_params(mut br0)?
     let lz77: Vec<u32> = Vec.new()
     let bctx: BlockContextMap = read_block_context_map(mut br0, mut lz77)?
     let color_correlation: ColorCorrelationParams = read_color_correlation_params(mut br0)?
     if feat.has_splines {
-        feat.splines.initialize_draw_cache(fh.width.to_u64(), fh.height.to_u64(), color_correlation, DrawCacheOptions { high_precision: true, level5_limits: true })?
+        feat.splines.initialize_draw_cache(fh.width.to_u64(), fh.height.to_u64(), color_correlation, DrawCacheOptions { high_precision: true, level5_limits: true, feature_shift: additional })?
     }
     let global_tree: Option<Tree> = if br0.read(1)? == 1 {
         let area: u64 = fh.width.to_u64() * fh.height.to_u64()
@@ -1445,10 +1500,10 @@ pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader,
         }
     }
 
-    let extra: Vec<ImageF32> = modular_to_extra_planes(mut modular_img, metadata)
+    let extra: Vec<ImageF32> = modular_to_extra_planes(mut modular_img, metadata, fh, downsampling_shift)
 
     // ── Render ────────────────────────────────────────────────────────────────────────────────
     let sigma: SigmaSource = sigma_source_for_vardct(fh, quant_params, hf_meta.raw_quant_map, hf_meta.transform_map, hf_meta.epf_map)?
-    run_frame_pipeline_filters(mut pixels, mut extra, file, fh, sigma, feat.noise, FramePipelineOptions { has_noise: feat.has_noise, has_splines: feat.has_splines, has_patches: feat.has_patches }, mut feat.splines, color_correlation, frame_counters, feat.patches, reference_frames)?
+    run_frame_pipeline_filters(mut pixels, mut extra, file, fh, sigma, feat.noise, FramePipelineOptions { has_noise: feat.has_noise, has_splines: feat.has_splines, has_patches: feat.has_patches, downsampling_shift, pre_downsampled_extra: true }, mut feat.splines, color_correlation, frame_counters, feat.patches, reference_frames)?
     FramePlanes { color: pixels, extra }
 }

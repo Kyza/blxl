@@ -224,3 +224,146 @@ test "decode pixels match across num_threads limits on a VarDCT file" {
         }
     }
 }
+
+test "downsampling shift renders reduced dimensions matching jxl_cli" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/gradient_lossy.jxl")?
+        let jf: File = parse_jxl_file(data.view_of())?
+        let full: DecodedImageF32 = decode_codestream_f32(jf.codestream.view_of())?
+        assert full.width == 64 && full.height == 48 && full.channels == 3
+        let widths: [u64; 4] = [64, 32, 16, 8]
+        let heights: [u64; 4] = [48, 24, 12, 6]
+        // jxl_cli --downsampling-shift N samples at (height/2, width/2).
+        let centers: [[f32; 3]; 4] = [
+            [0.5051180720329285, 0.46804577112197876, 0.6568447351455688],
+            [0.5122560262680054, 0.477446973323822, 0.6664694547653198],
+            [0.5270169377326965, 0.5001983642578125, 0.6913396120071411],
+            [0.5579641461372375, 0.539716362953186, 0.7423454523086548],
+        ];
+        // jxl_cli --downsampling-shift N samples at the bottom-right pixel.
+        let corners: [[f32; 3]; 4] = [
+            [0.9856356978416443, 0.9185643196105957, 0.28048065304756165],
+            [0.9817678332328796, 0.9143182635307312, 0.2753157615661621],
+            [0.965134859085083, 0.8958330750465393, 0.2531370222568512],
+            [0.9330505728721619, 0.8549484610557556, 0.21395491063594818],
+        ];
+        for shift in 0..4u64 {
+            let img: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions { downsampling_shift: shift })?
+            let w: u64 = widths[shift]
+            let h: u64 = heights[shift]
+            assert img.width == w && img.height == h && img.channels == 3 && img.num_frames == 1
+            assert img.data.len() == w * h * 3
+            let mid: u64 = ((h / 2) * w + w / 2) * 3
+            for c in 0..3u64 {
+                assert (img.data[mid + c] - centers[shift][c]).abs() < 1e-4
+            }
+            let last: u64 = (w * h - 1) * 3
+            for c in 0..3u64 {
+                assert (img.data[last + c] - corners[shift][c]).abs() < 1e-4
+            }
+        }
+        let zero: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions.default())?
+        assert zero.width == full.width && zero.height == full.height
+        for i in 0..full.data.len() { assert zero.data[i] == full.data[i] }
+    }
+}
+
+test "downsampling box-averages lossless samples with edge clipping" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/jxl-rs/3x3_srgb_lossless.jxl")?
+        let jf: File = parse_jxl_file(data.view_of())?
+        let s1: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions { downsampling_shift: 1 })?
+        assert s1.width == 2 && s1.height == 2 && s1.channels == 3
+        // jxl_cli --downsampling-shift 1 output (2x2, 8-bit samples).
+        let expected: [u64; 12] = [111, 111, 32, 32, 32, 191, 191, 191, 191, 0, 0, 0];
+        for i in 0..12u64 {
+            assert (s1.data[i] - expected[i].to_f32() / 255.0).abs() < 1e-7
+        }
+        for shift in 2..4u64 {
+            let img: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions { downsampling_shift: shift })?
+            assert img.width == 1 && img.height == 1 && img.channels == 3
+            for c in 0..3u64 { assert (img.data[c] - 99.0 / 255.0).abs() < 1e-7 }
+        }
+
+        let gdata: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/gradient_lossless.jxl")?
+        let gjf: File = parse_jxl_file(gdata.view_of())?
+        let gw: [u64; 4] = [64, 32, 16, 8]
+        let gh: [u64; 4] = [48, 24, 12, 6]
+        for shift in 0..4u64 {
+            let img: DecodedImageF32 = decode_codestream_f32_with_options(gjf.codestream.view_of(), DecodeOptions { downsampling_shift: shift })?
+            assert img.width == gw[shift] && img.height == gh[shift]
+            assert img.data.len() == gw[shift] * gh[shift] * 3
+        }
+        let g1: DecodedImageF32 = decode_codestream_f32_with_options(gjf.codestream.view_of(), DecodeOptions { downsampling_shift: 1 })?
+        // 2x2 block at the top-left of the gradient: channel averages 2, 2, 3 (truncated).
+        assert (g1.data[0] - 2.0 / 255.0).abs() < 1e-7
+        assert (g1.data[1] - 2.0 / 255.0).abs() < 1e-7
+        assert (g1.data[2] - 3.0 / 255.0).abs() < 1e-7
+    }
+}
+
+test "downsampling shift above 3 is rejected" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/gradient_lossy.jxl")?
+        let jf: File = parse_jxl_file(data.view_of())?
+        let too_high: bool = try {
+            let _ = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions { downsampling_shift: 4 })?
+            false
+        } catch { Error.DownsampleTooHigh => true, e => fail e }
+        assert too_high
+        let max_shift: bool = try {
+            let _ = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions { downsampling_shift: std.u64.MAX })?
+            false
+        } catch { Error.DownsampleTooHigh => true, e => fail e }
+        assert max_shift
+        assert DecodeOptions.default().downsampling_shift == 0
+    }
+}
+
+test "downsampling shift combines with num_threads and u8 output" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/gradient_lossy.jxl")?
+        let jf: File = parse_jxl_file(data.view_of())?
+        let base: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions { downsampling_shift: 2 })?
+        let one: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions { downsampling_shift: 2, num_threads: 1 })?
+        assert base.width == 16 && base.height == 12
+        assert one.width == base.width && one.height == base.height && one.data.len() == base.data.len()
+        for i in 0..base.data.len() { assert one.data[i] == base.data[i] }
+        let u8img: DecodedImage = decoded_f32_to_u8(base)
+        assert u8img.width == 16 && u8img.height == 12 && u8img.channels == 3
+        assert u8img.data.len() == 16 * 12 * 3
+    }
+}
+
+test "box downsample averages clipped blocks, truncates integers and weights by alpha" {
+    let p: ImageF32 = ImageF32.new(3, 3)
+    for i in 0..9u64 { p.data[i] = (i + 1).to_f32() }
+    let d: ImageF32 = box_downsample_plane(p, 1)
+    assert d.width == 2 && d.height == 2
+    assert d.data[0] == 3.0
+    assert d.data[1] == 4.5
+    assert d.data[2] == 7.5
+    assert d.data[3] == 9.0
+
+    // Only the top-left sample has alpha; samples with alpha 0 do not contribute.
+    let a: ImageF32 = ImageF32.new(3, 3)
+    a.data[0] = 2.0
+    let w: ImageF32 = box_downsample_plane_with_alpha(p, a, 1, false)
+    assert w.data[0] == 1.0
+    assert w.data[1] == 0.0
+    assert w.data[2] == 0.0
+    assert w.data[3] == 0.0
+    let wc: ImageF32 = box_downsample_plane_with_alpha(p, a, 1, true)
+    assert wc.data[0] == 1.0
+
+    // Integer averages truncate towards zero like jxl-rs `box_average` on I16/I32.
+    let floor_pos: Vec<i32> = [1, 1, 1, 0]
+    let out_pos: Vec<i32> = box_downsample_i32(floor_pos, 2, 2, 1)
+    assert out_pos.len() == 1 && out_pos[0] == 0
+    let floor_neg: Vec<i32> = [-1, -1, -1, 0]
+    let out_neg: Vec<i32> = box_downsample_i32(floor_neg, 2, 2, 1)
+    assert out_neg.len() == 1 && out_neg[0] == 0
+    let exact: Vec<i32> = [1, 2, 4, 5]
+    let out_exact: Vec<i32> = box_downsample_i32(exact, 2, 2, 1)
+    assert out_exact.len() == 1 && out_exact[0] == 3
+}
