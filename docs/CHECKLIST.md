@@ -350,7 +350,13 @@ than `jxl_cli`'s.
 - [x] One-command full benchmark suite (`./bin/bench --all`) that auto-fetches missing
       dependencies via the pinned `jxl_tools.corpus_fetch` and runs decode, corpus (serial +
       parallel), encode, sizes, conformance and tiny/transcode sections with a combined
-      `--json` report (`docs/BENCH.md`, exit code 1 if a conformance case or section fails)
+      `--json` report (`docs/BENCH.md`, exit code 1 if a conformance case or section fails) —
+      verified at `cfa7139` with `./bin/bench --all --runs 1 --warmup 0 --json
+      /tmp/bench_all_final.json`: summary `decode=ok corpus=ok encode=ok sizes=ok
+      conformance=fail tiny=ok transcode=ok`, exit code 1 only because of the 10 conformance
+      cases whose `ref.png` is 8-bit quantized (see the conformance item); tiny/transcode used
+      real built binaries and the transcode sample was
+      `testdata/corpus/jxl/photographic/zoltan_tasi_unsplash.jxl`
 - [x] Decode/encode/transcode benchmarks for `cjxl_tiny` and `jxltran` against the reference
       binaries (time, peak RSS, output size), plus roadmap/docs updates — bench modes `--tiny`
       and `--transcode` are implemented and tested (`bench/bench_tests.blood`). `--transcode`
