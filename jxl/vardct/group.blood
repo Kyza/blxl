@@ -48,15 +48,6 @@ pub fn adjust_quant_bias(quant_i: i32, bias_c: f32, bias_num: f32) -> f32 {
     }
 }
 
-priv fn approx_reciprocal_x8(v: simd<f32, 8>) -> simd<f32, 8> {
-    let arr: [f32; 8] = std.simd.f32x8.to_array(v)
-    let out: [f32; 8] = [0.0; 8]
-    for i in 0..8 {
-        out[i] = approx_reciprocal(arr[i])
-    }
-    std.simd.f32x8.from_array(out)
-}
-
 // ── Coefficient decoding ──────────────────────────────────────────────────────────────────────
 
 /// Applies one decoded nonzero coefficient and returns the updated `(nz_left, nz_context)`.
@@ -154,16 +145,28 @@ pub fn dequant_channel(scaled_dequant: f32, dequant_matrix: [f32], bias_c: f32, 
     let n: u64 = dequant_matrix.len()
     let sdv = std.simd.f32x8.splat(scaled_dequant)
     let bcv = std.simd.f32x8.splat(bias_c)
-    let bnv = std.simd.f32x8.splat(bias_num)
     let lo = std.simd.i32x8.splat(-2)
     let hi = std.simd.i32x8.splat(2)
     let cflv = std.simd.f32x8.splat(cfl_mul)
     let k: u64 = 0
     while k + 8 <= n {
         let q: simd<i32, 8> = std.simd.i32x8.load_slice(qblock_c, k)
-        let qf: simd<f32, 8> = std.simd.i32x8.to_f32(q)
         let small: simd<bool, 8> = (q > lo) & (q < hi)
-        let bias: simd<f32, 8> = std.simd.f32x8.select(small, qf * bcv, std.simd.f32x8.fma(-bnv, approx_reciprocal_x8(qf), qf))
+        let bias: simd<f32, 8> = if small.bitmask() == 0xffu32 {
+            std.simd.i32x8.to_f32(q) * bcv
+        } else {
+            let bias_arr: [f32; 8] = [0.0; 8]
+            for j in 0..8u64 {
+                let qi: i32 = qblock_c[k + j]
+                let qfj: f32 = qi.to_f32()
+                if qi > -2 && qi < 2 {
+                    bias_arr[j] = qfj * bias_c
+                } else {
+                    bias_arr[j] = fma32(-bias_num, approx_reciprocal(qfj), qfj)
+                }
+            }
+            std.simd.f32x8.from_array(bias_arr)
+        }
         let mul: simd<f32, 8> = std.simd.f32x8.load_slice(dequant_matrix, k) * sdv
         let dq: simd<f32, 8> = bias * mul
         if has_cfl {
