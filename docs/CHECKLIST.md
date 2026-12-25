@@ -4,12 +4,12 @@ Definition of done for the Blood JPEG XL implementation. The deliverable is comp
 when every box below is checked, backed by `blood check`, `blood test`, `bandage`, and the
 measured decoder corpus results.
 
-Last measured state (2026-12-25, trunk `aabd54f`):
+Last measured state (2026-12-25, trunk `c79c432`; last pushed `471c3f7`):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=464 executed=464 passed=464 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 147 files` (`1.2% duplicated, 29 suppressed`); `bandage complexity` → `no findings in 147 files` (`7 suppressed`)
-- `blood lint jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=500 executed=500 passed=500 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 155 files` (`1.2% duplicated, 30 suppressed`); `bandage complexity` → `no findings in 155 files` (`7 suppressed`)
+- `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
   decode, **0** shape mismatches; **113 / 120** match `djxl` within 6.1e-5 max abs error.
 - conformance images (`conformance_test_images/`, 38 files): **38 / 38** decode, **34 / 38**
@@ -320,7 +320,9 @@ than `jxl_cli`'s.
       (`site/vendor/van-1.5.2.js`, single ES module, MIT, zero dependencies, no transpiler); the
       Blood wasm codec stays in a Web Worker (`site/codec-worker.js`); obsolete Blood canvas UI
       removed (`site/ui/`, `site/model.blood`, `surface.wasm`, `pkg/ui` + `ui.web` lock entries)
-- [x] WebAssembly converter (`jxl_wasm`: `blxl_decode`, `blxl_encode`, wasm32-unknown-unknown)
+- [x] WebAssembly converter (`jxl_wasm`: `blxl_decode`, `blxl_encode`, `blxl_decode_args`,
+      `blxl_encode_args`; wasm32-unknown-unknown; CLI args parsed by the shared pure
+      `blxl_cli` parsers in `cli/`)
 - [x] Serve the site from a local HTTP server for development
       (`python3 -m http.server 8765 --bind 127.0.0.1` in `site/dist`; http://127.0.0.1:8765)
 - [x] Verify the wasm converter in a real browser (decode + encode round-trip) — verified in
@@ -338,11 +340,13 @@ than `jxl_cli`'s.
 - [x] Full `djxl` option suite on the site: every one of the 28 options in
       `docs/reference/djxl-help.txt` as a record with syntax, help description, status/note,
       example command, copy button, search filter and command builder; completeness test missing []
-- [x] Draggable before/after image revealer (slider, pointer drag, touch, keyboard
+- [x] Draggable before/after image revealer (pointer drag, touch, keyboard
       Arrow/PageUp/PageDown/Home/End, `role="slider"` with aria-valuemin/max/now/valuetext,
-      visible percentage, synced range slider) — used for all 4 bundled samples (native build-time
-      reference PNG vs wasm decode, generated into `site/dist/samples/*.png` by `site/main.blood`)
-      and uploaded rasters (original image vs worker round-trip decode)
+      visible percentage; the bottom range-slider input was removed per kyza: "That slider on
+      the very bottom doesn't need to exist if you can just click and drag on the image
+      preview.") — used for all 4 bundled samples (native build-time reference PNG vs wasm
+      decode, generated into `site/dist/samples/*.png` by `site/main.blood`) and uploaded
+      rasters (original image vs worker round-trip decode)
 - [x] Site visuals and animations closer to Blood's official site: dark ink-black/crimson styled
       page, animated hero backdrop, scroll reveals, animated benchmark bars, option-builder
       feedback, micro-interactions; static VanJS 1.5.2 site with no transpiler and local assets
@@ -380,10 +384,91 @@ than `jxl_cli`'s.
       `wrote site export: site/bench.json` (117,951 B); site resolved the export and the
       updated `site.js` (picked=464, no findings in 147 files) with 16/16 site tests passing and
       zero console errors in headless Helium
+- [x] Combined upload + preview card and full-width preview: the dropzone is the preview card in
+      both states; the preview/revealer fills the card content width. Merged at `c79c432`
+      (branch commit `cdde345`).
+- [x] Distinct loading state inside the preview itself (kyza: "It should show more distinctly
+      when it's loading in the preview itself. If progress can be shown, that's incredible."):
+      `.preview-loading` overlay inside `.preview-frame` with spinner, indeterminate progress bar
+      (respects `prefers-reduced-motion`), phase stepper (`reading file` → `decoding`/`encoding` →
+      `rendering preview`) and live label; the converter no longer falls back to the empty upload
+      prompt while a job is running. Verified over CDP: labels observed `reading file…`,
+      `phase:reading file`, `phase:decoding`, `decoding…`; overlay gone on success and error.
+- [x] Detect browser JPEG XL rendering support and fall back to a canvas (kyza: "It should
+      detect if the browser supports rendering JXL, and if it doesn't, render it in a canvas
+      instead."): one-time `new Image()` probe with a 52-byte JXL data URL, `data-jxl-native`
+      attribute and `render: native JXL` / `render: canvas` badge. Native support renders JXL
+      bytes directly in `<img>`; otherwise decoded pixels are drawn in a `<canvas>` via
+      `putImageData` (1/2/3/4 channels) for both the direct preview and the revealer after side,
+      while downloads remain PNG. Verified in headless Helium: real Helium probe is native
+      (`IMG`, `./samples/has_permutation.jxl`), simulated no-native is `CANVAS` 2143×1050 with no
+      `img#preview`; 0 console errors in both paths.
+- [x] Option suites actually configure the WebAssembly encoder/decoder via the existing Blood
+      CLI parsers (kyza: "The feature I asked for, where you can configure the encoder to every
+      available flag, isn't there... you didn't add them to the WebAssembly encoder. On top of
+      that, there's only an encoder and no decoder. It would actually be pretty cool if the tool
+      on the site worked by parsing the CLI commands by using the already made parser."):
+      `site/codec-worker.js` sends UTF-8 CLI args to `blxl_encode_args` / `blxl_decode_args`
+      (shared `blxl_cli` parsers in `cli/`); both `cjxl` and `djxl` option suites have an
+      editable command textarea (live-updated by the option builder) and a `Run In Converter`
+      button; active encode/decode commands drive uploads/samples automatically and are shown in
+      the preview toolbar. `--container=1` encodes an ISOBMFF container
+      (`00 00 00 0c 4a 58 4c 20 0d 0a 87 0a`), `--container=0`/default stays bare; djxl
+      `--downsampling=1|2|4|8` maps to decoder `downsampling_shift` 0..3 (verified 2143×1050 →
+      1072×525 for `--downsampling=2`); status-3 parser/validation errors appear verbatim in
+      `#status` and `.preview-error`; re-running reuses the stored input without re-upload.
+- [x] Benchmark tables split by metric and binary-size matrix: speed tables contain only time,
+      memory tables only RSS (with `▼` lowest), encode output size is its own table, corpus table
+      says `input bytes`; binary-size matrix has one category per producing implementation,
+      blank cells for binaries an implementation does not produce (no `n/a`/`—`), uniform
+      Blood-red winner-only highlight, and `blxl` shown without a reference/ratio. Verified over
+      CDP: `decodeSpeedHeaders`/`decodeMemoryHeaders` disjoint, `sizeMatrixBlankCells` > 0,
+      `sizeMatrixHasNAText` false, 0 console errors.
+- [x] Site organized by language and implementation (kyza: "it should be organized by language
+      and deviant implementation. Blood, C++, Rust, Rust (Tiny)."): `#impl-legend` and all
+      legends/tables use `Blood · blxl`, `C++ · libjxl`, `Rust · jxl-rs`, `C++ · libjxl-tiny`
+      (`cjxl_tiny`, tiny encoder); libjxl-tiny is C++, so no `Rust (Tiny)` claim is emitted
+      (`hasRustTinyClaim: false`).
+- [ ] Use GitHub Linguist colors for the site's languages (kyza: "For the site's colors, you
+      should use the GitHub Linguist colors for the languages. So C++ in C++ pink and Rust in
+      Rust orange."): C++ `#f34b7d`, Rust `#dea584`, C `#555555`, Java `#b07219`, Blood =
+      Linguist's Blood color (check `github-linguist/linguist` `languages.yml`). Not done yet.
+- [ ] Live conversion gauge in the image previewer against the C++ and Rust versions (kyza:
+      "There should be a way to gauge how well it did converting live against the C++ and Rust
+      versions in the image previewer. Because I uploaded an image myself, and there's clear
+      visual error.") — show live error/quality metrics vs original/reference/native decode and
+      speed against libjxl (C++) / jxl-rs / jxl-oxide (Rust) benchmark data in the previewer.
+      Not implemented yet.
+- [ ] Fix the preview renderer for real uploaded screenshots: on
+      `/home/kyza/Pictures/Screenshots/screenshot-2026-12-10_23-44-06-agent.png` (2127×1521,
+      8-bit RGBA, alpha all 255) the CLI and wasm encode/decode are pixel-exact (max abs diff 0);
+      the wasm-encoded JXL matches the original under libjxl `djxl` (0.0), jxl-rs (7.4e-8) and
+      jxl-oxide (3.0e-8); browser upload through the site produced a 2,317,525-byte JXL whose
+      pixels differ from the original by ≤2 due to canvas color conversion, and kyza confirmed
+      "Through your tests, I opened up the file, and it looks perfect. The issue is the
+      renderer." — investigate and fix the preview renderer path.
 
 ## Benchmarks
 
 - [x] Blood benchmark harness (`bench/main.blood`) comparing blxl, libjxl `djxl`, jxl-rs `jxl_cli`
+- [ ] Benchmark the extra implementations from github.com/libjxl/bench plus libjxl
+      `fast_lossless` (kyza: "It includes more implementations that could be benchmarked by us."
+      and "This also exists."): decoders `jxl-oxide` (Rust,
+      `~/Projects/.reference/jxl-oxide/bin/jxl-oxide`, 7,912,472 B), `jxlatte` (Java,
+      `~/Projects/.reference/jxlatte/jxlatte.jar`, 1,472,107 B, run with
+      `~/.local/opt/jdk-21.0.13.1+2/bin/java`), `j40`/`dj40` (C,
+      `~/Projects/.reference/j40/dj40`, 340,360 B); encoder `fast_lossless`/fjxl (C++,
+      `~/Projects/.reference/fast_lossless/fast_lossless`, 2,229,088 B). All four are built and
+      smoke-tested; harness extension (decode/encode rows, `--sizes`, site export fields,
+      `docs/BENCH.md`, tests) is in flight in subagent `sa-0-f92e07ce`. Site must then show the
+      new language groups: Rust · jxl-oxide, Java · jxlatte, C · j40, C++ · fast_lossless
+- [ ] Independent error and speed tests against kyza's real screenshots
+      (`~/Pictures/Screenshots`, 58 PNGs) for performance and error improvements on real-life
+      test data (kyza: "you running independent tests for error and speed against my screenshots
+      folder? There is a really good idea. Just make sure you do not ever commit any of these
+      screenshots or build tools around them. This would purely be for performance and error
+      improvements on real-life test data.") — run ad hoc from scratch only; NEVER commit
+      screenshots, image fixtures, or screenshot-specific tooling to the repo
 - [x] Corpus benchmark mode: `./bin/bench --corpus [DIR]` (default `testdata/corpus/jxl`) times
       every `.jxl` file with the Blood decoder and prints per-file lines plus a summary
 - [x] Decode benchmark numbers recorded (see below)
