@@ -1444,3 +1444,93 @@ test "djxl_run --allow_partial_files decodes progressive input and keeps truncat
         }
     }
 }
+
+test "djxl_run writes JPEG from pixels and honors quality and format options" {
+    let data: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient_lossless.jxl")? }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/in.jxl", data) ?? ()
+        // Default .jpg tries lossless reconstruction, warns, then falls back to quality 95.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["/in.jxl", "/default.jpg"]) == 0
+        let default_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert default_err.contains("Warning: could not decode losslessly to JPEG. Retrying with --pixels_to_jpeg...\n")
+        assert default_err.contains("Decoded to pixels.\n")
+        let default_bytes: Vec<u8> = std.sys.Fs.read("/default.jpg") ?? Vec.new()
+        assert default_bytes.len() > 0
+        assert default_bytes[0] == 0xff && default_bytes[1] == 0xd8 && default_bytes[2] == 0xff
+        // -j skips the reconstruction attempt and its warning.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["-j", "/in.jxl", "/pixels.jpg"]) == 0
+        let pixels_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert !pixels_err.contains("Warning:")
+        assert pixels_err.contains("Decoded to pixels.\n")
+        let pixels_bytes: Vec<u8> = std.sys.Fs.read("/pixels.jpg") ?? Vec.new()
+        assert pixels_bytes.len() == default_bytes.len()
+        // --quiet suppresses the warning but still writes the JPEG.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--quiet", "/in.jxl", "/quiet.jpg"]) == 0
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == ""
+        let quiet_bytes: Vec<u8> = std.sys.Fs.read("/quiet.jpg") ?? Vec.new()
+        assert quiet_bytes.len() == default_bytes.len()
+        // -q N implies -j and changes the encoded size.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["-q", "50", "/in.jxl", "/q50.jpg"]) == 0
+        assert !(std.sys.Stdio.Capture.stderr_text() ?? "").contains("Warning:")
+        let q50_bytes: Vec<u8> = std.sys.Fs.read("/q50.jpg") ?? Vec.new()
+        assert q50_bytes.len() > 0 && q50_bytes.len() < default_bytes.len()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--jpeg_quality=95", "/in.jxl", "/q95.jpg"]) == 0
+        let q95_bytes: Vec<u8> = std.sys.Fs.read("/q95.jpg") ?? Vec.new()
+        assert q50_bytes.len() < q95_bytes.len()
+        // Quality 0 is clamped to 1 like libjpeg; quality above 100 fails after decoding.
+        assert djxl_run(["--quiet", "-q", "0", "/in.jxl", "/q0.jpg"]) == 0
+        assert djxl_run(["--quiet", "-q", "1", "/in.jxl", "/q1.jpg"]) == 0
+        let q0_bytes: Vec<u8> = std.sys.Fs.read("/q0.jpg") ?? Vec.new()
+        let q1_bytes: Vec<u8> = std.sys.Fs.read("/q1.jpg") ?? Vec.new()
+        assert q0_bytes.len() == q1_bytes.len()
+        for i in 0..q0_bytes.len() { assert q0_bytes[i] == q1_bytes[i] }
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["-q", "101", "/in.jxl", "/q101.jpg"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Decoded to pixels.\nEncode failed\n")
+        assert !(std.sys.Fs.exists("/q101.jpg") ?? false)
+        // --output_format=jpg / jpeg select JPEG regardless of the file name; --use_sjpeg is accepted.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--quiet", "--output_format=jpg", "/in.jxl", "/fmt.dat"]) == 0
+        let fmt_bytes: Vec<u8> = std.sys.Fs.read("/fmt.dat") ?? Vec.new()
+        assert fmt_bytes.len() > 0 && fmt_bytes[0] == 0xff && fmt_bytes[1] == 0xd8 && fmt_bytes[2] == 0xff
+        assert djxl_run(["--quiet", "--output_format=jpeg", "/in.jxl", "/fmt2.dat"]) == 0
+        let fmt2_bytes: Vec<u8> = std.sys.Fs.read("/fmt2.dat") ?? Vec.new()
+        assert fmt2_bytes.len() == fmt_bytes.len()
+        assert djxl_run(["--quiet", "--use_sjpeg", "/in.jxl", "/sjpeg.jpg"]) == 0
+        assert (std.sys.Fs.read("/sjpeg.jpg") ?? Vec.new()).len() == default_bytes.len()
+        // --disable_output decodes but writes nothing.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--quiet", "--disable_output", "/in.jxl", "/disabled.jpg"]) == 0
+        assert !(std.sys.Fs.exists("/disabled.jpg") ?? false)
+    }
+}
+
+test "djxl_run -J validates JPEG output and fails without lossless reconstruction" {
+    let data: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient_lossless.jxl")? }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/in.jxl", data) ?? ()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["-J", "/in.jxl", "/out.png"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Error: --reconstruct_jpeg requires output format to be JPEG.\n")
+        assert !(std.sys.Fs.exists("/out.png") ?? false)
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["-J", "-j", "/in.jxl", "/out.jpg"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Error: --pixels_to_jpeg and --jpeg_quality cannot be used with --reconstruct_jpeg.\n")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["-J", "-q", "50", "/in.jxl", "/out2.jpg"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Error: --pixels_to_jpeg and --jpeg_quality cannot be used with --reconstruct_jpeg.\n")
+        // The output-format check comes before the -j/-q conflict, like libjxl.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["-J", "-j", "/in.jxl", "/out3.png"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Error: --reconstruct_jpeg requires output format to be JPEG.\n")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["-J", "/in.jxl", "/out.jpg"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Error: could not decode losslessly to JPEG.\n")
+        assert !(std.sys.Fs.exists("/out.jpg") ?? false)
+    }
+}
