@@ -871,9 +871,30 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         return 1
     } }
     jf.exif = strip_exif_offset(jf.exif)
+    let use_output_color: bool = options.color_space.len() > 0
+    let output_color: jxl.ColorEncoding = if use_output_color {
+        match jxl.parse_color_space_description(options.color_space) {
+            .Some(c) => c,
+            .None => {
+                std.sys.Stdio.eprintln("Failed to parse color space ${options.color_space}.")
+                std.sys.Stdio.eprintln("DecompressJxlToPackedPixelFile failed")
+                return 1
+            },
+        }
+    } else {
+        jxl.ColorEncoding.default()
+    }
+    let decode_options: jxl.DecodeOptions = jxl.DecodeOptions {
+        num_threads: options.num_threads,
+        render_spotcolors: options.render_spotcolors,
+        coalescing: options.coalescing,
+        output_color,
+        use_output_color,
+        desired_intensity_target: if options.display_nits > 0.0 { options.display_nits.to_f32() } else { 0.0f32 },
+    }
     let elapsed: Vec<f64> = Vec.with_capacity(options.num_reps)
     let t0: u64 = std.perf.now_ns()
-    let img: jxl.DecodedImageF32 = try { jxl.decode_codestream_f32_with_options(jf.codestream.view_of(), jxl.DecodeOptions { num_threads: options.num_threads, render_spotcolors: options.render_spotcolors, coalescing: options.coalescing })? } catch { e => {
+    let img: jxl.DecodedImageF32 = try { jxl.decode_codestream_f32_with_options(jf.codestream.view_of(), decode_options)? } catch { e => {
         report_decode_failure(options.allow_partial_files, compressed.view_of(), e)
         return 1
     } }
@@ -881,7 +902,7 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     if t1 > t0 { elapsed.push((t1 - t0).to_f64() * 1e-9) }
     for _ in 1..options.num_reps {
         let tr0: u64 = std.perf.now_ns()
-        let _img_rep: jxl.DecodedImageF32 = try { jxl.decode_codestream_f32_with_options(jf.codestream.view_of(), jxl.DecodeOptions { num_threads: options.num_threads, render_spotcolors: options.render_spotcolors, coalescing: options.coalescing })? } catch { e => {
+        let _img_rep: jxl.DecodedImageF32 = try { jxl.decode_codestream_f32_with_options(jf.codestream.view_of(), decode_options)? } catch { e => {
             report_decode_failure(options.allow_partial_files, compressed.view_of(), e)
             return 1
         } }
@@ -910,7 +931,11 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     }
     // Write the output.
     if options.have_out && !options.disable_output {
-        let color_channels: u64 = color_channel_count(file_header)
+        let color_channels: u64 = if use_output_color {
+            if output_color.color_space is .Gray { 1 } else { 3 }
+        } else {
+            color_channel_count(file_header)
+        }
         let alpha_idx: i64 = first_alpha_extra(file_header.image_metadata)
         let ecs: Vec<jxl.ExtraChannelInfo> = file_header.image_metadata.extra_channel_info.clone()
         let alpha_blended: bool = options.alpha_blend && alpha_idx >= 0

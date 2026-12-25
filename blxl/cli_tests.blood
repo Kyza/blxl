@@ -1236,3 +1236,80 @@ test "cjxl_run -x hints set color encoding and metadata" {
         assert !miss_err.contains("JPEG XL encoder")
     }
 }
+
+test "djxl_run validates and applies --color_space and --display_nits" {
+    let data: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient_lossless.jxl")? }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/in.jxl", data) ?? ()
+        assert djxl_run(["--quiet", "/in.jxl", "/def.npy"]) == 0
+        let default_bytes: Vec<u8> = std.sys.Fs.read("/def.npy") ?? Vec.new()
+        assert default_bytes.len() > 0
+
+        // Requesting the file's own output encoding stays bit-identical.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--quiet", "--color_space=RGB_D65_SRG_Per_SRG", "/in.jxl", "/same.npy"]) == 0
+        let same_bytes: Vec<u8> = std.sys.Fs.read("/same.npy") ?? Vec.new()
+        assert same_bytes.len() == default_bytes.len()
+        for i in 0..default_bytes.len() { assert same_bytes[i] == default_bytes[i] }
+
+        // Requesting grayscale changes the npy shape to one colour channel.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--quiet", "--color_space=Gra_D65_Rel_SRG", "/in.jxl", "/gray.npy"]) == 0
+        let gray_bytes: Vec<u8> = std.sys.Fs.read("/gray.npy") ?? Vec.new()
+        assert std.text.from_utf8_lossy(default_bytes.view_of()).contains("'shape': (1, 48, 64, 3)")
+        assert std.text.from_utf8_lossy(gray_bytes.view_of()).contains("'shape': (1, 48, 64, 1)")
+
+        // Invalid color space: exact libjxl stderr and exit code.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--quiet", "--color_space=bogus", "/in.jxl", "/bad.npy"]) == 1
+        let bad_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert bad_err == "Failed to parse color space bogus.\nDecompressJxlToPackedPixelFile failed\n"
+        assert !(std.sys.Fs.exists("/bad.npy") ?? false)
+
+        // Invalid display_nits: same message as libjxl, no output.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--quiet", "--display_nits=abc", "/in.jxl", "/bad2.npy"]) == 1
+        let nits_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert nits_err.contains("Unable to interpret as double: abc.\nError parsing flag --display_nits=abc")
+        assert !(std.sys.Fs.exists("/bad2.npy") ?? false)
+
+        // Negative display_nits is ignored (libjxl > 0 check).
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--quiet", "--display_nits=-1", "/in.jxl", "/neg.npy"]) == 0
+        let neg_bytes: Vec<u8> = std.sys.Fs.read("/neg.npy") ?? Vec.new()
+        assert neg_bytes.len() == default_bytes.len()
+        for i in 0..default_bytes.len() { assert neg_bytes[i] == default_bytes[i] }
+    }
+}
+
+test "djxl_run --display_nits tone maps HDR files" {
+    let hdr_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } { read_feature("hdr_pq_test.jxl") }
+    if hdr_opt is .None {
+        let _ = dbg("skipping display_nits HDR test: testdata/corpus not fetched (run ./jxl_tools corpus fetch)")
+        return
+    }
+    let hdr: Vec<u8> = hdr_opt ?? Vec.new()
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/hdr.jxl", hdr) ?? ()
+        assert djxl_run(["--quiet", "/hdr.jxl", "/def.npy"]) == 0
+        let def_bytes: Vec<u8> = std.sys.Fs.read("/def.npy") ?? Vec.new()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--quiet", "--display_nits=100", "/hdr.jxl", "/100.npy"]) == 0
+        let tone_bytes: Vec<u8> = std.sys.Fs.read("/100.npy") ?? Vec.new()
+        assert def_bytes.len() == tone_bytes.len() && def_bytes.len() > 0
+        let changed: bool = false
+        for i in 0..def_bytes.len() {
+            if def_bytes[i] != tone_bytes[i] { changed = true }
+        }
+        assert changed
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--quiet", "--color_space=RGB_D65_SRG_Per_SRG", "/hdr.jxl", "/srgb.npy"]) == 0
+        let srgb_bytes: Vec<u8> = std.sys.Fs.read("/srgb.npy") ?? Vec.new()
+        assert srgb_bytes.len() == def_bytes.len()
+        let srgb_changed: bool = false
+        for i in 0..def_bytes.len() {
+            if def_bytes[i] != srgb_bytes[i] { srgb_changed = true }
+        }
+        assert srgb_changed
+    }
+}

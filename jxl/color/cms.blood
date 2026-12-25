@@ -1,0 +1,980 @@
+namespace jxl
+
+// Colour management: ICC matrix/TRC parsing, primaries/transfer-function
+// conversion, and libjxl tone mapping.
+//
+// Ports of libjxl `lib/jxl/cms/tone_mapping.h`, `tone_mapping-inl.h`,
+// `lib/jxl/render_pipeline/stage_{tone_mapping,from_linear,to_linear}.cc`
+// and the matrix/TRC subset of skcms/ICC.
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+// ── ICC helpers ────────────────────────────────────────────────────────────────────────────────
+
+priv fn icc_read_u16(data: [u8], pos: u64) -> u16 {
+    (data[pos].to_u16() << 8) | data[pos + 1].to_u16()
+}
+
+priv fn icc_read_u32(data: [u8], pos: u64) -> u32 {
+    (data[pos].to_u32() << 24)
+        | (data[pos + 1].to_u32() << 16)
+        | (data[pos + 2].to_u32() << 8)
+        | data[pos + 3].to_u32()
+}
+
+priv fn icc_read_s15f16(data: [u8], pos: u64) -> f32 {
+    let raw: i32 = icc_read_u32(data, pos).to_i32()
+    raw.to_f32() / 65536.0
+}
+
+priv fn cms_icc_tag_is(data: [u8], pos: u64, tag: str) -> bool {
+    if pos + 4 > data.len() { return false }
+    data[pos] == tag.byte(0)
+        && data[pos + 1] == tag.byte(1)
+        && data[pos + 2] == tag.byte(2)
+        && data[pos + 3] == tag.byte(3)
+}
+
+/// Locates an ICC tag's (offset, size) in the tag table.
+pub fn icc_find_tag(data: [u8], tag: str) -> Option<(u64, u64)> {
+    if data.len() < 132 { return .None }
+    let count: u64 = icc_read_u32(data, 128).to_u64()
+    for i in 0..count {
+        let pos: u64 = 132 + i * 12
+        if pos + 12 > data.len() { return .None }
+        if cms_icc_tag_is(data, pos, tag) {
+            let off: u64 = icc_read_u32(data, pos + 4).to_u64()
+            let size: u64 = icc_read_u32(data, pos + 8).to_u64()
+            if off + size <= data.len() { return .Some((off, size)) }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn icc_parse_xyz(data: [u8], off: u64, size: u64) -> Option<[f32; 3]> {
+    if size < 20 { return .None }
+    if !cms_icc_tag_is(data, off, "XYZ ") { return .None }
+    .Some([icc_read_s15f16(data, off + 8), icc_read_s15f16(data, off + 12), icc_read_s15f16(data, off + 16)])
+}
+
+// ── TRC (tone reproduction curve) ─────────────────────────────────────────────────────────────
+
+/// One channel's tone curve in skcms canonical form:
+/// `x < d ? c*x + f : (a*x + b)^g + e`, or a sampled `curv` table.
+pub struct Trc {
+    pub is_table: bool = false,
+    pub g: f32 = 1.0,
+    pub a: f32 = 1.0,
+    pub b: f32 = 0.0,
+    pub c: f32 = 0.0,
+    pub d: f32 = 0.0,
+    pub e: f32 = 0.0,
+    pub f: f32 = 0.0,
+    pub table: Vec<u16> = Vec.new(),
+}
+
+pub fn Trc.default() -> Trc {
+    Trc {}
+}
+
+/// skcms' `log2f_` (modules/skcms/src/skcms.cc).
+pub fn skcms_log2f(x: f32) -> f32 {
+    let bits: i32 = std.f32.to_bits(x).to_i32()
+    let e: f32 = bits.to_f32() * (1.0f32 / 8388608.0f32)
+    let m_bits: i32 = (bits & 0x007fffff) | 0x3f000000
+    let m: f32 = std.f32.from_bits(m_bits.to_u32())
+    e - 124.225514990f32 - 1.498030302f32 * m - 1.725879990f32 / (0.3520887068f32 + m)
+}
+
+/// skcms' `exp2f_` (modules/skcms/src/skcms.cc).
+pub fn skcms_exp2f(x: f32) -> f32 {
+    if x > 128.0f32 { return std.f32.INFINITY }
+    if x < -127.0f32 { return 0.0f32 }
+    let fract: f32 = x - x.floor()
+    let fbits: f32 = 8388608.0f32 * (x + 121.274057500f32 - 1.490129070f32 * fract + 27.728023300f32 / (4.84252568f32 - fract))
+    if fbits >= 2147483647.0f32 { return std.f32.INFINITY }
+    if fbits < 0.0f32 { return 0.0f32 }
+    std.f32.from_bits(fbits.to_i32().to_u32())
+}
+
+/// skcms' `powf_`: approximate pow used by skcms' SIMD transfer-function stages.
+pub fn skcms_powf(x: f32, y: f32) -> f32 {
+    if x <= 0.0f32 { return 0.0f32 }
+    if x == 1.0f32 { return 1.0f32 }
+    skcms_exp2f(skcms_log2f(x) * y)
+}
+
+/// Evaluates a TRC the way skcms' transform pipeline does.
+pub fn Trc.eval_skcms(t: Trc, x: f32) -> f32 {
+    if t.is_table { return t.eval(x) }
+    let sign: f32 = if x < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let v: f32 = x.abs()
+    let y: f32 = if v < t.d {
+        t.c * v + t.f
+    } else {
+        skcms_powf(t.a * v + t.b, t.g) + t.e
+    }
+    y * sign
+}
+
+/// skcms' `skcms_TransferFunction_invert` for sRGB-like curves.
+pub fn Trc.invert_skcms(t: Trc) -> Trc {
+    if t.is_table { return Trc.default() }
+    let d_l: f32 = t.c * t.d + t.f
+    let d_r: f32 = skcms_powf(t.a * t.d + t.b, t.g) + t.e
+    if (d_l - d_r).abs() > 1.0f32 / 512.0f32 { return Trc.default() }
+    let inv: Trc = Trc {
+        is_table: false,
+        g: 0.0f32,
+        a: 0.0f32,
+        b: 0.0f32,
+        c: 0.0f32,
+        d: d_l,
+        e: 0.0f32,
+        f: 0.0f32,
+        table: Vec.new(),
+    }
+    if inv.d > 0.0f32 {
+        inv.c = 1.0f32 / t.c
+        inv.f = -t.f / t.c
+    }
+    let k: f32 = skcms_powf(t.a, -t.g)
+    inv.g = 1.0f32 / t.g
+    inv.a = k
+    inv.b = -k * t.e
+    inv.e = -t.b / t.a
+    if inv.a < 0.0f32 { return Trc.default() }
+    if inv.a * inv.d + inv.b < 0.0f32 { inv.b = -inv.a * inv.d }
+    let s: f32 = t.eval_skcms(1.0f32)
+    if s * 0.0f32 != 0.0f32 { return Trc.default() }
+    let sign: f32 = if s < 0.0f32 { -1.0f32 } else { 1.0f32 }
+    let sv: f32 = s * sign
+    if sv < inv.d {
+        inv.f = 1.0f32 - sign * inv.c * sv
+    } else {
+        inv.e = 1.0f32 - sign * skcms_powf(inv.a * sv + inv.b, inv.g)
+    }
+    inv
+}
+
+pub fn Trc.eval(t: Trc, x: f32) -> f32 {
+    let sign: f32 = if x < 0.0 { -1.0 } else { 1.0 }
+    let v: f32 = x.abs()
+    let y: f32 = if t.is_table {
+        let n: u64 = t.table.len()
+        if n == 0 {
+            v
+        } else if n == 1 {
+            v
+        } else {
+            let pos: f32 = v.clamp(0.0, 1.0) * (n - 1).to_f32()
+            let i: u64 = pos.floor().to_u64()
+            let idx: u64 = if i + 1 >= n { n - 2 } else { i }
+            let frac: f32 = pos - idx.to_f32()
+            let y0: f32 = t.table[idx].to_f32() / 65535.0
+            let y1: f32 = t.table[idx + 1].to_f32() / 65535.0
+            y0 + (y1 - y0) * frac
+        }
+    } else if v < t.d {
+        v * t.c + t.f
+    } else {
+        let base: f32 = t.a * v + t.b
+        if base <= 0.0 {
+            t.e
+        } else {
+            base.pow(t.g) + t.e
+        }
+    }
+    y * sign
+}
+
+/// Parses an ICC `para` (parametricCurveType) tag into a canonical `Trc`.
+priv fn icc_parse_para(data: [u8], off: u64, size: u64) -> Trc {
+    if size < 12 { return Trc.default() }
+    let ftype: u16 = icc_read_u16(data, off + 8)
+    let p0: f32 = if size >= 16 { icc_read_s15f16(data, off + 12) } else { 1.0 }
+    let p1: f32 = if size >= 20 { icc_read_s15f16(data, off + 16) } else { 1.0 }
+    let p2: f32 = if size >= 24 { icc_read_s15f16(data, off + 20) } else { 0.0 }
+    let p3: f32 = if size >= 28 { icc_read_s15f16(data, off + 24) } else { 0.0 }
+    let p4: f32 = if size >= 32 { icc_read_s15f16(data, off + 28) } else { 0.0 }
+    let p5: f32 = if size >= 36 { icc_read_s15f16(data, off + 32) } else { 0.0 }
+    let p6: f32 = if size >= 40 { icc_read_s15f16(data, off + 36) } else { 0.0 }
+    if ftype == 0 {
+        return Trc { g: p0, a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 0.0, f: 0.0 }
+    }
+    if ftype == 1 {
+        let d: f32 = if p1 == 0.0 { 0.0 } else { -p2 / p1 }
+        return Trc { g: p0, a: p1, b: p2, c: 0.0, d, e: 0.0, f: 0.0 }
+    }
+    if ftype == 2 {
+        let d: f32 = if p1 == 0.0 { 0.0 } else { -p2 / p1 }
+        return Trc { g: p0, a: p1, b: p2, c: 0.0, d, e: p3, f: p3 }
+    }
+    if ftype == 3 {
+        return Trc { g: p0, a: p1, b: p2, c: p3, d: p4, e: 0.0, f: 0.0 }
+    }
+    if ftype == 4 {
+        return Trc { g: p0, a: p1, b: p2, c: p3, d: p4, e: p5, f: p6 }
+    }
+    Trc.default()
+}
+
+/// Parses an ICC `curv` tag into a canonical `Trc`.
+priv fn icc_parse_curv(data: [u8], off: u64, size: u64) -> Trc {
+    if size < 12 { return Trc.default() }
+    let count: u64 = icc_read_u32(data, off + 8).to_u64()
+    if count == 0 { return Trc.default() }
+    if count == 1 {
+        if size < 14 { return Trc.default() }
+        let gamma: f32 = icc_read_u16(data, off + 12).to_f32() / 256.0
+        return Trc { g: gamma, a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 0.0, f: 0.0 }
+    }
+    let available: u64 = (size - 12) / 2
+    let n: u64 = if count < available { count } else { available }
+    let table: Vec<u16> = Vec.with_capacity(n)
+    for i in 0..n { table.push(icc_read_u16(data, off + 12 + 2 * i)) }
+    Trc { is_table: true, g: 1.0, a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 0.0, f: 0.0, table }
+}
+
+priv fn icc_parse_trc(data: [u8], tag: str) -> Option<Trc> {
+    let loc: Option<(u64, u64)> = icc_find_tag(data, tag)
+    if loc is .None { return .None }
+    let off: u64 = (loc ?? (0u64, 0u64)).0
+    let size: u64 = (loc ?? (0u64, 0u64)).1
+    if size < 12 { return .None }
+    if cms_icc_tag_is(data, off, "para") { return .Some(icc_parse_para(data, off, size)) }
+    if cms_icc_tag_is(data, off, "curv") { return .Some(icc_parse_curv(data, off, size)) }
+    .None
+}
+
+// ── Parsed ICC profile (matrix/TRC) ───────────────────────────────────────────────────────────
+
+/// Matrix/TRC ICC profile: RGB colorants (D50-adapted) + per-channel TRCs, or gray kTRC.
+pub struct IccProfile {
+    pub valid: bool = false,
+    pub is_gray: bool = false,
+    pub r_trc: Trc = Trc.default(),
+    pub g_trc: Trc = Trc.default(),
+    pub b_trc: Trc = Trc.default(),
+    pub to_xyz_d50: Matrix3x3 = Matrix3x3.new(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+    pub white_xyz: [f32; 3] = [0.96420288, 1.0, 0.8249054],
+}
+
+pub fn IccProfile.default() -> IccProfile {
+    IccProfile {}
+}
+
+/// Parses a matrix/TRC ICC profile (`RGB ` or `GRAY`, PCS `XYZ `, `curv`/`para` TRCs,
+/// `rXYZ`/`gXYZ`/`bXYZ`/`kTRC`/`wtpt`). Returns `valid = false` for anything else.
+pub fn parse_icc_profile(data: [u8]) -> IccProfile {
+    let out: IccProfile = IccProfile.default()
+    if data.len() < 132 { return out }
+    if !cms_icc_tag_is(data, 36, "acsp") { return out }
+    if !cms_icc_tag_is(data, 20, "XYZ ") { return out }
+    let is_rgb: bool = cms_icc_tag_is(data, 16, "RGB ")
+    let is_gray: bool = cms_icc_tag_is(data, 16, "GRAY")
+    if !is_rgb && !is_gray { return out }
+    match icc_find_tag(data, "wtpt") {
+        .Some(loc) => {
+            let xyz: Option<[f32; 3]> = icc_parse_xyz(data, loc.0, loc.1)
+            if xyz is .Some(v) { out.white_xyz = v }
+        },
+        .None => {}
+    }
+    if is_gray {
+        match icc_parse_trc(data, "kTRC") {
+            .Some(trc) => {
+                out.is_gray = true
+                let second: Trc = trc.clone()
+                out.r_trc = trc
+                out.g_trc = second.clone()
+                out.b_trc = second
+                out.to_xyz_d50 = Matrix3x3.new(
+                    out.white_xyz[0].to_f64(), out.white_xyz[0].to_f64(), out.white_xyz[0].to_f64(),
+                    out.white_xyz[1].to_f64(), out.white_xyz[1].to_f64(), out.white_xyz[1].to_f64(),
+                    out.white_xyz[2].to_f64(), out.white_xyz[2].to_f64(), out.white_xyz[2].to_f64(),
+                )
+                out.valid = true
+            },
+            .None => {}
+        }
+        return out
+    }
+    let r_loc: Option<(u64, u64)> = icc_find_tag(data, "rXYZ")
+    let g_loc: Option<(u64, u64)> = icc_find_tag(data, "gXYZ")
+    let b_loc: Option<(u64, u64)> = icc_find_tag(data, "bXYZ")
+    if r_loc is .None || g_loc is .None || b_loc is .None { return out }
+    let r_xyz_opt: Option<[f32; 3]> = icc_parse_xyz(data, (r_loc ?? (0u64, 0u64)).0, (r_loc ?? (0u64, 0u64)).1)
+    let g_xyz_opt: Option<[f32; 3]> = icc_parse_xyz(data, (g_loc ?? (0u64, 0u64)).0, (g_loc ?? (0u64, 0u64)).1)
+    let b_xyz_opt: Option<[f32; 3]> = icc_parse_xyz(data, (b_loc ?? (0u64, 0u64)).0, (b_loc ?? (0u64, 0u64)).1)
+    if r_xyz_opt is .None || g_xyz_opt is .None || b_xyz_opt is .None { return out }
+    let r_xyz: [f32; 3] = r_xyz_opt ?? [0.0, 0.0, 0.0]
+    let g_xyz: [f32; 3] = g_xyz_opt ?? [0.0, 0.0, 0.0]
+    let b_xyz: [f32; 3] = b_xyz_opt ?? [0.0, 0.0, 0.0]
+    let r_trc: Option<Trc> = icc_parse_trc(data, "rTRC")
+    let g_trc: Option<Trc> = icc_parse_trc(data, "gTRC")
+    let b_trc: Option<Trc> = icc_parse_trc(data, "bTRC")
+    if r_trc is .None || g_trc is .None || b_trc is .None { return out }
+    out.r_trc = r_trc ?? Trc.default()
+    out.g_trc = g_trc ?? Trc.default()
+    out.b_trc = b_trc ?? Trc.default()
+    out.to_xyz_d50 = Matrix3x3.new(
+        r_xyz[0].to_f64(), g_xyz[0].to_f64(), b_xyz[0].to_f64(),
+        r_xyz[1].to_f64(), g_xyz[1].to_f64(), b_xyz[1].to_f64(),
+        r_xyz[2].to_f64(), g_xyz[2].to_f64(), b_xyz[2].to_f64(),
+    )
+    out.valid = true
+    out
+}
+
+// ── Tone mapping (libjxl lib/jxl/cms/tone_mapping.h) ─────────────────────────────────────────
+
+/// Rec.2408 tone mapper (libjxl `Rec2408ToneMapperBase::ToneMap`).
+pub fn rec2408_tone_map(mut rgb: [f32; 3], luminances: [f32; 3], source_peak: f32, target_peak: f32) {
+    let red_y: f32 = luminances[0]
+    let green_y: f32 = luminances[1]
+    let blue_y: f32 = luminances[2]
+    // libjxl's Rec2408ToneMapper uses TF_PQ(display_intensity_target = 1.0), i.e. the fast
+    // rational polynomial (with its non-zero value at 0), not the exact double base curve.
+    let pq_mastering_min: f32 = linear_to_pq_cms(1.0f32, 0.0f32)
+    let pq_mastering_max: f32 = linear_to_pq_cms(1.0f32, source_peak)
+    let pq_mastering_range: f32 = pq_mastering_max - pq_mastering_min
+    let inv_pq_mastering_range: f32 = 1.0f32 / pq_mastering_range
+    let min_lum: f32 = (linear_to_pq_cms(1.0f32, 0.0f32) - pq_mastering_min) * inv_pq_mastering_range
+    let max_lum: f32 = (linear_to_pq_cms(1.0f32, target_peak) - pq_mastering_min) * inv_pq_mastering_range
+    let ks: f32 = 1.5f32 * max_lum - 0.5f32
+    let inv_one_minus_ks: f32 = 1.0f32 / (1.0f32 - ks).max(1e-6f32)
+    let normalizer: f32 = source_peak / target_peak
+    let inv_target_peak: f32 = 1.0f32 / target_peak
+
+    let lum_rgb: f32 = red_y * rgb[0] + (green_y * rgb[1] + blue_y * rgb[2])
+    let luminance: f32 = source_peak * lum_rgb
+    let inv_eotf_lum: f32 = linear_to_pq_cms(1.0f32, luminance)
+    let normalized_pq: f32 = (inv_eotf_lum - pq_mastering_min) * inv_pq_mastering_range
+    let normalized_pq: f32 = if normalized_pq < 1.0f32 { normalized_pq } else { 1.0f32 }
+    let e2: f32 = if normalized_pq < ks {
+        normalized_pq
+    } else {
+        let t_b: f32 = (normalized_pq - ks) * inv_one_minus_ks
+        let t_b_2: f32 = t_b * t_b
+        let t_b_3: f32 = t_b_2 * t_b
+        let c1: f32 = 2.0f32 * t_b_3 + (-3.0f32 * t_b_2 + 1.0f32)
+        let c2: f32 = -2.0f32 * t_b_2 + t_b
+        let c2b: f32 = t_b_3 + c2
+        let c3: f32 = -2.0f32 * t_b_3 + 3.0f32 * t_b_2
+        c1 * ks + (c2b * (1.0f32 - ks) + c3 * max_lum)
+    }
+    let one_minus_e2: f32 = 1.0f32 - e2
+    let one_minus_e2_2: f32 = one_minus_e2 * one_minus_e2
+    let one_minus_e2_4: f32 = one_minus_e2_2 * one_minus_e2_2
+    let e3: f32 = min_lum * one_minus_e2_4 + e2
+    let e4: f32 = e3 * pq_mastering_range + pq_mastering_min
+    let d4: f32 = pq_to_linear(1.0f32, e4)
+    // bandage-ignore-next-line code-duplication -- same Rec2408 ratio/cap tail as icc_encode.blood's hash-stable synthesis path
+    let new_luminance: f32 = d4.clamp(0.0f32, target_peak)
+    let min_luminance: f32 = 1e-6f32
+    let use_cap: bool = luminance <= min_luminance
+    let ratio: f32 = new_luminance / luminance.max(min_luminance)
+    let cap: f32 = new_luminance * inv_target_peak
+    let multiplier: f32 = ratio * normalizer
+    for idx in 0..3 {
+        rgb[idx] = if use_cap { cap } else { rgb[idx] * multiplier }
+    }
+}
+
+/// HLG OOTF from `source_luminance` to `target_luminance` (libjxl `HlgOOTF_Base`).
+pub fn hlg_ootf(mut rgb: [f32; 3], luminances: [f32; 3], source_luminance: f32, target_luminance: f32) {
+    let gamma: f32 = 1.111f32.pow((target_luminance / source_luminance).log2())
+    let exponent: f32 = gamma - 1.0f32
+    if !(exponent < -0.01f32 || exponent > 0.01f32) { return }
+    let luminance: f32 = luminances[0] * rgb[0] + luminances[1] * rgb[1] + luminances[2] * rgb[2]
+    let ratio: f32 = if luminance <= 0.0 { 0.0 } else { luminance.pow(exponent) }
+    let ratio: f32 = if ratio < 1e9f32 { ratio } else { 1e9f32 }
+    rgb[0] *= ratio
+    rgb[1] *= ratio
+    rgb[2] *= ratio
+}
+
+/// Gamut mapping (libjxl `GamutMap`/`GamutMapScalar`).
+pub fn gamut_map(mut rgb: [f32; 3], luminances: [f32; 3], preserve_saturation: f32) {
+    let ly: f32 = luminances[0] * rgb[0] + (luminances[1] * rgb[1] + luminances[2] * rgb[2])
+    // bandage-ignore-next-line code-duplication -- same GamutMap as icc_encode.blood's hash-stable synthesis path
+    let gray_mix_saturation: f32 = 0.0
+    let gray_mix_luminance: f32 = 0.0
+    for idx in 0..3 {
+        let val: f32 = rgb[idx]
+        let val_minus_gray: f32 = val - ly
+        let inv_val_minus_gray: f32 = 1.0f32 / (if val_minus_gray == 0.0f32 { 1.0f32 } else { val_minus_gray })
+        let val_over: f32 = val * inv_val_minus_gray
+        if val_minus_gray < 0.0f32 {
+            gray_mix_saturation = gray_mix_saturation.max(val_over)
+        }
+        let lum_candidate: f32 = if val_minus_gray <= 0.0f32 {
+            gray_mix_saturation
+        } else {
+            val_over - inv_val_minus_gray
+        }
+        gray_mix_luminance = gray_mix_luminance.max(lum_candidate)
+    }
+    let gray_mix: f32 = (preserve_saturation * (gray_mix_saturation - gray_mix_luminance) + gray_mix_luminance).clamp(0.0f32, 1.0f32)
+    for idx in 0..3 {
+        let val: f32 = rgb[idx]
+        rgb[idx] = gray_mix * (ly - val) + val
+    }
+    let max_clr: f32 = 1.0f32.max(rgb[0]).max(rgb[1]).max(rgb[2])
+    let normalizer: f32 = 1.0f32 / max_clr
+    for idx in 0..3 { rgb[idx] *= normalizer }
+}
+
+/// Tone mapping configuration for one decode (libjxl `ToneMapStage` setup).
+@derive(Copy)
+pub struct ToneMap {
+    pub enabled: bool = false,
+    /// 1 = Rec.2408 (PQ source), 2 = HLG OOTF (HLG source).
+    pub mode: u32 = 0,
+    pub source_peak: f32 = 0.0,
+    pub target_peak: f32 = 0.0,
+    pub luminances: [f32; 3] = [0.2126, 0.7152, 0.0722],
+    pub to_intensity_target: f32 = 1.0,
+    pub from_desired_intensity_target: f32 = 1.0,
+    pub warrants_gamut_map: bool = false,
+}
+
+pub fn ToneMap.default() -> ToneMap {
+    ToneMap {}
+}
+
+pub fn ToneMap.apply(t: ToneMap, rgb: [f32; 3]) -> [f32; 3] {
+    if !t.enabled { return rgb }
+    let c: [f32; 3] = [
+        rgb[0] * t.to_intensity_target,
+        rgb[1] * t.to_intensity_target,
+        rgb[2] * t.to_intensity_target,
+    ]
+    if t.mode == 1 {
+        rec2408_tone_map(mut c, t.luminances, t.source_peak, t.target_peak)
+        gamut_map(mut c, t.luminances, 0.1f32)
+    } else if t.mode == 2 {
+        hlg_ootf(mut c, t.luminances, t.source_peak, t.target_peak)
+        if t.warrants_gamut_map {
+            gamut_map(mut c, t.luminances, 0.1f32)
+        }
+    }
+    [
+        c[0] * t.from_desired_intensity_target,
+        c[1] * t.from_desired_intensity_target,
+        c[2] * t.from_desired_intensity_target,
+    ]
+}
+
+/// Builds the tone mapping for `orig_tf`/`dest_tf` (stage_tone_mapping.cc).
+pub fn build_tone_mapping(orig_tf: TransferFunction, dest_tf: TransferFunction, orig_intensity_target: f32, desired_intensity_target: f32, luminances: [f32; 3]) -> ToneMap {
+    let tm: ToneMap = ToneMap {
+        enabled: false,
+        mode: 0,
+        source_peak: orig_intensity_target,
+        target_peak: desired_intensity_target,
+        luminances,
+        to_intensity_target: 1.0,
+        from_desired_intensity_target: 1.0,
+        warrants_gamut_map: false,
+    }
+    if desired_intensity_target == orig_intensity_target { return tm }
+    let orig_is_pq: bool = orig_tf is .PQ
+    let orig_is_hlg: bool = orig_tf is .HLG
+    let dest_is_pq: bool = dest_tf is .PQ
+    let dest_is_hlg: bool = dest_tf is .HLG
+    if orig_is_pq && desired_intensity_target < orig_intensity_target {
+        tm.enabled = true
+        tm.mode = 1
+    } else if orig_is_hlg && !dest_is_hlg {
+        tm.enabled = true
+        tm.mode = 2
+        let gamma: f32 = 1.111f32.pow((desired_intensity_target / orig_intensity_target).log2())
+        let exponent: f32 = gamma - 1.0
+        tm.warrants_gamut_map = exponent < -0.01
+    }
+    if dest_is_pq && tm.enabled {
+        tm.to_intensity_target = 10000.0f32 / orig_intensity_target
+        tm.from_desired_intensity_target = desired_intensity_target / 10000.0f32
+    }
+    tm
+}
+
+// ── Color transform ───────────────────────────────────────────────────────────────────────────
+
+priv fn cms_identity() -> Matrix3x3 {
+    Matrix3x3.new(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+}
+
+priv fn color_space_code(c: ColorSpace) -> u32 {
+    match c {
+        .RGB => 0u32,
+        .Gray => 1u32,
+        .XYB => 2u32,
+        .Unknown => 3u32,
+    }
+}
+
+priv fn white_point_code(w: WhitePoint) -> u32 {
+    match w {
+        .D65 => 0u32,
+        .Custom => 1u32,
+        .E => 2u32,
+        .DCI => 3u32,
+    }
+}
+
+priv fn primaries_code(p: Primaries) -> u32 {
+    match p {
+        .SRGB => 0u32,
+        .Custom => 1u32,
+        .BT2100 => 2u32,
+        .P3 => 3u32,
+    }
+}
+
+priv fn transfer_function_code(t: TransferFunction) -> u32 {
+    match t {
+        .BT709 => 0u32,
+        .Unknown => 1u32,
+        .Linear => 2u32,
+        .SRGB => 3u32,
+        .PQ => 4u32,
+        .DCI => 5u32,
+        .HLG => 6u32,
+    }
+}
+
+/// `ColorEncoding::SameColorSpace`: colour space, white point and primaries match.
+pub fn cms_same_color_space(a: ColorEncoding, b: ColorEncoding) -> bool {
+    if color_space_code(a.color_space) != color_space_code(b.color_space) { return false }
+    if white_point_code(a.white_point) != white_point_code(b.white_point) { return false }
+    if a.white_point is .Custom && (a.white.x != b.white.x || a.white.y != b.white.y) { return false }
+    if primaries_code(a.primaries) != primaries_code(b.primaries) { return false }
+    if a.primaries is .Custom {
+        for i in 0..3 {
+            if a.custom_primaries[i].x != b.custom_primaries[i].x
+                || a.custom_primaries[i].y != b.custom_primaries[i].y {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// libjxl `ColorEncoding::SameColorEncoding`: colour space, white point, primaries and transfer
+/// function match; ignoring rendering intent and ICC bytes. `want_icc` must also match.
+pub fn same_color_encoding(a: ColorEncoding, b: ColorEncoding) -> bool {
+    if a.want_icc != b.want_icc { return false }
+    if a.want_icc { return true }
+    if !cms_same_color_space(a, b) { return false }
+    if a.tf.have_gamma != b.tf.have_gamma { return false }
+    if a.tf.have_gamma { return a.tf.gamma == b.tf.gamma }
+    transfer_function_code(a.tf.transfer_function) == transfer_function_code(b.tf.transfer_function)
+}
+
+/// Luminance coefficients (row 1 of RGB-to-XYZ) for an encoding.
+pub fn encoding_luminances(c: ColorEncoding) -> [f32; 3] fails { Error } {
+    if c.color_space is .Gray { return [0.2126, 0.7152, 0.0722] }
+    if c.primaries is .SRGB && c.white_point is .D65 { return [0.2126, 0.7152, 0.0722] }
+    let pp: [(f32, f32); 3] = primaries_xy(c.primaries, c.custom_primaries)
+    let wp: (f32, f32) = white_point_xy(c.white_point, c.white)
+    let m: Matrix3x3 = primaries_to_xyz(
+        pp[0].0, pp[0].1, pp[1].0, pp[1].1, pp[2].0, pp[2].1, wp.0, wp.1,
+    )?
+    [m.m[3].to_f32(), m.m[4].to_f32(), m.m[5].to_f32()]
+}
+
+priv fn cms_tf_is_linear(c: ColorEncoding) -> bool {
+    !c.tf.have_gamma && c.tf.transfer_function is .Linear
+}
+
+/// libjxl's JxlCmsInit source shortcut: PQ/HLG, or sRGB when the destination is linear
+/// with the same color space (the source curve is then handled by libjxl's exact TF).
+priv fn cms_src_preprocessed(src: ColorEncoding, dst: ColorEncoding) -> bool {
+    if !src.tf.have_gamma && (src.tf.transfer_function is .PQ || src.tf.transfer_function is .HLG) {
+        return true
+    }
+    !src.tf.have_gamma && src.tf.transfer_function is .SRGB
+        && cms_tf_is_linear(dst)
+        && cms_same_color_space(src, dst)
+}
+
+/// libjxl's JxlCmsInit destination shortcut.
+priv fn cms_dst_postprocessed(src: ColorEncoding, dst: ColorEncoding, src_was_linear: bool) -> bool {
+    if !dst.tf.have_gamma && (dst.tf.transfer_function is .PQ || dst.tf.transfer_function is .HLG) {
+        return true
+    }
+    !dst.tf.have_gamma && dst.tf.transfer_function is .SRGB
+        && src_was_linear
+        && cms_same_color_space(src, dst)
+}
+
+/// Builds the sRGBish skcms parametric curve of a ColorEncoding as libjxl synthesizes it into
+/// an ICC profile (s15Fixed16 parameters).
+pub fn cms_trc_from_encoding(c: ColorEncoding) -> Trc {
+    if c.tf.have_gamma {
+        return Trc {
+            is_table: false,
+            g: cms_s15(1.0f32 / c.tf.gamma_value()),
+            a: 1.0f32,
+            b: 0.0f32,
+            c: 0.0f32,
+            d: 0.0f32,
+            e: 0.0f32,
+            f: 0.0f32,
+            table: Vec.new(),
+        }
+    }
+    match c.tf.transfer_function {
+        .SRGB => Trc {
+            is_table: false,
+            g: cms_s15(2.4f32),
+            a: cms_s15(1.0f32 / 1.055f32),
+            b: cms_s15(0.055f32 / 1.055f32),
+            c: cms_s15(1.0f32 / 12.92f32),
+            d: cms_s15(0.04045f32),
+            e: 0.0f32,
+            f: 0.0f32,
+            table: Vec.new(),
+        },
+        .BT709 => Trc {
+            is_table: false,
+            g: cms_s15(1.0f32 / 0.45f32),
+            a: cms_s15(1.0f32 / 1.099f32),
+            b: cms_s15(0.099f32 / 1.099f32),
+            c: cms_s15(1.0f32 / 4.5f32),
+            d: cms_s15(0.081f32),
+            e: 0.0f32,
+            f: 0.0f32,
+            table: Vec.new(),
+        },
+        .Linear => Trc {
+            is_table: false,
+            g: 1.0f32,
+            a: 1.0f32,
+            b: 0.0f32,
+            c: 1.0f32,
+            d: 0.0f32,
+            e: 0.0f32,
+            f: 0.0f32,
+            table: Vec.new(),
+        },
+        .DCI => Trc {
+            is_table: false,
+            g: cms_s15(2.6f32),
+            a: 1.0f32,
+            b: 0.0f32,
+            c: 1.0f32,
+            d: 0.0f32,
+            e: 0.0f32,
+            f: 0.0f32,
+            table: Vec.new(),
+        },
+        .PQ => Trc {
+            is_table: false,
+            g: 1.0f32,
+            a: 1.0f32,
+            b: 0.0f32,
+            c: 1.0f32,
+            d: 0.0f32,
+            e: 0.0f32,
+            f: 0.0f32,
+            table: Vec.new(),
+        },
+        .HLG => Trc {
+            is_table: false,
+            g: 1.0f32,
+            a: 1.0f32,
+            b: 0.0f32,
+            c: 1.0f32,
+            d: 0.0f32,
+            e: 0.0f32,
+            f: 0.0f32,
+            table: Vec.new(),
+        },
+        .Unknown => Trc {
+            is_table: false,
+            g: 2.399993896484375f32,
+            a: 0.9478607177734375f32,
+            b: 0.0521392822265625f32,
+            c: 0.077392578125f32,
+            d: 0.0404510498046875f32,
+            e: 0.0f32,
+            f: 0.0f32,
+            table: Vec.new(),
+        },
+    }
+}
+
+priv fn cms_s15(value: f32) -> f32 {
+    ((value * 65536.0f32).round()) / 65536.0f32
+}
+
+priv fn trc_is_identity(t: Trc) -> bool {
+    !t.is_table && t.g == 1.0f32 && t.a == 1.0f32 && t.b == 0.0f32 && t.c == 0.0f32
+        && t.d == 0.0f32 && t.e == 0.0f32 && t.f == 0.0f32
+}
+
+priv fn encoding_to_xyz_d50(c: ColorEncoding) -> Matrix3x3 fails { Error } {
+    let pp: [(f32, f32); 3] = primaries_xy(c.primaries, c.custom_primaries)
+    let wp: (f32, f32) = white_point_xy(c.white_point, c.white)
+    let m: Matrix3x3 = primaries_to_xyz_d50(
+        pp[0].0, pp[0].1, pp[1].0, pp[1].1, pp[2].0, pp[2].1, wp.0, wp.1,
+    )?
+    // libjxl passes ColorEncoding through a synthesized ICC profile whose colorants are
+    // s15Fixed16; match the same quantization.
+    cms_quantize_colorants(m)
+}
+
+priv fn cms_quantize_colorants(m: Matrix3x3) -> Matrix3x3 {
+    let out: Matrix3x3 = Matrix3x3.new(
+        ((m.m[0].to_f32() * 65536.0f32).round() / 65536.0f32).to_f64(),
+        ((m.m[1].to_f32() * 65536.0f32).round() / 65536.0f32).to_f64(),
+        ((m.m[2].to_f32() * 65536.0f32).round() / 65536.0f32).to_f64(),
+        ((m.m[3].to_f32() * 65536.0f32).round() / 65536.0f32).to_f64(),
+        ((m.m[4].to_f32() * 65536.0f32).round() / 65536.0f32).to_f64(),
+        ((m.m[5].to_f32() * 65536.0f32).round() / 65536.0f32).to_f64(),
+        ((m.m[6].to_f32() * 65536.0f32).round() / 65536.0f32).to_f64(),
+        ((m.m[7].to_f32() * 65536.0f32).round() / 65536.0f32).to_f64(),
+        ((m.m[8].to_f32() * 65536.0f32).round() / 65536.0f32).to_f64(),
+    )
+    out
+}
+
+/// A reusable colour transform: optional source TRC(s), linear-RGB matrix, tone mapping and
+/// destination transfer function.
+pub struct CmsTransform {
+    pub enabled: bool = false,
+    pub src_channels: u64 = 3,
+    pub dst_channels: u64 = 3,
+    pub src_is_curve: bool = false,
+    pub src_tf: Tf = Tf.Gamma { g: 1.0 },
+    pub src_r: Trc = Trc.default(),
+    pub src_g: Trc = Trc.default(),
+    pub src_b: Trc = Trc.default(),
+    pub src_use_skcms: bool = false,
+    pub src_curve: Trc = Trc.default(),
+    pub dst_tf: Tf = Tf.Gamma { g: 1.0 },
+    pub dst_use_skcms: bool = false,
+    pub dst_curve: Trc = Trc.default(),
+    pub matrix: Matrix3x3 = Matrix3x3.new(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+    pub luminances: [f32; 3] = [0.2126, 0.7152, 0.0722],
+    pub tone: ToneMap = ToneMap.default(),
+}
+
+pub fn CmsTransform.default() -> CmsTransform {
+    CmsTransform {}
+}
+
+/// Transforms one RGB (or gray, via r) pixel from the source to the destination encoding.
+pub fn CmsTransform.transform_rgb(t: CmsTransform, r: f32, g: f32, b: f32) -> [f32; 3] {
+    if !t.enabled { return [r, g, b] }
+    let linear: [f32; 3] = [0.0, 0.0, 0.0]
+    if t.src_is_curve {
+        if t.src_channels == 1 {
+            linear[0] = t.src_r.eval_skcms(r)
+            linear[1] = linear[0]
+            linear[2] = linear[0]
+        } else {
+            linear[0] = t.src_r.eval_skcms(r)
+            linear[1] = t.src_g.eval_skcms(g)
+            linear[2] = t.src_b.eval_skcms(b)
+        }
+    } else if t.src_use_skcms {
+        if t.src_channels == 1 {
+            linear[0] = t.src_curve.eval_skcms(r)
+            linear[1] = linear[0]
+            linear[2] = linear[0]
+        } else {
+            linear[0] = t.src_curve.eval_skcms(r)
+            linear[1] = t.src_curve.eval_skcms(g)
+            linear[2] = t.src_curve.eval_skcms(b)
+        }
+    } else if t.src_channels == 1 {
+        let v: [f32; 3] = tf_to_linear(t.src_tf, r, r, r)
+        linear[0] = v[0]
+        linear[1] = v[0]
+        linear[2] = v[0]
+    } else {
+        let v: [f32; 3] = tf_to_linear(t.src_tf, r, g, b)
+        linear[0] = v[0]
+        linear[1] = v[1]
+        linear[2] = v[2]
+    }
+
+    let dst_linear: [f32; 3] = [0.0, 0.0, 0.0]
+    if t.src_channels == 1 && t.dst_channels == 1 {
+        dst_linear[0] = linear[0]
+        dst_linear[1] = linear[0]
+        dst_linear[2] = linear[0]
+    } else if t.dst_channels == 1 {
+        let lum: f32 = t.luminances[0] * linear[0] + t.luminances[1] * linear[1] + t.luminances[2] * linear[2]
+        dst_linear[0] = lum
+        dst_linear[1] = lum
+        dst_linear[2] = lum
+    } else {
+        // For a 1-channel source this uses only column 0 of `matrix`.
+        let v: [f64; 3] = mul_3x3_vector(t.matrix, [
+            linear[0].to_f64(),
+            if t.src_channels == 1 { 0.0 } else { linear[1].to_f64() },
+            if t.src_channels == 1 { 0.0 } else { linear[2].to_f64() },
+        ])
+        dst_linear[0] = v[0].to_f32()
+        dst_linear[1] = v[1].to_f32()
+        dst_linear[2] = v[2].to_f32()
+    }
+
+    let mapped: [f32; 3] = t.tone.apply(dst_linear)
+    let enc: [f32; 3] = if t.dst_use_skcms {
+        [
+            t.dst_curve.eval_skcms(mapped[0]),
+            t.dst_curve.eval_skcms(mapped[1]),
+            t.dst_curve.eval_skcms(mapped[2]),
+        ]
+    } else {
+        match t.dst_tf {
+            .Pq { intensity_target } => [
+                linear_to_pq_cms(intensity_target, mapped[0]),
+                linear_to_pq_cms(intensity_target, mapped[1]),
+                linear_to_pq_cms(intensity_target, mapped[2]),
+            ],
+            other => tf_apply(other, mapped[0], mapped[1], mapped[2]),
+        }
+    }
+    if t.dst_channels == 1 {
+        [enc[0], enc[0], enc[0]]
+    } else {
+        enc
+    }
+}
+
+/// Builds a transform from an encoding (or an ICC profile when `src_icc` is non-empty) to
+/// `dst`. `color_changed` selects the destination intensity target used by libjxl's CMS path.
+pub fn build_cms_transform(src: ColorEncoding, src_icc: [u8], dst: ColorEncoding, orig_intensity_target: f32, desired_intensity_target: f32, color_changed: bool) -> CmsTransform fails { Error } {
+    let orig_peak: f32 = orig_intensity_target
+    let desired: f32 = if desired_intensity_target > 0.0 { desired_intensity_target } else { orig_peak }
+    let dst_is_gray: bool = dst.color_space is .Gray
+    let dst_luminances: [f32; 3] = encoding_luminances(dst)?
+    let dst_tf_intensity: f32 = if color_changed { desired } else { orig_peak }
+    let dst_tf: Tf = tf_from_encoding(dst.tf, dst_tf_intensity, dst_luminances)?
+    let tone: ToneMap = build_tone_mapping(
+        src.tf.transfer_function,
+        dst.tf.transfer_function,
+        orig_peak,
+        desired,
+        dst_luminances,
+    )
+    let out: CmsTransform = CmsTransform {
+        enabled: false,
+        src_channels: 3,
+        dst_channels: if dst_is_gray { 1 } else { 3 },
+        src_is_curve: false,
+        src_tf: Tf.Gamma { g: 1.0 },
+        src_r: Trc.default(),
+        src_g: Trc.default(),
+        src_b: Trc.default(),
+        src_use_skcms: false,
+        src_curve: Trc.default(),
+        dst_tf,
+        dst_use_skcms: false,
+        dst_curve: Trc.default(),
+        matrix: cms_identity(),
+        luminances: dst_luminances,
+        tone,
+    }
+    let src_is_icc: bool = src_icc.len() > 0
+    let profile: IccProfile = if src_is_icc { parse_icc_profile(src_icc) } else { IccProfile.default() }
+    let src_is_gray: bool = if src_is_icc {
+        if !profile.valid { return out }
+        profile.is_gray
+    } else {
+        src.color_space is .Gray
+    }
+    out.src_channels = if src_is_gray { 1 } else { 3 }
+    if out.src_channels != out.dst_channels {
+        // libjxl skips the CMS when mixing gray and RGB; the planes are channel-expanded or
+        // contracted without a colour transform.
+        return out
+    }
+    let tone_enabled: bool = out.tone.enabled
+    let src_pre: bool = cms_src_preprocessed(src, dst)
+    if src_is_icc {
+        out.src_is_curve = true
+        out.src_r = profile.r_trc
+        out.src_g = profile.g_trc
+        out.src_b = profile.b_trc
+        if src_is_gray || dst_is_gray {
+            out.matrix = cms_identity()
+        } else {
+            let dst_m: Matrix3x3 = encoding_to_xyz_d50(dst)?
+            let inv_dst: Matrix3x3 = inv_3x3_matrix(dst_m)?
+            out.matrix = mul_3x3_matrix(inv_dst, profile.to_xyz_d50)
+        }
+    } else {
+        let src_luminances: [f32; 3] = encoding_luminances(src)?
+        out.src_tf = tf_from_encoding(src.tf, orig_peak, src_luminances)?
+        if !tone_enabled && !src_pre {
+            out.src_use_skcms = true
+            out.src_curve = cms_trc_from_encoding(src)
+        }
+        if src_is_gray || dst_is_gray {
+            out.matrix = cms_identity()
+        } else if same_color_encoding(src, dst) {
+            out.matrix = cms_identity()
+        } else {
+            let src_m: Matrix3x3 = encoding_to_xyz_d50(src)?
+            let dst_m: Matrix3x3 = encoding_to_xyz_d50(dst)?
+            let inv_dst: Matrix3x3 = inv_3x3_matrix(dst_m)?
+            out.matrix = mul_3x3_matrix(inv_dst, src_m)
+        }
+    }
+    // Destination curve: libjxl postprocesses PQ/HLG and same-colorspace sRGB; everything else
+    // goes through skcms' inverse parametric curve with approximate pow.
+    let src_linear_for_dst: bool = tone_enabled || cms_tf_is_linear(src) || src_pre
+    let dst_post: bool = cms_dst_postprocessed(src, dst, src_linear_for_dst)
+    if !dst_post {
+        let inv: Trc = cms_trc_from_encoding(dst).invert_skcms()
+        if !trc_is_identity(inv) {
+            out.dst_use_skcms = true
+            out.dst_curve = inv
+        }
+    }
+    out.enabled = color_changed || tone_enabled
+    out
+}
+
+/// Applies the transform to colour planes in place. When only the channel layout differs
+/// (gray <-> RGB), grayscale planes are replicated and RGB planes are left for the caller to
+/// select channel 0, matching libjxl's CMS-less mixing path.
+pub fn CmsTransform.apply_planes(t: CmsTransform, mut color: Vec<ImageF32>) -> () {
+    if color.len() == 0 { return }
+    if t.src_channels != t.dst_channels {
+        if t.src_channels == 1 && t.dst_channels == 3 {
+            let p: ImageF32 = color[0].clone()
+            color.push(p.clone())
+            color.push(p)
+        }
+        return
+    }
+    if !t.enabled { return }
+    let n: u64 = color[0].width * color[0].height
+    if t.src_channels == 1 {
+        for i in 0..n {
+            let v: f32 = color[0].data[i]
+            let o: [f32; 3] = t.transform_rgb(v, v, v)
+            color[0].data[i] = o[0]
+        }
+        return
+    }
+    if color.len() < 3 { return }
+    for i in 0..n {
+        let o: [f32; 3] = t.transform_rgb(color[0].data[i], color[1].data[i], color[2].data[i])
+        color[0].data[i] = o[0]
+        color[1].data[i] = o[1]
+        color[2].data[i] = o[2]
+    }
+}
+
+namespace jxl

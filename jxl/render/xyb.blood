@@ -11,6 +11,7 @@ pub struct OutputColorInfo {
     pub intensity_target: f32,
     pub opsin: OpsinInverseMatrix,
     pub tf: Tf,
+    pub tone: ToneMap = ToneMap.default(),
 }
 
 pub fn Matrix3x3.from_flat_f32(m: [f32; 9]) -> Matrix3x3 {
@@ -40,46 +41,74 @@ priv fn srgb_luminance_matrix() -> Matrix3x3 {
 pub fn output_color_info_from_header(header: FileHeader) -> OutputColorInfo fails { Error } {
     let intensity_target: f32 = header.image_metadata.tone_mapping.intensity_target
     let ce: ColorEncoding = header.image_metadata.color_encoding
-    let opsin: OpsinInverseMatrix = header.transform_data.opsin_inverse_matrix
-    let luminances: [f32; 3] = SRGB_LUMINANCES
-
     if ce.want_icc {
+        let opsin: OpsinInverseMatrix = header.transform_data.opsin_inverse_matrix
         if ce.color_space is .Gray {
             let inv: Matrix3x3 = mul_3x3_matrix(srgb_luminance_matrix(), Matrix3x3.from_flat_f32(opsin.inverse_matrix))
             opsin.inverse_matrix = inv.to_flat_f32()
         }
         // jxl-rs OutputColorInfo falls back to linear sRGB for float output when the embedded
         // profile is an ICC (can_output_to() is false); libjxl djxl matches this.
-        return OutputColorInfo { luminances: SRGB_LUMINANCES, intensity_target, opsin, tf: Tf.Gamma { g: 1.0 } }
+        return OutputColorInfo { luminances: SRGB_LUMINANCES, intensity_target, opsin, tf: Tf.Gamma { g: 1.0 }, tone: ToneMap.default() }
     }
+    output_color_info_for_encoding(header, ce, intensity_target)?
+}
 
-    if ce.color_space is .XYB {
-        return OutputColorInfo { luminances: SRGB_LUMINANCES, intensity_target, opsin, tf: Tf.Srgb }
+/// Builds output colour info for an explicit requested encoding (libjxl
+/// `OutputEncodingInfo::SetColorEncoding`). `tf_intensity_target` is the intensity target used
+/// to scale PQ/HLG output.
+pub fn output_color_info_for_encoding(header: FileHeader, dst: ColorEncoding, tf_intensity_target: f32) -> OutputColorInfo fails { Error } {
+    let intensity_target: f32 = header.image_metadata.tone_mapping.intensity_target
+    let opsin: OpsinInverseMatrix = header.transform_data.opsin_inverse_matrix
+    let luminances: [f32; 3] = SRGB_LUMINANCES
+
+    if dst.color_space is .XYB {
+        return OutputColorInfo { luminances: SRGB_LUMINANCES, intensity_target, opsin, tf: Tf.Srgb, tone: ToneMap.default() }
     }
 
     let inverse_matrix: Matrix3x3 = Matrix3x3.from_flat_f32(opsin.inverse_matrix)
-    if ce.color_space is .Gray {
+    if dst.color_space is .Gray {
         inverse_matrix = mul_3x3_matrix(srgb_luminance_matrix(), inverse_matrix)
-    } else {
-        if !(ce.primaries is .SRGB) || !(ce.white_point is .D65) {
-            let sp: [(f32, f32); 3] = primaries_xy(Primaries.SRGB, [CustomXY.default(), CustomXY.default(), CustomXY.default()])
-            let wsrgb: (f32, f32) = white_point_xy(WhitePoint.D65, CustomXY.default())
-            let srgb_to_xyzd50: Matrix3x3 = primaries_to_xyz_d50(sp[0].0, sp[0].1, sp[1].0, sp[1].1, sp[2].0, sp[2].1, wsrgb.0, wsrgb.1)?
-            let pp: [(f32, f32); 3] = primaries_xy(ce.primaries, ce.custom_primaries)
-            let wp: (f32, f32) = white_point_xy(ce.white_point, ce.white)
-            let original_to_xyz: Matrix3x3 = primaries_to_xyz(pp[0].0, pp[0].1, pp[1].0, pp[1].1, pp[2].0, pp[2].1, wp.0, wp.1)?
-            luminances = [original_to_xyz.m[3].to_f32(), original_to_xyz.m[4].to_f32(), original_to_xyz.m[5].to_f32()]
-            let adapt: Matrix3x3 = adapt_to_xyz_d50(wp.0, wp.1)?
-            let original_to_xyzd50: Matrix3x3 = mul_3x3_matrix(adapt, original_to_xyz)
-            let xyzd50_to_original: Matrix3x3 = inv_3x3_matrix(original_to_xyzd50)?
-            let srgb_to_original: Matrix3x3 = mul_3x3_matrix(xyzd50_to_original, srgb_to_xyzd50)
-            inverse_matrix = mul_3x3_matrix(srgb_to_original, inverse_matrix)
-        }
+    } else if !(dst.primaries is .SRGB) || !(dst.white_point is .D65) {
+        let sp: [(f32, f32); 3] = primaries_xy(Primaries.SRGB, [CustomXY.default(), CustomXY.default(), CustomXY.default()])
+        let wsrgb: (f32, f32) = white_point_xy(WhitePoint.D65, CustomXY.default())
+        let srgb_to_xyzd50: Matrix3x3 = primaries_to_xyz_d50(sp[0].0, sp[0].1, sp[1].0, sp[1].1, sp[2].0, sp[2].1, wsrgb.0, wsrgb.1)?
+        let pp: [(f32, f32); 3] = primaries_xy(dst.primaries, dst.custom_primaries)
+        let wp: (f32, f32) = white_point_xy(dst.white_point, dst.white)
+        let original_to_xyz: Matrix3x3 = primaries_to_xyz(pp[0].0, pp[0].1, pp[1].0, pp[1].1, pp[2].0, pp[2].1, wp.0, wp.1)?
+        luminances = [original_to_xyz.m[3].to_f32(), original_to_xyz.m[4].to_f32(), original_to_xyz.m[5].to_f32()]
+        let adapt: Matrix3x3 = adapt_to_xyz_d50(wp.0, wp.1)?
+        let original_to_xyzd50: Matrix3x3 = mul_3x3_matrix(adapt, original_to_xyz)
+        let xyzd50_to_original: Matrix3x3 = inv_3x3_matrix(original_to_xyzd50)?
+        let srgb_to_original: Matrix3x3 = mul_3x3_matrix(xyzd50_to_original, srgb_to_xyzd50)
+        inverse_matrix = mul_3x3_matrix(srgb_to_original, inverse_matrix)
     }
 
-    let tf: Tf = tf_from_encoding(ce.tf, intensity_target, luminances)?
+    let tf: Tf = tf_from_encoding(dst.tf, tf_intensity_target, luminances)?
     opsin.inverse_matrix = inverse_matrix.to_flat_f32()
-    OutputColorInfo { luminances, intensity_target, opsin, tf }
+    OutputColorInfo { luminances, intensity_target, opsin, tf, tone: ToneMap.default() }
+}
+
+/// Output colour info for a decode: the default output encoding, or the requested encoding
+/// plus optional tone mapping (libjxl `OutputEncodingInfo` + `ToneMapStage`).
+pub fn output_color_info_for(header: FileHeader, dst: ColorEncoding, color_changed: bool, desired_intensity_target: f32) -> OutputColorInfo fails { Error } {
+    let orig_peak: f32 = header.image_metadata.tone_mapping.intensity_target
+    let desired: f32 = if desired_intensity_target > 0.0 { desired_intensity_target } else { orig_peak }
+    let info: OutputColorInfo = if color_changed {
+        output_color_info_for_encoding(header, dst, desired)?
+    } else {
+        output_color_info_from_header(header)?
+    }
+    if desired != orig_peak {
+        info.tone = build_tone_mapping(
+            header.image_metadata.color_encoding.tf.transfer_function,
+            dst.tf.transfer_function,
+            orig_peak,
+            desired,
+            info.luminances,
+        )
+    }
+    info
 }
 
 /// Precomputed per-frame constants for XYB conversion.
@@ -138,8 +167,18 @@ pub fn xyb_to_linear_rgb(p: XybParams, x: f32, y: f32, b: f32) -> [f32; 3] {
     [r, g, b2]
 }
 
+/// Applies tone mapping (when enabled) and the output transfer function to linear RGB.
+priv fn xyb_apply_output(info: OutputColorInfo, lin: [f32; 3]) -> [f32; 3] {
+    if !info.tone.enabled {
+        return tf_apply(info.tf, lin[0], lin[1], lin[2])
+    }
+    let mapped: [f32; 3] = info.tone.apply(lin)
+    tf_apply(info.tf, mapped[0], mapped[1], mapped[2])
+}
+
 /// Transfer-function dispatch kind: 0 = sRGB, 1 = BT.709, 2 = gamma 1.0, 3 = generic scalar TF.
 priv fn tf_kind_of(info: OutputColorInfo) -> u32 {
+    if info.tone.enabled { return 3u32 }
     match info.tf {
         .Srgb => 0u32,
         .Bt709 => 1u32,
@@ -233,7 +272,7 @@ priv fn xyb_band_flat(channels: Vec<ImageF32>, start: u64, len: u64, params: Xyb
     // Scalar tail (and the whole band for the non-vectorized transfer functions).
     for i in x..len {
         let lin: [f32; 3] = xyb_to_linear_rgb(params, channels[0].data[start + i], channels[1].data[start + i], channels[2].data[start + i])
-        let out: [f32; 3] = tf_apply(info.tf, lin[0], lin[1], lin[2])
+        let out: [f32; 3] = xyb_apply_output(info, lin)
         flat[i] = out[0]
         flat[len + i] = out[1]
         flat[2 * len + i] = out[2]
@@ -262,7 +301,7 @@ priv fn xyb_convert_inplace(mut c0: [f32], mut c1: [f32], mut c2: [f32], params:
     }
     for i in x..len {
         let lin: [f32; 3] = xyb_to_linear_rgb(params, c0[i], c1[i], c2[i])
-        let out: [f32; 3] = tf_apply(info.tf, lin[0], lin[1], lin[2])
+        let out: [f32; 3] = xyb_apply_output(info, lin)
         c0[i] = out[0]
         c1[i] = out[1]
         c2[i] = out[2]
@@ -295,7 +334,7 @@ pub fn xyb_interleave_range(mut dst: [f32], c0: [f32], c1: [f32], c2: [f32], sta
     }
     for i in x..len {
         let lin: [f32; 3] = xyb_to_linear_rgb(params, c0[start + i], c1[start + i], c2[start + i])
-        let out: [f32; 3] = tf_apply(info.tf, lin[0], lin[1], lin[2])
+        let out: [f32; 3] = xyb_apply_output(info, lin)
         let d: u64 = i * 3
         dst[d] = out[0]
         dst[d + 1] = out[1]

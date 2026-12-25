@@ -462,3 +462,91 @@ test "decode exposes synthesized output ICC and original ICC" {
         assert hex_encode(std.crypto.sha256(gimg.orig_icc.view_of())) == "3f62598dfd40d6642ca5fd962559bb6615af15448a57a3972a4089c109e62fbd"
     }
 }
+
+test "decode honors requested output color encoding" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Requesting the file's own output encoding stays bit-identical.
+        let grad: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("gradient_lossless.jxl"))?
+        let grad_file: File = parse_jxl_file(grad.view_of())?
+        let default_grad: DecodedImageF32 = decode_codestream_f32_with_options(grad_file.codestream.view_of(), DecodeOptions.default())?
+        let srgb: ColorEncoding = parse_color_space_description("sRGB") ?? ColorEncoding.default()
+        let same_grad: DecodedImageF32 = decode_codestream_f32_with_options(grad_file.codestream.view_of(), DecodeOptions {
+            output_color: srgb,
+            use_output_color: true,
+        })?
+        assert default_grad.channels == same_grad.channels && default_grad.data.len() == same_grad.data.len()
+        for i in 0..default_grad.data.len() { assert default_grad.data[i] == same_grad.data[i] }
+
+        let path: str = decoder_testdata_path("corpus/jxl/features/hdr_pq_test.jxl")
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            let _ = dbg("skipping output colour encoding test: testdata/corpus not fetched")
+            return
+        }
+        let data: Vec<u8> = std.sys.Fs.read(path)?
+        let jf: File = parse_jxl_file(data.view_of())?
+        let default_img: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions.default())?
+        let converted: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions {
+            output_color: srgb,
+            use_output_color: true,
+        })?
+        assert default_img.channels == 3 && converted.channels == 3
+        let base: u64 = (400 * 1024 + 400) * 3
+        // libjxl djxl --color_space=RGB_D65_SRG_Per_SRG at (400, 400).
+        assert (default_img.data[base] - 0.49951124f32).abs() < 1e-5f32
+        assert (converted.data[base] - 0.09444046f32).abs() < 1e-4f32
+        assert (converted.data[base] - default_img.data[base]).abs() > 0.01f32
+        // An ignored option field does not change the default decode.
+        let ignored: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions {
+            output_color: srgb,
+            use_output_color: false,
+        })?
+        for i in 0..default_img.data.len() { assert default_img.data[i] == ignored.data[i] }
+
+        // Embedded grayscale ICC -> sRGB expands to three colour channels (plus alpha).
+        let icc_path: str = decoder_testdata_path("corpus/jxl/features/with_icc.jxl")
+        let icc_exists: bool = try { std.sys.Fs.exists(icc_path)? } catch { std.sys.IoError { .. } => false }
+        if icc_exists {
+            let icc_data: Vec<u8> = std.sys.Fs.read(icc_path)?
+            let icc_file: File = parse_jxl_file(icc_data.view_of())?
+            let gray_def: DecodedImageF32 = decode_codestream_f32_with_options(icc_file.codestream.view_of(), DecodeOptions.default())?
+            let gray_rgb: DecodedImageF32 = decode_codestream_f32_with_options(icc_file.codestream.view_of(), DecodeOptions {
+                output_color: srgb,
+                use_output_color: true,
+            })?
+            assert gray_def.channels == 2
+            assert gray_rgb.channels == 4
+            assert gray_rgb.width == gray_def.width && gray_rgb.height == gray_def.height
+        }
+    }
+}
+
+test "decode honors desired intensity target" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let path: str = decoder_testdata_path("corpus/jxl/features/hdr_pq_test.jxl")
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            let _ = dbg("skipping desired intensity target test: testdata/corpus not fetched")
+            return
+        }
+        let data: Vec<u8> = std.sys.Fs.read(path)?
+        let jf: File = parse_jxl_file(data.view_of())?
+        let default_img: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions.default())?
+        let option_default: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions {
+            desired_intensity_target: 0.0f32,
+        })?
+        for i in 0..default_img.data.len() { assert default_img.data[i] == option_default.data[i] }
+        let toned: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions {
+            desired_intensity_target: 100.0f32,
+        })?
+        let base: u64 = (400 * 1024 + 400) * 3
+        // libjxl djxl --display_nits=100 at (400, 400).
+        assert (toned.data[base] - 0.43132335f32).abs() < 1e-4f32
+        assert (toned.data[base] - default_img.data[base]).abs() > 0.05f32
+        // Negative values are ignored like libjxl.
+        let negative: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions {
+            desired_intensity_target: -1.0f32,
+        })?
+        for i in 0..default_img.data.len() { assert default_img.data[i] == negative.data[i] }
+    }
+}

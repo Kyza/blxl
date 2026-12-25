@@ -102,7 +102,6 @@ pub fn alpha_premultiplied_in(metadata: ImageMetadata) -> bool {
 }
 
 /// Decoder options (a subset of libjxl's JxlDecoder options).
-@derive(Copy)
 pub struct DecodeOptions {
     /// Return straight (unpremultiplied) color channels when the file's first alpha
     /// channel is marked associated (`JxlDecoderSetUnpremultiplyAlpha`).
@@ -117,6 +116,26 @@ pub struct DecodeOptions {
     /// Blend layers onto a canvas (`JxlDecoderSetCoalescing`, default true). When false,
     /// each visible frame is returned separately at its own size and origin.
     pub coalescing: bool = true,
+    /// Requested output colour encoding, applied when `use_output_color` is true
+    /// (`JxlDecoderSetOutputColorProfile`/`JxlDecoderSetPreferredColorProfile`).
+    pub output_color: ColorEncoding = ColorEncoding.default(),
+    /// Apply `output_color` as the output colour encoding.
+    pub use_output_color: bool = false,
+    /// Desired display peak luminance in nits for tone mapping; 0 = use the file's target
+    /// (`JxlDecoderSetDesiredIntensityTarget`).
+    pub desired_intensity_target: f32 = 0.0,
+}
+
+/// Output colour configuration threaded through the decoder state.
+pub struct DecodeColorSettings {
+    pub use_output_color: bool = false,
+    pub output_color: ColorEncoding = ColorEncoding.default(),
+    pub desired_intensity_target: f32 = 0.0,
+    pub embedded_icc: Vec<u8> = Vec.new(),
+}
+
+pub fn DecodeColorSettings.default() -> DecodeColorSettings {
+    DecodeColorSettings {}
 }
 
 pub fn DecodeOptions.default() -> DecodeOptions {
@@ -414,6 +433,7 @@ pub struct DecodeState {
     pub downsampling_shift: u64,
     pub render_spotcolors: bool,
     pub coalescing: bool,
+    pub color: DecodeColorSettings = DecodeColorSettings.default(),
 }
 
 /// Decodes a bare JPEG XL codestream into 8-bit samples (first visible frame).
@@ -424,11 +444,11 @@ pub fn decode_codestream(data: [u8]) -> DecodedImage needs { std.tasks.Tasks } f
 
 /// Decodes every visible frame of a bare JPEG XL codestream into coalesced float samples.
 pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
-    decode_codestream_f32_shifted(data, 0, true, true)?
+    decode_codestream_f32_shifted(data, 0, true, true, DecodeColorSettings.default())?
 }
 
 /// Decodes every visible frame at 1/2^downsampling_shift resolution.
-priv fn decode_codestream_f32_shifted(data: [u8], downsampling_shift: u64, render_spotcolors: bool, coalescing: bool) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+priv fn decode_codestream_f32_shifted(data: [u8], downsampling_shift: u64, render_spotcolors: bool, coalescing: bool, color_settings: DecodeColorSettings) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
     let br: BitReader = BitReader.new(data)
     let file: FileHeader = read_file_header(mut br)?
     let embedded_icc: Vec<u8> = if file.image_metadata.color_encoding.want_icc {
@@ -440,6 +460,12 @@ priv fn decode_codestream_f32_shifted(data: [u8], downsampling_shift: u64, rende
     }
     let original_ce: ColorEncoding = file.image_metadata.color_encoding
     let output_ce: ColorEncoding = output_color_encoding(file)
+    let settings: DecodeColorSettings = DecodeColorSettings {
+        use_output_color: color_settings.use_output_color,
+        output_color: color_settings.output_color,
+        desired_intensity_target: color_settings.desired_intensity_target,
+        embedded_icc: embedded_icc.clone(),
+    }
     let replaced_output: bool = !can_output_to_color_encoding(original_ce) && file.image_metadata.xyb_encoded
     let orig_icc: Vec<u8> = if original_ce.want_icc {
         embedded_icc.clone()
@@ -486,6 +512,7 @@ priv fn decode_codestream_f32_shifted(data: [u8], downsampling_shift: u64, rende
         downsampling_shift,
         render_spotcolors,
         coalescing,
+        color: settings,
     }
 
     while true {
@@ -553,11 +580,17 @@ pub fn unpremultiply_alpha_image(move img: DecodedImageF32, color_channels: u64,
 /// spot-colour rendering like `--norender_spotcolors`).
 pub fn decode_codestream_f32_with_options(data: [u8], options: DecodeOptions) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
     if options.downsampling_shift > 3 { fail Error.DownsampleTooHigh }
+    let settings: DecodeColorSettings = DecodeColorSettings {
+        use_output_color: options.use_output_color,
+        output_color: options.output_color,
+        desired_intensity_target: options.desired_intensity_target,
+        embedded_icc: Vec.new(),
+    }
     let img: DecodedImageF32 = if options.num_threads < 0 {
-        decode_codestream_f32_shifted(data, options.downsampling_shift, options.render_spotcolors, options.coalescing)?
+        decode_codestream_f32_shifted(data, options.downsampling_shift, options.render_spotcolors, options.coalescing, settings)?
     } else {
         let limit: u64 = effective_worker_limit(options.num_threads, std.tasks.Tasks.width())
-        provide { LimitedTasks(limit) } { decode_codestream_f32_shifted(data, options.downsampling_shift, options.render_spotcolors, options.coalescing)? }
+        provide { LimitedTasks(limit) } { decode_codestream_f32_shifted(data, options.downsampling_shift, options.render_spotcolors, options.coalescing, settings)? }
     }
     if !options.unpremultiply_alpha || !img.alpha_premultiplied { return img }
     let br: BitReader = BitReader.new(data)
@@ -601,6 +634,7 @@ pub fn decode_preview_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks
         downsampling_shift: 0,
         render_spotcolors: true,
         coalescing: true,
+        color: DecodeColorSettings.default(),
     }
     for _ in 0..4 { st.lf_frames.push(Vec.new()) }
     finish_frame(file, pfh, mut planes, mut st)?
@@ -886,6 +920,17 @@ priv fn append_frame_output(mut st: DecodeState, mut frame_img: DecodedImageF32,
     st.channels = frame_img.channels
 }
 
+/// Effective output colour encoding for the decode settings and whether it differs from the
+/// file's default output encoding.
+pub fn output_encoding_for_settings(file: FileHeader, settings: DecodeColorSettings) -> (ColorEncoding, bool) {
+    let base: ColorEncoding = output_color_encoding(file)
+    if settings.use_output_color && !same_color_encoding(settings.output_color, base) {
+        (settings.output_color, true)
+    } else {
+        (base, false)
+    }
+}
+
 /// Stores reference/LF frames and appends a visible coalesced frame to the output.
 priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes, mut st: DecodeState) -> () needs { std.tasks.Tasks } fails { Error } {
     let metadata: ImageMetadata = file.image_metadata
@@ -918,19 +963,34 @@ priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes,
 
     let visible: bool = fh.is_visible()
     let save_after_ct: bool = st.coalescing && fh.can_be_referenced && !fh.save_before_ct
+    let (out_ce, color_changed) = output_encoding_for_settings(file, st.color)
+    let info: OutputColorInfo = output_color_info_for(file, out_ce, color_changed, st.color.desired_intensity_target)?
+    let cms: CmsTransform = if !metadata.xyb_encoded && (color_changed || st.color.desired_intensity_target > 0.0) {
+        let src_icc: Vec<u8> = if color_changed && metadata.color_encoding.want_icc { st.color.embedded_icc.clone() } else { Vec.new() }
+        build_cms_transform(
+            metadata.color_encoding,
+            src_icc.view_of(),
+            out_ce,
+            metadata.tone_mapping.intensity_target,
+            st.color.desired_intensity_target,
+            color_changed,
+        )?
+    } else {
+        CmsTransform.default()
+    }
     // Fused XYB conversion + interleave: identity orientation, 3 colour channels, no extra
     // channels, no blending and no after-CT reference to keep.
     if visible && !save_after_ct && (!fh.needs_blending() || !st.coalescing) && !fh.do_ycbcr && file.image_metadata.xyb_encoded
         && planes.color.len() == 3 && planes.extra.len() == 0
         && metadata.orientation is .Identity
-        && !(metadata.color_encoding.color_space is .Gray) {
-        let info: OutputColorInfo = output_color_info_from_header(file)?
+        && !(metadata.color_encoding.color_space is .Gray)
+        && !(out_ce.color_space is .Gray) {
         let frame_img: DecodedImageF32 = xyb_to_interleaved_rgb(planes.color, info, metadata.bit_depth.bits_per_sample)?
         append_frame_output(mut st, mut frame_img, fh)
         return
     }
 
-    apply_frame_color_transform(mut planes.color, file, fh)?
+    apply_color_transform(mut planes.color, file, fh, info, cms)?
 
     if visible || save_after_ct || !st.coalescing {
         let planes_color: Vec<ImageF32> = std.mem.replace(mut planes.color, Vec.new())
@@ -953,7 +1013,7 @@ priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes,
         }
         if visible || !st.coalescing {
             if st.render_spotcolors { apply_spot_colors(mut canvas_color, canvas_extra, metadata)? }
-            let frame_img: DecodedImageF32 = interleave_frame(canvas_color, canvas_extra, metadata)?
+            let frame_img: DecodedImageF32 = interleave_frame_in_space(canvas_color, canvas_extra, metadata, out_ce.color_space)?
             append_frame_output(mut st, mut frame_img, fh)
         }
     }
