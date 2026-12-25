@@ -6,6 +6,41 @@ namespace jxl
 
 pub const CONTAINER_SIGNATURE: [u8; 12] = [0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a]
 
+/// Description of one box in the container, in file order.
+@derive(Copy)
+pub struct BoxInfo {
+    /// Four-character box type.
+    pub box_type: [u8; 4],
+    /// Byte offset of the box header from the start of the file.
+    pub offset: u64,
+    /// Raw box size from the header, including the box header (libjxl `GetBoxSizeRaw`).
+    pub size: u64,
+    /// Payload size (libjxl `GetBoxSizeContents`).
+    pub contents_size: u64,
+}
+
+pub fn BoxInfo.type_name(b: BoxInfo) -> str {
+    std.text.from_utf8_lossy(b.box_type)
+}
+
+/// One entry of a `jxli` frame index box.
+@derive(Copy)
+pub struct FrameIndexEntry {
+    /// Offset of the frame start in the codestream, relative to the previous entry.
+    pub offset: u64,
+    /// Duration in ticks until the next indexed frame.
+    pub duration: u64,
+    /// Number of frames until the next indexed frame.
+    pub num_frames: u64,
+}
+
+/// Parsed `jxli` frame index box (see libjxl `lib/jxl/encode_internal.h`).
+pub struct FrameIndex {
+    pub tps_numerator: u32,
+    pub tps_denominator: u32,
+    pub frames: Vec<FrameIndexEntry>,
+}
+
 /// Data extracted from a JPEG XL file (bare codestream or ISOBMFF container).
 pub struct File {
     pub is_container: bool,
@@ -15,6 +50,16 @@ pub struct File {
     pub xmp: Vec<u8>,
     pub jumbf: Vec<u8>,
     pub level: u32,
+    /// Raw payload of the `jxli` frame index box (empty when absent).
+    pub jxli: Vec<u8> = Vec.new(),
+    /// Parsed `jxli` frame index, when present and well-formed.
+    pub frame_index: Option<FrameIndex> = .None,
+    /// Raw payload of the `jhgm` gain map box (empty when absent).
+    pub jhgm: Vec<u8> = Vec.new(),
+    /// Parsed `jhgm` gain map bundle, when present and well-formed.
+    pub gain_map: Option<GainMapBundle> = .None,
+    /// All container boxes in file order with their raw/contents sizes.
+    pub boxes: Vec<BoxInfo> = Vec.new(),
 }
 
 pub fn is_container(data: [u8]) -> bool {
@@ -42,6 +87,48 @@ priv fn be64(data: [u8], at: u64) -> u64 {
     (be32(data, at).to_u64() << 32) | be32(data, at + 4).to_u64()
 }
 
+/// Reads an LSB-first base-128 continuation varint (libjxl `EncodeVarInt` in encode.cc).
+/// Returns `(value, next_position)` or None when the input is truncated/too long.
+priv fn read_u64_varint(data: [u8], pos: u64) -> Option<(u64, u64)> {
+    let value: u64 = 0
+    let shift: u32 = 0
+    let p: u64 = pos
+    while p < data.len() && shift < 64 {
+        let b: u64 = data[p].to_u64()
+        value = value | ((b & 127) << shift)
+        p += 1
+        if (b & 128) == 0 { return .Some((value, p)) }
+        shift += 7
+    }
+    .None
+}
+
+/// Parses the contents of a `jxli` frame index box.
+pub fn parse_frame_index(data: [u8]) -> FrameIndex fails { Error } {
+    let v0 = read_u64_varint(data, 0)
+    if v0 is .None { fail Error.InvalidBox }
+    let (nf, p0) = v0 ?? (0u64, 0u64)
+    if data.len() - p0 < 8 { fail Error.InvalidBox }
+    let tps_numerator: u32 = be32(data, p0)
+    let tps_denominator: u32 = be32(data, p0 + 4)
+    let pos: u64 = p0 + 8
+    let frames: Vec<FrameIndexEntry> = Vec.with_capacity(nf)
+    for _ in 0..nf {
+        let vo = read_u64_varint(data, pos)
+        if vo is .None { fail Error.InvalidBox }
+        let (offset, po) = vo ?? (0u64, 0u64)
+        let vt = read_u64_varint(data, po)
+        if vt is .None { fail Error.InvalidBox }
+        let (duration, pt) = vt ?? (0u64, 0u64)
+        let vf = read_u64_varint(data, pt)
+        if vf is .None { fail Error.InvalidBox }
+        let (num_frames, pn) = vf ?? (0u64, 0u64)
+        frames.push(FrameIndexEntry { offset, duration, num_frames })
+        pos = pn
+    }
+    FrameIndex { tps_numerator, tps_denominator, frames }
+}
+
 /// Splits a JPEG XL file into its codestream and metadata boxes.
 pub fn parse_jxl_file(data: [u8]) -> File fails { Error } {
     parse_jxl_file_impl(data, false)?
@@ -57,7 +144,20 @@ priv fn parse_jxl_file_impl(data: [u8], allow_partial: bool) -> File fails { Err
     if is_bare_codestream(data) {
         let cs: Vec<u8> = Vec.with_capacity(data.len())
         cs.push_bytes(data)
-        return File { is_container: false, codestream: cs, jbrd: Vec.new(), exif: Vec.new(), xmp: Vec.new(), jumbf: Vec.new(), level: 0 }
+        return File {
+            is_container: false,
+            codestream: cs,
+            jbrd: Vec.new(),
+            exif: Vec.new(),
+            xmp: Vec.new(),
+            jumbf: Vec.new(),
+            level: 0,
+            jxli: Vec.new(),
+            frame_index: .None,
+            jhgm: Vec.new(),
+            gain_map: .None,
+            boxes: Vec.new(),
+        }
     }
     if !is_container(data) { fail Error.InvalidSignature }
 
@@ -66,10 +166,14 @@ priv fn parse_jxl_file_impl(data: [u8], allow_partial: bool) -> File fails { Err
     let exif: Vec<u8> = Vec.new()
     let xmp: Vec<u8> = Vec.new()
     let jumbf: Vec<u8> = Vec.new()
+    let jxli: Vec<u8> = Vec.new()
+    let jhgm: Vec<u8> = Vec.new()
+    let boxes: Vec<BoxInfo> = Vec.new()
     let level: u32 = 0
     let jxlp_boxes: Vec<(u32, Vec<u8>)> = Vec.new()
 
-    let pos: u64 = 0
+    // Skip the 12-byte container signature (not a box).
+    let pos: u64 = 12
     let saw_codestream: bool = false
     while pos < data.len() {
         if data.len() - pos < 8 {
@@ -97,6 +201,8 @@ priv fn parse_jxl_file_impl(data: [u8], allow_partial: bool) -> File fails { Err
         if truncated_box && !allow_partial { fail Error.InvalidBox }
         let avail_payload: u64 = if truncated_box { data.len() - payload_start } else { payload_len }
 
+        boxes.push(BoxInfo { box_type: ty, offset: pos, size, contents_size: avail_payload })
+
         if box_type_is(ty, "jxlc") {
             codestream.push_bytes(data[payload_start..payload_start + avail_payload])
             saw_codestream = true
@@ -118,6 +224,10 @@ priv fn parse_jxl_file_impl(data: [u8], allow_partial: bool) -> File fails { Err
             jumbf.push_bytes(data[payload_start..payload_start + avail_payload])
         } else if box_type_is(ty, "jxll") {
             if avail_payload == 1 { level = data[payload_start].to_u32() }
+        } else if box_type_is(ty, "jxli") {
+            jxli.push_bytes(data[payload_start..payload_start + avail_payload])
+        } else if box_type_is(ty, "jhgm") {
+            jhgm.push_bytes(data[payload_start..payload_start + avail_payload])
         } else if box_type_is(ty, "brob") {
             // Brotli-compressed box: 4-byte inner type followed by the compressed payload
             // (libjxl DecompressBrobBoxes / jxt_decompress_brob_boxes).
@@ -136,6 +246,10 @@ priv fn parse_jxl_file_impl(data: [u8], allow_partial: bool) -> File fails { Err
                 xmp.push_bytes(dec.view_of())
             } else if box_type_is(inner, "jumb") {
                 jumbf.push_bytes(dec.view_of())
+            } else if box_type_is(inner, "jxli") {
+                jxli.push_bytes(dec.view_of())
+            } else if box_type_is(inner, "jhgm") {
+                jhgm.push_bytes(dec.view_of())
             }
         }
         pos = payload_start + avail_payload
@@ -147,7 +261,25 @@ priv fn parse_jxl_file_impl(data: [u8], allow_partial: bool) -> File fails { Err
         codestream.push_bytes(payload.view_of())
     }
     if !saw_codestream && codestream.len() == 0 { fail Error.InvalidBox }
-    File { is_container: true, codestream, jbrd, exif, xmp, jumbf, level }
+    let frame_index: Option<FrameIndex> = if jxli.len() > 0 {
+        try { .Some(parse_frame_index(jxli.view_of())?) } catch { Error.InvalidBox => .None, e => fail e }
+    } else {
+        .None
+    }
+    let gain_map: Option<GainMapBundle> = if jhgm.len() > 0 {
+        try { .Some(parse_gain_map_bundle(jhgm.view_of())?) } catch {
+            Error.InvalidBox => .None,
+            Error.NonZeroPadding => .None,
+            Error.OutOfBounds { .. } => .None,
+            Error.InvalidEnum { .. } => .None,
+            Error.InvalidColorEncoding => .None,
+            Error.InvalidGamma => .None,
+            e => fail e,
+        }
+    } else {
+        .None
+    }
+    File { is_container: true, codestream, jbrd, exif, xmp, jumbf, level, jxli, frame_index, jhgm, gain_map, boxes }
 }
 
 /// True when `data` is a JPEG XL file cut short: an incomplete JXL signature, a
@@ -279,4 +411,58 @@ test "parse brob box decompresses metadata" {
         false
     } catch { Error.InvalidBox => true, e => fail e }
     assert failed
+}
+
+test "parse jxli frame index box and box ordering" {
+    let payload: [u8] = [2, 0, 0, 0, 100, 0, 0, 0, 1, 0, 2, 1, 0x80, 0x01, 3, 1]
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48)
+    b.push_bytes(CONTAINER_SIGNATURE)
+    b.push_u32_be(24)
+    b.push_str("jxli")
+    b.push_bytes(payload)
+    b.push_u32_be(10)
+    b.push_str("jxlc")
+    b.push_bytes([0xff, 0x0a])
+    let f: File = parse_jxl_file(b.view_of())?
+    assert f.jxli.len() == 16
+    let fi: FrameIndex = f.frame_index ?? FrameIndex { tps_numerator: 0, tps_denominator: 0, frames: Vec.new() }
+    assert fi.tps_numerator == 100 && fi.tps_denominator == 1
+    assert fi.frames.len() == 2
+    assert fi.frames[0].offset == 0 && fi.frames[0].duration == 2 && fi.frames[0].num_frames == 1
+    assert fi.frames[1].offset == 128 && fi.frames[1].duration == 3 && fi.frames[1].num_frames == 1
+    assert f.boxes.len() == 2
+    assert f.boxes[0].type_name() == "jxli"
+    assert f.boxes[0].offset == 12 && f.boxes[0].size == 24 && f.boxes[0].contents_size == 16
+    assert f.boxes[1].type_name() == "jxlc"
+    assert f.boxes[1].offset == 36 && f.boxes[1].size == 10 && f.boxes[1].contents_size == 2
+}
+
+test "parse jhgm gain map box exposes the bundle fields" {
+    let payload: [u8] = [2, 0, 2, 'A', 'B', 3, 0x50, 0xb4, 0x00, 0, 0, 0, 2, 9, 8, 7, 6, 5]
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    b.push_bytes(CONTAINER_SIGNATURE)
+    b.push_u32_be(26)
+    b.push_str("jhgm")
+    b.push_bytes(payload)
+    b.push_u32_be(10)
+    b.push_str("jxlc")
+    b.push_bytes([0xff, 0x0a])
+    let f: File = parse_jxl_file(b.view_of())?
+    assert f.jhgm.len() == 18
+    let gm: GainMapBundle = f.gain_map ?? GainMapBundle.default()
+    assert gm.jhgm_version == 2
+    assert gm.gain_map_metadata_size == 2
+    assert std.text.from_utf8_lossy(gm.gain_map_metadata.view_of()) == "AB"
+    assert gm.has_color_encoding
+    assert gm.color_encoding.color_space is .RGB
+    assert gm.color_encoding.white_point is .D65
+    assert gm.color_encoding.primaries is .SRGB
+    assert gm.color_encoding.tf.transfer_function is .Linear
+    assert gm.alt_icc_size == 2 && gm.alt_icc[0] == 9 && gm.alt_icc[1] == 8
+    assert gm.gain_map_size == 3 && gm.gain_map[0] == 7 && gm.gain_map[2] == 5
+    assert f.boxes.len() == 2
+    assert f.boxes[0].type_name() == "jhgm"
+    assert f.boxes[0].offset == 12 && f.boxes[0].size == 26 && f.boxes[0].contents_size == 18
+    assert f.boxes[1].type_name() == "jxlc"
+    assert f.boxes[1].offset == 38 && f.boxes[1].size == 10 && f.boxes[1].contents_size == 2
 }

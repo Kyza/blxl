@@ -1,0 +1,134 @@
+namespace jxl
+
+// Port of libjxl `lib/extras/gain_map.cc` / `lib/include/jxl/gain_map.h`
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+/// Decoded `jhgm` gain map box payload (`JxlGainMapBundle`).
+pub struct GainMapBundle {
+    pub jhgm_version: u8,
+    pub gain_map_metadata_size: u64,
+    pub gain_map_metadata: Vec<u8>,
+    pub has_color_encoding: bool,
+    pub color_encoding: ColorEncoding = ColorEncoding.default(),
+    pub alt_icc_size: u64,
+    pub alt_icc: Vec<u8>,
+    pub gain_map_size: u64,
+    pub gain_map: Vec<u8>,
+}
+
+pub fn GainMapBundle.default() -> GainMapBundle {
+    GainMapBundle {
+        jhgm_version: 0,
+        gain_map_metadata_size: 0,
+        gain_map_metadata: Vec.new(),
+        has_color_encoding: false,
+        color_encoding: ColorEncoding.default(),
+        alt_icc_size: 0,
+        alt_icc: Vec.new(),
+        gain_map_size: 0,
+        gain_map: Vec.new(),
+    }
+}
+
+priv fn gm_be16(data: [u8], at: u64) -> u16 {
+    ((data[at].to_u16() << 8) | data[at + 1].to_u16())
+}
+
+priv fn gm_be32(data: [u8], at: u64) -> u32 {
+    (data[at].to_u32() << 24) | (data[at + 1].to_u32() << 16) | (data[at + 2].to_u32() << 8) | data[at + 3].to_u32()
+}
+
+/// Parses the serialized gain map bundle stored in a `jhgm` box, matching
+/// `JxlGainMapReadBundle`.
+pub fn parse_gain_map_bundle(data: [u8]) -> GainMapBundle fails { Error } {
+    if data.len() == 0 { fail Error.InvalidBox }
+    let pos: u64 = 0
+    if data.len() - pos < 1 { fail Error.InvalidBox }
+    let jhgm_version: u8 = data[pos]
+    pos += 1
+
+    if data.len() - pos < 2 { fail Error.InvalidBox }
+    let metadata_size: u64 = gm_be16(data, pos).to_u64()
+    pos += 2
+    if data.len() - pos < metadata_size { fail Error.InvalidBox }
+    let metadata: Vec<u8> = Vec.with_capacity(metadata_size)
+    metadata.push_bytes(data[pos..pos + metadata_size])
+    pos += metadata_size
+
+    if data.len() - pos < 1 { fail Error.InvalidBox }
+    let color_encoding_size: u64 = data[pos].to_u64()
+    pos += 1
+    let has_color_encoding: bool = color_encoding_size > 0
+    let color_encoding: ColorEncoding = ColorEncoding.default()
+    if has_color_encoding {
+        if data.len() - pos < color_encoding_size { fail Error.InvalidBox }
+        let cbr: BitReader = BitReader.new(data[pos..pos + color_encoding_size])
+        color_encoding = read_color_encoding(mut cbr)?
+        cbr.jump_to_byte_boundary()?
+        pos += color_encoding_size
+    }
+
+    if data.len() - pos < 4 { fail Error.InvalidBox }
+    let icc_size: u64 = gm_be32(data, pos).to_u64()
+    pos += 4
+    if data.len() - pos < icc_size { fail Error.InvalidBox }
+    let alt_icc: Vec<u8> = Vec.with_capacity(icc_size)
+    alt_icc.push_bytes(data[pos..pos + icc_size])
+    pos += icc_size
+
+    let gain_map_size: u64 = data.len() - pos
+    let gain_map: Vec<u8> = Vec.with_capacity(gain_map_size)
+    gain_map.push_bytes(data[pos..data.len()])
+
+    GainMapBundle {
+        jhgm_version,
+        gain_map_metadata_size: metadata_size,
+        gain_map_metadata: metadata,
+        has_color_encoding,
+        color_encoding,
+        alt_icc_size: icc_size,
+        alt_icc,
+        gain_map_size,
+        gain_map,
+    }
+}
+
+test "parse_gain_map_bundle reads metadata, color encoding, icc and gain map" {
+    // Golden layout from libjxl lib/extras/gain_map_test.cc: version 0, 3-byte metadata,
+    // 3-byte LinearSRGB color encoding, 4-byte alt ICC, then the gain map codestream.
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(0)
+    b.push_byte(0)
+    b.push_byte(3)
+    b.push_bytes(['a', 'b', 'c'])
+    b.push_byte(3)
+    b.push_bytes([0x50, 0xb4, 0x00])
+    b.push_u32_be(4)
+    b.push_bytes([1, 2, 3, 4])
+    b.push_bytes(['j', 'x', 'l', 'c'])
+    let bundle: GainMapBundle = parse_gain_map_bundle(b.view_of())?
+    assert bundle.jhgm_version == 0
+    assert bundle.gain_map_metadata_size == 3
+    assert std.text.from_utf8_lossy(bundle.gain_map_metadata.view_of()) == "abc"
+    assert bundle.has_color_encoding
+    assert bundle.alt_icc_size == 4 && bundle.alt_icc.len() == 4
+    assert bundle.alt_icc[0] == 1 && bundle.alt_icc[3] == 4
+    assert bundle.gain_map_size == 4 && bundle.gain_map.len() == 4
+    assert std.text.from_utf8_lossy(bundle.gain_map.view_of()) == "jxlc"
+    // Truncated input fails.
+    let bad: bool = try {
+        let _ = parse_gain_map_bundle(b.view_of()[0..7])?
+        false
+    } catch { Error.InvalidBox => true, e => fail e }
+    assert bad
+}
+
+test "parse_gain_map_bundle accepts a bundle without color encoding or icc" {
+    let data: [u8] = [7, 0, 0, 0, 0, 0, 0, 0, 9]
+    let bundle: GainMapBundle = parse_gain_map_bundle(data)?
+    assert bundle.jhgm_version == 7
+    assert bundle.gain_map_metadata_size == 0
+    assert !bundle.has_color_encoding
+    assert bundle.alt_icc_size == 0
+    assert bundle.gain_map_size == 1 && bundle.gain_map[0] == 9
+}

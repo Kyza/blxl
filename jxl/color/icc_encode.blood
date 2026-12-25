@@ -1,0 +1,917 @@
+namespace jxl
+
+// Port of libjxl `lib/jxl/cms/jxl_cms_internal.h` (`MaybeCreateProfileImpl` and helpers)
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+// Generates the ICC profiles libjxl writes for `--icc_out` and `--orig_icc_out`.
+
+priv fn icc_u32_push(mut b: Vec<u8>, value: u32) {
+    b.push((value >> 24).to_u8())
+    b.push((value >> 16).to_u8())
+    b.push((value >> 8).to_u8())
+    b.push(value.to_u8())
+}
+
+priv fn icc_u16_push(mut b: Vec<u8>, value: u16) {
+    b.push((value >> 8).to_u8())
+    b.push(value.to_u8())
+}
+
+priv fn icc_u16_write(mut b: Vec<u8>, pos: u64, value: u16) {
+    b[pos] = (value >> 8).to_u8()
+    b[pos + 1] = value.to_u8()
+}
+
+priv fn icc_u32_write(mut b: Vec<u8>, pos: u64, value: u32) {
+    b[pos] = (value >> 24).to_u8()
+    b[pos + 1] = (value >> 16).to_u8()
+    b[pos + 2] = (value >> 8).to_u8()
+    b[pos + 3] = value.to_u8()
+}
+
+priv fn icc_tag_push(mut b: Vec<u8>, tag: str) {
+    for i in 0..4 { b.push(tag.byte(i)) }
+}
+
+priv fn icc_tag_write(mut b: Vec<u8>, pos: u64, tag: str) {
+    for i in 0..4 { b[pos + i] = tag.byte(i) }
+}
+
+priv fn icc_lround(value: f32) -> i32 {
+    if value >= 0.0 {
+        (value + 0.5).floor().to_i32()
+    } else {
+        -((-value + 0.5).floor().to_i32())
+    }
+}
+
+priv fn icc_s15fixed16(mut b: Vec<u8>, value: f32) -> () fails { Error } {
+    if !(value >= -32767.995 && value <= 32767.995) {
+        fail Error.IccValueOutOfRangeS15Fixed16
+    }
+    let i: i32 = icc_lround(value * 65536.0f32)
+    icc_u32_push(mut b, i.to_u32())
+}
+
+/// Adds a tag entry to the ICC tag table (`tagtable` begins with a 4-byte count).
+priv fn icc_add_tag(mut tagtable: Vec<u8>, mut offsets: Vec<u64>, tag: str, offset: u64, size: u64) {
+    icc_tag_push(mut tagtable, tag)
+    icc_u32_push(mut tagtable, 0)
+    icc_u32_push(mut tagtable, size.to_u32())
+    offsets.push(offset)
+}
+
+priv fn icc_finalize_tag(mut tags: Vec<u8>, tag_offset: u64, tag_size: u64) -> (u64, u64) {
+    while (tags.len() & 3) != 0 { tags.push(0) }
+    let new_offset: u64 = tag_offset + tag_size
+    (new_offset, tags.len() - new_offset)
+}
+
+priv fn icc_mluc_tag(mut tags: Vec<u8>, text: str) {
+    icc_tag_push(mut tags, "mluc")
+    icc_u32_push(mut tags, 0)
+    icc_u32_push(mut tags, 1)
+    icc_u32_push(mut tags, 12)
+    icc_tag_push(mut tags, "enUS")
+    icc_u32_push(mut tags, text.len().to_u32() * 2)
+    icc_u32_push(mut tags, 28)
+    for i in 0..text.len() {
+        tags.push(0)
+        tags.push(text.byte(i))
+    }
+}
+
+priv fn icc_xyz_tag(mut tags: Vec<u8>, xyz: [f64; 3]) -> () fails { Error } {
+    icc_tag_push(mut tags, "XYZ ")
+    icc_u32_push(mut tags, 0)
+    for i in 0..3 { icc_s15fixed16(mut tags, xyz[i].to_f32())? }
+}
+
+priv fn icc_chad_tag(mut tags: Vec<u8>, chad: Matrix3x3) -> () fails { Error } {
+    icc_tag_push(mut tags, "sf32")
+    icc_u32_push(mut tags, 0)
+    for j in 0..3 {
+        for i in 0..3 {
+            icc_s15fixed16(mut tags, chad.m[j * 3 + i].to_f32())?
+        }
+    }
+}
+
+priv fn icc_cicp_tag(mut tags: Vec<u8>, c: ColorEncoding) -> () {
+    if !(c.color_space is .RGB) { return }
+    let primaries: u8 = 0
+    if c.primaries is .P3 {
+        if c.white_point is .D65 {
+            primaries = 12
+        } else if c.white_point is .DCI {
+            primaries = 11
+        } else {
+            return
+        }
+    } else if !(c.primaries is .Custom) && c.white_point is .D65 {
+        primaries = match c.primaries {
+            .SRGB => 1u8,
+            .BT2100 => 9u8,
+            _ => 0u8,
+        }
+    } else {
+        return
+    }
+    if c.tf.transfer_function is .Unknown { return }
+    let tf: u8 = match c.tf.transfer_function {
+        .BT709 => 1u8,
+        .Linear => 8u8,
+        .SRGB => 13u8,
+        .PQ => 16u8,
+        .DCI => 17u8,
+        .HLG => 18u8,
+        _ => return,
+    }
+    icc_tag_push(mut tags, "cicp")
+    icc_u32_push(mut tags, 0)
+    tags.push(primaries)
+    tags.push(tf)
+    tags.push(0)
+    tags.push(1)
+}
+
+priv fn icc_para_tag(mut tags: Vec<u8>, params: [f32], curve_type: u64) -> () fails { Error } {
+    icc_tag_push(mut tags, "para")
+    icc_u32_push(mut tags, 0)
+    icc_u16_push(mut tags, curve_type.to_u16())
+    icc_u16_push(mut tags, 0)
+    for p in params { icc_s15fixed16(mut tags, p)? }
+}
+
+priv fn icc_curv_tag(mut tags: Vec<u8>, curve: Vec<u16>) {
+    icc_tag_push(mut tags, "curv")
+    icc_u32_push(mut tags, 0)
+    icc_u32_push(mut tags, curve.len().to_u32())
+    for v in curve { icc_u16_push(mut tags, v) }
+}
+
+// ── Transfer functions (libjxl lib/jxl/cms/transfer_functions.h) ─────────────────────────────
+
+priv fn icc_pq_display_from_encoded(display_intensity_target: f32, e: f64) -> f64 {
+    if e == 0.0 { return 0.0 }
+    let a: f64 = e.abs()
+    let xp: f64 = a.pow(1.0 / PQ_M2)
+    let num: f64 = (xp - PQ_C1).max(0.0)
+    let den: f64 = PQ_C2 - PQ_C3 * xp
+    let d: f64 = (num / den).pow(1.0 / PQ_M1)
+    let v: f64 = d * (10000.0f32 / display_intensity_target).to_f64()
+    if e < 0.0 { -v } else { v }
+}
+
+priv fn icc_pq_encoded_from_display(display_intensity_target: f32, d: f64) -> f64 {
+    if d == 0.0 { return 0.0 }
+    let a: f64 = d.abs()
+    let factor: f64 = (display_intensity_target * (1.0f32 / 10000.0f32)).to_f64()
+    let xp: f64 = (a * factor).pow(PQ_M1)
+    let num: f64 = PQ_C1 + xp * PQ_C2
+    let den: f64 = 1.0 + xp * PQ_C3
+    let e: f64 = (num / den).pow(PQ_M2)
+    if d < 0.0 { -e } else { e }
+}
+
+priv fn icc_hlg_inv_oetf(e: f64) -> f64 {
+    if e == 0.0 { return 0.0 }
+    let a: f64 = e.abs()
+    let s: f64 = if a <= 0.5 {
+        a * a * (1.0 / 3.0)
+    } else {
+        (std.f64.exp((a - HLG_C) / HLG_A) + HLG_B) * (1.0 / 12.0)
+    }
+    if e < 0.0 { -s } else { s }
+}
+
+priv fn icc_hlg_display_from_encoded(e: f64) -> f64 {
+    icc_hlg_inv_oetf(e)
+}
+
+// ── Tone mapping (libjxl lib/jxl/cms/tone_mapping.h) ─────────────────────────────────────────
+
+priv fn icc_rec2408_tone_map(mut rgb: [f32; 3], luminances: [f64; 3], source_peak: f32, target_peak: f32) {
+    let red_y: f32 = luminances[0].to_f32()
+    let green_y: f32 = luminances[1].to_f32()
+    let blue_y: f32 = luminances[2].to_f32()
+    let pq_mastering_min: f32 = icc_pq_encoded_from_display(1.0f32, 0.0).to_f32()
+    let pq_mastering_max: f32 = icc_pq_encoded_from_display(1.0f32, source_peak.to_f64()).to_f32()
+    let pq_mastering_range: f32 = pq_mastering_max - pq_mastering_min
+    let inv_pq_mastering_range: f32 = 1.0f32 / pq_mastering_range
+    let min_lum: f32 = (icc_pq_encoded_from_display(1.0f32, 0.0).to_f32() - pq_mastering_min) * inv_pq_mastering_range
+    let max_lum: f32 = (icc_pq_encoded_from_display(1.0f32, target_peak.to_f64()).to_f32() - pq_mastering_min) * inv_pq_mastering_range
+    let ks: f32 = 1.5f32 * max_lum - 0.5f32
+    let inv_one_minus_ks: f32 = 1.0f32 / (1.0f32 - ks).max(1e-6f32)
+    let normalizer: f32 = source_peak / target_peak
+    let inv_target_peak: f32 = 1.0f32 / target_peak
+
+    let luminance: f32 = source_peak * (red_y * rgb[0] + green_y * rgb[1] + blue_y * rgb[2])
+    let inv_eotf_lum: f32 = icc_pq_encoded_from_display(1.0f32, luminance.to_f64()).to_f32()
+    let normalized_pq: f32 = (inv_eotf_lum - pq_mastering_min) * inv_pq_mastering_range
+    let normalized_pq: f32 = if normalized_pq < 1.0f32 { normalized_pq } else { 1.0f32 }
+    let e2: f32 = if normalized_pq < ks {
+        normalized_pq
+    } else {
+        let t_b: f32 = (normalized_pq - ks) * inv_one_minus_ks
+        let t_b_2: f32 = t_b * t_b
+        let t_b_3: f32 = t_b_2 * t_b
+        (2.0f32 * t_b_3 - 3.0f32 * t_b_2 + 1.0f32) * ks
+            + (t_b_3 - 2.0f32 * t_b_2 + t_b) * (1.0f32 - ks)
+            + (-2.0f32 * t_b_3 + 3.0f32 * t_b_2) * max_lum
+    }
+    let one_minus_e2: f32 = 1.0f32 - e2
+    let one_minus_e2_2: f32 = one_minus_e2 * one_minus_e2
+    let one_minus_e2_4: f32 = one_minus_e2_2 * one_minus_e2_2
+    let e3: f32 = min_lum * one_minus_e2_4 + e2
+    let e4: f32 = e3 * pq_mastering_range + pq_mastering_min
+    let d4: f32 = icc_pq_display_from_encoded(1.0f32, e4.to_f64()).to_f32()
+    let new_luminance: f32 = d4.clamp(0.0f32, target_peak)
+    let min_luminance: f32 = 1e-6f32
+    let use_cap: bool = luminance <= min_luminance
+    let ratio: f32 = new_luminance / luminance.max(min_luminance)
+    let cap: f32 = new_luminance * inv_target_peak
+    let multiplier: f32 = ratio * normalizer
+    for idx in 0..3 {
+        rgb[idx] = if use_cap { cap } else { rgb[idx] * multiplier }
+    }
+}
+
+priv fn icc_hlg_ootf(mut rgb: [f32; 3], luminances: [f64; 3], source_luminance: f32, target_luminance: f32) {
+    // HlgOOTF_Base: gamma = pow(1.111f, log2(target/source)).
+    let gamma: f32 = 1.111f32.pow((target_luminance / source_luminance).log2())
+    let exponent: f32 = gamma - 1.0f32
+    if !(exponent < -0.01f32 || exponent > 0.01f32) { return }
+    let luminance: f32 = luminances[0].to_f32() * rgb[0] + luminances[1].to_f32() * rgb[1] + luminances[2].to_f32() * rgb[2]
+    let ratio: f32 = luminance.pow(exponent)
+    let ratio: f32 = if ratio < 1e9f32 { ratio } else { 1e9f32 }
+    rgb[0] *= ratio
+    rgb[1] *= ratio
+    rgb[2] *= ratio
+}
+
+priv fn icc_gamut_map(mut rgb: [f32; 3], luminances: [f64; 3], preserve_saturation: f32) {
+    let ly: f32 = luminances[0].to_f32() * rgb[0] + luminances[1].to_f32() * rgb[1] + luminances[2].to_f32() * rgb[2]
+    let gray_mix_saturation: f32 = 0.0
+    let gray_mix_luminance: f32 = 0.0
+    for idx in 0..3 {
+        let val: f32 = rgb[idx]
+        let val_minus_gray: f32 = val - ly
+        let inv_val_minus_gray: f32 = 1.0f32 / (if val_minus_gray == 0.0f32 { 1.0f32 } else { val_minus_gray })
+        let val_over: f32 = val * inv_val_minus_gray
+        if val_minus_gray < 0.0f32 {
+            gray_mix_saturation = gray_mix_saturation.max(val_over)
+        }
+        let lum_candidate: f32 = if val_minus_gray <= 0.0f32 {
+            gray_mix_saturation
+        } else {
+            val_over - inv_val_minus_gray
+        }
+        gray_mix_luminance = gray_mix_luminance.max(lum_candidate)
+    }
+    let gray_mix: f32 = (preserve_saturation * (gray_mix_saturation - gray_mix_luminance) + gray_mix_luminance).clamp(0.0f32, 1.0f32)
+    for idx in 0..3 {
+        let val: f32 = rgb[idx]
+        rgb[idx] = gray_mix * (ly - val) + val
+    }
+    let max_clr: f32 = 1.0f32.max(rgb[0]).max(rgb[1]).max(rgb[2])
+    let normalizer: f32 = 1.0f32 / max_clr
+    for idx in 0..3 { rgb[idx] *= normalizer }
+}
+
+priv fn icc_tone_map_pixel(c: ColorEncoding, input: [f32; 3]) -> [u8; 3] fails { Error } {
+    let pp: [(f32, f32); 3] = primaries_xy(c.primaries, c.custom_primaries)
+    let wp: (f32, f32) = white_point_xy(c.white_point, c.white)
+    let m: Matrix3x3 = primaries_to_xyz(pp[0].0, pp[0].1, pp[1].0, pp[1].1, pp[2].0, pp[2].1, wp.0, wp.1)?
+    let luminances: [f64; 3] = [m.m[3], m.m[4], m.m[5]]
+    let linear: [f32; 3] = [0.0, 0.0, 0.0]
+    let is_pq: bool = c.tf.transfer_function is .PQ
+    if is_pq {
+        for i in 0..3 { linear[i] = icc_pq_display_from_encoded(10000.0f32, input[i].to_f64()).to_f32() }
+        icc_rec2408_tone_map(mut linear, luminances, 10000.0f32, 250.0f32)
+    } else {
+        for i in 0..3 { linear[i] = icc_hlg_display_from_encoded(input[i].to_f64()).to_f32() }
+        icc_hlg_ootf(mut linear, luminances, 300.0f32, 80.0f32)
+    }
+    icc_gamut_map(mut linear, luminances, 0.3f32)
+    let chad: Matrix3x3 = adapt_to_xyz_d50(wp.0, wp.1)?
+    let to_xyzd50: Matrix3x3 = mul_3x3_matrix(chad, m)
+    let xyz: [f64; 3] = [0.0, 0.0, 0.0]
+    for xyz_c in 0..3 {
+        for rgb_c in 0..3 {
+            xyz[xyz_c] += linear[rgb_c].to_f64() * to_xyzd50.m[xyz_c * 3 + rgb_c]
+        }
+    }
+    let k_xn: f64 = 0.964212
+    let k_yn: f64 = 1.0
+    let k_zn: f64 = 0.825188
+    let f_x: f64 = icc_lab_f(xyz[0] / k_xn)
+    let f_y: f64 = icc_lab_f(xyz[1] / k_yn)
+    let f_z: f64 = icc_lab_f(xyz[2] / k_zn)
+    let out: [u8; 3] = [0, 0, 0]
+    out[0] = icc_lround(255.0f32 * (1.16f32 * f_y.to_f32() - 0.16f32).clamp(0.0f32, 1.0f32)).to_u8()
+    out[1] = icc_lround(128.0f32 + (500.0f32 * (f_x.to_f32() - f_y.to_f32())).clamp(-128.0f32, 127.0f32)).to_u8()
+    out[2] = icc_lround(128.0f32 + (200.0f32 * (f_y.to_f32() - f_z.to_f32())).clamp(-128.0f32, 127.0f32)).to_u8()
+    out
+}
+
+priv fn icc_lab_f(x: f64) -> f64 {
+    let k_delta: f64 = 6.0 / 29.0
+    if x <= k_delta * k_delta * k_delta {
+        x * (1.0 / (3.0 * k_delta * k_delta)) + 4.0 / 29.0
+    } else {
+        x.cbrt()
+    }
+}
+
+priv fn icc_table_curve(n: u64, is_pq: bool, tone_map: bool) -> Vec<u16> {
+    let table: Vec<u16> = Vec.with_capacity(n)
+    let luminances: [f64; 3] = [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]
+    for i in 0..n {
+        let x: f64 = i.to_f64() / (n - 1).to_f64()
+        let y: f64 = if is_pq {
+            icc_pq_display_from_encoded(10000.0f32, x)
+        } else {
+            icc_hlg_display_from_encoded(x)
+        }
+        let y: f64 = if tone_map && is_pq {
+            let l: f32 = y.to_f32()
+            let gray: [f32; 3] = [l, l, l]
+            icc_rec2408_tone_map(mut gray, luminances, 10000.0f32, 255.0f32)
+            gray[0].to_f64()
+        } else {
+            y
+        }
+        let y: f64 = y.clamp(0.0, 1.0)
+        table.push(icc_lround((y * 65535.0).to_f32()).to_u16())
+    }
+    table
+}
+
+// ── XYB 3D LUT (libjxl UnscaledA2BCube) ──────────────────────────────────────────────────────
+
+priv const ICC_NEG_OPSIN_BIAS: [f32; 3] = [-0.0037930732552754493f32, -0.0037930732552754493f32, -0.0037930732552754493f32]
+
+priv fn icc_xyb_offset(idx: u64) -> f32 {
+    let s0: f32 = 0.015386134f32
+    let s1: f32 = 0.0f32
+    let s2: f32 = 0.27770459f32
+    if idx == 0 { s0 + s1 } else if idx == 1 { s1 - s0 + (1.0f32 / 22.995788804f32) } else { s1 + s2 }
+}
+
+priv fn icc_xyb_scale(idx: u64) -> f32 {
+    let sc0: f32 = 22.995788804f32
+    let sc1: f32 = 1.183000077f32
+    let sc2: f32 = 1.502141333f32
+    if idx == 2 { (sc1 * sc2) / (sc1 + sc2) } else { (sc0 * sc1) / (sc0 + sc1) }
+}
+
+/// Port of libjxl `jxl::cms::UnscaledA2BCube[x][y][b][channel]`
+/// (`lib/jxl/cms/opsin_params.h`).
+priv fn icc_xyb_cube_value(ix: u32, iy: u32, ib: u32, channel: u64) -> u16 {
+    let x: f32 = ix.to_f32()
+    let y: f32 = iy.to_f32()
+    let b: f32 = ib.to_f32()
+    // XYBCorner(x, y, b, idx) = grid[idx] / kScaledXYBScale[idx] - kScaledXYBOffset[idx].
+    let sc0: f32 = 22.995788804f32
+    let sc1: f32 = 1.183000077f32
+    let sc2: f32 = 1.502141333f32
+    let so0: f32 = 0.015386134f32
+    let so1: f32 = 0.0f32
+    let so2: f32 = 0.27770459f32
+    let vx: f32 = x / sc0 - so0
+    let vy: f32 = y / sc1 - so1
+    let vb: f32 = b / sc2 - so2
+    // ScaledA2BCorner = {Y + X, Y - X, B + Y}.
+    let scaled: f32 = if channel == 0 { vy + vx } else if channel == 1 { vy - vx } else { vb + vy }
+    // UnscaledA2BCorner = (ScaledA2BCorner + kXYBOffset[idx]) * kXYBScale[idx].
+    let unscaled: f32 = (scaled + icc_xyb_offset(channel)) * icc_xyb_scale(channel)
+    let v: f32 = unscaled.max(0.0f32).min(1.0f32)
+    icc_lround(65535.0f32 * v).to_u16()
+}
+
+priv fn icc_lut_xyb(mut tags: Vec<u8>) -> () fails { Error } {
+    icc_tag_push(mut tags, "mAB ")
+    icc_u32_push(mut tags, 0)
+    tags.push(3)
+    tags.push(3)
+    icc_u16_push(mut tags, 0)
+    icc_u32_push(mut tags, 32)
+    icc_u32_push(mut tags, 244)
+    icc_u32_push(mut tags, 148)
+    icc_u32_push(mut tags, 80)
+    icc_u32_push(mut tags, 32)
+    // 3 linear A/B curves.
+    icc_para_tag(mut tags, [1.0f32], 0)?
+    icc_para_tag(mut tags, [1.0f32], 0)?
+    icc_para_tag(mut tags, [1.0f32], 0)?
+    // CLUT header: 2x2x2 grid, 2-byte precision.
+    for i in 0..16 { tags.push(if i < 3 { 2 } else { 0 }) }
+    tags.push(2)
+    tags.push(0)
+    icc_u16_push(mut tags, 0)
+    for ix in 0..2u32 {
+        for iy in 0..2u32 {
+            for ib in 0..2u32 {
+                for ch in 0..3u64 {
+                    icc_u16_push(mut tags, icc_xyb_cube_value(ix, iy, ib, ch))
+                }
+            }
+        }
+    }
+    for i in 0..3u64 {
+        let b: f32 = -icc_xyb_offset(i) - ICC_NEG_OPSIN_BIAS[i].cbrt()
+        let params: [f32; 5] = [
+            3.0f32,
+            1.0f32 / icc_xyb_scale(i),
+            b,
+            0.0f32,
+            (0.0f32).max(-b * icc_xyb_scale(i)),
+        ]
+        icc_para_tag(mut tags, params, 3)?
+    }
+    let matrix: [f64; 9] = [
+        1.5170095, -1.1065225, 0.071623,
+        -0.050022, 0.5683655, -0.018344,
+        -1.387676, 1.1145555, 0.6857255,
+    ]
+    for v in matrix { icc_s15fixed16(mut tags, v.to_f32())? }
+    for i in 0..3u64 {
+        let intercept: f32 = 0.0
+        for j in 0..3u64 {
+            intercept += matrix[i * 3 + j].to_f32() * ICC_NEG_OPSIN_BIAS[j]
+        }
+        icc_s15fixed16(mut tags, intercept)?
+    }
+}
+
+priv fn icc_lut_noop_btoa(mut tags: Vec<u8>) {
+    icc_tag_push(mut tags, "mBA ")
+    icc_u32_push(mut tags, 0)
+    tags.push(3)
+    tags.push(3)
+    icc_u16_push(mut tags, 0)
+    icc_u32_push(mut tags, 32)
+    icc_u32_push(mut tags, 0)
+    icc_u32_push(mut tags, 0)
+    icc_u32_push(mut tags, 0)
+    icc_u32_push(mut tags, 0)
+    for _ in 0..3 {
+        icc_tag_push(mut tags, "para")
+        icc_u32_push(mut tags, 0)
+        icc_u16_push(mut tags, 0)
+        icc_u16_push(mut tags, 0)
+        icc_u32_push(mut tags, 0x00010000)
+    }
+}
+
+priv fn icc_lut_hdr(mut tags: Vec<u8>, c: ColorEncoding) -> () fails { Error } {
+    let dim: u64 = 9
+    icc_tag_push(mut tags, "mft1")
+    icc_u32_push(mut tags, 0)
+    tags.push(3)
+    tags.push(3)
+    tags.push(dim.to_u8())
+    tags.push(0)
+    for i in 0..3 {
+        for j in 0..3 {
+            icc_s15fixed16(mut tags, if i == j { 1.0f32 } else { 0.0f32 })?
+        }
+    }
+    for _ in 0..3 {
+        for i in 0..256 { tags.push(i.to_u8()) }
+    }
+    for ix in 0..dim {
+        for iy in 0..dim {
+            for ib in 0..dim {
+                let f: [f32; 3] = [
+                    ix.to_f32() * (1.0f32 / (dim - 1).to_f32()),
+                    iy.to_f32() * (1.0f32 / (dim - 1).to_f32()),
+                    ib.to_f32() * (1.0f32 / (dim - 1).to_f32()),
+                ]
+                let o: [u8; 3] = icc_tone_map_pixel(c, f)?
+                tags.push(o[0])
+                tags.push(o[1])
+                tags.push(o[2])
+            }
+        }
+    }
+    for _ in 0..3 {
+        for i in 0..256 { tags.push(i.to_u8()) }
+    }
+}
+
+// ── Description strings ─────────────────────────────────────────────────────────────────────
+
+priv fn icc_close_enough(a: f64, b: f64) -> bool {
+    (a - b).abs() < 3e-5
+}
+
+priv fn icc_color_space_str(cs: ColorSpace) -> str {
+    match cs {
+        .RGB => "RGB",
+        .Gray => "Gra",
+        .XYB => "XYB",
+        .Unknown => "CS?",
+    }
+}
+
+priv fn icc_white_point_str(wp: WhitePoint) -> str {
+    match wp {
+        .D65 => "D65",
+        .Custom => "Cst",
+        .E => "EER",
+        .DCI => "DCI",
+    }
+}
+
+priv fn icc_primaries_str(p: Primaries) -> str {
+    match p {
+        .SRGB => "SRG",
+        .BT2100 => "202",
+        .P3 => "DCI",
+        .Custom => "Cst",
+    }
+}
+
+priv fn icc_tf_str(tf: TransferFunction) -> str {
+    match tf {
+        .SRGB => "SRG",
+        .Linear => "Lin",
+        .BT709 => "709",
+        .PQ => "PeQ",
+        .HLG => "HLG",
+        .DCI => "DCI",
+        .Unknown => "TF?",
+    }
+}
+
+priv fn icc_rendering_intent_str(ri: RenderingIntent) -> str {
+    match ri {
+        .Perceptual => "Per",
+        .Relative => "Rel",
+        .Saturation => "Sat",
+        .Absolute => "Abs",
+    }
+}
+
+priv fn icc_float_g(v: f64) -> str {
+    fmt_g(v, 6)
+}
+
+/// Port of libjxl `ColorEncodingDescriptionImpl(c, uniquename)` for `uniquename = false`.
+pub fn color_encoding_icc_description(c: ColorEncoding) -> str {
+    if c.color_space is .RGB {
+        let pp: [(f32, f32); 3] = primaries_xy(c.primaries, c.custom_primaries)
+        let wp: (f32, f32) = white_point_xy(c.white_point, c.white)
+        if c.white_point is .D65 {
+            if !c.tf.have_gamma && c.tf.transfer_function is .SRGB {
+                if c.primaries is .SRGB { return "sRGB" }
+                if c.primaries is .P3 { return "DisplayP3" }
+            }
+            if c.primaries is .BT2100 {
+                if c.tf.transfer_function is .PQ { return "Rec2100PQ" }
+                if c.tf.transfer_function is .HLG { return "Rec2100HLG" }
+            }
+            if c.primaries is .Custom
+                && icc_close_enough(pp[0].0.to_f64(), 0.6400)
+                && icc_close_enough(pp[0].1.to_f64(), 0.3300)
+                && icc_close_enough(pp[1].0.to_f64(), 0.2100)
+                && icc_close_enough(pp[1].1.to_f64(), 0.7100)
+                && icc_close_enough(pp[2].0.to_f64(), 0.1500)
+                && icc_close_enough(pp[2].1.to_f64(), 0.0600)
+                && c.tf.have_gamma
+                && icc_close_enough(c.tf.gamma_value().to_f64(), 256.0 / 563.0) {
+                return "Adobe98"
+            }
+        }
+        if c.white_point is .Custom
+            && icc_close_enough(wp.0.to_f64(), 0.345669)
+            && icc_close_enough(wp.1.to_f64(), 0.358496)
+            && c.primaries is .Custom
+            && icc_close_enough(pp[0].0.to_f64(), 0.734699)
+            && icc_close_enough(pp[0].1.to_f64(), 0.265301)
+            && icc_close_enough(pp[1].0.to_f64(), 0.159597)
+            && icc_close_enough(pp[1].1.to_f64(), 0.840403)
+            && icc_close_enough(pp[2].0.to_f64(), 0.036598)
+            && icc_close_enough(pp[2].1.to_f64(), 0.000105)
+            && c.tf.have_gamma
+            && icc_close_enough(c.tf.gamma_value().to_f64(), 1.0 / 1.8) {
+            return "ProPhoto"
+        }
+    }
+    let d: str = icc_color_space_str(c.color_space)
+    let explicit_wp_tf: bool = !(c.color_space is .XYB)
+    if explicit_wp_tf {
+        d.push("_")
+        if c.white_point is .Custom {
+            let (wx, wy) = white_point_xy(c.white_point, c.white)
+            d.push(icc_float_g(wx.to_f64()))
+            d.push(";")
+            d.push(icc_float_g(wy.to_f64()))
+        } else {
+            d.push(icc_white_point_str(c.white_point))
+        }
+    }
+    if !(c.color_space is .Gray) && !(c.color_space is .XYB) {
+        d.push("_")
+        if c.primaries is .Custom {
+            let pp: [(f32, f32); 3] = primaries_xy(c.primaries, c.custom_primaries)
+            d.push(icc_float_g(pp[0].0.to_f64()))
+            d.push(";")
+            d.push(icc_float_g(pp[0].1.to_f64()))
+            d.push(";")
+            d.push(icc_float_g(pp[1].0.to_f64()))
+            d.push(";")
+            d.push(icc_float_g(pp[1].1.to_f64()))
+            d.push(";")
+            d.push(icc_float_g(pp[2].0.to_f64()))
+            d.push(";")
+            d.push(icc_float_g(pp[2].1.to_f64()))
+        } else {
+            d.push(icc_primaries_str(c.primaries))
+        }
+    }
+    d.push("_")
+    d.push(icc_rendering_intent_str(c.rendering_intent))
+    if explicit_wp_tf {
+        d.push("_")
+        if c.tf.have_gamma {
+            d.push("g")
+            d.push(icc_float_g(c.tf.gamma_value().to_f64()))
+        } else {
+            d.push(icc_tf_str(c.tf.transfer_function))
+        }
+    }
+    d
+}
+
+/// Port of libjxl `CanToneMap`.
+pub fn icc_can_tone_map(c: ColorEncoding) -> bool {
+    let tf: TransferFunction = c.tf.transfer_function
+    let p: Primaries = c.primaries
+    let wp: WhitePoint = c.white_point
+    (c.color_space is .RGB)
+        && (tf is .PQ || tf is .HLG)
+        && ((p is .P3 && (wp is .D65 || wp is .DCI)) || (!(p is .Custom) && wp is .D65))
+}
+
+/// Creates the ICC profile libjxl synthesizes for `c`, or None for Unknown colour space /
+/// transfer function (not an error). Matching `MaybeCreateProfile` with the default 255-nit
+/// intensity target.
+pub fn maybe_create_profile(c: ColorEncoding, intensity_target: f32) -> Option<Vec<u8>> fails { Error } {
+    if c.color_space is .Unknown || c.tf.transfer_function is .Unknown { return .None }
+    .Some(create_icc_profile(c, intensity_target)?)
+}
+
+/// `ColorEncoding::LinearSRGB(gray)` from libjxl `lib/jxl/color_encoding_internal.cc`.
+pub fn linear_srgb_encoding(gray: bool) -> ColorEncoding {
+    ColorEncoding {
+        want_icc: false,
+        color_space: if gray { ColorSpace.Gray } else { ColorSpace.RGB },
+        white_point: WhitePoint.D65,
+        white: CustomXY.default(),
+        primaries: Primaries.SRGB,
+        custom_primaries: [CustomXY.default(), CustomXY.default(), CustomXY.default()],
+        tf: CustomTransferFunction { have_gamma: false, gamma: 3333333, transfer_function: TransferFunction.Linear },
+        rendering_intent: RenderingIntent.Relative,
+    }
+}
+
+/// Port of libjxl `CanOutputToColorEncoding` (`lib/jxl/dec_xyb.cc`): true when the
+/// decoder can transform XYB directly to this colour encoding.
+pub fn can_output_to_color_encoding(c: ColorEncoding) -> bool {
+    if c.want_icc { return false }
+    if c.color_space is .Unknown || c.tf.transfer_function is .Unknown { return false }
+    if c.tf.have_gamma { return true }
+    // All JXL transfer functions are supported; only a non-D65 gray white point is not.
+    !(c.color_space is .Gray && !(c.white_point is .D65))
+}
+
+/// Effective decoded output colour encoding, matching libjxl
+/// `OutputEncodingInfo::SetFromMetadata`: XYB-coded input whose colour encoding cannot be
+/// output directly falls back to `LinearSRGB(orig_grey)`, unless the file is not XYB-coded.
+pub fn output_color_encoding(header: FileHeader) -> ColorEncoding {
+    let orig: ColorEncoding = header.image_metadata.color_encoding
+    if header.image_metadata.xyb_encoded && !can_output_to_color_encoding(orig) {
+        linear_srgb_encoding(orig.color_space is .Gray)
+    } else {
+        orig
+    }
+}
+
+/// True when the output colour encoding is the file's embedded ICC profile (libjxl's
+/// `kIccIsPrimary`): the PNG encoder then writes only iCCP, not CICP/cHRM/gAMA.
+pub fn output_encoding_is_icc_primary(header: FileHeader) -> bool {
+    let orig: ColorEncoding = header.image_metadata.color_encoding
+    orig.want_icc && !(header.image_metadata.xyb_encoded && !can_output_to_color_encoding(orig))
+}
+
+/// Creates the ICC profile libjxl synthesizes for `c` (default 255-nit intensity target for
+/// the table curves). Fails on invalid/out-of-range color encodings.
+pub fn create_icc_profile(c: ColorEncoding, intensity_target: f32) -> Vec<u8> fails { Error } {
+    if c.color_space is .Unknown || c.tf.transfer_function is .Unknown {
+        fail Error.InvalidColorEncoding
+    }
+    if c.color_space is .XYB && !(c.rendering_intent is .Perceptual) {
+        fail Error.InvalidRenderingIntent
+    }
+    let pp: [(f32, f32); 3] = primaries_xy(c.primaries, c.custom_primaries)
+    let wp: (f32, f32) = white_point_xy(c.white_point, c.white)
+    let can_tone_map: bool = icc_can_tone_map(c)
+
+    // Header.
+    let header: Vec<u8> = Vec.filled(128, 0u8)
+    icc_u32_write(mut header, 0, 0)
+    icc_tag_write(mut header, 4, "jxl ")
+    icc_u32_write(mut header, 8, 0x04400000u32)
+    if c.color_space is .XYB {
+        icc_tag_write(mut header, 12, "scnr")
+    } else {
+        icc_tag_write(mut header, 12, "mntr")
+    }
+    if c.color_space is .Gray {
+        icc_tag_write(mut header, 16, "GRAY")
+    } else {
+        icc_tag_write(mut header, 16, "RGB ")
+    }
+    if can_tone_map {
+        icc_tag_write(mut header, 20, "Lab ")
+    } else {
+        icc_tag_write(mut header, 20, "XYZ ")
+    }
+    icc_u16_write(mut header, 24, 2019u16)
+    icc_u16_write(mut header, 26, 12u16)
+    icc_u16_write(mut header, 28, 1u16)
+    icc_u16_write(mut header, 30, 0u16)
+    icc_u16_write(mut header, 32, 0u16)
+    icc_u16_write(mut header, 34, 0u16)
+    icc_tag_write(mut header, 36, "acsp")
+    icc_tag_write(mut header, 40, "APPL")
+    icc_u32_write(mut header, 44, 0)
+    icc_u32_write(mut header, 48, 0)
+    icc_u32_write(mut header, 52, 0)
+    icc_u32_write(mut header, 56, 0)
+    icc_u32_write(mut header, 60, 0)
+    icc_u32_write(mut header, 64, match c.rendering_intent {
+        .Perceptual => 0u32,
+        .Relative => 1u32,
+        .Saturation => 2u32,
+        .Absolute => 3u32,
+    })
+    icc_u32_write(mut header, 68, 0x0000f6d6u32)
+    icc_u32_write(mut header, 72, 0x00010000u32)
+    icc_u32_write(mut header, 76, 0x0000d32du32)
+    icc_tag_write(mut header, 80, "jxl ")
+
+    let tags: Vec<u8> = Vec.new()
+    let tagtable: Vec<u8> = Vec.new()
+    icc_u32_push(mut tagtable, 0)
+    let offsets: Vec<u64> = Vec.new()
+    let tag_offset: u64 = 0
+    let tag_size: u64 = 0
+
+    // desc
+    icc_mluc_tag(mut tags, color_encoding_icc_description(c))
+    let fin = icc_finalize_tag(mut tags, tag_offset, tag_size)
+    tag_offset = fin.0
+    tag_size = fin.1
+    icc_add_tag(mut tagtable, mut offsets, "desc", tag_offset, tag_size)
+
+    // cprt
+    icc_mluc_tag(mut tags, "CC0")
+    let fin = icc_finalize_tag(mut tags, tag_offset, tag_size)
+    tag_offset = fin.0
+    tag_size = fin.1
+    icc_add_tag(mut tagtable, mut offsets, "cprt", tag_offset, tag_size)
+
+    // wtpt
+    if c.color_space is .Gray {
+        let xyz: [f32; 3] = cie_xyz_from_white_cie_xy(wp.0, wp.1)?
+        icc_xyz_tag(mut tags, [xyz[0].to_f64(), xyz[1].to_f64(), xyz[2].to_f64()])?
+    } else {
+        icc_xyz_tag(mut tags, [0.964203, 1.0, 0.824905])?
+    }
+    let fin = icc_finalize_tag(mut tags, tag_offset, tag_size)
+    tag_offset = fin.0
+    tag_size = fin.1
+    icc_add_tag(mut tagtable, mut offsets, "wtpt", tag_offset, tag_size)
+
+    // chad
+    if !(c.color_space is .Gray) {
+        let chad: Matrix3x3 = adapt_to_xyz_d50(wp.0, wp.1)?
+        icc_chad_tag(mut tags, chad)?
+        let fin = icc_finalize_tag(mut tags, tag_offset, tag_size)
+        tag_offset = fin.0
+        tag_size = fin.1
+        icc_add_tag(mut tagtable, mut offsets, "chad", tag_offset, tag_size)
+    }
+
+    if c.color_space is .RGB {
+        let before: u64 = tags.len()
+        icc_cicp_tag(mut tags, c)
+        if tags.len() > before {
+            let fin = icc_finalize_tag(mut tags, tag_offset, tag_size)
+            tag_offset = fin.0
+            tag_size = fin.1
+            icc_add_tag(mut tagtable, mut offsets, "cicp", tag_offset, tag_size)
+        }
+        let m: Matrix3x3 = primaries_to_xyz_d50(
+            pp[0].0, pp[0].1, pp[1].0, pp[1].1, pp[2].0, pp[2].1, wp.0, wp.1,
+        )?
+        icc_xyz_tag(mut tags, [m.m[0], m.m[3], m.m[6]])?
+        let fin = icc_finalize_tag(mut tags, tag_offset, tag_size)
+        tag_offset = fin.0
+        tag_size = fin.1
+        icc_add_tag(mut tagtable, mut offsets, "rXYZ", tag_offset, tag_size)
+        icc_xyz_tag(mut tags, [m.m[1], m.m[4], m.m[7]])?
+        let fin = icc_finalize_tag(mut tags, tag_offset, tag_size)
+        tag_offset = fin.0
+        tag_size = fin.1
+        icc_add_tag(mut tagtable, mut offsets, "gXYZ", tag_offset, tag_size)
+        icc_xyz_tag(mut tags, [m.m[2], m.m[5], m.m[8]])?
+        let fin = icc_finalize_tag(mut tags, tag_offset, tag_size)
+        tag_offset = fin.0
+        tag_size = fin.1
+        icc_add_tag(mut tagtable, mut offsets, "bXYZ", tag_offset, tag_size)
+    }
+
+    if c.color_space is .XYB {
+        icc_lut_xyb(mut tags)?
+        let fin = icc_finalize_tag(mut tags, tag_offset, tag_size)
+        tag_offset = fin.0
+        tag_size = fin.1
+        icc_add_tag(mut tagtable, mut offsets, "A2B0", tag_offset, tag_size)
+        icc_lut_noop_btoa(mut tags)
+        let fin = icc_finalize_tag(mut tags, tag_offset, tag_size)
+        tag_offset = fin.0
+        tag_size = fin.1
+        icc_add_tag(mut tagtable, mut offsets, "B2A0", tag_offset, tag_size)
+    } else if can_tone_map {
+        icc_lut_hdr(mut tags, c)?
+        let fin = icc_finalize_tag(mut tags, tag_offset, tag_size)
+        tag_offset = fin.0
+        tag_size = fin.1
+        icc_add_tag(mut tagtable, mut offsets, "A2B0", tag_offset, tag_size)
+        icc_lut_noop_btoa(mut tags)
+        let fin = icc_finalize_tag(mut tags, tag_offset, tag_size)
+        tag_offset = fin.0
+        tag_size = fin.1
+        icc_add_tag(mut tagtable, mut offsets, "B2A0", tag_offset, tag_size)
+    } else {
+        if c.tf.have_gamma {
+            let gamma: f32 = 1.0f32 / c.tf.gamma_value()
+            icc_para_tag(mut tags, [gamma], 0)?
+        } else if c.tf.transfer_function is .HLG {
+            icc_curv_tag(mut tags, icc_table_curve(64, false, can_tone_map))
+        } else if c.tf.transfer_function is .PQ {
+            icc_curv_tag(mut tags, icc_table_curve(64, true, can_tone_map))
+        } else if c.tf.transfer_function is .SRGB {
+            icc_para_tag(mut tags, [2.4f32, 1.0f32 / 1.055f32, 0.055f32 / 1.055f32, 1.0f32 / 12.92f32, 0.04045f32], 3)?
+        } else if c.tf.transfer_function is .BT709 {
+            icc_para_tag(mut tags, [1.0f32 / 0.45f32, 1.0f32 / 1.099f32, 0.099f32 / 1.099f32, 1.0f32 / 4.5f32, 0.081f32], 3)?
+        } else if c.tf.transfer_function is .Linear {
+            icc_para_tag(mut tags, [1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32], 3)?
+        } else if c.tf.transfer_function is .DCI {
+            icc_para_tag(mut tags, [2.6f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32], 3)?
+        }
+        let fin = icc_finalize_tag(mut tags, tag_offset, tag_size)
+        tag_offset = fin.0
+        tag_size = fin.1
+        if c.color_space is .Gray {
+            icc_add_tag(mut tagtable, mut offsets, "kTRC", tag_offset, tag_size)
+        } else {
+            icc_add_tag(mut tagtable, mut offsets, "rTRC", tag_offset, tag_size)
+            icc_add_tag(mut tagtable, mut offsets, "gTRC", tag_offset, tag_size)
+            icc_add_tag(mut tagtable, mut offsets, "bTRC", tag_offset, tag_size)
+        }
+    }
+
+    // Tag count and resolved offsets.
+    icc_u32_write(mut tagtable, 0, offsets.len().to_u32())
+    for i in 0..offsets.len() {
+        icc_u32_write(mut tagtable, 4 + 12 * i + 4, (offsets[i] + 128 + tagtable.len()).to_u32())
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(128 + tagtable.len() + tags.len())
+    out.push_bytes(header.view_of())
+    out.push_bytes(tagtable.view_of())
+    out.push_bytes(tags.view_of())
+    icc_u32_write(mut out, 0, out.len().to_u32())
+
+    // Profile ID: MD5 with profile flags, rendering intent and ID zeroed (libjxl ICCComputeMD5).
+    let icc_sum: Vec<u8> = out.clone()
+    icc_u32_write(mut icc_sum, 44, 0)
+    icc_u32_write(mut icc_sum, 64, 0)
+    icc_u32_write(mut icc_sum, 84, 0)
+    icc_u32_write(mut icc_sum, 88, 0)
+    icc_u32_write(mut icc_sum, 92, 0)
+    icc_u32_write(mut icc_sum, 96, 0)
+    let checksum: [u8; 16] = std.crypto.md5(icc_sum.view_of())
+    for i in 0..16 { out[84 + i] = checksum[i] }
+    out
+}
+
+// Aliases used by tests and the decoder.
+pub fn synthesize_icc(enc: ColorEncoding, intensity_target: f32) -> Vec<u8> fails { Error } {
+    create_icc_profile(enc, intensity_target)?
+}

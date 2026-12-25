@@ -775,3 +775,152 @@ test "debug_command describes modular headers of multi-group streams" {
         }
     }
 }
+
+priv fn cli_png_chunk_types(data: [u8]) -> str {
+    let out: str = ""
+    let pos: u64 = 8
+    while pos + 12 <= data.len() {
+        let len: u64 = (data[pos].to_u64() << 24) | (data[pos + 1].to_u64() << 16)
+            | (data[pos + 2].to_u64() << 8) | data[pos + 3].to_u64()
+        let kind: str = std.text.from_utf8_lossy(data[pos + 4..pos + 8])
+        if out.len() > 0 { out.push(",") }
+        out.push(kind)
+        pos += 12 + len
+    }
+    out
+}
+
+priv fn cli_png_chunk(data: [u8], kind: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let pos: u64 = 8
+    while pos + 12 <= data.len() {
+        let len: u64 = (data[pos].to_u64() << 24) | (data[pos + 1].to_u64() << 16)
+            | (data[pos + 2].to_u64() << 8) | data[pos + 3].to_u64()
+        if std.text.from_utf8_lossy(data[pos + 4..pos + 8]) == kind {
+            out.push_bytes(data[pos + 8..pos + 8 + len])
+            return out
+        }
+        pos += 12 + len
+    }
+    out
+}
+
+priv fn cli_png_count(data: [u8], kind: str) -> u64 {
+    let count: u64 = 0
+    let pos: u64 = 8
+    while pos + 12 <= data.len() {
+        let len: u64 = (data[pos].to_u64() << 24) | (data[pos + 1].to_u64() << 16)
+            | (data[pos + 2].to_u64() << 8) | data[pos + 3].to_u64()
+        if std.text.from_utf8_lossy(data[pos + 4..pos + 8]) == kind { count += 1 }
+        pos += 12 + len
+    }
+    count
+}
+
+test "djxl_run icc_out synthesizes profiles and orig_icc_out keeps the embedded profile" {
+    let grad: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient_lossless.jxl")? }
+    let gray_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } { read_reference_conformance("grayscale/input.jxl") }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/grad.jxl", grad) ?? ()
+        assert djxl_run(["--quiet", "--icc_out=/icc.bin", "--orig_icc_out=/orig.bin", "/grad.jxl", "/grad.png"]) == 0
+        let icc: Vec<u8> = std.sys.Fs.read("/icc.bin") ?? Vec.new()
+        let orig: Vec<u8> = std.sys.Fs.read("/orig.bin") ?? Vec.new()
+        assert icc.len() == 504 && orig.len() == 504
+        assert std.enc.hex_str(std.crypto.sha256(icc.view_of())) == "1406efc5429250febe778c182eb5e5168aa14b2caefcf772211a2ec2ecf31659"
+        for i in 0..icc.len() { assert icc[i] == orig[i] }
+        let png: Vec<u8> = std.sys.Fs.read("/grad.png") ?? Vec.new()
+        assert cli_png_chunk_types(png.view_of()) == "IHDR,sRGB,gAMA,cHRM,IDAT,IEND"
+
+        if gray_opt is .Some(gray_data) {
+            std.sys.Fs.write("/gray.jxl", gray_data) ?? ()
+            assert djxl_run(["--quiet", "--icc_out=/gicc.bin", "--orig_icc_out=/gorig.bin", "/gray.jxl", "/gray.png"]) == 0
+            let gicc: Vec<u8> = std.sys.Fs.read("/gicc.bin") ?? Vec.new()
+            let gorig: Vec<u8> = std.sys.Fs.read("/gorig.bin") ?? Vec.new()
+            assert gicc.len() == 328
+            assert std.enc.hex_str(std.crypto.sha256(gicc.view_of())) == "57363d9ec00043fe6e3f40b1c3e0cc4676773011fd0818710fb26545002ac27d"
+            assert gorig.len() == 912
+            assert std.enc.hex_str(std.crypto.sha256(gorig.view_of())) == "3f62598dfd40d6642ca5fd962559bb6615af15448a57a3972a4089c109e62fbd"
+            let gpng: Vec<u8> = std.sys.Fs.read("/gray.png") ?? Vec.new()
+            assert cli_png_chunk_types(gpng.view_of()) == "IHDR,iCCP,gAMA,IDAT,IEND"
+        } else {
+            let _ = dbg("skipping grayscale icc test: reference conformance fixture not found")
+        }
+    }
+}
+
+test "djxl_run --no_coalescing writes one output per layer with libjxl names" {
+    let layers_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } { read_corpus("features/multiple_layers_noise_spline.jxl") }
+    if layers_opt is .None {
+        let _ = dbg("skipping no_coalescing test: testdata/corpus not fetched (run ./jxl_tools corpus fetch)")
+        return
+    }
+    let layers: Vec<u8> = layers_opt ?? Vec.new()
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/layers.jxl", layers) ?? ()
+        assert djxl_run(["--quiet", "--no_coalescing", "/layers.jxl", "/out.ppm"]) == 0
+        assert !(std.sys.Fs.exists("/out.ppm") ?? false)
+        for i in 0..5 {
+            assert std.sys.Fs.exists("/out.ppm-${i}.ppm") ?? false
+        }
+        let f0: Vec<u8> = std.sys.Fs.read("/out.ppm-0.ppm") ?? Vec.new()
+        assert f0.len() == 14155793
+        assert std.text.from_utf8_lossy(f0.view_of()[0..17]) == "P6\n2048 1152\n511\n"
+        for i in 1..5 {
+            let fi: Vec<u8> = std.sys.Fs.read("/out.ppm-${i}.ppm") ?? Vec.new()
+            assert fi.len() == 3538960
+            assert std.text.from_utf8_lossy(fi.view_of()[0..16]) == "P6\n1024 576\n511\n"
+        }
+    }
+}
+
+test "djxl_run writes APNG for animated inputs and normal PNG for stills" {
+    let anim_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } { read_corpus("conformance/animation_spline.jxl") }
+    let grad: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient_lossless.jxl")? }
+    if anim_opt is .None {
+        let _ = dbg("skipping APNG test: testdata/corpus not fetched (run ./jxl_tools corpus fetch)")
+        return
+    }
+    let anim: Vec<u8> = anim_opt ?? Vec.new()
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/anim.jxl", anim) ?? ()
+        std.sys.Fs.write("/still.jxl", grad) ?? ()
+        assert djxl_run(["--quiet", "/anim.jxl", "/anim.png"]) == 0
+        let png: Vec<u8> = std.sys.Fs.read("/anim.png") ?? Vec.new()
+        assert cli_png_chunk_types(png.view_of()).starts_with("IHDR,sRGB,gAMA,cHRM,acTL,fcTL,IDAT,fcTL,fdAT,")
+        assert cli_png_count(png.view_of(), "fcTL") == 60
+        assert cli_png_count(png.view_of(), "fdAT") == 59
+        let actl: Vec<u8> = cli_png_chunk(png.view_of(), "acTL")
+        assert actl[3] == 60 && actl[7] == 0
+        let fctl: Vec<u8> = cli_png_chunk(png.view_of(), "fcTL")
+        assert fctl[6] == 1 && fctl[7] == 64 && fctl[10] == 1 && fctl[11] == 64 // 320x320
+        assert fctl[20] == 0 && fctl[21] == 2 && fctl[22] == 0 && fctl[23] == 100 // 2/100 s
+        assert fctl[24] == 1 && fctl[25] == 0 // dispose background, source blend
+        // A still writes a normal PNG with no APNG chunks.
+        assert djxl_run(["--quiet", "/still.jxl", "/still.png"]) == 0
+        let still: Vec<u8> = std.sys.Fs.read("/still.png") ?? Vec.new()
+        assert cli_png_count(still.view_of(), "acTL") == 0
+        assert cli_png_count(still.view_of(), "fcTL") == 0
+        assert cli_png_count(still.view_of(), "fdAT") == 0
+    }
+}
+
+test "djxl_run PNG writes chunks and adaptive filtering without changing pixels" {
+    let gray: Vec<u8> = provide { std.sys.SystemFs } { read_test("jxl-rs/gray_alpha_lossless.jxl")? }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/ga.jxl", gray) ?? ()
+        assert djxl_run(["--quiet", "/ga.jxl", "/ga.png"]) == 0
+        assert djxl_run(["--quiet", "/ga.jxl", "/ga.pgm"]) == 0
+        let png: Vec<u8> = std.sys.Fs.read("/ga.png") ?? Vec.new()
+        assert cli_png_chunk_types(png.view_of()) == "IHDR,sRGB,gAMA,cHRM,IDAT,IEND"
+        // Adaptive filtering brings this 64x64 gray+alpha image to ~200 bytes (libjxl: 200).
+        assert png.len() <= 250
+        let pgm: Vec<u8> = std.sys.Fs.read("/ga.pgm") ?? Vec.new()
+        let png_img: InputImage = read_png(png.view_of())?
+        let pgm_img: InputImage = read_pnm(pgm.view_of())?
+        assert png_img.width == 64 && png_img.height == 64 && png_img.channels == 2
+        assert pgm_img.width == 64 && pgm_img.height == 64 && pgm_img.channels == 1
+        for i in 0..4096u64 {
+            assert png_img.samples[i * 2] == pgm_img.samples[i]
+        }
+    }
+}
