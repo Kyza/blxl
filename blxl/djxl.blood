@@ -913,6 +913,8 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         std.sys.Stdio.eprintln("Use '${argv0}' -h for more information")
         return 1
     }
+    let pool_width: u64 = std.tasks.Tasks.width()
+    let threads: u64 = jxl.reported_threads(options.num_threads, pool_width)
 
     let compressed: Vec<u8> = try { read_input_bytes(options.file_in)? } catch { e => {
         std.sys.Stdio.eprintln("couldn't load ${options.file_in}")
@@ -972,7 +974,7 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         report_decode_failure(options.allow_partial_files, compressed.view_of(), e)
         return 1
     } }
-    let img: jxl.DecodedImageF32 = try { jxl.decode_codestream_f32(jf.codestream.view_of())? } catch { e => {
+    let img: jxl.DecodedImageF32 = try { jxl.decode_codestream_f32_with_options(jf.codestream.view_of(), jxl.DecodeOptions { num_threads: options.num_threads })? } catch { e => {
         report_decode_failure(options.allow_partial_files, compressed.view_of(), e)
         return 1
     } }
@@ -1094,7 +1096,10 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
 
         // Optional outputs (libjxl `WriteOptionalOutput`: empty bytes -> no file written).
         if options.preview_out.len() > 0 && extension == ".npy" && file_header.image_metadata.have_preview {
-            let preview: jxl.DecodedImageF32 = try { jxl.decode_preview_f32(jf.codestream.view_of())? } catch { e => {
+            let preview: jxl.DecodedImageF32 = try {
+                let limit: u64 = jxl.effective_worker_limit(options.num_threads, pool_width)
+                provide { jxl.LimitedTasks(limit) } { jxl.decode_preview_f32(jf.codestream.view_of())? }
+            } catch { e => {
                 std.sys.Stdio.eprintln("DecompressJxlToPackedPixelFile failed")
                 return 1
             } }
@@ -1124,7 +1129,6 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     }
 
     if !options.quiet {
-        let threads: u64 = 1
         if t1 > t0 {
             let mp: f64 = img.width.to_f64() * img.height.to_f64() * 1e-6
             let secs: f64 = (t1 - t0).to_f64() * 1e-9
