@@ -502,13 +502,47 @@ than `jxl_cli`'s.
 - [ ] Regenerate `site/bench.json` with the full site export and show the new implementations on
       the showcase site (`Rust · jxl-oxide`, `Java · jxlatte`, `C · j40`, `C++ · fast_lossless`)
       with their Linguist colours, updated size matrix and gate counts (514 tests)
-- [ ] Independent error and speed tests against kyza's real screenshots
+- [x] Independent error and speed tests against kyza's real screenshots
       (`~/Pictures/Screenshots`, 59 PNGs) for performance and error improvements on real-life
       test data (kyza: "you running independent tests for error and speed against my screenshots
       folder? There is a really good idea. Just make sure you do not ever commit any of these
       screenshots or build tools around them. This would purely be for performance and error
       improvements on real-life test data.") — run ad hoc from scratch only; NEVER commit
-      screenshots, image fixtures, or screenshot-specific tooling to the repo
+      screenshots, image fixtures, or screenshot-specific tooling to the repo. Results
+      (`~/.hermes/profiles/coder/cache/scratch/screenshot_survey/results/{report.json,summary.md,raw.jsonl,wasm.jsonl,rss.jsonl}`):
+      - 59/59 encode OK, 59/59 deterministic; our native + wasm roundtrip exact (`max_abs_diff 0`,
+        `0` differing pixels); `jxl_tools compare --djxl /usr/sbin/djxl` 59/59 `IDENTICAL pixel data`.
+      - Cross-decode of our streams: blxl 59/59 identical; djxl 59/59 identical; jxl_cli 58/59
+        (1 mismatch, ghostty screenshot, max 125, 5,508 px); jxl_oxide 46/59 (13 failures: 1
+        `ANS stream verification failed`, 12 `unexpected end of file`); jxlatte 57/59 (2 green-channel
+        mismatches, max 71/48); dj40 0/59 (`Decoding failed (hufd)`). All Oxide/jxlatte/jxl_cli
+        failing files decode correctly from libjxl `cjxl -d 0` output; dj40 also fails 10/59 on
+        cjxl output (`Unimplemented feature`).
+      - Sizes: input PNG 21,701,472 B; blxl 12,955,713 B; cjxl `-d 0` 11,334,338 B
+        (ours/cjxl total 1.143x; smaller on 14, larger on 45; median 1.170x, max 2.275x);
+        fast_lossless 18,896,846 B (ours/fast_lossless 0.686x; smaller on 59/59).
+      - Speed medians: encode blxl 7.672 MP/s (74.553 ms) vs cjxl 9.611 MP/s vs fast_lossless
+        81.643 MP/s; decode blxl 19.823 MP/s vs djxl 19.393 vs jxl_cli 65.685 vs jxl_oxide 17.473;
+        wasm encode 2.207 MP/s (227.338 ms), wasm decode 10.394 MP/s (50.152 ms).
+      - Peak RSS: encode blxl max 460,956 KiB / median 56,932 vs cjxl 351,892 / 56,600 vs
+        fast_lossless 39,832 / 8,740; decode blxl max 273,212 / median 30,908 vs djxl
+        112,400 / 35,876 vs jxl_cli 40,284 / 13,740.
+      - Target screenshot `screenshot-2026-12-10_23-44-06-agent.png`: 2127×1521, PNG 1,128,687 B;
+        blxl 886,098 B / 384.458 ms / 8.415 MP/s; roundtrip max diff 0; decode 146.705 ms
+        (22.052 MP/s); wasm encode 1,674.296 ms, wasm decode 337.829 ms; all decoders identical
+        except dj40.
+- [ ] Fix `blxl debug` modular-header parse on multi-group streams: prints
+      `modular header error: unsupported feature` on 34/59 of our outputs (every `num_groups > 1`
+      file, exit 0). Confirmed it also prints this on libjxl `cjxl` output (`base_cjxl.jxl`), so it
+      is a debug-tool parser limitation, not stream corruption.
+- [ ] Investigate cross-decoder compatibility of our encoder output: jxl-oxide fails 13/59, jxlatte
+      mismatches 2/59, jxl_cli mismatches 1/59; all 16 files decode correctly from libjxl `cjxl -d 0`
+      output. Determine whether our modular ANS/multi-group output is valid-but-unusual or has a
+      conformance edge case. dj40 fails 59/59 on ours vs 10/59 on cjxl.
+- [ ] Improve real-screenshot compression and speed: ours is 1.143x the size of `cjxl -d 0`
+      (45/59 larger, max 2.275x) and encodes at 7.672 MP/s vs 9.611 MP/s; wasm encode median 2.207
+      MP/s. Also reduce peak RSS (encode max 460,956 KiB vs cjxl 351,892 KiB; decode max 273,212 KiB
+      vs djxl 112,400 KiB / jxl_cli 40,284 KiB). Keep improvements generic, not screenshot-specific.
 - [x] Corpus benchmark mode: `./bin/bench --corpus [DIR]` (default `testdata/corpus/jxl`) times
       every `.jxl` file with the Blood decoder and prints per-file lines plus a summary
 - [x] Decode benchmark numbers recorded (see below)
@@ -582,6 +616,16 @@ than `jxl_cli`'s.
 - [x] Cut allocation churn (profile now: 1.5k heap allocs, 2 buffer copies per 1 MP decode;
       was 169.4k heap allocs, 81.0k buffer copies)
 - [x] Re-run `./bin/bench` (hyperfine) and record the new numbers
+- [ ] Recover decode speed after the 7-file parity rewrite (`669f463`). Same Node wasm harness:
+      current trunk vs pre-parity `2167613` wasm: `green_queen_vardct_e3.jxl` 61.04 vs 38.06 ms
+      (1.60x slower), `zoltan_tasi_unsplash.jxl` 174.71 vs 99.90 ms (1.75x),
+      `has_permutation.jxl` 700.41 vs 298.37 ms (2.35x), `tirr_photo.jxl` 10296.61 vs
+      7691.68 ms (1.34x). Native `blxl djxl --num_threads=1`: `green_queen` 34.52 vs 21.41 ms
+      (1.61x), `zoltan` 90.63 vs 65.32 ms (1.39x), `has_permutation` 232.71 vs 140.03 ms
+      (1.66x). NOT caused by the AVX2 reciprocal shim: table/formula/exact wasm medians for
+      `has_permutation.jxl` are 700.41 / 704.21 / 686.24 ms. Likely the new recursive
+      `idct_1d_libjxl_mul` in `jxl/vardct/transforms.blood` (allocates and zeroes
+      `[f32; 256]` per call, scalar FMA order); profile and optimize while holding output parity.
 
 ### SIMD / speed diagnosis (saved per kyza's request)
 
