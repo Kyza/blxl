@@ -165,10 +165,20 @@ than `jxl_cli`'s.
       writes lossless modular
 - [ ] `cjxl` option semantics (`-e`, `--progressive_*`, `--resampling`, `--lossless_jpeg`,
       `--modular`, `--effort`, …) — currently parsed and ignored
-- [ ] libjxl-tiny equivalent VarDCT tiny encoder (`jxl/encode/tiny.blood`; Blood implementation
+- [x] libjxl-tiny equivalent VarDCT tiny encoder (`jxl/encode/tiny.blood`; Blood implementation
       based on libjxl-tiny and ISO/IEC 18181; PFM linear-sRGB input, no alpha) producing valid
       VarDCT codestreams that decode with `djxl`, `jxl_cli` and `blxl`, faster and with less
-      memory than the reference `cjxl_tiny`
+      memory than the reference `cjxl_tiny` — merged at `665affb` (commit `e28b9c1`):
+      `jxl/encode/tiny.blood` (1,331 lines) with `pub fn encode_tiny_f32(width, height, rgb,
+      distance)` (XYB forward, DCT8, distance quantisation, 89-node fixed DC context tree,
+      default block contexts, `(4,2,0)` hybrid uint, ANS, single/multi-group and multi-DC-group
+      TOC), plus `jxl/encode/pfm.blood` (`parse_pfm`, `read_pfm`, PF/Pf, LE/BE). Tests:
+      `tiny_tests.blood` 9 tests + `pfm_tests.blood` 5 tests, incl. crip FsRival scenes.
+      Verified at parent: full suite 416 passed; outputs decode with `djxl`/`jxl_cli`/`blxl`
+      (2048x2560 bike PFM → 706,653 B, both exit 0); hyperfine 5 runs at `-d 1.0` on the
+      2048x2560 PFM: reference `cjxl_tiny` 141.9 ms ± 5.0 ms / 124.7 MiB peak vs our
+      `encode_tiny_f32` harness 85.5 ms ± 3.1 ms; d=1.0 output 706,653 B (max err 0.3796,
+      mean 0.00883, rmse 0.01413) vs reference 623,367 B (max 0.4279, mean 0.00880, rmse 0.01524)
 - [ ] `cjxl_tiny` drop-in CLI (`blxl cjxl_tiny` + standalone `cjxl_tiny` wrapper binary)
       matching the reference `cjxl_tiny` usage/errors, with tests
 
