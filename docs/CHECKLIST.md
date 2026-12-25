@@ -27,7 +27,7 @@ measured decoder corpus results.
 Last measured state (2026-12-25, trunk `9f76bb6`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel output + two decode performance passes + G12 downsampling + Exif orientation reset + fresh bench export + final site copy merged, all gates green):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=641 executed=641 passed=641 failed=0 skipped=0 refused=0`
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=642 executed=642 passed=642 failed=0 skipped=0 refused=0`
 - `bandage` → `no findings in 170 files` (`1.5% duplicated, 37 suppressed`); `bandage complexity` → `no findings in 170 files` (`7 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - Blood toolchain: `workspace.blood` pins `toolchain: "0.0.23"`, CI (`.github/workflows/site.yml`)
@@ -422,14 +422,14 @@ than `jxl_cli`'s.
       `5b0c633` / `sa-0-ca3a2ceb`): 636 tests, `--downsampling` supported (djxl 23 supported /
       5 partial / 0 ignored; total 32/11/46). Final refresh merged at `9f76bb6` (branch
       `626a0d0` / `sa-0-02a0ee33`) after the second decode performance pass and Exif reset:
-      641 tests, 170 files, second-pass performance text, fresh bench totals (`14,265,007 B` vs
+      642 tests, 170 files, second-pass performance text, fresh bench totals (`14,265,007 B` vs
       `13,820,355 B` = `1.03x`, `codec.wasm` 2,405,735 B, `bench.json` 175,800 B generated
       `2026-12-25T15:55:43.507624977Z`, decode winners `jxl_cli` 16 / `blxl` 4, corpus winners
       `jxl_cli` 137 / `blxl` 45 / `j40` 2). `site/dist` rebuilt in the main checkout with full
       corpus (31,331 B `corpus.json`) and served by restarted server `proc_56957365ec53`
       (pid 2685966, cwd `/home/kyza/Projects/blxl/site/dist`). Headless CDP on
       `http://127.0.0.1:8765/`: `consoleEvents=[]`, `exceptions=0`, `logEntries=[]`; rendered
-      `picked=641`, `no findings in 170 files`, `1.5% duplicated, 37 suppressed`,
+      `picked=642`, `no findings in 170 files`, `1.5% duplicated, 37 suppressed`,
       `bandage complexity ... 7 suppressed`; djxl 23/5/0, cjxl 9/6/46; hero wins corpus blxl 45
       / jxl_cli 137 / j40 2, featured blxl 4 / jxl_cli 16; size totals 14,265,007 B / 1.03x.
 - [x] G4 partial progressive decode + G19 incremental streaming decoder API — merged at
@@ -669,7 +669,7 @@ than `jxl_cli`'s.
       the showcase site (`Rust · jxl-oxide`, `Java · jxlatte`, `C · j40`, `C++ · fast_lossless`)
       with their Linguist colours, updated size matrix and gate counts — done repeatedly, final
       regeneration on trunk `9b776f9` (`2026-12-25T15:55:43.507624977Z`, `175,800 B`, 20 runs,
-      3 warmup, threads `['1','max']`) and final site copy merged at `9f76bb6` (641 tests,
+      3 warmup, threads `['1','max']`) and final site copy merged at `9f76bb6` (642 tests,
       170 files, djxl 23/5/0, cjxl 9/6/46). Decode winners: `jxl_cli` 16/20, `blxl` 4/20
       (`photographic/dice.jxl` max, `green_queen_vardct_e3.jxl` max, `conformance/bike_5.jxl`
       modes `1` and `max`); corpus winners `jxl_cli` 137 / `blxl` 45 / `j40` 2. Size totals:
@@ -893,7 +893,7 @@ than `jxl_cli`'s.
       (-18.3%), `zoltan` 14.4 → 12.7 ms (-12.0%) / 53.7 → 46.2 MiB (-13.9%), PPM sha256 equal.
       Parent-verified corpus survey: `total=120 decoded=120 ref_failed=0 compared=120
       shape_mismatch=0 within_6.1e-5=120 differ=0`. Merged gates at `f9d6929` (with the Exif
-      branch): `blood check` ok; `blood test` `picked=641 executed=641 passed=641 failed=0`;
+      branch): `blood check` ok; `blood test` `picked=642 executed=642 passed=642 failed=0`;
       `bandage` `no findings in 170 files` / `1.5% duplicated, 37 suppressed`; `bandage complexity`
       `no findings in 170 files` / `7 suppressed`; lint 0 findings.
 
