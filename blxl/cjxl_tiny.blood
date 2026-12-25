@@ -1,0 +1,197 @@
+namespace blxl
+
+// `cjxl_tiny`: drop-in replacement for libjxl-tiny's `cjxl_tiny`.
+// Argument loop, messages and exit codes follow libjxl-tiny `encoder/cjxl_main.cc`,
+// `encoder/read_pfm.cc` and `encoder/enc_file.cc` (BSD-3-Clause, Copyright (c) the JPEG XL
+// Project Authors):
+//   - `-h` / `--help` anywhere prints `Usage: <argv0> ...` to stderr and exits 0.
+//   - Any argument starting with `-d` sets the distance: the rest of the argument, or the next
+//     argument when it is exactly `-d` (parsed like C `strtod` with the whole string consumed).
+//   - The first two other arguments are input and output; unknown options and extra positionals
+//     are ignored once those slots are filled.
+//   - All output goes to stderr; stdout stays empty. Without an output argument nothing is written.
+//   - Encoding uses the tiny VarDCT encoder (`jxl.encode_tiny_f32`) and writes a bare codestream.
+
+priv struct CjxlTinyArgs {
+    file_in: str = ""
+    file_out: str = ""
+    have_in: bool = false,
+    have_out: bool = false,
+    distance: f32 = 1.0,
+    help: bool = false,
+    failed: bool = false,
+}
+
+/// The program name as received in argv[0], falling back to `cjxl_tiny` under a test Env layer.
+priv fn cjxl_tiny_argv0() -> str needs { std.sys.Env } {
+    match std.os.argv0_bytes() {
+        .Some(b) => try { std.bytes.to_str(b.view_of())? } catch { std.Malformed { .. } => "cjxl_tiny" },
+        .None => "cjxl_tiny",
+    }
+}
+
+priv fn cjxl_tiny_is_space(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 11 || c == 12 || c == 13
+}
+
+/// Parses a C `strtod` float that must consume the whole string (the reference checks `*end`).
+/// An empty string parses as 0.0 and leading C whitespace is skipped; trailing characters fail.
+/// shortcut: no C hex-float forms (e.g. `0x1p0`), add a hex parser if a caller needs them.
+priv fn cjxl_tiny_parse_distance(s: str) -> Option<f64> {
+    if s.len() == 0 { return .Some(0.0) }
+    let start: u64 = 0
+    while start < s.len() && cjxl_tiny_is_space(s.byte(start)) {
+        start += 1
+    }
+    if start >= s.len() { return .None }
+    let rest: str = s[start..s.len()]
+    try { .Some(std.num.parse_f64(rest)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn cjxl_tiny_parse_args(args: [str]) -> CjxlTinyArgs needs { std.sys.Stdio } {
+    let out: CjxlTinyArgs = CjxlTinyArgs {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "-h" || arg == "--help" {
+            out.help = true
+            return out
+        }
+        if arg.len() >= 2 && arg.byte(0) == '-' && arg.byte(1) == 'd' {
+            let dist_arg: str = ""
+            if arg.len() > 2 {
+                dist_arg = arg[2..arg.len()]
+            } else {
+                i += 1
+                if i >= args.len() {
+                    std.sys.Stdio.eprintln("-d requires an argument")
+                    out.failed = true
+                    return out
+                }
+                dist_arg = args[i]
+            }
+            let parsed: Option<f64> = cjxl_tiny_parse_distance(dist_arg)
+            if parsed is .None {
+                std.sys.Stdio.eprintln("Unable to interpret as float: ${dist_arg}")
+                out.failed = true
+                return out
+            }
+            out.distance = (parsed ?? 0.0).to_f32()
+            i += 1
+            continue
+        }
+        if !out.have_in {
+            out.file_in = arg.clone()
+            out.have_in = true
+        } else if !out.have_out {
+            out.file_out = arg.clone()
+            out.have_out = true
+        }
+        i += 1
+    }
+    out
+}
+
+/// Size of `path` in bytes, or None when it cannot be opened or sized.
+priv fn cjxl_tiny_file_size(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let fd: std.os.Fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.close_quiet(move fd);
+    try { .Some(std.sys.Fs.size(fd)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Writes `bytes` to `path` like the reference `WriteFile` and reports its exact failure text.
+priv fn cjxl_tiny_write_file(path: str, bytes: [u8]) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("Could not open ${path} for writing\nError: ${std.sys.IoKind.message(kind)}Failed to write to output file ${path}")
+            return false
+        }
+    }
+    try {
+        std.sys.Fs.write_all(fd, bytes)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let msg: str = std.sys.IoKind.message(kind)
+            std.sys.close_quiet(move fd)
+            std.sys.Stdio.eprintln("Could not write to file\nError: ${msg}Failed to write to output file ${path}")
+            return false
+        }
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("Could not close file\nError: ${std.sys.IoKind.message(kind)}Failed to write to output file ${path}")
+            return false
+        }
+    }
+    true
+}
+
+/// Runs the `cjxl_tiny` command line with the arguments after the program name.
+pub fn cjxl_tiny_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let argv0: str = cjxl_tiny_argv0()
+    let opts: CjxlTinyArgs = cjxl_tiny_parse_args(args)
+    if opts.help {
+        std.sys.Stdio.eprintln("Usage: ${argv0} ${CJXL_TINY_HELP_TAIL}")
+        return 0
+    }
+    if opts.failed {
+        return 1
+    }
+    if !opts.have_in {
+        std.sys.Stdio.eprintln("Missing input file.")
+        return 1
+    }
+    let img: jxl.PfmImage = try {
+        jxl.read_pfm(opts.file_in)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Could not read ${opts.file_in}")
+            std.sys.Stdio.eprintln("Error reading PFM input file.")
+            return 1
+        }
+        e => {
+            let _ = jxl.Error.message(e)
+            if (cjxl_tiny_file_size(opts.file_in) ?? 2) < 2 {
+                std.sys.Stdio.eprintln("PFM file too small.")
+            }
+            std.sys.Stdio.eprintln("Error reading PFM input file.")
+            return 1
+        }
+    }
+    // The reference ReadPFM requires magic "PF" (case-sensitive); "Pf" grayscale is not accepted.
+    if img.channels != 3 {
+        std.sys.Stdio.eprintln("Error reading PFM input file.")
+        return 1
+    }
+    std.sys.Stdio.eprintln("Read ${img.width}x${img.height} pixels input image.")
+    // Reference EncodeFile: negative and zero distances fail (lossless unsupported), distances
+    // <= 0.03 are clamped to 0.03, and all failures print only "Encoding failed.".
+    if opts.distance < 0.0 || opts.distance == 0.0 {
+        std.sys.Stdio.eprintln("Encoding failed.")
+        return 1
+    }
+    let dist: f32 = if opts.distance <= jxl.TINY_MIN_DISTANCE { jxl.TINY_MIN_DISTANCE } else { opts.distance }
+    // shortcut: clamp non-finite/very large distances to 10000; encode_tiny_f32 traps with an
+    // integer underflow in tiny_write_quant_scales once int(14680 / distance) is 0.
+    let safe_dist: f32 = if !(dist <= 10000.0) { 10000.0 } else { dist }
+    let encoded: Vec<u8> = try {
+        jxl.encode_tiny_f32(img.width, img.height, img.data.view_of(), safe_dist)?
+    } catch {
+        e => {
+            let _ = jxl.Error.message(e)
+            std.sys.Stdio.eprintln("Encoding failed.")
+            return 1
+        }
+    }
+    std.sys.Stdio.eprintln("Compressed to ${encoded.len()} bytes.")
+    if opts.have_out {
+        if !cjxl_tiny_write_file(opts.file_out, encoded.view_of()) {
+            return 1
+        }
+    }
+    0
+}

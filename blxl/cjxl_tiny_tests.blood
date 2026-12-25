@@ -1,0 +1,299 @@
+namespace blxl
+
+// Tests for the `cjxl_tiny` drop-in CLI: argument parsing, output path default, distance
+// validation/clamping, reference error strings and exit codes, round-trip decoding of the
+// written codestream, and filesystem fault injection.
+
+/// Builds a bottom-up RGB little-endian PFM gradient of `w` x `h`.
+priv fn tiny_pfm_bytes(w: u64, h: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("PF\n${w} ${h}\n-1.0\n")
+    for r in 0..h {
+        let y: u64 = h - 1 - r
+        for x in 0..w {
+            let fx: f32 = if w > 1 { x.to_f32() / (w - 1).to_f32() } else { 0.0 }
+            let fy: f32 = if h > 1 { y.to_f32() / (h - 1).to_f32() } else { 0.0 }
+            b.push_u32_le(std.f32.to_bits(fx))
+            b.push_u32_le(std.f32.to_bits(fy))
+            b.push_u32_le(std.f32.to_bits(0.25f32))
+        }
+    }
+    b.into_vec()
+}
+
+/// Builds a bottom-up grayscale little-endian PFM.
+priv fn tiny_gray_pfm_bytes(w: u64, h: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("Pf\n${w} ${h}\n-1.0\n")
+    for _ in 0..(w * h) {
+        b.push_u32_le(std.f32.to_bits(0.5f32))
+    }
+    b.into_vec()
+}
+
+/// Decodes a codestream written by `cjxl_tiny_run` and checks dimensions and gradient error.
+priv fn check_tiny_output(path: str, w: u64, h: u64, max_allowed: f32, mean_allowed: f64) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let data: Vec<u8> = std.sys.Fs.read(path) ?? Vec.new()
+    if data.len() < 2 { return .Some("missing or empty output ${path}") }
+    if data[0] != 0xff || data[1] != 0x0a { return .Some("output is not a bare codestream") }
+    let jf: jxl.File = try { jxl.parse_jxl_file(data.view_of())? } catch {
+        e => return .Some("parse_jxl_file failed: ${jxl.Error.message(e)}"),
+    }
+    let img: jxl.DecodedImageF32 = try { jxl.decode_codestream_f32(jf.codestream.view_of())? } catch {
+        e => return .Some("decode failed: ${jxl.Error.message(e)}"),
+    }
+    if img.width != w || img.height != h || img.channels != 3 {
+        return .Some("decoded ${img.width}x${img.height}x${img.channels}, expected ${w}x${h}x3")
+    }
+    let max_err: f32 = 0.0
+    let sum_err: f64 = 0.0
+    for y in 0..h {
+        for x in 0..w {
+            let fx: f32 = if w > 1 { x.to_f32() / (w - 1).to_f32() } else { 0.0 }
+            let fy: f32 = if h > 1 { y.to_f32() / (h - 1).to_f32() } else { 0.0 }
+            let i: u64 = (y * w + x) * 3
+            let e0: f32 = (img.data[i] - fx).abs()
+            let e1: f32 = (img.data[i + 1] - fy).abs()
+            let e2: f32 = (img.data[i + 2] - 0.25f32).abs()
+            if e0 > max_err { max_err = e0 }
+            if e1 > max_err { max_err = e1 }
+            if e2 > max_err { max_err = e2 }
+            sum_err += e0.to_f64() + e1.to_f64() + e2.to_f64()
+        }
+    }
+    let mean_err: f64 = sum_err / (w * h * 3).to_f64()
+    if max_err > max_allowed { return .Some("max error ${max_err} > ${max_allowed}") }
+    if mean_err > mean_allowed { return .Some("mean error ${mean_err} > ${mean_allowed}") }
+    .None
+}
+
+// ── Help and missing input ─────────────────────────────────────────────────────────────────────
+
+test "cjxl_tiny_run -h and --help print the usage line to stderr" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        let expected: str = "Usage: cjxl_tiny <file in> [<file out>] [-d distance]\n\n  NOTE: <file in> is a .pfm file in linear SRGB colorspace\n"
+        assert cjxl_tiny_run(["-h"]) == 0
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == ""
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == expected
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_tiny_run(["--help"]) == 0
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == ""
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == expected
+        // Help takes precedence over later arguments, as in the reference loop.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_tiny_run(["-h", "-d", "bad"]) == 0
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == expected
+    }
+}
+
+test "cjxl_tiny_run with no arguments prints Missing input file." {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        assert cjxl_tiny_run([]) == 1
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == ""
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Missing input file.\n"
+    }
+}
+
+// ── PFM read errors and argument errors ───────────────────────────────────────────────────────
+
+test "cjxl_tiny_run reports PFM read errors like the reference" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        // Missing input file.
+        assert cjxl_tiny_run(["missing.pfm"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Could not read missing.pfm\nError reading PFM input file.\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        // Wrong magic.
+        std.sys.Fs.write("badmagic.pfm", [80u8, 88, 10, 52, 32, 52, 10, 45, 49, 46, 48, 10]) ?? ()
+        assert cjxl_tiny_run(["badmagic.pfm"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Error reading PFM input file.\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        // Truncated pixel data.
+        let full: Vec<u8> = tiny_pfm_bytes(4, 4)
+        std.sys.Fs.write("trunc.pfm", full.slice(0, full.len() - 8)) ?? ()
+        assert cjxl_tiny_run(["trunc.pfm"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Error reading PFM input file.\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        // File under two bytes.
+        std.sys.Fs.write("tiny.pfm", [80u8]) ?? ()
+        assert cjxl_tiny_run(["tiny.pfm"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "PFM file too small.\nError reading PFM input file.\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        // Grayscale Pf is rejected by the reference's case-sensitive "PF" magic check.
+        std.sys.Fs.write("gray.pfm", tiny_gray_pfm_bytes(4, 4)) ?? ()
+        assert cjxl_tiny_run(["gray.pfm"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Error reading PFM input file.\n"
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == ""
+    }
+}
+
+test "cjxl_tiny_run reports -d parse errors like the reference" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("in.pfm", tiny_pfm_bytes(16, 16)) ?? ()
+        assert cjxl_tiny_run(["in.pfm", "out.jxl", "-d"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "-d requires an argument\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_tiny_run(["in.pfm", "out.jxl", "-d", "abc"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Unable to interpret as float: abc\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_tiny_run(["in.pfm", "out.jxl", "-d=1.0"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Unable to interpret as float: =1.0\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_tiny_run(["in.pfm", "out.jxl", "-d", "1.0 "]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Unable to interpret as float: 1.0 \n"
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == ""
+        assert !(std.sys.Fs.exists("out.jxl") ?? false)
+    }
+}
+
+// ── Encode + round-trip ──────────────────────────────────────────────────────────────────────
+
+test "cjxl_tiny_run writes a decodable bare codestream" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("in.pfm", tiny_pfm_bytes(64, 48)) ?? ()
+        assert cjxl_tiny_run(["in.pfm", "out.jxl"]) == 0
+        let out: Vec<u8> = std.sys.Fs.read("out.jxl") ?? Vec.new()
+        assert out.len() > 2
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == ""
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Read 64x48 pixels input image.\nCompressed to ${out.len()} bytes.\n"
+        let problem: Option<str> = check_tiny_output("out.jxl", 64, 48, 0.15, 0.02)
+        if problem is .Some(msg) { assert msg == "" }
+    }
+}
+
+test "cjxl_tiny_run without an output argument writes nothing" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/in.pfm", tiny_pfm_bytes(16, 16)) ?? ()
+        assert cjxl_tiny_run(["/in.pfm"]) == 0
+        let stderr_text: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert stderr_text.starts_with("Read 16x16 pixels input image.\nCompressed to ")
+        assert stderr_text.ends_with(" bytes.\n")
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == ""
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list("/") ?? Vec.new()
+        assert entries.len() == 1
+        assert entries[0].name == "in.pfm"
+    }
+}
+
+// ── Distance defaults, forms, validation and clamping ────────────────────────────────────────
+
+test "cjxl_tiny distance forms and defaults select the same encoding" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("in.pfm", tiny_pfm_bytes(32, 24)) ?? ()
+        // Default distance is 1.0.
+        assert cjxl_tiny_run(["in.pfm", "default.jxl"]) == 0
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_tiny_run(["in.pfm", "explicit.jxl", "-d", "1.0"]) == 0
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_tiny_run(["in.pfm", "attached.jxl", "-d1.0"]) == 0
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_tiny_run(["-d", "1.0", "in.pfm", "before.jxl"]) == 0
+        std.sys.Stdio.Capture.clear_stderr()
+        // An unknown `--distance=...` option becomes a positional, so after the two positionals it is ignored.
+        assert cjxl_tiny_run(["in.pfm", "ignored.jxl", "--distance=1.0"]) == 0
+        std.sys.Stdio.Capture.clear_stderr()
+        // Extra positional arguments are ignored.
+        assert cjxl_tiny_run(["in.pfm", "extra.jxl", "more.pfm"]) == 0
+        std.sys.Stdio.Capture.clear_stderr()
+        // The last -d wins, and -d may appear between the positionals.
+        assert cjxl_tiny_run(["in.pfm", "-d", "5.0", "last.jxl", "-d", "1.0"]) == 0
+        std.sys.Stdio.Capture.clear_stderr()
+        // Leading whitespace is accepted like strtod; the empty string parses as 0 and fails.
+        assert cjxl_tiny_run(["in.pfm", "space.jxl", "-d", " 1.0"]) == 0
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_tiny_run(["in.pfm", "empty.jxl", "-d", ""]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Read 32x24 pixels input image.\nEncoding failed.\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        // If --distance=... comes first it is taken as the input file name.
+        assert cjxl_tiny_run(["--distance=1.0", "in.pfm"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Could not read --distance=1.0\nError reading PFM input file.\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        let base: Vec<u8> = std.sys.Fs.read("default.jxl") ?? Vec.new()
+        for name in ["explicit.jxl", "attached.jxl", "before.jxl", "ignored.jxl", "extra.jxl", "last.jxl", "space.jxl"] {
+            let other: Vec<u8> = std.sys.Fs.read(name) ?? Vec.new()
+            assert other.len() == base.len()
+            for i in 0..base.len() {
+                assert other[i] == base[i]
+            }
+        }
+    }
+}
+
+test "cjxl_tiny_run rejects zero and negative distances and clamps <= 0.03" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("in.pfm", tiny_pfm_bytes(32, 24)) ?? ()
+        for d in ["0", "-1", "-0.0", "1e-400"] {
+            std.sys.Stdio.Capture.clear_stderr()
+            assert cjxl_tiny_run(["in.pfm", "fail.jxl", "-d", d.clone()]) == 1
+            assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Read 32x24 pixels input image.\nEncoding failed.\n"
+            assert !(std.sys.Fs.exists("fail.jxl") ?? false)
+        }
+        // Distances up to TINY_MIN_DISTANCE (0.03) are clamped and produce identical output.
+        assert cjxl_tiny_run(["in.pfm", "lo.jxl", "-d", "0.01"]) == 0
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_tiny_run(["in.pfm", "min.jxl", "-d", "0.03"]) == 0
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_tiny_run(["in.pfm", "exact.jxl", "-d", "0.03"]) == 0
+        std.sys.Stdio.Capture.clear_stderr()
+        let lo: Vec<u8> = std.sys.Fs.read("lo.jxl") ?? Vec.new()
+        let mn: Vec<u8> = std.sys.Fs.read("min.jxl") ?? Vec.new()
+        let ex: Vec<u8> = std.sys.Fs.read("exact.jxl") ?? Vec.new()
+        assert lo.len() == mn.len() && mn.len() == ex.len()
+        for i in 0..lo.len() {
+            assert lo[i] == mn[i] && mn[i] == ex[i]
+        }
+        // Very large / non-finite distances still encode a decodable codestream (clamped safely).
+        for d in ["25", "100000", "1e30", "inf", "nan"] {
+            std.sys.Stdio.Capture.clear_stderr()
+            assert cjxl_tiny_run(["in.pfm", "huge.jxl", "-d", d.clone()]) == 0
+            let problem: Option<str> = check_tiny_output("huge.jxl", 32, 24, 1.0, 0.5)
+            if problem is .Some(msg) { assert msg == "" }
+        }
+    }
+}
+
+// ── Output write errors ──────────────────────────────────────────────────────────────────────
+
+test "cjxl_tiny_run reports output open errors like the reference" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("in.pfm", tiny_pfm_bytes(16, 16)) ?? ()
+        assert cjxl_tiny_run(["in.pfm", "ok.jxl"]) == 0
+        let n: u64 = (std.sys.Fs.read("ok.jxl") ?? Vec.new()).len()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_tiny_run(["in.pfm", "/missing_dir/out.jxl"]) == 1
+        assert (std.sys.Stdio.Capture.stdout_text() ?? "") == ""
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Read 16x16 pixels input image.\nCompressed to ${n} bytes.\nCould not open /missing_dir/out.jxl for writing\nError: No such file or directoryFailed to write to output file /missing_dir/out.jxl\n"
+    }
+}
+
+// ── Fault injection ──────────────────────────────────────────────────────────────────────────
+
+@derive(Copy, crip.FsRival)
+priv struct TinyFoe {}
+
+priv fn tiny_fault_scene() -> Option<str> needs { crip.Plot, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let rc: u8 = cjxl_tiny_run(["/in/in.pfm", "/out/out.jxl"])
+    crip.Plot.restart()
+    let attacked: bool = crip.Plot.plan() != "no attack"
+    crip.Plot.truce()
+    if crip.Plot.crashed() { return .None }
+    if rc > 1 { return .Some("cjxl_tiny_run returned ${rc}") }
+    if rc == 0 { return check_tiny_output("/out/out.jxl", 16, 16, 0.2, 0.05) }
+    if !attacked { return .Some("untouched cjxl_tiny_run returned ${rc}") }
+    .None
+}
+
+test "a fault at cjxl_tiny_run never traps and a successful output decodes back" {
+    provide { crip.Plot.Live } {
+        let report = crip.assault("cjxl_tiny_run", .{ max_runs: 200 }) {
+            provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
+                std.sys.Fs.make_dir_all("/in") ?? ()
+                std.sys.Fs.make_dir_all("/out") ?? ()
+                std.sys.Fs.write("/in/in.pfm", tiny_pfm_bytes(16, 16)) ?? ()
+                provide { TinyFoe.Fs } {
+                    tiny_fault_scene()
+                }
+            }
+        }
+        report.assert_survived()
+    }
+}
