@@ -99,16 +99,21 @@ Warm ink-black ground, one printed crimson accent, white type (Blood-style):
 | `--bad` | `#f85149` | fail / over-limit markers (borders, bars) |
 | `--bad-ink` | `#ff7b72` | fail / over-limit text |
 | `--good-bg` / `--warn-bg` / `--bad-bg` | `rgba(63,185,80,.12)` / `rgba(210,153,34,.12)` / `rgba(248,81,73,.12)` | soft translucent status tints |
-| `--tool-blxl` | `#dc1f3a` | blxl / ours series (crimson) |
-| `--tool-djxl` | `#e3b341` | libjxl djxl series (amber/gold) |
-| `--tool-jxlrs` | `#39c5cf` | jxl-rs jxl_cli series (teal) |
-| `--tool-cjxl` | `#d29922` | libjxl cjxl series (amber, encode) |
-| `--tool-jxltran` | `#a78bfa` | jxltran chip (violet) |
-| `--tool-tiny` | `#7ee787` | cjxl_tiny chip (green) |
-| `--tool-lib` | `#58a6ff` | jxl library chip (blue) |
-| `--tool-wasm` | `#ff7a85` | jxl_wasm chip (pink) |
-| `--tool-bench` | `#a8a39b` | bench harness chip (muted) |
-| `--tool-ref` | `#8a857d` | reference series / reference binaries (muted) |
+| `--lang-blood` | `#dc1f3a` | Blood brand crimson (no GitHub Linguist entry for Blood) |
+| `--lang-cpp` | `#f34b7d` | GitHub Linguist C++ pink (libjxl, libjxl-tiny) |
+| `--lang-rust` | `#dea584` | GitHub Linguist Rust orange (jxl-rs) |
+| `--lang-c` | `#555555` | GitHub Linguist C grey (defined for completeness) |
+| `--lang-java` | `#b07219` | GitHub Linguist Java brown (defined for completeness) |
+| `--tool-blxl` | `#dc1f3a` | blxl / Blood series (crimson) |
+| `--tool-djxl` | `#f34b7d` | C++ · libjxl djxl series (Linguist C++ pink) |
+| `--tool-jxlrs` | `#dea584` | Rust · jxl-rs jxl_cli series (Linguist Rust orange) |
+| `--tool-cjxl` | `#f34b7d` | C++ · libjxl cjxl series (Linguist C++ pink, encode) |
+| `--tool-jxltran` | `#f34b7d` | C++ · libjxl jxltran (Linguist C++ pink) |
+| `--tool-tiny` | `#f34b7d` | C++ · libjxl-tiny cjxl_tiny (Linguist C++ pink) |
+| `--tool-lib` | `#f34b7d` | Blood `jxl` library chip (hero override keeps Blood crimson) |
+| `--tool-wasm` | `#dc1f3a` | Blood `jxl_wasm` chip (crimson) |
+| `--tool-bench` | `#dc1f3a` | Blood `bench` harness chip (crimson) |
+| `--tool-ref` | `#f34b7d` | reference series / reference binaries (C++ pink) |
 | `--white` | `#ffffff` | text on accent |
 
 `color-scheme: dark` is set on `:root`. A fixed, pointer-transparent SVG noise overlay adds
@@ -118,18 +123,28 @@ grain at 4% opacity; it causes no layout and no DOM mutations.
   `▲` fastest, `▼` lowest RSS); colour is never the only signal. Gates/outcomes: ok/passed
   green, fail red, skipped/warn amber. Conformance: PASS green, FAIL red, SKIP amber pills +
   row tints; over-limit peak error / rmse red, within-limit green.
-- Tool colours appear only in the hero tool chips (`.hero-tool.tool-*`), legend swatches
-  and chart bars (`.bar-blxl`, `.bar-djxl`, `.bar-jxlrs`, `.bar-cjxl`, `.bar-ref`). Table
-  column headers and ordinary cells are NOT coloured by tool (identity comes from text
-  labels); no `.tool-*` header/cell rules exist.
+- Language colours follow **GitHub Linguist**: C++ `#f34b7d` (pink), Rust `#dea584`
+  (orange), C `#555555`, Java `#b07219`. Blood has no Linguist language entry, so Blood
+  keeps its brand crimson `#dc1f3a`. These are defined as `--lang-blood`, `--lang-cpp`,
+  `--lang-rust`, `--lang-c`, `--lang-java` (classes `.lang-blood`, `.lang-cpp`,
+  `.lang-rust`, `.lang-c`, `.lang-java`) and mapped onto `--tool-*`. C and Java values are
+  defined for completeness; the current implementations are Blood, C++ (libjxl /
+  libjxl-tiny) and Rust (jxl-rs).
+- Language colours are applied consistently to the implementation legend
+  (`.impl-legend-item.lang-* .impl-name`), chart legend swatches (`.bar-*`), chart bars and
+  chart labels (`.bench-line .name.tool-*`), table column headers
+  (`.data-table th.tool-*`, `.sizes-table th.tool-*`), the binary-size matrix producer
+  headers, and gauge reference labels. Hero tool chips list what Blood implements, so every
+  chip (`.hero-tool.hero-blood`) uses Blood crimson. Table body cells are not coloured by
+  tool; no `.rss-blxl` / `.rss-djxl` / `.rss-jxlrs` / `.rss-cjxl` / `.rss-ref` rules exist.
 - Winner highlight is ONE uniform Blood red style on every benchmark table
   (`.data-table td.win`, `.data-table td.rss-win`): `rgba(220, 31, 58, .16)` background,
   `inset 2px 0 0 var(--accent)` bar, bold, with `▲` (speed) or `▼` (lowest RSS). Only the
   winning cell per row is highlighted. There are no `.win-blxl`, `.win-djxl`, `.win-jxlrs`,
   `.win-cjxl` or `.win-ref` classes and no per-tool RSS cell colours.
-- Binary-size coding keeps ours crimson (`.size-ours`) vs references muted (`.size-ref`);
-  ratios are shown only where a counterpart exists (`.size-ratio-bad` warning amber above 1,
-  `.size-ratio-good` green below 1).
+- Binary-size coding uses Blood crimson (`.size-ours` / `--lang-blood`) vs C++ references
+  pink (`.size-ref` / `--lang-cpp`); ratios are shown only where a counterpart exists
+  (`.size-ratio-bad` warning amber above 1, `.size-ratio-good` green below 1).
 
 - Catppuccin colours (`#1e1e2e`, `#181825`, `#f38ba8`, …) are forbidden.
 - Radii: 4 / 6 / 9 / 14 px; content max 1120 px; rail 220 px at ≥1000 px; gap 32 px.
@@ -255,6 +270,17 @@ provenance → limits → footer.
     `fillSamples()` (handling 1, 2, 3 and 4 channels), with `width`/`height` attributes;
     the revealer's after side uses the same canvas inside `.reveal-after`; the download
     button still produces the PNG blob for decode and the `.jxl` blob for encode.
+    **Native render sanity check (normative):** when a JXL result is shown through the
+    native `<img>` path, `checkNativePreview()` loads the same JXL URL in a probe
+    `<img>` (`loadImageElement`), draws it into a canvas, and compares it with the
+    wasm-decoded pixels (`ui.previewCanvas`). If `max Δ > NATIVE_RENDER_TOLERANCE` (8;
+    allows wasm/native decode rounding up to ~2 plus canvas color rounding), the site
+    automatically falls back to the canvas preview, changes the badge to
+    `render: canvas (native JXL mismatch)`, and shows
+    `native JXL render mismatch (max Δ N); showing canvas preview` in the gauge. If the
+    probe fails to load, the badge becomes `render: canvas (native JXL unavailable)` and
+    the gauge note says `native JXL render unavailable; showing canvas preview`. Probe
+    errors are handled with `onerror`/`catch` and never log console errors or warnings.
   - Hidden `<input id="file" type="file">` still accepts
     `.jxl,.png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp`.
   - Window-level `dragenter`/`dragleave`/`drop` listeners still call `handleFile(files[0])`
@@ -276,6 +302,53 @@ provenance → limits → footer.
 - Worker boundary code panel lists the postMessage and timing lines and the option-aware
   wasm exports (`blxl_decode_args` / `blxl_encode_args`; legacy `blxl_decode` /
   `blxl_encode` unchanged).
+
+#### Live conversion gauge (normative)
+
+A visible `.preview-gauge` panel (`#preview-gauge`) sits inside the preview card directly
+under `.preview-frame` / the revealer. It is rendered in `previewCard()` whenever a result
+exists and in `loadingCard()` while a job is in flight (with `measuring…` placeholders and
+class `preview-gauge-loading`). It always shows:
+
+1. **Conversion quality** (`#gauge-quality`, `conversion quality`):
+   - Encode (PNG/JPEG/WebP upload): the worker returns the exact source RGBA pixels it
+     encoded (`reply.source`, from `readPixelsExact`); the gauge compares them with the wasm
+     round-trip decoded pixels (`reply.decoded`, `reply.decodedWidth/Height/Channels`). Text
+     is `lossless ✓ · max Δ 0 · 0 pixels differ · vs original PNG` (format name from the
+     extension) or `max Δ N · P pixels differ · PSNR dB · vs original PNG`. Color tone
+     `good` when max Δ is 0, `warn` up to 2, `bad` above.
+   - Decode (sample or uploaded `.jxl`):
+     - if `ui.jxlNative` and a native `<img>` render succeeds: compare against the native JXL
+       render drawn to a canvas, label `vs native JXL render`;
+     - if native JXL is unavailable (or the native probe fails) and the sample has a bundled
+       `./samples/<name>.png`: compare against that bundled reference, label
+       `vs bundled libjxl reference PNG` (the generator writes it from the native Blood
+       decoder);
+     - for an uploaded `.jxl` with no native render: `no reference available` (never
+       guessed).
+   - On a native mismatch (> tolerance) the quality line shows the native-render error and
+     the gauge note explains the canvas fallback.
+2. **Live speed** (`#gauge-speed`, `live speed`): `{reply.elapsedMs} ms · {MP} MP · {MP/s}
+   MP/s` computed from the worker's codec-call `elapsedMs`, the image megapixels
+   (`width * height / 1e6`) and `MP/s = MP / (elapsedMs / 1000)`.
+3. **Benchmark comparison lines** (`#preview-gauge .gauge-ref`): fetched from `./bench.json`,
+   using the same `ui.benchThreads` mode (`1` or `max`):
+   - Decode compares against `djxl` (`C++ · libjxl djxl`), `jxl_cli`
+     (`Rust · jxl-rs jxl_cli`) and, when present, `jxl_oxide` (`Rust · jxl-oxide`).
+   - Encode compares against `cjxl` (`C++ · libjxl cjxl`) and, when present,
+     `fast_lossless` (`C++ · fast_lossless`).
+   - If a featured decode/encode row matches the file by basename (`findBenchRow()`), that
+     row's recorded `mps` is used and labelled `(featured row)`. Otherwise the median MP/s
+     over the featured rows is used and labelled `(corpus median)`.
+   - Each line reads `{label} {refMps} MP/s recorded ({source}) · live vs {label}: {N}x`,
+     where `N = live MP/s / recorded MP/s` (above 1 = Blood wasm faster), colored good/bad.
+     A note always states: `C++/Rust numbers are from the recorded benchmark in bench.json;
+     only the Blood wasm codec runs in the browser.`
+   - If `bench.json` is unavailable/errored: no comparison lines, and the gauge shows
+     `benchmark data unavailable; showing live speed only.` (live speed/quality still shown).
+4. The gauge updates on every conversion (sample click, upload, `Run In Converter`) and is
+   cleared in `revokeUrls()`/`clearOutput()` on errors. On an error the preview returns to the
+   empty prompt and no stale gauge is shown.
 
 #### CLI commands and option suites (normative)
 
@@ -510,10 +583,10 @@ in `site.js`. If the fetch fails, every benchmark block shows the short note
   `winIndex(values)` and `winFlags(values)` compute the winners; `toolWinFlags(tools)`
   maps them to the tool cells. `winCell(text, isWin, label)` applies the ONE uniform Blood
   red winner style (`rgba(220, 31, 58, .16)` background, inset 2px left bar, bold) to the
-  winner only; there are no per-tool winner classes and table headers/cells are not
-  coloured by tool. The `BENCH_TABLE_PROBLEMS []` / `BENCH_COUNTS`
-  (`decode [10,10]`, `corpus 184`, `encode [4,4]`, `pairs [1,1]`, `winCells 214`)
-  contract is unchanged.
+  winner only; there are no per-tool winner classes and table body cells are not coloured
+  by tool (column headers use the language colours). The `BENCH_TABLE_PROBLEMS []` /
+  `BENCH_COUNTS` (`decode [10,10]`, `corpus 184`, `encode [4,4]`, `pairs [1,1]`,
+  `winCells 214`) contract is unchanged.
 - **Memory usage:** the featured decode chart block shows, right after the speed chart,
   `peak memory (RSS, MiB) · shorter = less memory` with `benchMemoryChart()` — the same
   10 real corpus images and the same thread-mode tab, 3 bars per image
@@ -525,10 +598,12 @@ in `site.js`. If the fetch fails, every benchmark block shows the short note
   as `.win`, bold, plus a visible `▼` (`span.rss-mark`) and
   `title="lowest memory (lowest mean RSS)"`. There are 80 RSS cells and 30 `.rss-win`
   cells/marks (one per row across the decode, encode, tiny and transcode tables).
-- **Legend:** `blxl (Blood)` (crimson), `libjxl (djxl)` (amber/gold), `jxl-rs
-  (jxl_cli)` (teal), `libjxl (cjxl)` (amber), `reference` (muted),
-  `shorter = faster · ▲ = fastest · ▼ = lowest RSS`; thread tabs `threads: 1`,
-  `threads: max`. Distinct tool colours stay in the legend swatches and chart bars only.
+- **Legend:** `Blood · blxl` (crimson `#dc1f3a`), `C++ · libjxl djxl` (Linguist C++ pink
+  `#f34b7d`), `Rust · jxl-rs jxl_cli` (Linguist Rust orange `#dea584`), `C++ · libjxl cjxl`
+  (C++ pink), `C++ · libjxl-tiny cjxl_tiny` (C++ pink), `shorter = faster · ▲ = fastest ·
+  ▼ = lowest RSS`; thread tabs `threads: 1`, `threads: max`. The same language colours are
+  used on chart bars, chart labels, table headers, implementation legend and size-matrix
+  producer headers; only the winner highlight stays uniform Blood red.
 - **Bench modes code panel** (`statusPanel('bench modes', modesLines())`) is derived from
   `bench.json` and colour-coded via the same status tokens: `--sizes` values, `--all`
   section statuses (`decode=ok corpus=ok encode=ok sizes=ok conformance=fail tiny=ok
@@ -536,7 +611,7 @@ in `site.js`. If the fetch fails, every benchmark block shows the short note
   summary (`10 passed` green, `10 failed` red, `4 skipped` amber), `--tiny`,
   `--transcode` and `--encode` rows.
 - Source caption: `source: <command> · generated <generated_utc> · <hyperfine> · runs N ·
-  warmup N · corpus runs 3 · blxl <path> · djxl <path> · jxl_cli <path>`.
+  warmup N · corpus runs 3 · Blood blxl <path> · C++ libjxl djxl <path> · Rust jxl-rs jxl_cli <path>`.
 
 #### Corpus browser
 
@@ -855,7 +930,7 @@ When `testdata/corpus` is absent, `corpus/**` is omitted and `corpus.json` conta
 ```
 // request:   { id, op: 'decode'|'encode', fileName, bytes, args }   bytes transferred
 // decode ok: { id, ok: true, kind: 1, width, height, channels, samples, elapsedMs }
-// encode ok: { id, ok: true, kind: 2, width, height, channels,
+// encode ok: { id, ok: true, kind: 2, width, height, channels, source,
 //                decodedWidth, decodedHeight, decodedChannels, output, decoded, elapsedMs }
 // error:     { id, ok: false, kind: 0, error, cliError? }
 ```
@@ -869,14 +944,23 @@ When `testdata/corpus` is absent, `corpus/**` is omitted and `corpus.json` conta
   status == 2`, read `w`,`h`,`c` and reallocate `16 + w*h*c` (a status-2 CLI error probe has
   height/channels 0, so the message length in field 4 is used instead); no size limit.
   Downsampling (`--downsampling=1|2|4|8`) really changes the output dimensions.
-- Encode: `createImageBitmap` → `OffscreenCanvas` → `getImageData`; channel count 4 if any
+- Encode: `readPixels()` first tries WebCodecs `ImageDecoder` + `VideoFrame.copyTo(pixels, { format: 'RGBA' })`
+  (`readPixelsExact()`, with magic-byte type sniffing) so the encoder receives the exact
+  source pixels with no canvas color-management rounding. If `ImageDecoder` is unavailable
+  or fails it falls back to `createImageBitmap(blob, { colorSpaceConversion: 'none' })`
+  (then plain `createImageBitmap(blob)` if the options are rejected) drawn into
+  `new OffscreenCanvas(width, height, { colorSpace: 'srgb' })` (then plain
+  `new OffscreenCanvas(width, height)`) with `getContext('2d', { colorSpace: 'srgb',
+  willReadFrequently: true })` (then plain `getContext('2d')`). Channel count 4 if any
   alpha != 255 else 3; build `width, height, channels` + samples; call
   `blxl_encode_args`; on `rc == 0 && status == 2` reallocate from `16 + header[4]`.
-  `--container=1` produces an ISOBMFF container, default/`--container=0` a bare
+  The reply also carries `source` (the exact RGBA pixels that were encoded) for the live
+  gauge. `--container=1` produces an ISOBMFF container, default/`--container=0` a bare
   codestream. After timing and freeing buffers, decode the produced codestream back through
   the wasm decoder with default options (`const roundtrip = decode(ex, output, '')`); a
   failed round-trip returns `the encoder could not encode this image`. `elapsedMs` is
-  strictly the final `blxl_encode_args` interval.
+  strictly the final `blxl_encode_args` interval. Uploading an opaque PNG through the site
+  and decoding the produced JXL with `./bin/blxl decode` is pixel-exact (max diff 0).
 - Status 3 (CLI/option error): header field 4 is the message byte length and the UTF-8
   message is in the payload at offset 16. The worker replies
   `{ id, ok: false, kind: 0, error: message, cliError: true }`; `site.js` throws it as
@@ -911,12 +995,19 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   `.preview-empty`); hero chips/wins rules (`.hero-tools`, `.hero-tool`, `.hero-wins`,
   `.win-stat`, `.stat-note`); semantic tokens (`--good: #3fb950`, `--good-ink: #7ee787`,
   `--warn: #d29922`, `--warn-ink: #e3b341`, `--bad: #f85149`, `--bad-ink: #ff7b72`,
-  `--good-bg`, `--warn-bg`, `--bad-bg`, `--tool-blxl: #dc1f3a`, `--tool-djxl: #e3b341`,
-  `--tool-jxlrs: #39c5cf`, `--tool-cjxl: #d29922`, `--tool-ref: #8a857d` and the other
-  tool colours); `.tok-good`/`.tok-bad`/`.tok-warn`/`.tok-muted`/`.tok-cmd`;
+  `--good-bg`, `--warn-bg`, `--bad-bg`, `--lang-blood: #dc1f3a`, `--lang-cpp: #f34b7d`,
+  `--lang-rust: #dea584`, `--lang-c: #555555`, `--lang-java: #b07219`,
+  `--tool-blxl: #dc1f3a`, `--tool-djxl: #f34b7d`, `--tool-jxlrs: #dea584`,
+  `--tool-cjxl: #f34b7d`, `--tool-jxltran: #f34b7d`, `--tool-tiny: #f34b7d`,
+  `--tool-lib: #f34b7d`, `--tool-wasm: #dc1f3a`, `--tool-bench: #dc1f3a`,
+  `--tool-ref: #f34b7d` and `.lang-*` classes); the gauge rules
+  (`.preview-gauge`, `.preview-gauge-loading`, `.gauge-row`, `.gauge-label`,
+  `.gauge-value`, `.gauge-value.good/warn/bad/muted`, `.gauge-refs`, `.gauge-ref`,
+  `.gauge-ref-label`, `.gauge-ratio.good/bad`, `.gauge-note`); `.tok-good`/`.tok-bad`/`.tok-warn`/`.tok-muted`/`.tok-cmd`;
   `.status-pill`/`.pill-pass`/`.pill-fail`/`.pill-skip`/`.conf-pass`/`.conf-fail`/
   `.conf-skip`/`.conf-over`/`.conf-ok`; absence of `.win-blxl`/`.win-djxl`/`.win-jxlrs`/
-  `.win-cjxl`/`.win-ref` and of `th.tool-*` / `.rss-blxl`… rules; `.bar-blxl`/`.bar-djxl`/
+  `.win-cjxl`/`.win-ref` and of `.rss-blxl`… rules; presence of `th.tool-blxl/djxl/jxlrs/cjxl/tiny`
+  and `.name.tool-blxl/djxl/jxlrs/cjxl`; `.hero-tool.hero-blood`; `.bar-blxl`/`.bar-djxl`/
   `.bar-jxlrs`/`.bar-cjxl`/`.bar-ref`; `.mem-list`/`.mem-bar`/`.rss-cell`/`.rss-win`/
   `.rss-mark`; `.bench-sizes`/`.sizes-table`/`.size-kind`/`.size-ours`/`.size-ref`/
   `.size-kib`/`.size-bin-name`/`.size-ratio`/`.size-ratio-bad`/`.size-ratio-good`/
@@ -942,8 +1033,15 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   helpers (`benchTable`, `benchMemoryTable`, `corpusTable`, `encodeTable`,
   `encodeMemoryTable`, `encodeSizeTable`, `pairSpeedTable`, `pairMemoryTable`,
   `pairSizeTable`, `input bytes`, no `pairTable`), the sizes matrix (`SIZE_PRODUCERS`,
-  `SIZE_MATRIX`, `sizeMatrixCell`, the 5 producer labels, blank caption, blxl combined-CLI
-  caption, jxl-rs decoder-only caption, totals label), the memory/sizes helpers
+  `SIZE_MATRIX`, `sizeMatrixCell`, `SIZE_BIN_LABEL`, `sizeBinLabel`, the 4 producer labels,
+  blank caption, blxl combined-CLI caption, jxl-rs decoder-only caption, totals label), the live gauge helpers (`previewGauge`, `updateEncodeGauge`, `updateDecodeGauge`,
+  `maxChannelDiff`, `qualityText`, `findBenchRow`, `NATIVE_RENDER_TOLERANCE`,
+  `checkNativePreview`, `nativeRenderCompare`, `decodeImageExact`, `sniffImageType`,
+  `lossless ✓ · max Δ 0 · 0 pixels differ`, `pixels differ · PSNR`, `vs original `,
+  `vs native JXL render`, `vs bundled libjxl reference PNG`, `no reference available`,
+  `C++ · libjxl djxl`, `Rust · jxl-rs jxl_cli`, `Rust · jxl-oxide`,
+  `C++ · fast_lossless`, `corpus median`, `featured row`, `live vs `,
+  `render: canvas (native JXL mismatch)`, `render: canvas (native JXL unavailable)`), the memory/sizes helpers
   (`benchMemoryChart`, `benchSizesBlock`, `fmtKib`, `peak memory (RSS, MiB)`, `rss-win`,
   `rss-mark`, `size-ours`, `size-ref`, `size-ratio-bad`, `size-ratio-good`), no
   `win-blxl`/`win-djxl`/`win-jxlrs`/`win-cjxl`/`win-ref`, no old hardcoded benchmark
@@ -956,7 +1054,11 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   'revealer' }, stage)`, motion hooks, labels, full-width aspect-ratio stage with no
   `dispW` / `previewSmall`.
 - `codec worker measures around the codec call, round-trips and sets no size limits`:
-  exact timing snippets, round-trip decode fields, error strings, no 1024/too large.
+  exact timing snippets, round-trip decode fields, error strings, no 1024/too large;
+  exact source pixels via `sniffImageType` / `readPixelsExact` / `new ImageDecoder({ data:
+  bytes, type })` / `copyTo(pixels, { format: 'RGBA' })`, the `createImageBitmap(blob, {
+  colorSpaceConversion: 'none' })` + `new OffscreenCanvas(width, height, { colorSpace:
+  'srgb' })` fallback and `source` returned in the encode reply.
 - `vendored VanJS is the single-file MIT ES module`.
 - `every cjxl and djxl help option is present in the site option data`: the option
   completeness contract in Section 5.1 (50 cjxl + 28 djxl captured lines; 89 records).
@@ -1092,10 +1194,10 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   for `4 skipped`; conformance pills 10 PASS / 10 FAIL / 4 SKIP with 17 `.conf-over` and
   23 `.conf-ok` cells; no per-tool winner classes exist; all 214 `.win` cells and all 30
   `.rss-win` cells share the same uniform Blood red highlight (`rgba(220, 31, 58, .16)`
-  background, `inset 2px 0 0 rgb(220, 31, 58)`, bold); `#bench-sizes` is a 7-row × 5
-  implementation-column matrix with the 11 produced binary values, a literally empty
-  `Rust · jxl-rs` × `cjxl` cell, no `n/a`/`—`/`-`, no ratio on `blxl`, empty blank cells,
-  and `.size-ratio-bad` only on the 4 comparables.
+  background, `inset 2px 0 0 rgb(220, 31, 58)`, bold); `#bench-sizes` is a 7-row × 4
+  implementation-group matrix (plus the binary label column) with the 11 produced binary
+  values, a literally empty `Rust · jxl-rs` × `cjxl` cell, no `n/a`/`—`/`-`, no ratio on
+  `blxl`, empty blank cells, and `.size-ratio-bad` only on the 4 comparables.
 - B16. Metric separation and prominence: `#featured-benchmarks` (when open) contains the
   speed chart, two speed-only tables, then `peak memory (RSS, MiB) · shorter = less
   memory`, the memory chart and two memory-only tables; `#bench-sizes` is top-level (not
@@ -1105,7 +1207,8 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   codec.wasm) 6 binaries 9,439,643 B / 9,218.40 KiB vs C++ references 4 binaries 1,866,328 B
   / 1,822.59 KiB = 5.06x · Blood binaries are currently larger than the C++ references.`
 - B17. Hero: `.hero-tools` shows all 8 chips (`blxl`, `djxl`, `cjxl`, `jxltran`,
-  `cjxl_tiny`, `jxl`, `jxl_wasm`, `bench`) with their tool colours, all inside the
+  `cjxl_tiny`, `jxl`, `jxl_wasm`, `bench`) in Blood crimson (they are Blood
+  implementations; `.hero-tool.hero-blood`), all inside the
   viewport at 1280×900, 900×1200 and 420×900; `#hero-wins` shows `speed wins`
   (`Blood blxl 53 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 131` plus featured wins), `memory wins` (`Blood blxl 2 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 18`) and `binary size wins` (`0 of 4 smaller`, Blood total `9,439,643 B /
   9,218.40 KiB` including the combined blxl + codec.wasm); the build panel shows the six
@@ -1116,14 +1219,17 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   `.preview-phase.active`), the empty upload prompt is not shown during loading, and the
   overlay disappears after both success and an error (bad `.jxl` upload shows the decoder
   error and returns to the empty prompt); zero console errors.
-- B19. Native JXL detection / canvas fallback: on Helium (`render: canvas`,
-  `data-jxl-native="false"`) a sample/upload renders `#preview` as a `<canvas>` with the
-  decoded width/height attributes, no `img#preview`, full card display width, revealer
-  after side is the canvas, and PNG encode still round-trips through a canvas + `.jxl`
-  download; injecting a probe override that fires `onload` for `data:image/jxl` yields
-  `render: native JXL`, `data-jxl-native="true"` and `#preview` as an `<img>` whose src is
-  the `.jxl` bytes for samples, uploaded `.jxl` and encode output; both paths keep the
-  revealer drag/keyboard working with zero console errors.
+- B19. Native JXL detection / canvas fallback: when native JXL is unavailable
+  (`render: canvas`, `data-jxl-native="false"`) a sample/upload renders `#preview` as a
+  `<canvas>` with the decoded width/height attributes, no `img#preview`, full card display
+  width, revealer after side is the canvas, and PNG encode still round-trips through a
+  canvas + `.jxl` download; when the probe succeeds (`render: native JXL`,
+  `data-jxl-native="true"`) `#preview` is an `<img>` whose src is the `.jxl` bytes for
+  samples, uploaded `.jxl` and encode output; both paths keep the revealer drag/keyboard
+  working with zero console errors. When the native render differs from the wasm-decoded
+  canvas by more than `NATIVE_RENDER_TOLERANCE` (8), the badge switches to
+  `render: canvas (native JXL mismatch)`, `#preview` becomes the canvas, and the gauge
+  explains the fallback.
 - B20. CLI-driven converter: both option suites have a `<textarea
   class="code builder-cmd builder-cmd-input">` command line that updates live from the
   checkboxes and can be typed into; `Run In Converter` re-runs the active command on the
@@ -1141,3 +1247,24 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   table headers, pair table headers, sizes matrix columns and `.size-bin-name` labels use
   the language + implementation names, and no `Rust (Tiny)` / `Rust · libjxl-tiny` claim is
   emitted anywhere (Tiny is C++).
+- B22. Live conversion gauge: uploading an opaque PNG shows `.preview-gauge` inside the
+  card with `conversion quality: lossless ✓ · max Δ 0 · 0 pixels differ · vs original PNG`
+  (exact source pixels: `codec-worker.js` `readPixels` uses WebCodecs `ImageDecoder` +
+  `VideoFrame.copyTo` first, then `createImageBitmap(blob, { colorSpaceConversion: 'none'
+  })` + `OffscreenCanvas` with `{ colorSpace: 'srgb' }`; decoding the site-produced JXL with
+  `./bin/blxl decode` matches the original PNG with max diff 0), a `live speed` line with ms
+  / MP / MP/s, and benchmark comparison lines (`C++ · libjxl cjxl` for encode; `C++ ·
+  libjxl djxl` + `Rust · jxl-rs jxl_cli` for decode) labelled `(corpus median)` when the
+  basename is not a featured row (or `(featured row)` when it is), with ratios written
+  `live vs <tool>: Nx` and the note that C++/Rust numbers come from `bench.json`. Clicking
+  `has_permutation.jxl` shows the gauge updated for decode; with no native JXL it compares
+  `vs bundled libjxl reference PNG`; an uploaded `.jxl` with no native render shows `no
+  reference available`. On an error the gauge is cleared and the empty prompt returns.
+- B23. GitHub Linguist colours and native mismatch guard: computed styles are C++
+  `#f34b7d` (rgb(243, 75, 125)) and Rust `#dea584` (rgb(222, 165, 132)) on the implementation
+  legend, chart legend swatches, chart labels, table headers and binary-size matrix producer
+  headers, with Blood `#dc1f3a` (rgb(220, 31, 58)); `--lang-c: #555555` and `--lang-java:
+  #b07219` exist; hero chips are all Blood crimson; winner highlight stays uniform Blood red.
+  Forcing a >8 diff in the native `<img>` render triggers the automatic canvas fallback,
+  badge `render: canvas (native JXL mismatch)`, and a gauge note; all of this with zero
+  console errors/warnings, zero idle mutations, and no horizontal overflow at 420×900.

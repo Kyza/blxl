@@ -55,6 +55,9 @@ const STATUS_CODEC_LOAD_FAILED = 'the codec failed to load'
 const KIND_DECODED = 1
 const KIND_ENCODED = 2
 
+// Small tolerance: wasm vs native decode rounding (up to ~2) plus canvas color rounding.
+const NATIVE_RENDER_TOLERANCE = 8
+
 const EMPTY_PIXEL = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'
 // tiny valid JXL (52 bytes) used only to probe native <img> JPEG XL support
 const JXL_PROBE_DATA_URL = 'data:image/jxl;base64,/wr4B8YYICYIBAEAmABLKCXWgYKCAKixG4OxFwgBAJAAidMfmL+/P9Rf/9dZ9i6aWHpZLA=='
@@ -1136,6 +1139,13 @@ const ui = {
   activeKind: state('decode'),
   errorMessage: state(''),
   hintMessage: state(''),
+  gaugeQuality: state(''),
+  gaugeTone: state('muted'),
+  gaugeSpeed: state(''),
+  gaugeLive: state(null),
+  gaugeNote: state(''),
+  nativeMismatch: state(false),
+  nativeMismatchReason: state(''),
   compareBefore: state(''),
   compareBeforeLabel: state('Original'),
   compareAfterLabel: state('Decoded'),
@@ -1190,10 +1200,16 @@ function activeCommandLine() {
 }
 
 function renderBadgeClass() {
+  if (ui.nativeMismatch.val) return 'render-badge canvas'
   return ui.jxlNative.val ? 'render-badge native' : 'render-badge canvas'
 }
 
 function renderBadgeText() {
+  if (ui.nativeMismatch.val) {
+    return ui.nativeMismatchReason.val === 'unavailable'
+      ? 'render: canvas (native JXL unavailable)'
+      : 'render: canvas (native JXL mismatch)'
+  }
   return ui.jxlNative.val ? 'render: native JXL' : 'render: canvas'
 }
 
@@ -1742,7 +1758,7 @@ function heroToolChips() {
   return div({ class: 'hero-tools', role: 'list', 'aria-label': 'implemented tools and libraries' },
     span({ class: 'hero-tools-label' }, 'Blood implements:'),
     ...tools.map(([name, cls, desc]) => span({
-      class: `hero-tool tool-${cls}`,
+      class: `hero-tool hero-blood tool-${cls}`,
       role: 'listitem',
       title: `Blood · ${desc}`,
     }, name)),
@@ -1915,7 +1931,7 @@ function sampleButton(sample) {
 
 function previewArea() {
   return () => {
-    const native = ui.jxlNative.val && ui.previewNativeUrl.val
+    const native = ui.jxlNative.val && !ui.nativeMismatch.val && ui.previewNativeUrl.val
     if (ui.compareBefore.val) {
       return createRevealer({
         before: ui.compareBefore.val,
@@ -1989,6 +2005,21 @@ function loadingPhase(key) {
   }, phaseLabel(key))
 }
 
+function previewGauge() {
+  return div({ class: 'preview-gauge', id: 'preview-gauge', 'aria-live': 'polite' },
+    div({ class: 'gauge-row' },
+      span({ class: 'gauge-label' }, 'conversion quality'),
+      span({ id: 'gauge-quality', class: () => `gauge-value ${ui.gaugeTone.val}` }, () => ui.gaugeQuality.val || 'measuring…'),
+    ),
+    div({ class: 'gauge-row' },
+      span({ class: 'gauge-label' }, 'live speed'),
+      span({ id: 'gauge-speed', class: 'gauge-value' }, () => ui.gaugeSpeed.val || 'measuring…'),
+    ),
+    () => gaugeCompareBlock(),
+    () => ui.gaugeNote.val ? div({ class: 'gauge-note', id: 'gauge-note' }, ui.gaugeNote.val) : '',
+  )
+}
+
 function loadingCard() {
   return div({ class: 'preview-panel' },
     div({ class: 'preview-toolbar' },
@@ -2015,6 +2046,17 @@ function loadingCard() {
         ),
       ),
     ),
+    div({ class: 'preview-gauge preview-gauge-loading', id: 'preview-gauge', 'aria-live': 'polite' },
+      div({ class: 'gauge-row' },
+        span({ class: 'gauge-label' }, 'conversion quality'),
+        span({ class: 'gauge-value muted' }, 'measuring after conversion…'),
+      ),
+      div({ class: 'gauge-row' },
+        span({ class: 'gauge-label' }, 'live speed'),
+        span({ class: 'gauge-value muted' }, 'measuring wasm codec…'),
+      ),
+      div({ class: 'gauge-note' }, 'live gauge · Blood wasm runs in the browser; C++/Rust numbers come from bench.json.'),
+    ),
   )
 }
 
@@ -2038,6 +2080,7 @@ function previewCard() {
       }, 'Choose File'),
     ),
     div({ class: 'preview-frame' }, previewArea()),
+    previewGauge(),
   )
 }
 
@@ -2275,8 +2318,8 @@ function benchChart() {
     const m = r.modes[mode] || {}
     return [m.blxl, m.djxl, m.jxl_cli].filter(Boolean).map((t) => t.mean_ms)
   }), 0.000001)
-  const bar = (name, cls, tool, text) => div({ class: 'bench-line' },
-    span({ class: 'name' }, name),
+  const bar = (name, nameCls, cls, tool, text) => div({ class: 'bench-line' },
+    span({ class: `name ${nameCls}` }, name),
     div({ class: 'bench-track' },
       div({ class: `bench-bar ${cls}`, style: `--w: ${Math.max(((tool ? tool.mean_ms : 0) / maxMs) * 100, 1.5).toFixed(2)}%` }),
     ),
@@ -2287,9 +2330,9 @@ function benchChart() {
       const m = r.modes[mode] || {}
       return div({ class: 'bench-item' },
         div({ class: 'bench-file' }, r.name, span(`  ${r.width}×${r.height}`)),
-        bar(IMPL.blood, 'bar-blxl', m.blxl, toolCellText(m.blxl)),
-        bar(IMPL.libjxlDjxl, 'bar-djxl', m.djxl, toolCellText(m.djxl)),
-        bar(IMPL.jxlrsCli, 'bar-jxlrs', m.jxl_cli, toolCellText(m.jxl_cli)),
+        bar(IMPL.blood, 'tool-blxl', 'bar-blxl', m.blxl, toolCellText(m.blxl)),
+        bar(IMPL.libjxlDjxl, 'tool-djxl', 'bar-djxl', m.djxl, toolCellText(m.djxl)),
+        bar(IMPL.jxlrsCli, 'tool-jxlrs', 'bar-jxlrs', m.jxl_cli, toolCellText(m.jxl_cli)),
       )
     }),
   )
@@ -2305,8 +2348,8 @@ function benchMemoryChart() {
     const m = r.modes[mode] || {}
     return [m.blxl, m.djxl, m.jxl_cli].filter(Boolean).map((t) => t.rss_mean_mib || 0)
   }), 0.000001)
-  const bar = (name, cls, tool, text) => div({ class: 'bench-line' },
-    span({ class: 'name' }, name),
+  const bar = (name, nameCls, cls, tool, text) => div({ class: 'bench-line' },
+    span({ class: `name ${nameCls}` }, name),
     div({ class: 'bench-track' },
       div({ class: `bench-bar mem-bar ${cls}`, style: `--w: ${Math.max(((tool && tool.rss_mean_mib ? tool.rss_mean_mib : 0) / maxRss) * 100, 1.5).toFixed(2)}%` }),
     ),
@@ -2317,9 +2360,9 @@ function benchMemoryChart() {
       const m = r.modes[mode] || {}
       return div({ class: 'bench-item mem-item' },
         div({ class: 'bench-file' }, r.name, span(`  ${r.width}×${r.height}`)),
-        bar(IMPL.blood, 'bar-blxl', m.blxl, rssText(m.blxl)),
-        bar(IMPL.libjxlDjxl, 'bar-djxl', m.djxl, rssText(m.djxl)),
-        bar(IMPL.jxlrsCli, 'bar-jxlrs', m.jxl_cli, rssText(m.jxl_cli)),
+        bar(IMPL.blood, 'tool-blxl', 'bar-blxl', m.blxl, rssText(m.blxl)),
+        bar(IMPL.libjxlDjxl, 'tool-djxl', 'bar-djxl', m.djxl, rssText(m.djxl)),
+        bar(IMPL.jxlrsCli, 'tool-jxlrs', 'bar-jxlrs', m.jxl_cli, rssText(m.jxl_cli)),
       )
     }),
   )
@@ -2332,9 +2375,9 @@ function benchTable(mode) {
     table({ class: 'data-table bench-table bench-speed-table bench-decode-table' },
       thead(tr(
         th('file'),
-        th({ class: 'num' }, IMPL.blood),
-        th({ class: 'num' }, IMPL.libjxlDjxl),
-        th({ class: 'num' }, IMPL.jxlrsCli),
+        th({ class: 'num tool-blxl' }, IMPL.blood),
+        th({ class: 'num tool-djxl' }, IMPL.libjxlDjxl),
+        th({ class: 'num tool-jxlrs' }, IMPL.jxlrsCli),
       )),
       tbody(...rows.map((r) => {
         const m = (r.modes || {})[mode] || {}
@@ -2360,9 +2403,9 @@ function benchMemoryTable(mode) {
     table({ class: 'data-table bench-table bench-memory-table' },
       thead(tr(
         th('file'),
-        th({ class: 'num' }, lBlxl),
-        th({ class: 'num' }, lDjxl),
-        th({ class: 'num' }, lJxlrs),
+        th({ class: 'num tool-blxl' }, lBlxl),
+        th({ class: 'num tool-djxl' }, lDjxl),
+        th({ class: 'num tool-jxlrs' }, lJxlrs),
       )),
       tbody(...rows.map((r) => {
         const m = (r.modes || {})[mode] || {}
@@ -2387,9 +2430,9 @@ function corpusTable() {
         th('suite'),
         th('file'),
         th({ class: 'num' }, 'input bytes'),
-        th({ class: 'num' }, IMPL.blood),
-        th({ class: 'num' }, IMPL.libjxlDjxl),
-        th({ class: 'num' }, IMPL.jxlrsCli),
+        th({ class: 'num tool-blxl' }, IMPL.blood),
+        th({ class: 'num tool-djxl' }, IMPL.libjxlDjxl),
+        th({ class: 'num tool-jxlrs' }, IMPL.jxlrsCli),
       )),
       tbody(...rows.map((r) => {
         const flags = toolWinFlags([r.blxl, r.djxl, r.jxl_cli])
@@ -2413,8 +2456,8 @@ function encodeTable(mode) {
     table({ class: 'data-table bench-table encode-table encode-speed-table' },
       thead(tr(
         th('file'),
-        th({ class: 'num' }, IMPL.blood),
-        th({ class: 'num' }, IMPL.libjxlCjxl),
+        th({ class: 'num tool-blxl' }, IMPL.blood),
+        th({ class: 'num tool-cjxl' }, IMPL.libjxlCjxl),
       )),
       tbody(...rows.map((r) => {
         const m = (r.modes || {})[mode] || {}
@@ -2438,8 +2481,8 @@ function encodeMemoryTable(mode) {
     table({ class: 'data-table bench-table encode-memory-table' },
       thead(tr(
         th('file'),
-        th({ class: 'num' }, lBlxl),
-        th({ class: 'num' }, lCjxl),
+        th({ class: 'num tool-blxl' }, lBlxl),
+        th({ class: 'num tool-cjxl' }, lCjxl),
       )),
       tbody(...rows.map((r) => {
         const m = (r.modes || {})[mode] || {}
@@ -2461,8 +2504,8 @@ function encodeSizeTable(mode) {
     table({ class: 'data-table bench-table encode-size-table' },
       thead(tr(
         th('file'),
-        th({ class: 'num' }, `${IMPL.blood} size`),
-        th({ class: 'num' }, `${IMPL.libjxlCjxl} size`),
+        th({ class: 'num tool-blxl' }, `${IMPL.blood} size`),
+        th({ class: 'num tool-cjxl' }, `${IMPL.libjxlCjxl} size`),
       )),
       tbody(...rows.map((r) => {
         const m = (r.modes || {})[mode] || {}
@@ -2484,8 +2527,8 @@ function pairLabel(kind, entry) {
 
 function pairLabels(kind) {
   return kind === 'tiny'
-    ? { ours: IMPL.bloodTiny, ref: IMPL.tinyCjxl }
-    : { ours: IMPL.bloodJxltran, ref: IMPL.libjxlJxltran }
+    ? { ours: IMPL.bloodTiny, ref: IMPL.tinyCjxl, oursCls: 'tool-blxl', refCls: 'tool-tiny' }
+    : { ours: IMPL.bloodJxltran, ref: IMPL.libjxlJxltran, oursCls: 'tool-blxl', refCls: 'tool-cjxl' }
 }
 
 function pairSpeedTable(kind, entry) {
@@ -2499,8 +2542,8 @@ function pairSpeedTable(kind, entry) {
     table({ class: 'data-table bench-table pair-table pair-speed-table' },
       thead(tr(
         th('input'),
-        th({ class: 'num' }, labels.ours),
-        th({ class: 'num' }, labels.ref),
+        th({ class: `num ${labels.oursCls}` }, labels.ours),
+        th({ class: `num ${labels.refCls}` }, labels.ref),
       )),
       tbody(tr(
         td({ 'data-label': 'input' }, pairLabel(kind, entry)),
@@ -2523,8 +2566,8 @@ function pairMemoryTable(kind, entry) {
     table({ class: 'data-table bench-table pair-memory-table' },
       thead(tr(
         th('input'),
-        th({ class: 'num' }, lOurs),
-        th({ class: 'num' }, lRef),
+        th({ class: `num ${labels.oursCls}` }, lOurs),
+        th({ class: `num ${labels.refCls}` }, lRef),
       )),
       tbody(tr(
         td({ 'data-label': 'input' }, pairLabel(kind, entry)),
@@ -2544,8 +2587,8 @@ function pairSizeTable(kind, entry) {
     table({ class: 'data-table bench-table pair-size-table' },
       thead(tr(
         th('input'),
-        th({ class: 'num' }, `${labels.ours} size`),
-        th({ class: 'num' }, `${labels.ref} size`),
+        th({ class: `num ${labels.oursCls}` }, `${labels.ours} size`),
+        th({ class: `num ${labels.refCls}` }, `${labels.ref} size`),
       )),
       tbody(tr(
         td({ 'data-label': 'input' }, pairLabel(kind, entry)),
@@ -2697,10 +2740,10 @@ function corpusBrowser() {
 // Binary size matrix: one column per language/implementation group, one row per binary.
 // Anything a group does not produce is a literally empty <td> (no n/a, no dash).
 const SIZE_PRODUCERS = [
-  ['blood', IMPL.blood],
-  ['libjxl', IMPL.libjxl],
-  ['jxlrs', IMPL.jxlrs],
-  ['tiny', IMPL.tiny],
+  ['blood', IMPL.blood, 'tool-blxl'],
+  ['libjxl', IMPL.libjxl, 'tool-djxl'],
+  ['jxlrs', IMPL.jxlrs, 'tool-jxlrs'],
+  ['tiny', IMPL.tiny, 'tool-tiny'],
 ]
 
 const SIZE_MATRIX = [
@@ -2777,7 +2820,7 @@ function benchSizesBlock() {
       table({ class: 'data-table sizes-table size-matrix' },
         thead(tr(
           th('binary'),
-          ...SIZE_PRODUCERS.map(([, label]) => th({ class: 'num' }, label)),
+          ...SIZE_PRODUCERS.map(([, label, cls]) => th({ class: `num ${cls}` }, label)),
         )),
         tbody(...SIZE_MATRIX.map((row) => tr({ class: 'size-row' },
           td({ 'data-label': 'binary' }, span({ class: 'size-kind' }, row.label)),
@@ -2803,15 +2846,15 @@ function benchSizesBlock() {
 
 function implLegend() {
   const items = [
-    [IMPL.blood, 'combined CLI blxl, plus Blood binaries djxl, cjxl, jxltran, cjxl_tiny, codec.wasm', 'encoder + decoder + transcoder'],
-    [IMPL.libjxl, 'reference binaries djxl, cjxl, jxltran', 'encoder + decoder + transcoder'],
-    [IMPL.jxlrs, 'jxl_cli', 'decoder only · no JPEG XL encoder'],
-    [IMPL.tiny, 'cjxl_tiny', 'tiny encoder only'],
+    [IMPL.blood, 'combined CLI blxl, plus Blood binaries djxl, cjxl, jxltran, cjxl_tiny, codec.wasm', 'encoder + decoder + transcoder', 'lang-blood'],
+    [IMPL.libjxl, 'reference binaries djxl, cjxl, jxltran', 'encoder + decoder + transcoder', 'lang-cpp'],
+    [IMPL.jxlrs, 'jxl_cli', 'decoder only · no JPEG XL encoder', 'lang-rust'],
+    [IMPL.tiny, 'cjxl_tiny', 'tiny encoder only', 'lang-cpp'],
   ]
   return div({ class: 'impl-legend', id: 'impl-legend' },
     p({ class: 'mini-label' }, 'Implementations'),
     div({ class: 'impl-legend-grid' },
-      ...items.map(([name, binaries, provides]) => div({ class: 'impl-legend-item' },
+      ...items.map(([name, binaries, provides, lang]) => div({ class: `impl-legend-item ${lang}` },
         span({ class: 'impl-name' }, name),
         span({ class: 'impl-bins' }, binaries),
         span({ class: 'impl-provides' }, provides),
@@ -3256,6 +3299,13 @@ function revokeUrls() {
   ui.compareBefore.val = ''
   ui.compareBeforeLabel.val = 'Original'
   ui.compareAfterLabel.val = 'Decoded'
+  ui.gaugeQuality.val = ''
+  ui.gaugeTone.val = 'muted'
+  ui.gaugeSpeed.val = ''
+  ui.gaugeLive.val = null
+  ui.gaugeNote.val = ''
+  ui.nativeMismatch.val = false
+  ui.nativeMismatchReason.val = ''
 }
 
 function resetStats() {
@@ -3327,6 +3377,339 @@ function samplesToCanvas(width, height, channels, samplesBuf) {
   return canvas
 }
 
+// ---------------------------------------------------------------------------
+// Live conversion gauge: pixel quality + live speed vs recorded bench.json
+// ---------------------------------------------------------------------------
+
+function samplesToRgba(width, height, channels, samplesBuf) {
+  const out = new Uint8ClampedArray(width * height * 4)
+  fillSamples(out, width, height, channels, samplesBuf)
+  return out
+}
+
+function maxChannelDiff(rgbaA, rgbaB) {
+  if (rgbaA.length !== rgbaB.length) {
+    return { maxDiff: 255, diffPixels: Math.max(rgbaA.length, rgbaB.length) / 4, psnr: 0 }
+  }
+  let maxDiff = 0
+  let diffPixels = 0
+  let sumSq = 0
+  let count = 0
+  for (let i = 0; i < rgbaA.length; i += 4) {
+    let pixelDiff = 0
+    for (let k = 0; k < 4; k++) {
+      const d = Math.abs(rgbaA[i + k] - rgbaB[i + k])
+      if (d > pixelDiff) pixelDiff = d
+      if (d > maxDiff) maxDiff = d
+      sumSq += d * d
+      count += 1
+    }
+    if (pixelDiff > 0) diffPixels += 1
+  }
+  const mse = count > 0 ? sumSq / count : 0
+  const psnr = mse > 0 ? 10 * Math.log10((255 * 255) / mse) : Infinity
+  return { maxDiff, diffPixels, psnr }
+}
+
+function qualityText(cmp, reference) {
+  if (cmp.maxDiff === 0 && cmp.diffPixels === 0) {
+    return `lossless ✓ · max Δ 0 · 0 pixels differ · ${reference}`
+  }
+  return `max Δ ${cmp.maxDiff} · ${cmp.diffPixels} pixels differ · PSNR ${cmp.psnr.toFixed(2)} dB · ${reference}`
+}
+
+function imageFormatLabel(name) {
+  const lower = String(name || '').toLowerCase()
+  if (lower.endsWith('.png')) return 'PNG'
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'JPEG'
+  if (lower.endsWith('.webp')) return 'WebP'
+  return 'image'
+}
+
+function makeCanvasContext(width, height) {
+  let canvas
+  try {
+    canvas = new OffscreenCanvas(width, height, { colorSpace: 'srgb' })
+  } catch {
+    canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+  }
+  if (canvas.width !== width) canvas.width = width
+  if (canvas.height !== height) canvas.height = height
+  let ctx = null
+  try {
+    ctx = canvas.getContext('2d', { colorSpace: 'srgb', willReadFrequently: true })
+  } catch {
+    ctx = null
+  }
+  if (!ctx) ctx = canvas.getContext('2d')
+  return { canvas, ctx }
+}
+
+function sniffImageType(bytes) {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png'
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
+  if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+      bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp'
+  if (bytes.length >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return 'image/gif'
+  return ''
+}
+
+async function decodeImageExact(blob) {
+  if (typeof ImageDecoder !== 'function') return null
+  try {
+    const bytes = new Uint8Array(await blob.arrayBuffer())
+    const type = sniffImageType(bytes)
+    if (!type) return null
+    const decoder = new ImageDecoder({ data: bytes, type })
+    try {
+      const { image } = await decoder.decode()
+      try {
+        const width = image.displayWidth || image.codedWidth
+        const height = image.displayHeight || image.codedHeight
+        const pixels = new Uint8Array(width * height * 4)
+        await image.copyTo(pixels, { format: 'RGBA' })
+        return { width, height, pixels }
+      } finally {
+        if (typeof image.close === 'function') image.close()
+      }
+    } finally {
+      if (typeof decoder.close === 'function') decoder.close()
+    }
+  } catch {
+    return null
+  }
+}
+
+async function decodeImageToRgba(blob) {
+  const exact = await decodeImageExact(blob)
+  if (exact) return exact
+  let bitmap = null
+  try {
+    try {
+      bitmap = await createImageBitmap(blob, { colorSpaceConversion: 'none' })
+    } catch {
+      bitmap = await createImageBitmap(blob)
+    }
+  } catch {
+    return null
+  }
+  try {
+    const width = bitmap.width
+    const height = bitmap.height
+    const { ctx } = makeCanvasContext(width, height)
+    ctx.drawImage(bitmap, 0, 0)
+    const data = ctx.getImageData(0, 0, width, height).data
+    return { width, height, pixels: data }
+  } catch {
+    return null
+  } finally {
+    if (bitmap && typeof bitmap.close === 'function') bitmap.close()
+  }
+}
+
+function loadImageElement(url) {
+  return new Promise((resolve, reject) => {
+    const image = new Image()
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      reject(new Error('native image timeout'))
+    }, 4000)
+    image.onload = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(image)
+    }
+    image.onerror = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      reject(new Error('native image failed'))
+    }
+    image.src = url
+  })
+}
+
+function canvasToRgba(canvas) {
+  if (!canvas) return null
+  try {
+    const ctx = canvas.getContext('2d')
+    return ctx.getImageData(0, 0, canvas.width, canvas.height).data
+  } catch {
+    return null
+  }
+}
+
+async function nativeRenderCompare(url, expectedRgba, width, height) {
+  try {
+    const image = await loadImageElement(url)
+    const { ctx } = makeCanvasContext(width, height)
+    ctx.drawImage(image, 0, 0)
+    const rendered = ctx.getImageData(0, 0, width, height).data
+    return maxChannelDiff(expectedRgba, rendered)
+  } catch {
+    return null
+  }
+}
+
+function makeLiveGauge(op, fileName, width, height, elapsedMs) {
+  const mp = (width * height) / 1000000
+  const mps = elapsedMs > 0 ? mp / (elapsedMs / 1000) : 0
+  return { op, fileName, width, height, elapsedMs, mp, mps }
+}
+
+function setGaugeLive(live) {
+  ui.gaugeLive.val = live
+  ui.gaugeSpeed.val = `${live.elapsedMs.toFixed(2)} ms · ${live.mp.toFixed(3)} MP · ${live.mps.toFixed(2)} MP/s`
+}
+
+function median(values) {
+  const sorted = values.filter((v) => Number.isFinite(v) && v > 0).sort((a, b) => a - b)
+  if (!sorted.length) return 0
+  const mid = Math.floor(sorted.length / 2)
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
+}
+
+function findBenchRow(rows, fileName) {
+  const base = String(fileName || '').split('/').pop()
+  if (!base) return null
+  for (const r of rows || []) {
+    if (String(r.name || '').split('/').pop() === base || String(r.path || '').split('/').pop() === base) return r
+  }
+  return null
+}
+
+function gaugeCompareBlock() {
+  const live = ui.gaugeLive.val
+  if (!live) return ''
+  const b = benchData()
+  if (!b) {
+    return div({ class: 'gauge-note' },
+      ui.benchError.val ? 'benchmark data unavailable; showing live speed only.' : 'benchmark data loading; showing live speed only.',
+    )
+  }
+  const mode = ui.benchThreads.val === '1' ? '1' : 'max'
+  const rows = live.op === 'encode' ? encodeRows() : featuredRows()
+  const matched = findBenchRow(rows, live.fileName)
+  const tools = live.op === 'encode'
+    ? [['cjxl', IMPL.libjxlCjxl, 'tool-cjxl'], ['fast_lossless', 'C++ · fast_lossless', 'tool-cjxl']]
+    : [['djxl', IMPL.libjxlDjxl, 'tool-djxl'], ['jxl_cli', IMPL.jxlrsCli, 'tool-jxlrs'], ['jxl_oxide', 'Rust · jxl-oxide', 'tool-jxlrs']]
+  const lines = []
+  for (const [key, label, cls] of tools) {
+    let refMps = 0
+    let source = ''
+    if (matched) {
+      const tool = matched.modes && matched.modes[mode] && matched.modes[mode][key]
+      if (tool && tool.mps > 0) { refMps = tool.mps; source = 'featured row' }
+    }
+    if (!refMps) {
+      const values = rows.map((r) => r.modes && r.modes[mode] && r.modes[mode][key] && r.modes[mode][key].mps)
+      refMps = median(values)
+      source = 'corpus median'
+    }
+    if (!refMps) continue
+    const ratio = live.mps / refMps
+    lines.push(div({ class: 'gauge-ref' },
+      span({ class: `gauge-ref-label ${cls}` }, label),
+      ` ${refMps.toFixed(2)} MP/s recorded (${source}) · live vs ${label}: `,
+      span({ class: `gauge-ratio ${ratio >= 1 ? 'good' : 'bad'}` }, `${ratio.toFixed(2)}x`),
+    ))
+  }
+  return div({ class: 'gauge-refs' },
+    ...lines,
+    div({ class: 'gauge-note' }, 'C++/Rust numbers are from the recorded benchmark in bench.json; only the Blood wasm codec runs in the browser.'),
+  )
+}
+
+async function checkNativePreview(wasmRgba, width, height) {
+  if (!ui.jxlNative.val || ui.nativeMismatch.val) return
+  const url = ui.previewNativeUrl.val
+  if (!url) return
+  const cmp = await nativeRenderCompare(url, wasmRgba, width, height)
+  if (cmp === null) {
+    ui.nativeMismatchReason.val = 'unavailable'
+    ui.nativeMismatch.val = true
+    ui.gaugeNote.val = 'native JXL render unavailable; showing canvas preview'
+  } else if (cmp.maxDiff > NATIVE_RENDER_TOLERANCE) {
+    ui.nativeMismatchReason.val = 'mismatch'
+    ui.nativeMismatch.val = true
+    ui.gaugeNote.val = `native JXL render mismatch (max Δ ${cmp.maxDiff}); showing canvas preview`
+  }
+}
+
+async function updateEncodeGauge(reply, fileName, original) {
+  const live = makeLiveGauge('encode', fileName, reply.width, reply.height, reply.elapsedMs)
+  setGaugeLive(live)
+  ui.gaugeQuality.val = 'measuring original pixels…'
+  ui.gaugeTone.val = 'muted'
+  ui.gaugeNote.val = ''
+  const wasmRgba = samplesToRgba(reply.decodedWidth, reply.decodedHeight, reply.decodedChannels, reply.decoded)
+  let reference = null
+  if (reply.source) {
+    const sourceRgba = new Uint8ClampedArray(reply.source)
+    reference = { width: reply.width, height: reply.height, pixels: sourceRgba }
+  } else if (original && original.blob) {
+    reference = await decodeImageToRgba(original.blob)
+  }
+  if (reference && reference.width === reply.decodedWidth && reference.height === reply.decodedHeight) {
+    const cmp = maxChannelDiff(wasmRgba, reference.pixels)
+    ui.gaugeQuality.val = qualityText(cmp, `vs original ${imageFormatLabel(fileName)}`)
+    ui.gaugeTone.val = cmp.maxDiff === 0 ? 'good' : (cmp.maxDiff <= 2 ? 'warn' : 'bad')
+  } else {
+    ui.gaugeQuality.val = 'no reference available'
+    ui.gaugeTone.val = 'muted'
+  }
+  await checkNativePreview(wasmRgba, reply.decodedWidth, reply.decodedHeight)
+}
+
+async function updateDecodeGauge(reply, fileName, original) {
+  const live = makeLiveGauge('decode', fileName, reply.width, reply.height, reply.elapsedMs)
+  setGaugeLive(live)
+  ui.gaugeQuality.val = 'measuring reference…'
+  ui.gaugeTone.val = 'muted'
+  ui.gaugeNote.val = ''
+  const previewRgba = canvasToRgba(ui.previewCanvas.val)
+  const wasmRgba = previewRgba || samplesToRgba(reply.width, reply.height, reply.channels, reply.samples)
+  if (ui.jxlNative.val && ui.previewNativeUrl.val) {
+    const cmp = await nativeRenderCompare(ui.previewNativeUrl.val, wasmRgba, reply.width, reply.height)
+    if (cmp === null) {
+      ui.nativeMismatchReason.val = 'unavailable'
+      ui.nativeMismatch.val = true
+      ui.gaugeNote.val = 'native JXL render unavailable; showing canvas preview'
+    } else if (cmp.maxDiff > NATIVE_RENDER_TOLERANCE) {
+      ui.nativeMismatchReason.val = 'mismatch'
+      ui.nativeMismatch.val = true
+      ui.gaugeQuality.val = qualityText(cmp, 'vs native JXL render')
+      ui.gaugeTone.val = 'bad'
+      ui.gaugeNote.val = `native JXL render mismatch (max Δ ${cmp.maxDiff}); showing canvas preview`
+      return
+    } else {
+      ui.gaugeQuality.val = qualityText(cmp, 'vs native JXL render')
+      ui.gaugeTone.val = cmp.maxDiff === 0 ? 'good' : 'warn'
+      return
+    }
+  }
+  if (original && original.url) {
+    try {
+      const reference = await decodeImageToRgba(await (await fetch(original.url)).blob())
+      if (reference && reference.width === reply.width && reference.height === reply.height) {
+        const cmp = maxChannelDiff(wasmRgba, reference.pixels)
+        ui.gaugeQuality.val = qualityText(cmp, 'vs bundled libjxl reference PNG')
+        ui.gaugeTone.val = cmp.maxDiff === 0 ? 'good' : (cmp.maxDiff <= 2 ? 'warn' : 'bad')
+        return
+      }
+    } catch {
+      // no bundled reference available
+    }
+  }
+  ui.gaugeQuality.val = 'no reference available'
+  ui.gaugeTone.val = 'muted'
+}
+
 async function acceptReply(reply, fileName, inputLen, original) {
   ui.loadingStage.val = 'rendering'
   if (reply.kind === KIND_DECODED) {
@@ -3357,6 +3740,7 @@ async function acceptReply(reply, fileName, inputLen, original) {
     ui.time.val = formatMs(Math.round(reply.elapsedMs * 10))
     ui.hasResult.val = true
     setStatus(statusDecoded(reply.width, reply.height, reply.channels), false)
+    await updateDecodeGauge(reply, fileName, original)
   } else if (reply.kind === KIND_ENCODED) {
     const previewBlob = await samplesToPng(
       reply.decodedWidth, reply.decodedHeight, reply.decodedChannels, reply.decoded,
@@ -3391,6 +3775,7 @@ async function acceptReply(reply, fileName, inputLen, original) {
     ui.time.val = formatMs(Math.round(reply.elapsedMs * 10))
     ui.hasResult.val = true
     setStatus(statusEncoded(reply.width, reply.height), false)
+    await updateEncodeGauge(reply, fileName, original)
   } else {
     throw new KnownError(STATUS_UNKNOWN)
   }
