@@ -303,11 +303,22 @@ than `jxl_cli`'s.
       max_abs/rmse to 6 decimals on every compared case; `mul_no_extra_channels` matches its
       `reference_image.npy` exactly); 4 animation/grayscale_jpeg cases have no `ref.png`
 - [x] Binary size benchmarks (`./bin/bench --sizes`, bytes/KiB/ratios/totals, `--json`) —
-      measured on merged trunk: blxl 1,841,896 B, djxl 1,060,224 B, cjxl 453,416 B,
-      codec.wasm 1,131,005 B vs ref djxl 362,768 B, ref cjxl 207,104 B, ref jxltran 986,664 B,
-      ref cjxl_tiny 309,792 B, jxl_cli 80,877,936 B (`jxltran`/`cjxl_tiny` rows are `-` until
-      their branches land). Blood binaries are currently larger than the C++ references, as
-      measured
+      measured on merged trunk `0b9c516` after the surfaces cleanup: blxl 2,657,192 B,
+      djxl 1,519,656 B, cjxl 458,152 B, jxltran 1,144,104 B, codec.wasm 1,133,825 B vs
+      ref djxl 362,768 B, ref cjxl 207,104 B, ref jxltran 986,664 B, ref cjxl_tiny 309,792 B,
+      jxl_cli 80,877,936 B. Totals: ours 5 binaries 6,912,929 B (6,750.91 KiB) vs references
+      4 binaries 1,866,328 B (1,822.59 KiB) = 3.70x (`cjxl_tiny` row is `-` until its CLI
+      branch lands). Blood binaries are currently larger than the C++ references, as measured
+- [x] `bench --help` / `-h` / `help` prints the full usage block and exits 0 without needing
+      hyperfine/jxl_cli/djxl (verified from `/tmp` with `env -i HOME=... PATH=/nonexistent`);
+      parser tests added in `bench/bench_tests.blood` (bench suite now 50 tests)
+- [x] Test portability: `blxl/cli_tests.blood` finds `testdata` via candidate dirs
+      (`testdata`, `../testdata`, `../../testdata`), uses tracked
+      `testdata/jxl-rs/with_preview.jxl` (348 B, documented in `testdata/jxl-rs/README.md`),
+      and skips (with a `dbg` note) the corpus-dependent tests when `testdata/corpus` is absent
+      — verified both with and without the corpus (5/5 pass each way). Removed the hardcoded
+      `/home/kyza` fallback in `jxl/api/corpus_tests.blood`; made
+      `jxl/headers/frame_header_tests.blood` use relative candidate lookup
 - [x] One-command full benchmark suite (`./bin/bench --all`) that auto-fetches missing
       dependencies via the pinned `jxl_tools.corpus_fetch` and runs decode, corpus (serial +
       parallel), encode, sizes, conformance and tiny/transcode sections with a combined
