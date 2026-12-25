@@ -7,8 +7,8 @@ namespace blxl
 // Encoding uses the modular lossless encoder (jxl.encode_modular_lossless_with_metadata /
 // jxl.encode_modular_lossless_float32) for `-d 0`/`--modular=1`, and the VarDCT encoder
 // (jxl.encode_vardct_srgb) for lossy distances: 8/16-bit input, images of any size
-// (multi-group above 256x256), RCT for color and optional ISOBMFF container output.
-// Alpha channels are rejected on the VarDCT path (the encoder writes no extra channels).
+// (multi-group above 256x256), Gray or RGB colour space, alpha as a modular extra channel,
+// and optional ISOBMFF container output.
 
 pub const CJXL_VERSION: str = "v0.1.0 (blxl, Blood 0.0.23)"
 
@@ -121,6 +121,7 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     if !is_jpeg { options.lossless_jpeg = 0 }
 
     // Validate options in libjxl's ProcessFlags order.
+    blxl_cli.resolve_cjxl_progressive(mut options)
     if blxl_cli.validate_cjxl_options_early(options) is .Some(message) {
         std.sys.Stdio.eprintln(message)
         return 1
@@ -159,6 +160,10 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
 
     if !options.quiet && options.verbosity >= 1 {
         std.sys.Stdio.eprintln("Read ${img.width}x${img.height} image, ${data.len()} bytes, ${fmt_f1(decode_mps)} MP/s")
+    }
+
+    if is_jpeg && options.lossless_jpeg == 1 && !options.lossless_jpeg_matched {
+        std.sys.Stdio.eprintln("Note: Implicit-default for JPEG is lossless-transcoding. To silence this message, set --lossless_jpeg=(1|0).")
     }
 
     let lossless: bool = options.distance == 0.0 || options.modular == 1
@@ -234,15 +239,9 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     }
     let boxes: Vec<jxl.MetadataBox> = if options.container == 0 { Vec.new() } else { build_cjxl_boxes(img) }
 
-    if !lossless {
-        if channels == 2 || channels == 4 {
-            std.sys.Stdio.eprintln("Error: VarDCT encoding does not support alpha channels; use --modular=1 or -d 0 to encode with modular lossless instead.")
-            return 1
-        }
-        if channels != 1 && channels != 3 {
-            std.sys.Stdio.eprintln("Error: VarDCT encoding supports only RGB input.")
-            return 1
-        }
+    if channels < 1 || channels > 4 {
+        std.sys.Stdio.eprintln("Error: unsupported channel count.")
+        return 1
     }
 
     let samples32: Vec<u32> = if floating {
@@ -261,16 +260,66 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         for s in img.samples { wide.push(s.to_u32()) }
         wide
     }
+    // --strip_alpha: 0 = never, 1 = always, 2 = if fully opaque, -1 = encoder chooses
+    // (strip if empty for lossy output, keep for lossless). Only alpha inputs are affected.
+    let alpha_present: bool = channels == 2 || channels == 4
+    let alpha_opaque: bool = if alpha_present {
+        let max_sample: u64 = if floating {
+            65535u64
+        } else {
+            (1u64 << bits) - 1
+        }
+        let opaque: bool = true
+        let n: u64 = width * height
+        for i in 0..n {
+            if samples32[i * channels + (channels - 1)].to_u64() != max_sample {
+                opaque = false
+                break
+            }
+        }
+        opaque
+    } else {
+        false
+    }
+    let strip_alpha: bool = if !alpha_present {
+        false
+    } else if options.strip_alpha == 1 {
+        true
+    } else if options.strip_alpha == 2 {
+        alpha_opaque
+    } else if options.strip_alpha == 0 {
+        false
+    } else {
+        alpha_opaque && options.distance != 0.0
+    }
+    let samples32: Vec<u32> = if strip_alpha {
+        let out_ch: u64 = if channels == 4 { 3 } else { 1 }
+        let out: Vec<u32> = Vec.with_capacity(width * height * out_ch)
+        for i in 0..(width * height) {
+            let base: u64 = i * channels
+            for c in 0..out_ch {
+                out.push(samples32[base + c])
+            }
+        }
+        out
+    } else {
+        samples32.clone()
+    }
+    let channels: u64 = if strip_alpha {
+        if channels == 4 { 3 } else { 1 }
+    } else {
+        channels
+    }
     let vardct_bits: u32 = if floating { 16 } else { bits }
     let t0: u64 = std.perf.now_ns()
     let encoded: Vec<u8> = try {
         if options.num_threads >= 0 {
             let limit: u64 = jxl.effective_worker_limit(options.num_threads, pool_width)
             provide { jxl.LimitedTasks(limit) } {
-                encode_cjxl_image(lossless, width, height, channels, vardct_bits, samples32.view_of(), floating, data_f32.view_of(), color, icc.view_of(), boxes, options.distance.to_f32(), options.effort, options.codestream_level, options.premultiply == 1, use_container)?
+                encode_cjxl_image(lossless, width, height, channels, vardct_bits, samples32.view_of(), floating, data_f32.view_of(), color, icc.view_of(), boxes, options, use_container)?
             }
         } else {
-            encode_cjxl_image(lossless, width, height, channels, vardct_bits, samples32.view_of(), floating, data_f32.view_of(), color, icc.view_of(), boxes, options.distance.to_f32(), options.effort, options.codestream_level, options.premultiply == 1, use_container)?
+            encode_cjxl_image(lossless, width, height, channels, vardct_bits, samples32.view_of(), floating, data_f32.view_of(), color, icc.view_of(), boxes, options, use_container)?
         }
     } catch { e => {
         std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
@@ -303,8 +352,9 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     0
 }
 
-/// Encodes one image as modular lossless (`lossless`) or lossy VarDCT. Grayscale RGB input
-/// is expanded to RGB for VarDCT; alpha channels are rejected by the caller.
+/// Encodes one image as modular lossless (`lossless`) or lossy VarDCT. Grayscale input stays
+/// Gray color space on both paths; alpha (channels 2/4) is written as a modular extra channel
+/// on the VarDCT path too.
 priv fn encode_cjxl_image(
     lossless: bool,
     width: u64,
@@ -317,13 +367,32 @@ priv fn encode_cjxl_image(
     color: jxl.ColorEncoding,
     icc: [u8],
     boxes: Vec<jxl.MetadataBox>,
-    distance: f32,
-    effort: u64,
-    codestream_level: i64,
-    alpha_associated: bool,
+    options: blxl_cli.CjxlOptions,
     use_container: bool,
 ) -> Vec<u8> needs { std.tasks.Tasks } fails { jxl.Error } {
+    let distance: f32 = options.distance.to_f32()
+    let effort: u64 = options.effort
+    let codestream_level: i64 = options.codestream_level
+    let alpha_associated: bool = options.premultiply == 1
+    // libjxl `SetIntensityTarget`: explicit --intensity_target, else PQ 10000, HLG 1000,
+    // SDR 255 (0 keeps the library's all-default metadata).
+    let intensity_target: f32 = if options.intensity_target > 0.0 {
+        options.intensity_target.to_f32()
+    } else if color.tf.transfer_function is .PQ {
+        10000.0
+    } else if color.tf.transfer_function is .HLG {
+        1000.0
+    } else {
+        0.0
+    }
     if lossless {
+        let modular_resampling: u64 = if options.resampling > 0 {
+            options.resampling.to_u64()
+        } else if options.distance >= 10.0 && !options.already_downsampled {
+            2
+        } else {
+            1
+        }
         let enc_options: jxl.EncodeOptions = jxl.EncodeOptions {
             container: use_container,
             squeeze: false,
@@ -331,16 +400,72 @@ priv fn encode_cjxl_image(
             use_color_encoding: true,
             alpha_associated: alpha_associated,
             codestream_level: codestream_level,
+            intensity_target: intensity_target,
+            resampling: modular_resampling,
+            already_downsampled: options.already_downsampled,
         }
         if floating {
             return jxl.encode_modular_lossless_float32(width, height, channels, data_f32, enc_options, boxes)?
         }
         return jxl.encode_modular_lossless_with_metadata(width, height, channels, samples32, bits, enc_options, icc, boxes)?
     }
-    let use_vardct_color: bool = channels == 3 && color.color_space is .RGB
+    // Grayscale (or gray+alpha) input stays Gray color space in the codestream; it feeds all
+    // three XYB inputs (libjxl `ToXYB` on replicated gray planes).
+    let use_vardct_color: bool = if channels == 1 || channels == 2 {
+        color.color_space is .Gray
+    } else {
+        channels == 3 && color.color_space is .RGB
+    }
     let vardct_icc: Vec<u8> = Vec.new()
     if use_vardct_color && color.want_icc {
         for b in icc { vardct_icc.push(b) }
+    }
+    // --resampling default (-1 / 0): for distance >= 10 and not --already_downsampled,
+    // libjxl uses 2x2 resampling and maps the distance to distance * 0.25 + 0.25.
+    let resampling: u64 = if options.resampling > 0 {
+        options.resampling.to_u64()
+    } else if options.distance >= 10.0 && !options.already_downsampled {
+        distance = options.distance.to_f32() * 0.25 + 0.25
+        2
+    } else {
+        1
+    }
+    let num_pixels: u64 = width * height
+    let rgb32: Vec<u32> = if channels == 3 || channels == 4 {
+        if channels == 3 {
+            let out: Vec<u32> = Vec.with_capacity(num_pixels * 3)
+            for i in 0..(num_pixels * 3) { out.push(samples32[i]) }
+            out
+        } else {
+            let out: Vec<u32> = Vec.with_capacity(num_pixels * 3)
+            for i in 0..num_pixels {
+                let base: u64 = i * 4
+                out.push(samples32[base])
+                out.push(samples32[base + 1])
+                out.push(samples32[base + 2])
+            }
+            out
+        }
+    } else {
+        // Grayscale (1 channel) or gray+alpha (2 channels): replicate the sample to RGB for
+        // the XYB transform.
+        let out: Vec<u32> = Vec.with_capacity(num_pixels * 3)
+        for i in 0..num_pixels {
+            let v: u32 = samples32[i * channels]
+            out.push(v)
+            out.push(v)
+            out.push(v)
+        }
+        out
+    }
+    let alpha_values: Vec<u32> = if channels == 2 || channels == 4 {
+        let out: Vec<u32> = Vec.with_capacity(num_pixels)
+        for i in 0..num_pixels {
+            out.push(samples32[i * channels + (channels - 1)])
+        }
+        out
+    } else {
+        Vec.new()
     }
     let vardct_options: jxl.VardctOptions = jxl.VardctOptions {
         effort: effort,
@@ -351,19 +476,16 @@ priv fn encode_cjxl_image(
         use_color_encoding: use_vardct_color,
         icc: vardct_icc,
         codestream_level: codestream_level,
+        epf: options.epf,
+        gaborish: options.gaborish,
+        faster_decoding: options.faster_decoding,
+        resampling: resampling,
+        already_downsampled: options.already_downsampled,
+        alpha: alpha_values,
+        alpha_associated: alpha_associated,
+        intensity_target: intensity_target,
     }
-    let codestream: Vec<u8> = if channels == 1 {
-        let rgb32: Vec<u32> = Vec.with_capacity(width * height * 3)
-        for i in 0..(width * height) {
-            let v: u32 = samples32[i]
-            rgb32.push(v)
-            rgb32.push(v)
-            rgb32.push(v)
-        }
-        jxl.encode_vardct_srgb(width, height, rgb32.view_of(), bits, distance, vardct_options)?
-    } else {
-        jxl.encode_vardct_srgb(width, height, samples32, bits, distance, vardct_options)?
-    }
+    let codestream: Vec<u8> = jxl.encode_vardct_srgb(width, height, rgb32.view_of(), bits, distance, vardct_options)?
     if use_container || boxes.len() > 0 || codestream_level >= 0 {
         jxl.wrap_jxl_container_with_boxes_and_level(codestream.view_of(), boxes, codestream_level)
     } else {
