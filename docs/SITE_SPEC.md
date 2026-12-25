@@ -905,7 +905,9 @@ Statuses are rendered as badges in every option row and in the suite header coun
 
 JPEG output behavior (native djxl, `.jpg`/`.jpeg`/`--output_format=jpg|jpeg`): without
 `-j`/`-q` it tries lossless reconstruction from `jbrd`; on success it prints
-`Reconstructed to JPEG.` (suppressed by `--quiet`) and writes the original JPEG bytes.
+the normal `JPEG XL decoder ...` banner, `Reconstructed to JPEG.`, and the libjxl
+`Width x Height, N MP/s, N MB/s, N threads.` stats line (MB/s from the reconstructed
+JPEG size; `--quiet` suppresses all of this), then writes the original JPEG bytes.
 Files without `jbrd` print
 `Warning: could not decode losslessly to JPEG. Retrying with --pixels_to_jpeg...`
 (suppressed by `--quiet`) and fall back to pixel JPEG at quality 95. `-j`/`--pixels_to_jpeg`

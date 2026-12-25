@@ -407,7 +407,10 @@ than `jxl_cli`'s.
       encodes 8-bit RGB pixels with `pkg/image.jpeg_encode` (baseline 4:4:4, matching the
       reference SOF0 sampling `[(1,1,1),(2,1,1),(3,1,1)]`), and implements the reference option rules:
       default JPEG tries lossless reconstruction from `jbrd` and, when that succeeds, prints
-      `Reconstructed to JPEG.` and writes the exact JPEG bytes; without `jbrd` it prints
+      the normal `JPEG XL decoder ...` banner, `Reconstructed to JPEG.`, and the libjxl
+      `Width x Height, N MP/s, N MB/s, N threads.` stats line (the MB/s uses the
+      reconstructed JPEG size), then writes the exact JPEG bytes; `--quiet` suppresses all of
+      this. Without `jbrd` it prints
       `Warning: could not decode losslessly to JPEG. Retrying with --pixels_to_jpeg...`
       unless quiet, then falls back to pixel encoding at quality 95; `-j`/`--pixels_to_jpeg` skips the
       reconstruction attempt and warning; `-q N`/`--jpeg_quality=N` implies pixels and uses quality N
