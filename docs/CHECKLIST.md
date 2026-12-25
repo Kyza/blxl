@@ -24,11 +24,11 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-screenshot compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-25, trunk `ce4cc27`; middle djxl/cjxl parity bundles + wasm encode parity + site refresh merged and gate-clean):
+Last measured state (2026-12-25, trunk `1f8fd65`; G2 CMS colour transforms + G3 display_nits merged, all gates green):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=592 executed=592 passed=592 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 165 files` (`0.7% duplicated, 27 suppressed`); `bandage complexity` → `no findings in 165 files` (`7 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=606 executed=606 passed=606 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 167 files` (`0.8% duplicated, 29 suppressed`); `bandage complexity` → `no findings in 167 files` (`7 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
   decode, **0** shape mismatches; **120 / 120** match `djxl` within 6.1e-5 max abs error
@@ -120,9 +120,23 @@ than `jxl_cli`'s.
       image plus `DecodeOptions { unpremultiply_alpha }` / `decode_codestream_f32_with_options`
       and `jxl.unpremultiply_alpha_image`; tested against `alpha_premultiplied.jxl` and
       `alpha_nonpremultiplied.jxl`
-- [ ] General CMS / ICC colour transforms for non-sRGB primaries, white points and arbitrary ICC
-      profiles (the corpus' `want_icc` files match `djxl` with the linear-sRGB rule, but no ICC
-      transform engine exists yet)
+- [x] General CMS / ICC colour transforms for non-sRGB primaries, white points and arbitrary ICC
+      profiles — merged at `1f8fd65` (branch `b2c27e4` / `sa-0-edef2333`, with G3): new
+      `jxl/color/cms.blood` (980 lines) parses matrix/TRC ICC profiles (`wtpt`, `rXYZ/gXYZ/bXYZ`,
+      `rTRC/gTRC/bTRC`, `kTRC`, `chad`, `curv`/`para`), applies Bradford adaptation and
+      primaries transforms for both XYB (direct opsin inverse matrix + luminances + TF) and
+      Modular/YCbCr paths, and adds `rec2408_tone_map` / `hlg_ootf` / `gamut_map`;
+      `DecodeOptions` gains `output_color`, `use_output_color`, `desired_intensity_target`;
+      `djxl --color_space=...` and `--display_nits=...` are wired with libjxl's exact error
+      messages. Parent-verified against `/usr/sbin/djxl`: XYB DisplayP3/Adobe98/ProPhoto →
+      sRGB `max=0`; Modular DisplayP3/Adobe98/ProPhoto → sRGB `max=7.62939453e-06 /
+      1.52587891e-05 / 7.62939453e-06`; `with_icc.jxl` → sRGB `max=0`; `custom_icc_profile.jxl`
+      → sRGB `max=1.18017197e-05`; `hdr_pq_test.jxl --display_nits=100` `max=3.34531069e-05`,
+      `--display_nits=1000` `max=0.000135928392`; `colorspace_Rec2100PQ.jxl --display_nits=100`
+      `max=1.18017197e-05`. Default corpus survey unchanged:
+      `total=120 decoded=120 ref_failed=0 compared=120 shape_mismatch=0 within_6.1e-5=120
+      differ=0`. Residual: CMYK/LUT ICC profiles are not converted; synthetic modular PQ → sRGB
+      extreme values peak at `0.0014839` from skcms approximate transfer evaluation.
 - [ ] JPEG reconstruction / lossless JPEG transcode (`jbrd` / `--output_format=jpg`)
 - [ ] Output downsampling (`djxl --downsampling`, decoder `downsampling_shift`)
 - [ ] Incremental / progressive decoder API
