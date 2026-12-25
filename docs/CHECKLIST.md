@@ -226,6 +226,8 @@ than `jxl_cli`'s.
       image against the decoded/round-tripped image, used for the bundled samples and uploaded rasters
 - [ ] Site visuals and animations closer to Blood's official site (adapted to the static VanJS site,
       no transpiler, local assets only, respects `prefers-reduced-motion`, 0 idle DOM mutations)
+- [ ] Site copy cut way down: "less words, more visuals" — terse labels, tables, diagrams, charts,
+      revealer and motion instead of prose paragraphs across every band
 - [ ] Audit every site claim against current trunk: no "cleanroom" claim (blxl is a Blood port of
       jxl-rs under ISO/IEC 18181, libjxl `djxl` is the black-box output oracle), and current
       benchmark numbers show blxl faster than both references on all four bench images
