@@ -580,6 +580,15 @@ than `jxl_cli`'s.
         `ca7173c3ed6d31d04e4350175c9627d764cf9fc3e6fe259f8383287f174a13d3`.
       - G29 malformed PFM diagnostics: both print `PNM: expected signed number.` /
         `PNM: reached end before signed.` followed by `Error reading PFM input file.`, exit 1.
+- [ ] Follow-ups from the low-hanging batch: `ResetExifOrientation` in `djxl` Exif output
+      (libjxl `dec/jxl.cc:635-650`) is not implemented (offset strip/validation/warnings are);
+      `jxl_wasm` `blxl_decode_args` parses `--norender_spotcolors` but still passes the default
+      `render_spotcolors=true`; float outputs (`.npy`/`.pfm`) intentionally skip the
+      alpha-blend clamp to preserve float parity.
+- [ ] Follow-ups from the VarDCT encoder: alpha input is rejected on VarDCT (use `-d 0` or
+      `--modular=1`); `--effort` only varies quant field and EPF iterations (adaptive quant,
+      CfL, AC strategy search and resampling are not implemented); grayscale input is expanded
+      to RGB output rather than written as Gray-color-space XYB.
 - [ ] Investigate cross-decoder compatibility of our encoder output: jxl-oxide fails 13/59, jxlatte
       mismatches 2/59, jxl_cli mismatches 1/59; all 16 files decode correctly from libjxl `cjxl -d 0`
       output. Determine whether our modular ANS/multi-group output is valid-but-unusual or has a
