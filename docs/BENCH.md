@@ -33,6 +33,7 @@ Run `bench` from the repository root so `testdata/corpus.json` and the relative
 | `bench --conformance [DIR]` | libjxl/conformance report against `ref.png`, plus a libjxl/bench-compatible JSON dump |
 | `bench --tiny [PFM]` | Hyperfine comparison of `./bin/cjxl_tiny` vs the reference `cjxl_tiny` |
 | `bench --transcode FILE` | Hyperfine comparison of `./bin/jxltran` vs the reference `jxltran` |
+| `bench --help` / `-h` / `help` | Print the usage block and exit 0 (needs no external tools) |
 
 The decode, encode and corpus modes are described in [docs/CORPUS.md](CORPUS.md#benchmarks)
 and the repository README.
@@ -56,7 +57,6 @@ and the repository README.
 | `--cjxl-tiny PATH` | `./bin/cjxl_tiny` | Our cjxl_tiny |
 | `--ref-cjxl-tiny PATH` | `~/Projects/.reference/libjxl-tiny/build/encoder/cjxl_tiny` | Reference cjxl_tiny |
 | `--codec-wasm PATH` | `./bin/codec.wasm` | Codec wasm artifact |
-| `--surface-wasm PATH` | `./bin/surface.wasm` | UI wasm artifact |
 | `--json OUT` | - | Write the JSON report (`-` prints to stdout for `--all`) |
 | `--depth D` | `1.0` | cjxl_tiny `-d` value |
 | `--corpus DIR` | manifest `cache_dir` (`testdata/corpus`) | Corpus cache root used by `--all` |
@@ -83,24 +83,23 @@ yet:
 ```
 binary sizes (bytes, KiB = bytes / 1024, ratio = ours / reference)
 binary                 bytes           KiB       ratio  reference         path
-blxl                 1841896       1798.73       5.08x  ref djxl          ./bin/blxl
-djxl                 1487656       1452.79       4.10x  ref djxl          ./bin/djxl
-cjxl                  453416        442.79       2.19x  ref cjxl          ./bin/cjxl
+blxl                 1873576       1829.66       5.16x  ref djxl          ./bin/blxl
+djxl                 1519656       1484.04       4.19x  ref djxl          ./bin/djxl
+cjxl                  458152        447.41       2.21x  ref cjxl          ./bin/cjxl
 jxltran                    -             -           -  ref jxltran       ./bin/jxltran
 cjxl_tiny                  -             -           -  ref cjxl_tiny     ./bin/cjxl_tiny
-codec.wasm           1131005       1104.50           -  -                 ./bin/codec.wasm
-surface.wasm          904517        883.32           -  -                 ./bin/surface.wasm
+codec.wasm           1133825       1107.25           -  -                 ./bin/codec.wasm
 ref djxl              362768        354.27           -  -                 /usr/sbin/djxl
 ref cjxl              207104        202.25           -  -                 /usr/sbin/cjxl
 ref jxltran           986664        963.54           -  -                 /home/kyza/Projects/.reference/jxltran/build/jxltran
 ref cjxl_tiny         309792        302.53           -  -                 /home/kyza/Projects/.reference/libjxl-tiny/build/encoder/cjxl_tiny
 jxl_cli             80877936      78982.36           -  -                 /home/kyza/Projects/.reference/jxl-rs/target/release/jxl_cli
-totals: ours 5 binaries 5818490 bytes (5682.12 KiB) | references 4 binaries 1866328 bytes (1822.59 KiB) | ratio 3.12x | jxl_cli 80877936 bytes (78982.36 KiB)
+totals: ours 4 binaries 4985209 bytes (4868.37 KiB) | references 4 binaries 1866328 bytes (1822.59 KiB) | ratio 2.67x | jxl_cli 80877936 bytes (78982.36 KiB)
 note: jxltran not found: ./bin/jxltran (skipped)
 note: cjxl_tiny not found: ./bin/cjxl_tiny (skipped)
 ```
 
-The totals line counts every present `ours` row (including the wasm artifacts), every
+The totals line counts every present `ours` row (including `codec.wasm`), every
 present reference row with a counterpart (everything except `jxl_cli`), and reports
 `jxl_cli` separately. `--json OUT` writes
 `{"binaries": [{"name","kind","path","bytes","kib","reference","ratio"}, ...], "totals": {...}}`.
@@ -320,7 +319,7 @@ RSS (mean/max MiB). If either binary is missing it prints
 ## Tests
 
 ```sh
-blood test bench       # native engine; all 48 tests
+blood test bench       # native engine; all 50 tests
 ```
 
 - `bench/bench_tests.blood` covers the pure helpers: size formatting/ratios/totals,

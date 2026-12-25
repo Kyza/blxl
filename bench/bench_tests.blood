@@ -604,6 +604,37 @@ test "argument parser picks modes and per-mode default runs" {
     assert transcode.options.jxltran == "/bin/ours"
 }
 
+test "argument parser recognizes help flags" {
+    let long: ParseResult = parse_bench_args(["--help"])
+    assert long.ok
+    assert long.options.mode == .Help
+    let short: ParseResult = parse_bench_args(["-h"])
+    assert short.ok
+    assert short.options.mode == .Help
+    let word: ParseResult = parse_bench_args(["help"])
+    assert word.ok
+    assert word.options.mode == .Help
+    // Help wins over anything after it and needs no other tool paths.
+    let with_extra: ParseResult = parse_bench_args(["--help", "--insecure", "--runs", "nope"])
+    assert with_extra.ok
+    assert with_extra.options.mode == .Help
+}
+
+test "size entries carry no obsolete surface.wasm row" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let entries: Vec<SizeEntry> = collect_size_entries(default_options())
+        let has_surface: bool = false
+        let has_codec: bool = false
+        for i in 0..entries.len() {
+            if entries[i].name == "surface.wasm" { has_surface = true }
+            if entries[i].name == "codec.wasm" { has_codec = true }
+        }
+        assert !has_surface
+        assert has_codec
+    }
+}
+
 test "argument parser validates values and keeps the existing error messages" {
     let zero: ParseResult = parse_bench_args(["--all", "--runs", "0"])
     assert !zero.ok
@@ -646,7 +677,7 @@ test "argument parser accepts every new override flag" {
         "--djxl", "/r/djxl", "--cjxl", "/r/cjxl", "--jxl-cli", "/r/jxl_cli",
         "--jxltran", "/b/jxltran", "--ref-jxltran", "/r/jxltran",
         "--cjxl-tiny", "/b/cjxl_tiny", "--ref-cjxl-tiny", "/r/cjxl_tiny",
-        "--codec-wasm", "/b/codec.wasm", "--surface-wasm", "/b/surface.wasm",
+        "--codec-wasm", "/b/codec.wasm",
         "--hyperfine", "/usr/bin/hyperfine", "--json", "sizes.json",
     ])
     assert parsed.ok
@@ -661,7 +692,6 @@ test "argument parser accepts every new override flag" {
     assert parsed.options.cjxl_tiny == "/b/cjxl_tiny"
     assert parsed.options.ref_cjxl_tiny == "/r/cjxl_tiny"
     assert parsed.options.codec_wasm == "/b/codec.wasm"
-    assert parsed.options.surface_wasm == "/b/surface.wasm"
     assert parsed.options.hyperfine == "/usr/bin/hyperfine"
     assert parsed.options.json_out == "sizes.json"
 

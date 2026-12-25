@@ -2,19 +2,48 @@ namespace blxl
 
 // CLI tests for the `djxl` drop-in and the `blxl` decode command.
 // Every test runs against in-memory Blood service fakes (no host files are touched).
+// The tracked fixtures live in testdata/jxl-rs; the optional corpus is not committed,
+// so tests that need testdata/corpus/jxl/features skip when it is not fetched.
 
-priv const TESTDATA: str = "/home/kyza/Projects/blxl/testdata"
-
-priv fn read_test(rel: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.read(std.path.join(TESTDATA, rel))?
+priv fn testdata_dir() -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = Vec.new()
+    candidates.push("testdata")
+    candidates.push("../testdata")
+    candidates.push("../../testdata")
+    for i in 0..candidates.len() {
+        let candidate: str = candidates[i].clone()
+        let fixtures: str = std.path.join(candidate, "jxl-rs")
+        let exists: bool = try { std.sys.Fs.exists(fixtures)? } catch { std.sys.IoError { .. } => false }
+        if exists { return candidate }
+    }
+    ""
 }
 
-priv const WITH_PREVIEW: str = "/home/kyza/Projects/.reference/jxl-rs/jxl/resources/test/with_preview.jxl"
+priv fn testdata_path(rel: str) -> str needs { std.sys.Fs } {
+    let dir: str = testdata_dir()
+    if dir.len() == 0 { return rel.clone() }
+    std.path.join(dir, rel)
+}
+
+priv fn read_test(rel: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(testdata_path(rel))?
+}
+
+/// Reads a corpus feature file, or returns None when the corpus is not fetched.
+priv fn read_feature(name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let path: str = testdata_path(std.path.join("corpus/jxl/features", name))
+    try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+}
 
 test "djxl_run metadata_out writes frame names, durations and preview" {
     let named: Vec<u8> = provide { std.sys.SystemFs } { read_test("jxl-rs/named_frame_test.jxl")? }
-    let anim: Vec<u8> = provide { std.sys.SystemFs } { read_test("corpus/jxl/features/animation_distance_0_0.jxl")? }
-    let prev: Vec<u8> = provide { std.sys.SystemFs } { std.sys.Fs.read(WITH_PREVIEW)? }
+    let anim_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } { read_feature("animation_distance_0_0.jxl") }
+    if anim_opt is .None {
+        let _ = dbg("skipping djxl metadata_out test: testdata/corpus not fetched (run ./jxl_tools corpus fetch)")
+        return
+    }
+    let anim: Vec<u8> = anim_opt ?? Vec.new()
+    let prev: Vec<u8> = provide { std.sys.SystemFs } { read_test("jxl-rs/with_preview.jxl")? }
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
         std.sys.Fs.write("/named.jxl", named) ?? ()
         std.sys.Fs.write("/anim.jxl", anim) ?? ()
@@ -56,8 +85,13 @@ test "djxl_run metadata_out writes frame names, durations and preview" {
 }
 
 test "djxl_run writes preview, icc and orig_icc outputs" {
-    let prev: Vec<u8> = provide { std.sys.SystemFs } { std.sys.Fs.read(WITH_PREVIEW)? }
-    let icc_file: Vec<u8> = provide { std.sys.SystemFs } { read_test("corpus/jxl/features/with_icc.jxl")? }
+    let icc_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } { read_feature("with_icc.jxl") }
+    if icc_opt is .None {
+        let _ = dbg("skipping djxl preview/icc test: testdata/corpus not fetched (run ./jxl_tools corpus fetch)")
+        return
+    }
+    let prev: Vec<u8> = provide { std.sys.SystemFs } { read_test("jxl-rs/with_preview.jxl")? }
+    let icc_file: Vec<u8> = icc_opt ?? Vec.new()
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
         std.sys.Fs.write("/prev.jxl", prev) ?? ()
         std.sys.Fs.write("/icc.jxl", icc_file) ?? ()
@@ -80,7 +114,12 @@ test "djxl_run writes preview, icc and orig_icc outputs" {
 }
 
 test "djxl_run alpha_blend and background composite the alpha channel" {
-    let alpha: Vec<u8> = provide { std.sys.SystemFs } { read_test("corpus/jxl/features/alpha_distance_0_0.jxl")? }
+    let alpha_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } { read_feature("alpha_distance_0_0.jxl") }
+    if alpha_opt is .None {
+        let _ = dbg("skipping djxl alpha_blend test: testdata/corpus not fetched (run ./jxl_tools corpus fetch)")
+        return
+    }
+    let alpha: Vec<u8> = alpha_opt ?? Vec.new()
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
         std.sys.Fs.write("/a.jxl", alpha) ?? ()
         assert djxl_run(["--quiet", "--alpha_blend", "--background=white", "/a.jxl", "/white.npy"]) == 0
@@ -96,8 +135,18 @@ test "djxl_run alpha_blend and background composite the alpha channel" {
 }
 
 test "djxl_run output_extra_channels and output_frames split into libjxl files" {
-    let alpha: Vec<u8> = provide { std.sys.SystemFs } { read_test("corpus/jxl/features/alpha_distance_0_0.jxl")? }
-    let anim: Vec<u8> = provide { std.sys.SystemFs } { read_test("corpus/jxl/features/animation_distance_0_0.jxl")? }
+    let alpha_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } { read_feature("alpha_distance_0_0.jxl") }
+    if alpha_opt is .None {
+        let _ = dbg("skipping djxl output_extra_channels test: testdata/corpus not fetched (run ./jxl_tools corpus fetch)")
+        return
+    }
+    let anim_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } { read_feature("animation_distance_0_0.jxl") }
+    if anim_opt is .None {
+        let _ = dbg("skipping djxl output_extra_channels test: testdata/corpus not fetched (run ./jxl_tools corpus fetch)")
+        return
+    }
+    let alpha: Vec<u8> = alpha_opt ?? Vec.new()
+    let anim: Vec<u8> = anim_opt ?? Vec.new()
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
         std.sys.Fs.write("/a.jxl", alpha) ?? ()
         std.sys.Fs.write("/anim.jxl", anim) ?? ()
@@ -125,7 +174,12 @@ test "djxl_run output_extra_channels and output_frames split into libjxl files" 
 }
 
 test "djxl_run print_read_bytes and allow_partial_files messages" {
-    let icc_file: Vec<u8> = provide { std.sys.SystemFs } { read_test("corpus/jxl/features/with_icc.jxl")? }
+    let icc_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } { read_feature("with_icc.jxl") }
+    if icc_opt is .None {
+        let _ = dbg("skipping djxl print_read_bytes test: testdata/corpus not fetched (run ./jxl_tools corpus fetch)")
+        return
+    }
+    let icc_file: Vec<u8> = icc_opt ?? Vec.new()
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
         std.sys.Fs.write("/in.jxl", icc_file) ?? ()
         assert djxl_run(["--print_read_bytes", "/in.jxl", "/out.npy"]) == 0
