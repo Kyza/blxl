@@ -594,6 +594,13 @@ than `jxl_cli`'s.
       `--modular=1`); `--effort` only varies quant field and EPF iterations (adaptive quant,
       CfL, AC strategy search and resampling are not implemented); grayscale input is expanded
       to RGB output rather than written as Gray-color-space XYB.
+- [ ] Follow-ups from the middle parity bundles (merged locally at `7499774` and `eb69ae3`,
+      gate cleanup in progress): Blood `pkg/image` decodes pixels only, so JPEG/GIF ICC/Exif/XMP
+      metadata passthrough is not implemented (PNG metadata is parsed in `blxl/input.blood`);
+      APNG/GIF animation input decodes only the first/default frame (encoder is single-frame);
+      JPEG input is decoded and re-encoded as lossless modular pixels (libjxl JPEG transcode /
+      `jbrd` reconstruction remains G1); PFM/float input at `-d 0` encodes float32 modular
+      samples while VarDCT quantizes float input to 16-bit.
 - [ ] Investigate cross-decoder compatibility of our encoder output: jxl-oxide fails 13/59, jxlatte
       mismatches 2/59, jxl_cli mismatches 1/59; all 16 files decode correctly from libjxl `cjxl -d 0`
       output. Determine whether our modular ANS/multi-group output is valid-but-unusual or has a
