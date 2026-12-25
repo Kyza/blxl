@@ -24,7 +24,7 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-screenshot compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-25, trunk `3a208c1`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel output + IDCT/dequant perf recovery + G12 downsampling merged, all gates green):
+Last measured state (2026-12-25, trunk `8fca440`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel output + IDCT/dequant perf recovery + G12 downsampling + fresh bench export merged, all gates green):
 
 - `blood check` → `ok: check`
 - `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=636 executed=636 passed=636 failed=0 skipped=0 refused=0`
@@ -37,9 +37,10 @@ Last measured state (2026-12-25, trunk `3a208c1`; G2/G3 + encoder options + wasm
   6.1e-5 of `djxl` after the spline/PQ/XYB/IDCT fixes.
 - libjxl/conformance official testcases (`~/Projects/.reference/conformance/testcases`,
   40 `input.jxl`): **40 / 40** decode with `./bin/blxl`.
-- Decode benchmark (fair hyperfine, 20 runs, 3 warmup, fresh `site/bench.json` on trunk `f4aed25`):
-  `jxl_cli` is fastest on 18 of 20 decode rows; `blxl` wins `green_queen_vardct_e3.jxl` at both
-  `--threads 1` and `max`. See `docs/BENCH.md` and the showcase site for the full per-file tables.
+- Decode benchmark (fair hyperfine, 20 runs, 3 warmup, fresh `site/bench.json` on trunk `8fca440`,
+  generated `2026-12-25T14:19:42.688808196Z`): `jxl_cli` is fastest on 17 of 20 decode rows;
+  `blxl` wins `green_queen_vardct_e3.jxl` at both `--threads 1` and `max` and
+  `bitdepth_16.jxl` at `max`. See `docs/BENCH.md` and the showcase site for the full per-file tables.
 - libjxl 0.13.0 `djxl` / `cjxl` are the output and CLI references; jxl-rs `jxl_cli` is the
   decoder source reference and the second benchmark target; libjxl-tiny `cjxl_tiny` and
   `jxltran` are the references for those tools.
@@ -806,7 +807,11 @@ than `jxl_cli`'s.
       binaries are currently larger than the C++ references, as measured. Fresh measurement in
       the regenerated `site/bench.json` (2026-12-25T13:22:36Z, after G2/G3/G4/G18/G19/G20/JPEG/IDCT
       merges): ours 6 binaries 13,986,552 B vs references 8 binaries 13,820,355 B = 1.012x;
-      jxl_cli 80,877,936 B.
+      jxl_cli 80,877,936 B. Final regenerated `site/bench.json` on trunk `8fca440`
+      (2026-12-25T14:19:42.688808196Z, 175,696 B): ours 6 binaries 14,042,307 B / 13,713.19 KiB
+      vs references 8 binaries 13,820,355 B / 13,496.44 KiB = 1.0160597900705155x (~1.02x);
+      `blxl` 4,451,112 B, `djxl` 2,153,704 B, `cjxl` 3,091,944 B, `jxltran` 1,403,368 B,
+      `cjxl_tiny` 604,712 B, `codec.wasm` 2,337,467 B; jxl_cli 80,877,936 B.
 - [x] `bench --help` / `-h` / `help` prints the full usage block and exits 0 without needing
       hyperfine/jxl_cli/djxl (verified from `/tmp` with `env -i HOME=... PATH=/nonexistent`);
       parser tests added in `bench/bench_tests.blood` (bench suite now 50 tests)
