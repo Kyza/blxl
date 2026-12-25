@@ -42,6 +42,20 @@ priv fn decode_ok(data: [u8], args: str) -> Vec<u8> needs { std.tasks.Tasks } {
     out.slice(0, rc.to_u64())
 }
 
+priv fn file_header_of(data: [u8]) -> jxl.FileHeader fails { jxl.Error } {
+    let jf: jxl.File = jxl.parse_jxl_file(data)?
+    let br: jxl.BitReader = jxl.BitReader.new(jf.codestream.view_of())
+    jxl.read_file_header(mut br)?
+}
+
+priv fn bytes_differ(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return true }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return true }
+    }
+    false
+}
+
 priv fn expect_encode_error(data: [u8], args: str, message: str) needs { std.tasks.Tasks } {
     let args_bytes: Vec<u8> = std.bytes.of_str(args)
     let out: Vec<u8> = Vec.filled(BIG, 0u8)
@@ -66,17 +80,18 @@ priv fn expect_decode_error(data: [u8], args: str, message: str) needs { std.tas
     assert std.text.from_utf8_lossy(out.view_of()[16..rc.to_u64()]) == message
 }
 
-test "empty args match the legacy encode and decode exports" {
+test "lossless args match the legacy encode and decode exports" {
     provide { std.tasks.PoolTasks } {
         let data: Vec<u8> = make_image(16, 16, 3)
+        let lossless_args: Vec<u8> = std.bytes.of_str("-d 0")
         let empty_args: Vec<u8> = Vec.new()
         let old_out: Vec<u8> = Vec.filled(BIG, 0u8)
-        let old_rc: u32 = encode_with_options(data.view_of(), false, -1, mut old_out.view_of_mut())
+        let old_rc: u32 = encode_with_options(data.view_of(), false, -1, true, 0.0, 7, mut old_out.view_of_mut())
         assert old_rc.to_u64() > 16
         assert read_u32(old_out.view_of(), 0) == 0
         assert read_u32(old_out.view_of(), 4) == old_rc - 16
         let new_out: Vec<u8> = Vec.filled(BIG, 0u8)
-        let new_rc: u32 = blxl_encode_args_inner(data.view_of(), empty_args.view_of(), mut new_out.view_of_mut())
+        let new_rc: u32 = blxl_encode_args_inner(data.view_of(), lossless_args.view_of(), mut new_out.view_of_mut())
         assert new_rc == old_rc
         for i in 0..old_rc.to_u64() {
             assert old_out[i] == new_out[i]
@@ -115,9 +130,9 @@ test "empty args match the legacy encode and decode exports" {
 test "blxl_encode_args --container=1 writes a container that decodes back" {
     provide { std.tasks.PoolTasks } {
         let data: Vec<u8> = make_image(16, 16, 3)
-        let bare: Vec<u8> = encode_ok(data.view_of(), "")
+        let bare: Vec<u8> = encode_ok(data.view_of(), "-d 0")
         assert bare[0] == 0xff && bare[1] == 0x0a
-        let container: Vec<u8> = encode_ok(data.view_of(), "--container=1")
+        let container: Vec<u8> = encode_ok(data.view_of(), "-d 0 --container=1")
         let signature: [u8; 12] = [0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a]
         assert container.len() > 12
         for i in 0..12u64 {
@@ -125,7 +140,7 @@ test "blxl_encode_args --container=1 writes a container that decodes back" {
         }
         let jf: jxl.File = jxl.parse_jxl_file(container.view_of())?
         assert jf.is_container
-        let bare_flag: Vec<u8> = encode_ok(data.view_of(), "--container=0")
+        let bare_flag: Vec<u8> = encode_ok(data.view_of(), "-d 0 --container=0")
         assert bare_flag.len() == bare.len()
         for i in 0..bare.len() {
             assert bare_flag[i] == bare[i]
@@ -144,13 +159,13 @@ test "blxl_encode_args --container=1 writes a container that decodes back" {
 test "blxl_encode_args takes full command lines and ignores the other cjxl flags" {
     provide { std.tasks.PoolTasks } {
         let data: Vec<u8> = make_image(16, 16, 3)
-        let bare: Vec<u8> = encode_ok(data.view_of(), "")
+        let bare: Vec<u8> = encode_ok(data.view_of(), "-d 0")
         let cli: Vec<u8> = encode_ok(data.view_of(), "./cjxl photo.png photo.jxl -d 0 --container=0")
         assert cli.len() == bare.len()
         for i in 0..bare.len() {
             assert cli[i] == bare[i]
         }
-        let combined: Vec<u8> = encode_ok(data.view_of(), "blxl cjxl photo.png photo.jxl --container 0")
+        let combined: Vec<u8> = encode_ok(data.view_of(), "blxl cjxl photo.png photo.jxl -d 0 --container 0")
         assert combined.len() == bare.len()
         for i in 0..bare.len() {
             assert combined[i] == bare[i]
@@ -308,7 +323,7 @@ test "blxl_decode_args validates, applies and ignores djxl options" {
                 assert resp[k] == base[k]
             }
         }
-        let ignored: str = "--quiet --allow_partial_files --pixels_to_jpeg --reconstruct_jpeg --use_sjpeg --norender_spotcolors --no_coalescing --output_extra_channels --output_frames --alpha_blend --background=white --print_read_bytes --disable_output --num_reps=2 --bits_per_sample=16 --display_nits=1000 --color_space=srgb --output_format=png --preview_out=p.npy --icc_out=i.icc --orig_icc_out=o.icc --metadata_out=m.json --jpeg_quality=80 -v"
+        let ignored: str = "--quiet --allow_partial_files --pixels_to_jpeg --reconstruct_jpeg --use_sjpeg --no_coalescing --output_extra_channels --output_frames --alpha_blend --background=white --print_read_bytes --disable_output --num_reps=2 --bits_per_sample=16 --display_nits=1000 --color_space=srgb --output_format=png --preview_out=p.npy --icc_out=i.icc --orig_icc_out=o.icc --metadata_out=m.json --jpeg_quality=80 -v"
         let ignored_resp: Vec<u8> = decode_ok(codestream.view_of(), ignored)
         assert ignored_resp.len() == base.len()
         for i in 0..base.len() {
@@ -329,6 +344,137 @@ test "blxl_decode_args validates, applies and ignores djxl options" {
         expect_decode_error(codestream.view_of(), "--bogus=1", "Unknown argument: --bogus=1")
         expect_decode_error(codestream.view_of(), "--downsampling", "--downsampling expected an argument but none passed.")
         expect_decode_error(codestream.view_of(), "a.jxl b.png c.png", "Unknown argument: c.png")
+    }
+}
+
+test "blxl_encode_args -d 0 is Modular and -d 1 is VarDCT, both decode" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(16, 16, 3)
+        let lossless: Vec<u8> = encode_ok(data.view_of(), "-d 0")
+        let lossy: Vec<u8> = encode_ok(data.view_of(), "-d 1")
+        let default_out: Vec<u8> = encode_ok(data.view_of(), "")
+        let h0: jxl.FileHeader = file_header_of(lossless.view_of())?
+        assert !h0.image_metadata.xyb_encoded
+        let h1: jxl.FileHeader = file_header_of(lossy.view_of())?
+        assert h1.image_metadata.xyb_encoded
+        let hd: jxl.FileHeader = file_header_of(default_out.view_of())?
+        assert hd.image_metadata.xyb_encoded
+        assert bytes_differ(lossless.view_of(), lossy.view_of())
+        let dec0: Vec<u8> = decode_ok(lossless.view_of(), "")
+        assert read_u32(dec0.view_of(), 0) == 0
+        assert read_u32(dec0.view_of(), 4) == 16
+        assert read_u32(dec0.view_of(), 8) == 16
+        assert read_u32(dec0.view_of(), 12) == 3
+        assert dec0.len() == 16 + 16 * 16 * 3
+        for i in 0..(16u64 * 16u64 * 3u64) {
+            assert dec0[16 + i] == data[12 + i]
+        }
+        let dec1: Vec<u8> = decode_ok(lossy.view_of(), "")
+        assert read_u32(dec1.view_of(), 0) == 0
+        assert read_u32(dec1.view_of(), 4) == 16
+        assert read_u32(dec1.view_of(), 8) == 16
+        assert read_u32(dec1.view_of(), 12) == 3
+        assert dec1.len() == 16 + 16 * 16 * 3
+        assert bytes_differ(dec0.view_of()[16..dec0.len()], dec1.view_of()[16..dec1.len()])
+    }
+}
+
+test "blxl_encode_args VarDCT honors --effort, --container=1 and --modular=1" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(16, 16, 3)
+        let e1: Vec<u8> = encode_ok(data.view_of(), "-d 1 --effort=1")
+        let e7: Vec<u8> = encode_ok(data.view_of(), "-d 1 --effort=7")
+        assert bytes_differ(e1.view_of(), e7.view_of())
+        let he1: jxl.FileHeader = file_header_of(e1.view_of())?
+        assert he1.image_metadata.xyb_encoded
+        let he7: jxl.FileHeader = file_header_of(e7.view_of())?
+        assert he7.image_metadata.xyb_encoded
+        let container: Vec<u8> = encode_ok(data.view_of(), "-d 1 --container=1")
+        let signature: [u8; 12] = [0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a]
+        assert container.len() > 12
+        for i in 0..12u64 {
+            assert container[i] == signature[i]
+        }
+        let hc: jxl.FileHeader = file_header_of(container.view_of())?
+        assert hc.image_metadata.xyb_encoded
+        let dec: Vec<u8> = decode_ok(container.view_of(), "")
+        assert read_u32(dec.view_of(), 0) == 0
+        assert read_u32(dec.view_of(), 4) == 16
+        assert read_u32(dec.view_of(), 8) == 16
+        assert read_u32(dec.view_of(), 12) == 3
+        let modular: Vec<u8> = encode_ok(data.view_of(), "-d 1 --modular=1")
+        let hm: jxl.FileHeader = file_header_of(modular.view_of())?
+        assert !hm.image_metadata.xyb_encoded
+        let lossless: Vec<u8> = encode_ok(data.view_of(), "-d 0")
+        assert !bytes_differ(modular.view_of(), lossless.view_of())
+    }
+}
+
+test "blxl_encode_args rejects RGBA for VarDCT and keeps it for modular lossless" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(8, 8, 4)
+        expect_encode_error(data.view_of(), "-d 1", "VarDCT encoding does not support alpha channels; use --modular=1 or -d 0 to encode with modular lossless instead.")
+        expect_encode_error(data.view_of(), "", "VarDCT encoding does not support alpha channels; use --modular=1 or -d 0 to encode with modular lossless instead.")
+        let lossless: Vec<u8> = encode_ok(data.view_of(), "-d 0")
+        let h: jxl.FileHeader = file_header_of(lossless.view_of())?
+        assert !h.image_metadata.xyb_encoded
+        let dec: Vec<u8> = decode_ok(lossless.view_of(), "")
+        assert read_u32(dec.view_of(), 0) == 0
+        assert read_u32(dec.view_of(), 4) == 8
+        assert read_u32(dec.view_of(), 8) == 8
+        assert read_u32(dec.view_of(), 12) == 4
+        assert dec.len() == 16 + 8 * 8 * 4
+        for i in 0..(8u64 * 8u64 * 4u64) {
+            assert dec[16 + i] == data[12 + i]
+        }
+        let modular: Vec<u8> = encode_ok(data.view_of(), "--modular=1")
+        assert modular.len() > 0
+    }
+}
+
+test "blxl_encode_args expands grayscale input for VarDCT" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(16, 16, 1)
+        let lossy: Vec<u8> = encode_ok(data.view_of(), "-d 1")
+        let h: jxl.FileHeader = file_header_of(lossy.view_of())?
+        assert h.image_metadata.xyb_encoded
+        let dec: Vec<u8> = decode_ok(lossy.view_of(), "")
+        assert read_u32(dec.view_of(), 0) == 0
+        assert read_u32(dec.view_of(), 4) == 16
+        assert read_u32(dec.view_of(), 8) == 16
+        assert read_u32(dec.view_of(), 12) == 3
+    }
+}
+
+test "blxl_decode_args honors --norender_spotcolors" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let path: str = "/home/kyza/Projects/.reference/conformance/testcases/spot/input.jxl"
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            let _ = dbg("skipping wasm spot colours test: reference conformance fixture not found")
+            return
+        }
+        let data: Vec<u8> = std.sys.Fs.read(path)?
+        let args_empty: Vec<u8> = Vec.new()
+        let args_plain: Vec<u8> = std.bytes.of_str("--norender_spotcolors")
+        let out_size: u64 = 16 + 600 * 400 * 6
+        let rendered_out: Vec<u8> = Vec.filled(out_size, 0u8)
+        let rendered_rc: u32 = blxl_decode_args_inner(data.view_of(), args_empty.view_of(), mut rendered_out.view_of_mut())
+        assert read_u32(rendered_out.view_of(), 0) == 0
+        let rendered: Vec<u8> = rendered_out.slice(0, rendered_rc.to_u64())
+        let plain_out: Vec<u8> = Vec.filled(out_size, 0u8)
+        let plain_rc: u32 = blxl_decode_args_inner(data.view_of(), args_plain.view_of(), mut plain_out.view_of_mut())
+        assert read_u32(plain_out.view_of(), 0) == 0
+        let plain: Vec<u8> = plain_out.slice(0, plain_rc.to_u64())
+        assert rendered.len() == plain.len()
+        assert bytes_differ(rendered.view_of(), plain.view_of())
+        let jf: jxl.File = jxl.parse_jxl_file(data.view_of())?
+        let ref_plain: jxl.DecodedImageF32 = jxl.decode_codestream_f32_with_options(jf.codestream.view_of(), jxl.DecodeOptions { render_spotcolors: false })?
+        let ref8: jxl.DecodedImage = jxl.decoded_f32_to_u8(ref_plain)
+        assert plain.len() == 16 + ref8.data.len()
+        for i in 0..ref8.data.len() {
+            assert plain[16 + i] == ref8.data[i]
+        }
     }
 }
 
