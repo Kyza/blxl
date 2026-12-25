@@ -585,6 +585,11 @@ than `jxl_cli`'s.
       `jxl_wasm` `blxl_decode_args` parses `--norender_spotcolors` but still passes the default
       `render_spotcolors=true`; float outputs (`.npy`/`.pfm`) intentionally skip the
       alpha-blend clamp to preserve float parity.
+- [ ] `jxl_wasm` encoder parity: `blxl_encode_args` still always calls the modular lossless
+      encoder, so `-d > 0` in the browser converter remains lossless; route it to VarDCT when
+      `distance > 0` and `modular != 1` (same rule as `blxl/cjxl.blood`) and wire
+      `--norender_spotcolors` in `blxl_decode_args`. The updated site copy explicitly
+      distinguishes the browser converter from the native VarDCT CLI until this is fixed.
 - [ ] Follow-ups from the VarDCT encoder: alpha input is rejected on VarDCT (use `-d 0` or
       `--modular=1`); `--effort` only varies quant field and EPF iterations (adaptive quant,
       CfL, AC strategy search and resampling are not implemented); grayscale input is expanded
