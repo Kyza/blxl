@@ -20,6 +20,43 @@ pub struct JxtFramedUnit {
     pub lf_global_noise_raw_bytes: [u8; 10] = [0; 10],
     pub lf_global_quantizer_parsed: bool = false,
     pub lf_global_global_scale: u32 = 0,
+    pub lf_global_patch_ref_slot_mask: u32 = 0,
+    pub frame_type_changed: bool = false,
+    pub frame_type_before: u32 = 0,
+    /// LF-global prefix bit positions, relative to the start of logical section 0.
+    pub lf_global_prefix_valid: bool = false,
+    pub lf_global_spline_rel_start_bit: u64 = 0,
+    pub lf_global_spline_rel_end_bit: u64 = 0,
+    pub lf_global_noise_lut_rel_bit: u64 = 0,
+    pub lf_global_noise_lut_abs_bit: u64 = 0,
+    pub lf_global_dc_quant_rel_start_bit: u64 = 0,
+    pub lf_global_dc_quant_old_len_bits: u64 = 0,
+    pub lf_global_dc_quant_all_default: bool = false,
+    pub lf_global_dc_quant_f16_bits: [u16; 3] = [0; 3],
+    pub lf_global_quantizer_rel_start_bit: u64 = 0,
+    pub lf_global_quantizer_old_len_bits: u64 = 0,
+    pub lf_global_quantizer_quant_dc: u32 = 0,
+    /// Pending LF-global edits (applied by write_jxt_codestream).
+    pub photon_noise_edit: bool = false,
+    pub photon_noise_delta_bytes: i32 = 0,
+    pub photon_noise_new_bytes: [u8; 10] = [0; 10],
+    pub photon_noise_toc_reencode: bool = false,
+    pub lf_global_dc_quant_edit: bool = false,
+    pub lf_global_dc_quant_delta_bytes: i32 = 0,
+    pub lf_global_dc_quant_new_bits: Vec<u8>,
+    pub lf_global_dc_quant_new_len_bits: u64 = 0,
+    pub lf_global_dc_quant_toc_reencode: bool = false,
+    pub lf_global_quantizer_edit: bool = false,
+    pub lf_global_quantizer_delta_bytes: i32 = 0,
+    pub lf_global_quantizer_new_bits: Vec<u8>,
+    pub lf_global_quantizer_new_len_bits: u64 = 0,
+    pub lf_global_quantizer_tail_pad_bits: u8 = 0,
+    pub lf_global_quantizer_toc_reencode: bool = false,
+    pub spline_edit: bool = false,
+    pub spline_edit_new_mid_bytes: Vec<u8>,
+    pub spline_edit_new_mid_bits: u64 = 0,
+    pub spline_edit_delta_bits: i64 = 0,
+    pub spline_edit_toc_reencode: bool = false,
     /// When true the TOC is re-encoded from `toc_decoded_sizes` (unpermuted stream order).
     pub toc_reencode: bool = false,
     /// Replacement body bytes in stream order (empty = copy the source body bits).
@@ -38,6 +75,9 @@ pub fn JxtFramedUnit.new(frame: JxtFrameHeader) -> JxtFramedUnit {
         frame: frame.clone(),
         toc_decoded_sizes: Vec.new(),
         toc_perm: Vec.new(),
+        lf_global_dc_quant_new_bits: Vec.new(),
+        lf_global_quantizer_new_bits: Vec.new(),
+        spline_edit_new_mid_bytes: Vec.new(),
         body_override: Vec.new(),
     }
 }
@@ -54,10 +94,52 @@ pub fn jxt_codestream_used_bytes(cs: JxtParsedCodestream) -> u64 {
 
 /// Reads a complete JPEG XL codestream (image header and every frame).
 pub fn read_jxt_codestream(data: [u8]) -> JxtParsedCodestream fails { Error } {
+    let tr0: JxtTrace = JxtTrace.new()
+    read_jxt_codestream_core(data, mut tr0)?
+}
+
+/// Traced read for the CLI (flushes trace lines to stderr).
+pub fn read_jxt_codestream_traced(data: [u8], trace: bool) -> JxtParsedCodestream needs { std.sys.Stdio } fails { Error } {
+    let tr: JxtTrace = JxtTrace { on: trace, lines: Vec.new() }
+    let res: JxtParsedCodestream = try { read_jxt_codestream_core(data, mut tr)? } catch { e => {
+        jxt_trace_flush(tr)
+        fail e
+    } }
+    jxt_trace_flush(tr)
+    res
+}
+
+/// Traced TOC reader (reference src/toc.cc ReadFullToc trace lines).
+pub fn jxt_read_toc_traced(mut br: BitReader, num_entries: u64, base_bit: u64, mut tr: JxtTrace) -> Toc fails { Error } {
+    let p_perm: u64 = br.total_bits_read()
+    let permuted: bool = read_bool(mut br)?
+    if tr.on { jxt_trace_emit(mut tr, base_bit + p_perm, "read.toc.permutation_flag", jxt_bool_str(permuted)) }
+    let permutation: Permutation = read_permutation(mut br, num_entries.to_u32(), permuted)?
+    br.jump_to_byte_boundary()?
+    if tr.on { jxt_trace_emit(mut tr, base_bit + br.total_bits_read(), "read.toc.after_perm_pad", "(byte-aligned)") }
+    let entries: Vec<u32> = Vec.with_capacity(num_entries)
+    for i in 0..num_entries {
+        let p_sz: u64 = br.total_bits_read()
+        let sz: u32 = read_u32_select(mut br,
+            U32Coder.bits(10),
+            U32Coder.bits_offset(14, 1024),
+            U32Coder.bits_offset(22, 17408),
+            U32Coder.bits_offset(30, 4211712))?
+        entries.push(sz)
+        if tr.on { jxt_trace_emit(mut tr, base_bit + p_sz, "read.toc.size[]", "i=${i} bytes=${sz}") }
+    }
+    br.jump_to_byte_boundary()?
+    if tr.on { jxt_trace_emit(mut tr, base_bit + br.total_bits_read(), "read.toc.after_sizes_pad", "(byte-aligned)") }
+    Toc { permuted, permutation, entries }
+}
+
+pub fn read_jxt_codestream_core(data: [u8], mut tr: JxtTrace) -> JxtParsedCodestream fails { Error } {
     let br: BitReader = BitReader.new(data)
-    let image: JxtImageHeader = read_jxt_image_header(mut br)?
+    if tr.on { jxt_trace_emit(mut tr, 0, "read.codestream", "size_bytes=${data.len()}") }
+    let image: JxtImageHeader = read_jxt_image_header_traced(mut br, mut tr)?
     if (br.total_bits_read() % 8) != 0 { fail Error.InvalidSignature }
     let pos: u64 = br.total_bits_read() / 8
+    if tr.on { jxt_trace_emit(mut tr, br.total_bits_read(), "read.codestream.after_image_header", "next_frame_byte=${pos}") }
     let canvas_w: u32 = image.size.width
     let canvas_h: u32 = image.size.height
     let frames: Vec<JxtFramedUnit> = Vec.new()
@@ -68,11 +150,14 @@ pub fn read_jxt_codestream(data: [u8]) -> JxtParsedCodestream fails { Error } {
     while pos < data.len() {
         let frame_avail: u64 = data.len() - pos
         let frame_base: [u8] = data[pos..pos + frame_avail]
+        let frame_bit_base: u64 = pos * 8
+        if tr.on { jxt_trace_emit(mut tr, frame_bit_base, "read.codestream.frame", "index=${frame_index} byte_off=${pos}") }
         let fbr: BitReader = BitReader.new(frame_base)
-        let fh: JxtFrameHeader = read_jxt_frame_header(mut fbr, image.metadata, canvas_w, canvas_h)?
+        let fh: JxtFrameHeader = read_jxt_frame_header_traced(mut fbr, image.metadata, canvas_w, canvas_h, frame_bit_base, mut tr)?
         let toc_start_bit: u64 = fbr.total_bits_read()
         let tm: JxtFrameTocMetrics = compute_jxt_frame_toc_metrics(fh, image.metadata, canvas_w, canvas_h)
-        let toc: Toc = read_toc(mut fbr, tm.num_toc_entries)?
+        let toc: Toc = jxt_read_toc_traced(mut fbr, tm.num_toc_entries, frame_bit_base, mut tr)?
+        if tr.on { jxt_trace_emit(mut tr, frame_bit_base + toc_start_bit, "read.frame.toc", "entries=${tm.num_toc_entries} frame_data_bytes=${toc.total_size()}") }
         let toc_bit_length: u64 = fbr.total_bits_read() - toc_start_bit
         let total_section_bytes: u64 = toc.total_size()
         let body_start_bit: u64 = fbr.total_bits_read()
@@ -118,6 +203,7 @@ pub fn read_jxt_codestream(data: [u8]) -> JxtParsedCodestream fails { Error } {
         }
         frames.push(fu)
         pos += full_frame_byte_len
+        if tr.on { jxt_trace_emit(mut tr, pos * 8, "read.codestream.frame_done", "index=${frame_index} full_frame_bytes=${full_frame_byte_len}") }
         frame_index += 1
         if frames[frames.len() - 1].frame.is_last { break }
     }
@@ -167,8 +253,16 @@ priv fn parse_lf_global_prefix(data: [u8], mut fu: JxtFramedUnit, meta: JxtImage
             }
         }
         let lz: Vec<u32> = Vec.new()
-        let _ = read_patches(mut br, xp, yp, meta.ec_info.len(), 0, refs, true, mut lz)?
+        let pd: PatchesDictionary = read_patches(mut br, xp, yp, meta.ec_info.len(), 0, refs, true, mut lz)?
+        let mask: u32 = 0
+        for rp in pd.ref_positions {
+            if rp.reference < 32 {
+                mask = mask | (1u32 << rp.reference.to_u32())
+            }
+        }
+        fu.lf_global_patch_ref_slot_mask = mask
     }
+    let spline_start: u64 = br.total_bits_read()
     if (fh.flags & JXT_FLAG_SPLINES) != 0 {
         let m: JxtFrameTocMetrics = compute_jxt_frame_toc_metrics(fh, meta, canvas_w, canvas_h)
         if m.xsize * m.ysize == 0 { return }
@@ -176,6 +270,10 @@ priv fn parse_lf_global_prefix(data: [u8], mut fu: JxtFramedUnit, meta: JxtImage
         let _ = read_splines(mut br, m.xsize * m.ysize, mut lz2)?
     }
     let noise_start: u64 = br.total_bits_read()
+    fu.lf_global_spline_rel_start_bit = spline_start
+    fu.lf_global_spline_rel_end_bit = noise_start
+    fu.lf_global_noise_lut_rel_bit = noise_start
+    fu.lf_global_noise_lut_abs_bit = start * 8 + noise_start
     if (fh.flags & JXT_FLAG_NOISE) != 0 {
         let raw: [u8; 10] = [0; 10]
         for i in 0..80u64 {
@@ -186,14 +284,29 @@ priv fn parse_lf_global_prefix(data: [u8], mut fu: JxtFramedUnit, meta: JxtImage
         }
         fu.lf_global_noise_raw_valid = true
         fu.lf_global_noise_raw_bytes = raw
-        let _ = noise_start
     }
-    let _lf_quant: LfQuantFactors = read_lf_quant_factors(mut br)?
+    let dc_start: u64 = br.total_bits_read()
+    let all_default_dc: bool = br.read(1)? != 0
+    let dc_f16: [u16; 3] = [0; 3]
+    if !all_default_dc {
+        for c in 0..3u64 { dc_f16[c] = br.read(16)?.to_u16() }
+    }
+    let dc_end: u64 = br.total_bits_read()
+    fu.lf_global_dc_quant_rel_start_bit = dc_start
+    fu.lf_global_dc_quant_old_len_bits = dc_end - dc_start
+    fu.lf_global_dc_quant_all_default = all_default_dc
+    fu.lf_global_dc_quant_f16_bits = dc_f16
     if fh.encoding != JXT_ENC_MODULAR {
+        let q_start: u64 = br.total_bits_read()
         let qp: QuantizerParams = read_quantizer_params(mut br)?
+        let q_end: u64 = br.total_bits_read()
         fu.lf_global_quantizer_parsed = true
         fu.lf_global_global_scale = qp.global_scale
+        fu.lf_global_quantizer_rel_start_bit = q_start
+        fu.lf_global_quantizer_old_len_bits = q_end - q_start
+        fu.lf_global_quantizer_quant_dc = qp.quant_lf
     }
+    fu.lf_global_prefix_valid = true
     fu.lf_global_noise_lut_abs_valid = true
 }
 
@@ -229,24 +342,184 @@ pub fn write_jxt_toc_unpermuted(mut bw: BitWriter, sizes: [u32]) {
     bw.zero_pad_to_byte()
 }
 
+/// Writes `count` bits from a packed LSB-first byte buffer.
+pub fn append_packed_bits(mut bw: BitWriter, src: [u8], count: u64) {
+    let done: u64 = 0
+    while done < count {
+        let n: u64 = if count - done < 56 { count - done } else { 56 }
+        let chunk: u64 = 0
+        for k in 0..n {
+            let bp: u64 = done + k
+            let b: u32 = (src[bp / 8].to_u32() >> (bp % 8).to_u32()) & 1
+            chunk |= b.to_u64() << k.to_u32()
+        }
+        bw.write(chunk, n.to_u32())
+        done += n
+    }
+}
+
+pub fn jxt_lf_edit_delta_bytes(fu: JxtFramedUnit) -> i64 {
+    let total: i64 = 0
+    if fu.photon_noise_edit { total += fu.photon_noise_delta_bytes.to_i64() }
+    if fu.lf_global_dc_quant_edit { total += fu.lf_global_dc_quant_delta_bytes.to_i64() }
+    if fu.lf_global_quantizer_edit { total += fu.lf_global_quantizer_delta_bytes.to_i64() }
+    if fu.spline_edit { total += fu.spline_edit_delta_bits / 8 }
+    total
+}
+
+pub fn jxt_has_lf_body_edit(fu: JxtFramedUnit) -> bool {
+    fu.photon_noise_edit || fu.lf_global_dc_quant_edit || fu.lf_global_quantizer_edit || fu.spline_edit
+}
+
+/// Builds the replacement body bytes for pending LF-global edits on `fu` and stores them in
+/// `body_override`. Returns false if the edit layout is inconsistent.
+pub fn jxt_build_lf_edited_body(mut fu: JxtFramedUnit, original: [u8]) -> bool {
+    let p0_opt: Option<u64> = jxt_physical_stream_index_for_logical0(fu)
+    if p0_opt is .None { return false }
+    let p0: u64 = p0_opt ?? 0
+    if p0 >= fu.toc_decoded_sizes.len() { return false }
+    let total_delta: i64 = jxt_lf_edit_delta_bytes(fu)
+    if fu.spline_edit && (fu.spline_edit_delta_bits % 8) != 0 { return false }
+    let new_s0_bytes: i64 = fu.toc_decoded_sizes[p0].to_i64()
+    let old_s0_bytes: i64 = new_s0_bytes - total_delta
+    if old_s0_bytes < 0 || old_s0_bytes > 0xffffffff { return false }
+    let body_bit_base: u64 = fu.original_frame_byte_offset * 8 + fu.toc_start_bit + fu.toc_bit_length
+    if (body_bit_base % 8) != 0 { return false }
+    let body0_byte: u64 = body_bit_base / 8
+    let sec0_off: u64 = 0
+    for q in 0..p0 { sec0_off += fu.toc_decoded_sizes[q].to_u64() }
+    let old_body_bytes: u64 = old_s0_bytes.to_u64() + (jxt_codestream_body_bytes(fu) - new_s0_bytes.to_u64())
+    if old_body_bytes > original.len() || body0_byte + old_body_bytes > original.len() { return false }
+    let sec0_start: u64 = body0_byte + sec0_off
+    let sec0: [u8] = original[sec0_start..sec0_start + old_s0_bytes.to_u64()]
+    let old_bits: u64 = old_s0_bytes.to_u64() * 8
+    let bw: BitWriter = BitWriter.with_capacity(old_s0_bytes.to_u64() + 32)
+    let cursor: u64 = 0
+    if fu.spline_edit {
+        let ss: u64 = fu.lf_global_spline_rel_start_bit
+        let se: u64 = fu.lf_global_spline_rel_end_bit
+        if ss < cursor || se < ss || se > old_bits { return false }
+        append_bits_range(mut bw, sec0, cursor, ss - cursor)
+        append_packed_bits(mut bw, fu.spline_edit_new_mid_bytes.view_of(), fu.spline_edit_new_mid_bits)
+        cursor = se
+    }
+    if fu.photon_noise_edit {
+        let n: u64 = fu.lf_global_noise_lut_rel_bit
+        if n < cursor || n > old_bits { return false }
+        append_bits_range(mut bw, sec0, cursor, n - cursor)
+        if fu.photon_noise_delta_bytes < 0 {
+            if n + 80 > old_bits { return false }
+            cursor = n + 80
+        } else if fu.photon_noise_delta_bytes == 0 {
+            if n + 80 > old_bits { return false }
+            append_packed_bits(mut bw, fu.photon_noise_new_bytes, 80)
+            cursor = n + 80
+        } else {
+            append_packed_bits(mut bw, fu.photon_noise_new_bytes, 80)
+            cursor = n
+        }
+    }
+    if fu.lf_global_dc_quant_edit {
+        let d: u64 = fu.lf_global_dc_quant_rel_start_bit
+        let dl: u64 = fu.lf_global_dc_quant_old_len_bits
+        if d < cursor || d + dl > old_bits { return false }
+        append_bits_range(mut bw, sec0, cursor, d - cursor)
+        append_packed_bits(mut bw, fu.lf_global_dc_quant_new_bits.view_of(), fu.lf_global_dc_quant_new_len_bits)
+        cursor = d + dl
+    }
+    if fu.lf_global_quantizer_edit {
+        let q: u64 = fu.lf_global_quantizer_rel_start_bit
+        let ql: u64 = fu.lf_global_quantizer_old_len_bits
+        if q < cursor || q + ql > old_bits { return false }
+        append_bits_range(mut bw, sec0, cursor, q - cursor)
+        append_packed_bits(mut bw, fu.lf_global_quantizer_new_bits.view_of(), fu.lf_global_quantizer_new_len_bits)
+        cursor = q + ql
+    }
+    append_bits_range(mut bw, sec0, cursor, old_bits - cursor)
+    if fu.lf_global_quantizer_edit {
+        for _ in 0..fu.lf_global_quantizer_tail_pad_bits {
+            bw.write(0, 1)
+        }
+    }
+    let new_c0_bits: u64 = new_s0_bytes.to_u64() * 8
+    if bw.len_bits() > new_c0_bits { return false }
+    while bw.len_bits() < new_c0_bits {
+        bw.write(0, 1)
+    }
+    let new_c0: Vec<u8> = bw.into_bytes()
+    if new_c0.len() != new_s0_bytes.to_u64() { return false }
+    let new_body: Vec<u8> = Vec.with_capacity(fu.body_bit_length / 8)
+    new_body.push_bytes(original[body0_byte..sec0_start])
+    new_body.push_bytes(new_c0.view_of())
+    let after_start: u64 = sec0_start + old_s0_bytes.to_u64()
+    let body_end: u64 = body0_byte + old_body_bytes
+    new_body.push_bytes(original[after_start..body_end])
+    if new_body.len() != fu.body_bit_length / 8 { return false }
+    fu.body_override = new_body
+    if total_delta != 0 { fu.toc_reencode = true }
+    true
+}
+
+/// Sum of the TOC section sizes (the frame body length in bytes).
+pub fn jxt_codestream_body_bytes(fu: JxtFramedUnit) -> u64 {
+    let total: u64 = 0
+    for s in fu.toc_decoded_sizes { total += s.to_u64() }
+    total
+}
+
 /// Serializes a parsed codestream back to bytes, copying unchanged frame data verbatim.
 pub fn write_jxt_codestream(cs: JxtParsedCodestream, original: [u8]) -> Vec<u8> fails { Error } {
+    let tr0: JxtTrace = JxtTrace.new()
+    write_jxt_codestream_core(cs, original, mut tr0)?
+}
+
+/// Traced write for the CLI (flushes trace lines to stderr).
+pub fn write_jxt_codestream_traced(cs: JxtParsedCodestream, original: [u8], trace: bool) -> Vec<u8> needs { std.sys.Stdio } fails { Error } {
+    let tr: JxtTrace = JxtTrace { on: trace, lines: Vec.new() }
+    let res: Vec<u8> = try { write_jxt_codestream_core(cs, original, mut tr)? } catch { e => {
+        jxt_trace_flush(tr)
+        fail e
+    } }
+    jxt_trace_flush(tr)
+    res
+}
+
+pub fn write_jxt_codestream_core(cs: JxtParsedCodestream, original: [u8], mut tr: JxtTrace) -> Vec<u8> fails { Error } {
     let bw: BitWriter = BitWriter.with_capacity(original.len())
-    write_jxt_image_header(mut bw, cs.image, original)
+    if tr.on { jxt_trace_emit(mut tr, 0, "write.codestream", "begin") }
+    write_jxt_image_header_traced(mut bw, cs.image, original, mut tr)
     let canvas_w: u32 = cs.image.size.width
     let canvas_h: u32 = cs.image.size.height
-    for fu in cs.frames {
+    let wframe: u64 = 0
+    for fu0 in cs.frames {
+        let fu: JxtFramedUnit = fu0.clone()
         let ft: u32 = fu.frame.frame_type
-        if fu.verbatim || ((ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY) && !fu.frame.rf_reencode) {
+        let verbatim_skip: bool = if tr.on {
+            (ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY) && !fu.frame.rf_reencode
+        } else {
+            fu.verbatim || ((ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY) && !fu.frame.rf_reencode)
+        }
+        if verbatim_skip {
+            if tr.on && (ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY) {
+                jxt_trace_emit(mut tr, bw.len_bits(), "write.codestream.frame_verbatim", "index=${wframe} type=LF_or_RefOnly bytes=${fu.full_frame_byte_len}")
+            }
             bw.zero_pad_to_byte()
             append_bits_range(mut bw, original, fu.original_frame_byte_offset * 8, fu.full_frame_byte_len * 8)
+            wframe += 1
             continue
         }
-        let ok: bool = write_jxt_frame_header(mut bw, fu.frame, cs.image.metadata, original, fu.original_frame_byte_offset, canvas_w, canvas_h)
+        if jxt_has_lf_body_edit(fu) {
+            if !jxt_build_lf_edited_body(mut fu, original) { fail Error.Unsupported }
+        }
+        if tr.on { jxt_trace_emit(mut tr, bw.len_bits(), "write.codestream.frame", "index=${wframe} src_byte=${fu.original_frame_byte_offset} toc_bits=${fu.toc_bit_length} body_bits=${fu.body_bit_length}") }
+        let ok: bool = write_jxt_frame_header_traced(mut bw, fu.frame, cs.image.metadata, original, fu.original_frame_byte_offset, canvas_w, canvas_h, mut tr)
         if !ok { fail Error.Unsupported }
         let phase_out: u64 = bw.len_bits() % 8
         let phase_in: u64 = (fu.original_frame_byte_offset * 8 + fu.toc_start_bit) % 8
         let frame_bit_base: u64 = fu.original_frame_byte_offset * 8
+        if tr.on {
+            jxt_trace_emit(mut tr, bw.len_bits(), "write.frame.splice_toc_bits", "src_start_bit=${frame_bit_base + fu.toc_start_bit} count=${fu.toc_bit_length} reencode=${if fu.toc_reencode || phase_out != phase_in { 1u32 } else { 0u32 }}")
+        }
         if fu.toc_reencode || phase_out != phase_in {
             if fu.toc_perm.len() == 0 {
                 write_jxt_toc_unpermuted(mut bw, fu.toc_decoded_sizes.view_of())
@@ -265,11 +538,35 @@ pub fn write_jxt_codestream(cs: JxtParsedCodestream, original: [u8]) -> Vec<u8> 
         } else {
             append_bits_range(mut bw, original, frame_bit_base + fu.toc_start_bit, fu.toc_bit_length)
         }
+        if tr.on {
+            let body_src_abs: u64 = frame_bit_base + fu.toc_start_bit + fu.toc_bit_length
+            let aligned: bool = (bw.len_bits() % 8) == 0 && (body_src_abs % 8) == 0
+            jxt_trace_emit(mut tr, bw.len_bits(), "write.frame.splice_body", "src_start_bit=${body_src_abs} bits=${fu.body_bit_length} aligned=${if aligned { 1u32 } else { 0u32 }}")
+            if fu.spline_edit && fu.toc_perm.len() == 0 {
+                let p0_opt: Option<u64> = jxt_physical_stream_index_for_logical0(fu)
+                if p0_opt is .Some(p0) {
+                    let lf_extra_adj_b: i64 = fu.photon_noise_delta_bytes.to_i64() + fu.lf_global_dc_quant_delta_bytes.to_i64() + fu.lf_global_quantizer_delta_bytes.to_i64()
+                    let old_body_bits: i64 = fu.body_bit_length.to_i64() - fu.spline_edit_delta_bits - lf_extra_adj_b * 8i64
+                    let a0: u64 = body_src_abs
+                    let s0: u64 = a0 + fu.lf_global_spline_rel_start_bit
+                    let s1: u64 = a0 + fu.lf_global_spline_rel_end_bit
+                    let old_c0_bytes: i64 = fu.toc_decoded_sizes[p0].to_i64() - fu.spline_edit_delta_bits / 8 - lf_extra_adj_b
+                    let chunk0_end_abs: u64 = a0 + old_c0_bytes.to_u64() * 8u64
+                    let body_end_orig: u64 = a0 + old_body_bits.to_u64()
+                    let new_c0_bits: u64 = fu.toc_decoded_sizes[p0].to_u64() * 8u64
+                    let c0_payload_bits: u64 = (s0 - a0) + fu.spline_edit_new_mid_bits + (chunk0_end_abs - s1)
+                    if body_end_orig >= a0 && s0 >= a0 && s1 >= s0 && chunk0_end_abs >= s1 {
+                        jxt_trace_emit(mut tr, bw.len_bits(), "write.frame.splice_spline_bits", "a0=${a0} s0=${s0} s1=${s1} chunk0_end=${chunk0_end_abs} body_end_orig=${body_end_orig} prefix_bits=${s0 - a0} mid_bits=${fu.spline_edit_new_mid_bits} c0_tail_bits=${chunk0_end_abs - s1} new_c0_bits=${new_c0_bits} c0_payload_bits=${c0_payload_bits}")
+                    }
+                }
+            }
+        }
         if fu.body_override.len() > 0 {
             for byte in fu.body_override { bw.write(byte.to_u64(), 8) }
         } else {
             append_bits_range(mut bw, original, frame_bit_base + fu.toc_start_bit + fu.toc_bit_length, fu.body_bit_length)
         }
+        wframe += 1
     }
     bw.into_bytes()
 }

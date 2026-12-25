@@ -262,6 +262,12 @@ pub fn read_u32_dist(mut br: BitReader, d0: U32Dist, d1: U32Dist, d2: U32Dist, d
 }
 
 pub fn read_jxt_size_header(mut br: BitReader) -> JxtSizeHeader fails { Error } {
+    let tr0: JxtTrace = JxtTrace.new()
+    read_jxt_size_header_traced(mut br, 0, mut tr0)?
+}
+
+pub fn read_jxt_size_header_traced(mut br: BitReader, base_bit: u64, mut tr: JxtTrace) -> JxtSizeHeader fails { Error } {
+    let p0: u64 = br.total_bits_read()
     let small: bool = br.read(1)? != 0
     let ysize: u32 = if small {
         (br.read(5)?.to_u32() + 1) * 8
@@ -275,6 +281,9 @@ pub fn read_jxt_size_header(mut br: BitReader) -> JxtSizeHeader fails { Error } 
         (br.read(5)?.to_u32() + 1) * 8
     } else {
         read_u32_dist(mut br, U32Dist.off(9, 1), U32Dist.off(13, 1), U32Dist.off(18, 1), U32Dist.off(30, 1))?
+    }
+    if tr.on {
+        jxt_trace_emit(mut tr, base_bit + p0, "read.image.size", "small=${jxt_bool_str(small)} ratio=${ratio} width=${xsize} height=${ysize}")
     }
     JxtSizeHeader { width: xsize, height: ysize }
 }
@@ -460,30 +469,51 @@ priv fn read_jxt_opsin_inverse_matrix(mut br: BitReader) -> JxtOpsinInverseMatri
 /// Parses a complete JXL image header (signature through byte alignment after the optional ICC
 /// entropy stream). `br` is left at the first frame byte.
 pub fn read_jxt_image_header(mut br: BitReader) -> JxtImageHeader fails { Error } {
+    let tr0: JxtTrace = JxtTrace.new()
+    read_jxt_image_header_traced(mut br, mut tr0)?
+}
+
+pub fn read_jxt_image_header_traced(mut br: BitReader, mut tr: JxtTrace) -> JxtImageHeader fails { Error } {
+    let p_sig: u64 = br.total_bits_read()
     let sig: u64 = br.read(16)?
+    if tr.on { jxt_trace_emit(mut tr, p_sig, "read.image.signature", jxt_hex4_upper(sig.to_u32())) }
     if sig != 0x0aff { fail Error.InvalidSignature }
-    let size: JxtSizeHeader = read_jxt_size_header(mut br)?
-    let metadata: JxtImageMetadata = read_jxt_image_metadata(mut br)?
+    let size: JxtSizeHeader = read_jxt_size_header_traced(mut br, 0, mut tr)?
+    let metadata: JxtImageMetadata = read_jxt_image_metadata_traced(mut br, 0, mut tr)?
     let icc_start_bit: u64 = br.total_bits_read()
+    if metadata.colour_encoding.want_icc && tr.on {
+        jxt_trace_emit(mut tr, icc_start_bit, "read.image.icc_entropy", "(start)")
+    }
     let icc: Vec<u8> = if metadata.colour_encoding.want_icc {
         decode_icc_profile(mut br, true)?
     } else {
         Vec.new()
     }
     let icc_end_bit: u64 = br.total_bits_read()
+    if metadata.colour_encoding.want_icc && tr.on {
+        jxt_trace_emit(mut tr, icc_end_bit, "read.image.icc_entropy_end", "span_bits=${icc_end_bit - icc_start_bit} icc_profile_bytes=${icc.len()}")
+    }
+    let p_pad: u64 = br.total_bits_read()
     br.jump_to_byte_boundary()?
+    if tr.on { jxt_trace_emit(mut tr, p_pad, "read.image.zero_pad_to_byte", "(end image header)") }
     JxtImageHeader { size, metadata, icc_start_bit, icc_end_bit, icc, end_bit: br.total_bits_read() }
 }
 
-priv fn read_jxt_image_metadata(mut br: BitReader) -> JxtImageMetadata fails { Error } {
+priv fn read_jxt_image_metadata_traced(mut br: BitReader, base_bit: u64, mut tr: JxtTrace) -> JxtImageMetadata fails { Error } {
     let m: JxtImageMetadata = JxtImageMetadata.default()
+    let p_ad: u64 = br.total_bits_read()
     m.all_default = br.read(1)? != 0
+    if tr.on { jxt_trace_emit(mut tr, base_bit + p_ad, "read.image.metadata.all_default", jxt_bool_str(m.all_default)) }
     if !m.all_default {
+        let p_ef: u64 = br.total_bits_read()
         let extra_fields: bool = br.read(1)? != 0
+        if tr.on { jxt_trace_emit(mut tr, base_bit + p_ef, "read.image.metadata.extra_fields", jxt_bool_str(extra_fields)) }
         if extra_fields {
+            let p_ori: u64 = br.total_bits_read()
             m.orientation = 1 + br.read(3)?.to_u32()
+            if tr.on { jxt_trace_emit(mut tr, base_bit + p_ori, "read.image.metadata.orientation", "${m.orientation}") }
             m.have_intr_size = br.read(1)? != 0
-            if m.have_intr_size { m.intrinsic_size = read_jxt_size_header(mut br)? }
+            if m.have_intr_size { m.intrinsic_size = read_jxt_size_header_traced(mut br, base_bit, mut tr)? }
             m.have_preview = br.read(1)? != 0
             if m.have_preview { m.preview = read_jxt_preview_header(mut br)? }
             m.have_animation = br.read(1)? != 0
@@ -526,6 +556,12 @@ priv fn read_jxt_image_metadata(mut br: BitReader) -> JxtImageMetadata fails { E
 // ── Write ───────────────────────────────────────────────────────────────────────────────────────
 
 pub fn write_jxt_size_header(mut w: BitWriter, s: JxtSizeHeader) {
+    let tr0: JxtTrace = JxtTrace.new()
+    write_jxt_size_header_traced(mut w, s, mut tr0)
+}
+
+pub fn write_jxt_size_header_traced(mut w: BitWriter, s: JxtSizeHeader, mut tr: JxtTrace) {
+    let p0: u64 = w.len_bits()
     let ratio: u32 = jxt_find_aspect_ratio(s.width, s.height)
     let small: bool = s.height <= 256 && (s.height % 8) == 0 && (ratio != 0 || (s.width <= 256 && (s.width % 8) == 0))
     w.write(if small { 1 } else { 0 }, 1)
@@ -540,6 +576,9 @@ pub fn write_jxt_size_header(mut w: BitWriter, s: JxtSizeHeader) {
     }
     if ratio == 0 && !small {
         write_u32_dist(mut w, s.width, U32Dist.off(9, 1), U32Dist.off(13, 1), U32Dist.off(18, 1), U32Dist.off(30, 1))
+    }
+    if tr.on {
+        jxt_trace_emit(mut tr, p0, "write.image.size", "small=${jxt_bool_str(small)} ratio=${ratio} width=${s.width} height=${s.height}")
     }
 }
 
@@ -695,13 +734,26 @@ pub fn write_jxt_image_metadata(mut w: BitWriter, m: JxtImageMetadata) {
 /// Writes a complete image header (signature through byte alignment), copying the ICC entropy
 /// bits verbatim from `original` when present.
 pub fn write_jxt_image_header(mut w: BitWriter, hdr: JxtImageHeader, original: [u8]) {
+    let tr0: JxtTrace = JxtTrace.new()
+    write_jxt_image_header_traced(mut w, hdr, original, mut tr0)
+}
+
+pub fn write_jxt_image_header_traced(mut w: BitWriter, hdr: JxtImageHeader, original: [u8], mut tr: JxtTrace) {
+    let p_sig: u64 = w.len_bits()
     w.write(0x0aff, 16)
-    write_jxt_size_header(mut w, hdr.size)
+    if tr.on { jxt_trace_emit(mut tr, p_sig, "write.image.signature", "0xFF0A") }
+    write_jxt_size_header_traced(mut w, hdr.size, mut tr)
+    let p_meta: u64 = w.len_bits()
     write_jxt_image_metadata(mut w, hdr.metadata)
+    if tr.on { jxt_trace_emit(mut tr, p_meta, "write.image.metadata", "all_default=${jxt_bool_str(hdr.metadata.all_default)}") }
     if hdr.metadata.colour_encoding.want_icc && hdr.icc_end_bit > hdr.icc_start_bit {
+        let p_icc: u64 = w.len_bits()
         append_bits_range(mut w, original, hdr.icc_start_bit, hdr.icc_end_bit - hdr.icc_start_bit)
+        if tr.on { jxt_trace_emit(mut tr, p_icc, "write.image.icc_entropy", "bits=${hdr.icc_end_bit - hdr.icc_start_bit}") }
     }
+    let p_pad: u64 = w.len_bits()
     w.zero_pad_to_byte()
+    if tr.on { jxt_trace_emit(mut tr, p_pad, "write.image.zero_pad_to_byte", "(end image header)") }
 }
 
 /// Appends `count` bits from `src` starting at `start_bit` to the bit writer.

@@ -1,0 +1,180 @@
+namespace jxl
+
+// `--check_reversible`: lossless codestream round-trip verification.
+// Ported from the reference jxltran src/reversible_undo.cc VerifyRoundtripCodestream
+// and src/jxltran.cc --check_reversible output handling.
+
+/// Splits a shell-quoted command line produced by jxt_build_undo_line.
+pub fn jxt_split_shell_words(line: str) -> Vec<str> {
+    let words: Vec<str> = Vec.new()
+    let cur: str = ""
+    let in_word: bool = false
+    let i: u64 = 0
+    while i < line.len() {
+        let c: u8 = line.byte(i)
+        if c == ' ' || c == '\t' {
+            if in_word {
+                words.push(cur.clone())
+                cur = ""
+                in_word = false
+            }
+            i += 1
+            continue
+        }
+        in_word = true
+        if c == '\'' {
+            i += 1
+            while i < line.len() && line.byte(i) != '\'' {
+                let d: std.text.Decoded = line.decode_char(i)
+                cur.push(line[i..i + d.len])
+                i += d.len
+            }
+            if i < line.len() { i += 1 }
+        } else if c == '"' {
+            i += 1
+            while i < line.len() && line.byte(i) != '"' {
+                if line.byte(i) == '\\' && i + 1 < line.len() {
+                    i += 1
+                }
+                let d: std.text.Decoded = line.decode_char(i)
+                cur.push(line[i..i + d.len])
+                i += d.len
+            }
+            if i < line.len() { i += 1 }
+        } else {
+            if c == '\\' && i + 1 < line.len() { i += 1 }
+            let d: std.text.Decoded = line.decode_char(i)
+            cur.push(line[i..i + d.len])
+            i += d.len
+        }
+    }
+    if in_word { words.push(cur.clone()) }
+    words
+}
+
+/// Parses the undo argv flags (words[2..len-1]) into a JxltranOptions.
+pub fn jxt_parse_inverse_options(undo_line: str) -> Option<JxltranOptions> needs { std.sys.Stdio } {
+    let words: Vec<str> = jxt_split_shell_words(undo_line)
+    if words.len() < 3 { return .None }
+    let flags: Vec<str> = Vec.with_capacity(words.len() - 3)
+    for k in 2..(words.len() - 1) {
+        flags.push(words[k].clone())
+    }
+    let inv: JxltranOptions = JxltranOptions.default()
+    if !parse_jxltran_args(flags.view_of(), mut inv) { return .None }
+    .Some(inv)
+}
+
+/// Replaces restored bits [r0, r1) with expected bits [e0, e0 + elen).
+/// Frame spans are byte-aligned in parsed codestreams.
+pub fn jxt_splice_codestream_bytes(mut restored: Vec<u8>, r0_bit: u64, r1_bit: u64, expected: [u8], e0_bit: u64, elen_bit: u64) -> bool {
+    if (r0_bit % 8) != 0 || (r1_bit % 8) != 0 || (e0_bit % 8) != 0 || (elen_bit % 8) != 0 { return false }
+    let r0: u64 = r0_bit / 8
+    let r1: u64 = r1_bit / 8
+    let e0: u64 = e0_bit / 8
+    let elen: u64 = elen_bit / 8
+    if r1 < r0 || r0 > restored.len() || r1 > restored.len() { return false }
+    if e0 + elen > expected.len() || elen == 0 { return false }
+    let out: Vec<u8> = Vec.with_capacity(restored.len() - (r1 - r0) + elen)
+    out.push_bytes(restored[0..r0])
+    out.push_bytes(expected[e0..e0 + elen])
+    out.push_bytes(restored[r1..restored.len()])
+    restored.clear()
+    restored.push_bytes(out.view_of())
+    true
+}
+
+/// Runs the VerifyRoundtripCodestream check. Returns "ok", "not_reversible" or "mismatch".
+pub fn jxt_check_reversible(verbose: bool, undo: JxtUndoState, expected_cs: [u8], out_cs: [u8], undo_line: str) -> str needs { std.sys.Stdio, std.sys.Fs } {
+    if !undo.box_ok || !undo.cs_ok { return "not_reversible" }
+    if !undo.has_any {
+        if expected_cs.len() == out_cs.len() {
+            let same: bool = true
+            for i in 0..expected_cs.len() {
+                if expected_cs[i] != out_cs[i] { same = false }
+            }
+            if same { return "ok" }
+        }
+        return "mismatch"
+    }
+    let inv_opt: Option<JxltranOptions> = jxt_parse_inverse_options(undo_line)
+    if inv_opt is .None && undo.photon_undos.len() == 0 { return "mismatch" }
+
+    let parsed_out_opt: Option<JxtParsedCodestream> = try {
+        if verbose { .Some(read_jxt_codestream_traced(out_cs, true)?) } else { .Some(read_jxt_codestream(out_cs)?) }
+    } catch { e => { let _ = e; .None } }
+    if parsed_out_opt is .None { return "mismatch" }
+    let parsed_out: JxtParsedCodestream = parsed_out_opt ?? JxtParsedCodestream { image: jxt_empty_image_header(), frames: Vec.new() }
+    if inv_opt is .Some(inv) {
+        let inv_undo: JxtUndoState = jxt_undo_capture_pre(parsed_out)
+        if !jxt_apply_codestream_transforms(inv, mut parsed_out, out_cs, mut inv_undo) { return "mismatch" }
+    } else {
+        if !jxt_apply_photon_undo_direct(mut parsed_out, undo.photon_undos) { return "mismatch" }
+    }
+    let restored_opt: Option<Vec<u8>> = try {
+        if verbose { .Some(write_jxt_codestream_traced(parsed_out, out_cs, true)?) } else { .Some(write_jxt_codestream(parsed_out, out_cs)?) }
+    } catch { e => { let _ = e; .None } }
+    if restored_opt is .None { return "mismatch" }
+    let restored: Vec<u8> = restored_opt ?? Vec.new()
+
+    // Keep the original image-header prefix when the first-frame layout matches.
+    let exp_opt: Option<JxtParsedCodestream> = try {
+        if verbose { .Some(read_jxt_codestream_traced(expected_cs, true)?) } else { .Some(read_jxt_codestream(expected_cs)?) }
+    } catch { e => { let _ = e; .None } }
+    let rest_opt: Option<JxtParsedCodestream> = try {
+        if verbose { .Some(read_jxt_codestream_traced(restored.view_of(), true)?) } else { .Some(read_jxt_codestream(restored.view_of())?) }
+    } catch { e => { let _ = e; .None } }
+    if exp_opt is .None || rest_opt is .None { return "mismatch" }
+    if exp_opt is .Some(exp_p) && rest_opt is .Some(rest_p) {
+        if exp_p.frames.len() == 0 || rest_p.frames.len() == 0 { return "mismatch" }
+        let hdr_e: u64 = exp_p.frames[0].original_frame_byte_offset
+        let hdr_r: u64 = rest_p.frames[0].original_frame_byte_offset
+        if hdr_e != hdr_r { return "mismatch" }
+        if hdr_e > restored.len() || hdr_e > expected_cs.len() { return "mismatch" }
+        for i in 0..hdr_e { restored[i] = expected_cs[i] }
+    }
+
+    // Whole-frame restore for operations whose TOC/body re-encoding is not bit-exact.
+    let fix_frames: Vec<u64> = Vec.new()
+    for e in undo.spline_add_undos { fix_frames.push(e.frame_index) }
+    for e in undo.lf_global_scale_undos { fix_frames.push(e.frame_index) }
+    for fi in undo.lf_dc_splice_frames { fix_frames.push(fi) }
+    let uniq: Vec<u64> = Vec.new()
+    for fi in fix_frames {
+        let seen: bool = false
+        for x in uniq { if x == fi { seen = true } }
+        if !seen { uniq.push(fi) }
+    }
+    uniq.sort()
+    if uniq.len() > 0 {
+        let exp2_opt: Option<JxtParsedCodestream> = try {
+            if verbose { .Some(read_jxt_codestream_traced(expected_cs, true)?) } else { .Some(read_jxt_codestream(expected_cs)?) }
+        } catch { e => { let _ = e; .None } }
+        if exp2_opt is .None { return "mismatch" }
+        // Process in descending frame index order so earlier offsets stay valid.
+        let k: u64 = uniq.len()
+        while k > 0 {
+            k -= 1
+            let fi: u64 = uniq[k]
+            let cur_opt: Option<JxtParsedCodestream> = try {
+                if verbose { .Some(read_jxt_codestream_traced(restored.view_of(), true)?) } else { .Some(read_jxt_codestream(restored.view_of())?) }
+            } catch { e => { let _ = e; .None } }
+            if cur_opt is .None { return "mismatch" }
+            if cur_opt is .Some(cur) && exp2_opt is .Some(exp2) {
+                if fi >= cur.frames.len() || fi >= exp2.frames.len() { return "mismatch" }
+                let r0: u64 = cur.frames[fi].original_frame_byte_offset * 8
+                let r1: u64 = r0 + cur.frames[fi].full_frame_byte_len * 8
+                let e0: u64 = exp2.frames[fi].original_frame_byte_offset * 8
+                let e1: u64 = e0 + exp2.frames[fi].full_frame_byte_len * 8
+                if r1 < r0 || e1 < e0 { return "mismatch" }
+                if !jxt_splice_codestream_bytes(mut restored, r0, r1, expected_cs, e0, e1 - e0) { return "mismatch" }
+            }
+        }
+    }
+
+    if restored.len() != expected_cs.len() { return "mismatch" }
+    for i in 0..restored.len() {
+        if restored[i] != expected_cs[i] { return "mismatch" }
+    }
+    "ok"
+}

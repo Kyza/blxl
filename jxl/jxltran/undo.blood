@@ -32,6 +32,50 @@ pub struct JxtExtraChannelUndo {
     pub ec: JxtExtraChannelInfo,
 }
 
+@derive(Copy)
+pub struct JxtFrameTypeUndo {
+    pub frame_index: u64 = 0,
+    pub old_type: u32 = 0,
+    pub old_is_last: bool = false,
+    pub old_save_before_ct: bool = false,
+    pub old_blend_mode: u32 = 0,
+    pub old_blend_source: u32 = 0,
+    pub old_alpha_channel: u32 = 0,
+    pub old_clamp: bool = false,
+    pub old_duration: u32 = 0,
+    pub old_have_crop: bool = false,
+    pub old_x0: i32 = 0,
+    pub old_y0: i32 = 0,
+}
+
+@derive(Copy)
+pub struct JxtSplineAddUndo {
+    pub frame_index: u64 = 0,
+    pub forward_body_delta_bits: i64 = 0,
+    pub trim_bytes: u8 = 0,
+}
+
+@derive(Copy)
+pub struct JxtLfGlobalScaleUndo {
+    pub frame_index: u64 = 0,
+    pub old_scale: u32 = 0,
+    pub trim_bytes: u8 = 0,
+}
+
+@derive(Copy)
+pub struct JxtPhotonUndo {
+    pub frame_index: u64 = 0,
+    pub forward_kind: u32 = 0,
+    pub prior_bytes: [u8; 10] = [0; 10],
+}
+
+@derive(Copy)
+pub struct JxtPhotonBeforeSnap {
+    pub had_noise: bool = false,
+    pub raw_valid: bool = false,
+    pub raw_bytes: [u8; 10] = [0; 10],
+}
+
 pub struct JxtUndoState {
     pub box_ok: bool = true,
     pub cs_ok: bool = true,
@@ -58,6 +102,21 @@ pub struct JxtUndoState {
     pub crop_old_h: u32 = 0,
     pub crop_dx: i32 = 0,
     pub crop_dy: i32 = 0,
+    pub opsin_quant_bias_undo: bool = false,
+    pub opsin_quant_bias_set: [bool; 4] = [false; 4],
+    pub opsin_quant_bias_val: [f32; 4] = [0.0; 4],
+    pub opsin_bias_undo: bool = false,
+    pub opsin_bias_set: [bool; 3] = [false; 3],
+    pub opsin_bias_val: [f32; 3] = [0.0; 3],
+    pub opsin_undo: bool = false,
+    pub opsin_set_exp: bool = false,
+    pub opsin_set_temp: bool = false,
+    pub opsin_set_tint: bool = false,
+    pub opsin_set_hue: bool = false,
+    pub opsin_ev: f32 = 0.0,
+    pub opsin_temp: f32 = 0.0,
+    pub opsin_tint: f32 = 0.0,
+    pub opsin_hue: f32 = 0.0,
     pub gab_undo: bool = false,
     pub gab_undo_sharpen: bool = false,
     pub gab_undo_amount: f32 = 0.0,
@@ -71,6 +130,13 @@ pub struct JxtUndoState {
     pub blend_undos: Vec<JxtBlendUndo>,
     pub keep_reorder_undo: bool = false,
     pub keep_inverse: Vec<u64>,
+    pub frame_type_undos: Vec<JxtFrameTypeUndo>,
+    pub spline_add_undos: Vec<JxtSplineAddUndo>,
+    pub lf_global_scale_undos: Vec<JxtLfGlobalScaleUndo>,
+    pub lf_dc_quant_mul_undo: bool = false,
+    pub lf_dc_mul_forward: [f32; 3] = [1.0; 3],
+    pub lf_dc_splice_frames: Vec<u64>,
+    pub photon_undos: Vec<JxtPhotonUndo>,
 }
 
 pub fn JxtUndoState.new() -> JxtUndoState {
@@ -82,6 +148,11 @@ pub fn JxtUndoState.new() -> JxtUndoState {
         frame_name_undos: Vec.new(),
         blend_undos: Vec.new(),
         keep_inverse: Vec.new(),
+        frame_type_undos: Vec.new(),
+        spline_add_undos: Vec.new(),
+        lf_global_scale_undos: Vec.new(),
+        lf_dc_splice_frames: Vec.new(),
+        photon_undos: Vec.new(),
     }
 }
 
@@ -182,7 +253,6 @@ pub fn jxt_append_frame_name_token(mut out: str, name: [u8]) {
 /// Builds the undo command line, or "" when no undo line should be printed.
 pub fn jxt_build_undo_line(argv0: str, out_file: str, o: JxltranOptions, u: JxtUndoState) -> str {
     if !u.box_ok || !u.cs_ok || !u.has_any { return "" }
-    if o.check_reversible { return "" }
     if u.crop_undo && (u.frame_region_undos.len() > 0 || u.gab_undo || u.epf_mask != 0) { return "" }
     let cmd: str = jxt_shell_quote(argv0)
     cmd.push(" ")
@@ -229,11 +299,66 @@ pub fn jxt_build_undo_line(argv0: str, out_file: str, o: JxltranOptions, u: JxtU
             cmd.push(" --set-extra-channel=${spec}")
         }
     }
+    if u.lf_global_scale_undos.len() > 0 {
+        let sorted: Vec<JxtLfGlobalScaleUndo> = Vec.new()
+        for e in u.lf_global_scale_undos { sorted.push(e) }
+        sorted.sort_by { a, b => a.frame_index.cmp(b.frame_index) }
+        cmd.push(" --frames=")
+        for k in 0..sorted.len() {
+            if k > 0 { cmd.push(",") }
+            cmd.push("${sorted[k].frame_index}")
+        }
+        cmd.push(" --lf-global-scale=${sorted[0].old_scale}")
+        if u.spline_add_undos.len() == 0 {
+            let trim_out: str = ""
+            let first_t: bool = true
+            for e in sorted {
+                if e.trim_bytes == 0 { continue }
+                if !first_t { trim_out.push(",") }
+                first_t = false
+                trim_out.push("${e.frame_index}:${e.trim_bytes}")
+            }
+            if trim_out.len() > 0 { cmd.push(" --lf-global-chunk0-tail-trim-bytes=${trim_out}") }
+        }
+    }
+    if u.lf_dc_quant_mul_undo {
+        let ix: f64 = (1.0f32 / u.lf_dc_mul_forward[0]).to_f64()
+        let iy: f64 = (1.0f32 / u.lf_dc_mul_forward[1]).to_f64()
+        let iz: f64 = (1.0f32 / u.lf_dc_mul_forward[2]).to_f64()
+        cmd.push(" --lf-dc-quant-mul=${fmt_g17(ix)},${fmt_g17(iy)},${fmt_g17(iz)}")
+        if o.frames_set {
+            cmd.push(" --frames=")
+            for i in 0..o.frames.len() {
+                if i > 0 { cmd.push(",") }
+                cmd.push("${o.frames[i]}")
+            }
+        }
+    }
     for pr in u.frame_region_undos {
         cmd.push(" --set-frame-region=${pr.frame_index}:${pr.display_w}x${pr.display_h}${fmt_signed(pr.old_display_x)}${fmt_signed(pr.old_display_y)}")
     }
     if u.crop_undo {
         cmd.push(" --crop=${u.crop_old_w}x${u.crop_old_h}${fmt_signed(-u.crop_dx.to_i64())}${fmt_signed(-u.crop_dy.to_i64())}")
+    }
+    if u.opsin_quant_bias_undo {
+        for qi in 0..4u64 {
+            if !u.opsin_quant_bias_set[qi] { continue }
+            cmd.push(" --opsin-quant-bias-${qi}=${fmt_g(u.opsin_quant_bias_val[qi].to_f64(), 9)}")
+        }
+    }
+    if u.opsin_bias_undo {
+        let bflags: [str; 3] = ["--opsin-bias-x=", "--opsin-bias-y=", "--opsin-bias-b="]
+        for bi in 0..3u64 {
+            if !u.opsin_bias_set[bi] { continue }
+            cmd.push(" ${bflags[bi]}${fmt_g(u.opsin_bias_val[bi].to_f64(), 9)}")
+        }
+    }
+    if u.opsin_undo {
+        cmd.push(" --opsin-inverse")
+        if u.opsin_set_exp { cmd.push(" --opsin-exposure=${fmt_g(u.opsin_ev.to_f64(), 9)}") }
+        if u.opsin_set_temp { cmd.push(" --opsin-temperature=${fmt_g(u.opsin_temp.to_f64(), 9)}") }
+        if u.opsin_set_tint { cmd.push(" --opsin-tint=${fmt_g(u.opsin_tint.to_f64(), 9)}") }
+        if u.opsin_set_hue { cmd.push(" --opsin-hue=${fmt_g(u.opsin_hue.to_f64(), 9)}") }
     }
     if u.gab_undo {
         if u.gab_undo_sharpen {
@@ -269,6 +394,23 @@ pub fn jxt_build_undo_line(argv0: str, out_file: str, o: JxltranOptions, u: JxtU
             jxt_append_frame_name_token(mut cmd, fnu.old_name.view_of())
         }
     }
+    if u.frame_type_undos.len() > 0 {
+        cmd.push(" --set-frame-types=")
+        let nft: u64 = u.frame_type_undos.len()
+        for k in 0..nft {
+            let ft: JxtFrameTypeUndo = u.frame_type_undos[nft - 1 - k]
+            if k > 0 { cmd.push(",") }
+            cmd.push("${ft.frame_index}:${jxt_frame_type_slug_undo(ft.old_type)}")
+            if ft.old_type == JXT_FRAME_TYPE_REF_ONLY {
+                cmd.push(":sbct=${if ft.old_save_before_ct { 1u32 } else { 0u32 }}")
+            } else {
+                cmd.push(":last=${if ft.old_is_last { 1u32 } else { 0u32 }}:blend=${ft.old_blend_mode}:src=${ft.old_blend_source}:alpha=${ft.old_alpha_channel}:clamp=${if ft.old_clamp { 1u32 } else { 0u32 }}:dur=${ft.old_duration}")
+                if ft.old_have_crop {
+                    cmd.push(":x0=${ft.old_x0}:y0=${ft.old_y0}")
+                }
+            }
+        }
+    }
     if u.blend_undos.len() > 0 {
         let sorted: Vec<JxtBlendUndo> = Vec.new()
         for b in u.blend_undos { sorted.push(b) }
@@ -289,9 +431,87 @@ pub fn jxt_build_undo_line(argv0: str, out_file: str, o: JxltranOptions, u: JxtU
             }
         }
     }
+    if u.spline_add_undos.len() > 0 {
+        let frames: Vec<u64> = Vec.new()
+        for e in u.spline_add_undos {
+            let seen: bool = false
+            for x in frames { if x == e.frame_index { seen = true } }
+            if !seen { frames.push(e.frame_index) }
+        }
+        frames.sort()
+        cmd.push(" --clear-splines-frames=")
+        for k in 0..frames.len() {
+            if k > 0 { cmd.push(",") }
+            cmd.push("${frames[k]}")
+        }
+        let trim_out: str = ""
+        let first_t: bool = true
+        for e in u.spline_add_undos {
+            if e.trim_bytes == 0 { continue }
+            // conflicting trims for the same frame make the undo ambiguous
+            for prev in u.spline_add_undos {
+                if prev.frame_index == e.frame_index && prev.trim_bytes != 0 && prev.trim_bytes != e.trim_bytes { return "" }
+            }
+            if !first_t { trim_out.push(",") }
+            first_t = false
+            trim_out.push("${e.frame_index}:${e.trim_bytes}")
+        }
+        for e in u.lf_global_scale_undos {
+            if e.trim_bytes == 0 { continue }
+            for prev in u.spline_add_undos {
+                if prev.frame_index == e.frame_index && prev.trim_bytes != 0 && prev.trim_bytes != e.trim_bytes { return "" }
+            }
+            let dup: bool = false
+            for prev in u.spline_add_undos {
+                if prev.frame_index == e.frame_index && prev.trim_bytes == e.trim_bytes && e.trim_bytes != 0 { dup = true }
+            }
+            if !dup {
+                if !first_t { trim_out.push(",") }
+                first_t = false
+                trim_out.push("${e.frame_index}:${e.trim_bytes}")
+            }
+        }
+        if trim_out.len() > 0 { cmd.push(" --lf-global-chunk0-tail-trim-bytes=${trim_out}") }
+    }
+    if u.photon_undos.len() > 0 {
+        let fidx: Vec<u64> = Vec.new()
+        for p in u.photon_undos {
+            let seen: bool = false
+            for x in fidx { if x == p.frame_index { seen = true } }
+            if !seen { fidx.push(p.frame_index) }
+        }
+        fidx.sort()
+        let frames_str: str = ""
+        for k in 0..fidx.len() {
+            if k > 0 { frames_str.push(",") }
+            frames_str.push("${fidx[k]}")
+        }
+        let all_insert: bool = true
+        for p in u.photon_undos {
+            if p.forward_kind != 0 { all_insert = false }
+        }
+        if all_insert {
+            cmd.push(" --set-photon-noise-iso=0 --frames=${frames_str}")
+        } else {
+            let k0: u32 = u.photon_undos[0].forward_kind
+            if k0 != 1 && k0 != 2 { return "" }
+            for p in u.photon_undos {
+                if p.forward_kind != k0 { return "" }
+                if p.prior_bytes != u.photon_undos[0].prior_bytes { return "" }
+            }
+            cmd.push(" --set-photon-noise-weights=${jxt_lower_hex(u.photon_undos[0].prior_bytes)} --frames=${frames_str}")
+        }
+    }
     cmd.push(" ")
     cmd.push(jxt_shell_quote("INPUT_RESTORED.jxl"))
     cmd
+}
+
+pub fn jxt_frame_type_slug_undo(t: u32) -> str {
+    if t == JXT_FRAME_TYPE_LF { return "lf" }
+    if t == JXT_FRAME_TYPE_REF_ONLY { return "ref_only" }
+    if t == JXT_FRAME_TYPE_SKIP_PROG { return "skip_prog" }
+    "regular"
 }
 
 pub fn jxt_blend_slug_undo(m: u32) -> str {
@@ -332,6 +552,23 @@ pub fn jxt_extra_channel_undo_spec(index: u64, ec: JxtExtraChannelInfo) -> str {
 }
 
 /// Prints the undo line in the reference format (splitting on " --").
+/// Finalizes per-frame LF-global section 0 tail trim counts after OUTPUT is written.
+pub fn jxt_undo_finalize_lf_trim(mut u: JxtUndoState, ref_bytes: [u8], out_bytes: [u8], verbose: bool) needs { std.sys.Stdio } {
+    if u.spline_add_undos.len() == 0 && u.lf_global_scale_undos.len() == 0 { return }
+    let ref_opt: Option<JxtParsedCodestream> = try { .Some(read_jxt_codestream_traced(ref_bytes, verbose)?) } catch { e => { let _ = e; .None } }
+    let out_opt: Option<JxtParsedCodestream> = try { .Some(read_jxt_codestream_traced(out_bytes, verbose)?) } catch { e => { let _ = e; .None } }
+    if ref_opt is .Some(ref_cs) && out_opt is .Some(out_cs) {
+        for e in mut u.spline_add_undos {
+            let fi: u64 = e.frame_index
+            e.trim_bytes = jxt_compute_lf_chunk0_tail_trim(out_cs, out_bytes, ref_cs, ref_bytes, fi)
+        }
+        for e in mut u.lf_global_scale_undos {
+            let fi: u64 = e.frame_index
+            e.trim_bytes = jxt_compute_lf_chunk0_tail_trim(out_cs, out_bytes, ref_cs, ref_bytes, fi)
+        }
+    }
+}
+
 pub fn jxt_print_undo_line(line: str) needs { std.sys.Stdio } {
     if line.len() == 0 { return }
     let out: str = ""

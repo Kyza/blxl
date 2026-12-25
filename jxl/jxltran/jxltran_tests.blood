@@ -728,8 +728,10 @@ test "--extract-icc writes the embedded ICC profile and unsupported options fail
             let a: Vec<str> = Vec.new()
             a.push("--set-photon-noise-iso=100")
             let r: CliResult = run_case(data.view_of(), a)
-            assert r.code == 1
-            assert r.stderr.contains("--set-photon-noise-iso/--set-photon-noise-weights are not supported")
+            assert r.code == 0
+            assert r.stderr == ""
+            assert r.out_exists
+            assert r.out_hash == "bc947abbacb9792bac82eb50b13a4f727c76f86ee50a33fe0ef782dda3cfb948"
         }
         {
             let container_data: Vec<u8> = read_fixture("testdata/jxl-rs/named_frame_test.jxl")?
@@ -808,6 +810,318 @@ test "append-jxl and append-dummy-tail merge codestreams like the reference" {
             assert r.code == 1
             assert r.stderr == "jxltran: --append-jxl: not a JPEG XL file\n"
             assert !r.out_exists
+        }
+    }
+}
+
+// ── Remaining reference option families ───────────────────────────────────────────────────────
+
+priv fn args_of(items: [str]) -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    for x in items { v.push(x.clone()) }
+    v
+}
+
+priv fn extract_splines_text(in_bytes: [u8]) -> (u8, str) fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.write("/in.jxl", bytes_copy(in_bytes)) ?? ()
+        let argv: Vec<str> = Vec.new()
+        argv.push("/in.jxl")
+        argv.push("--extract-splines=/splines.txt")
+        let code: u8 = jxltran_run(argv.view_of())
+        if code != 0 { return (code, "") }
+        let txt: str = std.sys.Fs.read_text("/splines.txt")?
+        (code, txt)
+    }
+}
+
+priv fn file_exists_opt(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+test "opsin adjustments match the reference bytes and reject bad values" {
+    provide { std.sys.SystemFs } {
+        let g: Vec<u8> = read_fixture("testdata/gradient_lossy.jxl")?
+        let cases: Vec<TransformCase> = Vec.new()
+        cases.push(tcase("exposure", "x", "24d03edf61f41c5b72681dc14a093bfff970455bf81bf63feb3908b6f5ca3861", true, ["--opsin-exposure=1"]))
+        cases.push(tcase("temperature", "x", "10ad92e0657d48082eda02bbf55f807e2fab625f69177c5952dcd4a7e46de001", true, ["--opsin-temperature=20"]))
+        cases.push(tcase("tint", "x", "300c41e8e1e792e42a09a6643872af50838253477dfaa18ee388810c69d1ab09", true, ["--opsin-tint=-10"]))
+        cases.push(tcase("hue", "x", "fdd153babbf46a2203d6a32f79d02715fd5d1a2d180fc061585414d56cc84f0f", true, ["--opsin-hue=30"]))
+        cases.push(tcase("bias-x", "x", "7eeba18bc62ffb59ead1a948bb22f133413699ec07155ed9b75e917a08490513", true, ["--opsin-bias-x=0.001"]))
+        cases.push(tcase("quant-bias-0", "x", "6f608a6a5adfd3afbdc30f6f170b2ac2a8dd12267cff47b3255bec2fa2fd6656", true, ["--opsin-quant-bias-0=5"]))
+        cases.push(tcase("inverse", "x", "91f867a890f0ca1273a88ed8547235ca1618ef04f666b9367c6cc806671dc369", false, ["--opsin-exposure=1", "--opsin-inverse"]))
+        for c in cases {
+            let r: CliResult = run_case(g.view_of(), c.args)
+            assert r.code == 0
+            assert r.stderr == ""
+            assert r.out_hash == c.expected_hash
+            if c.expects_undo {
+                assert r.stdout.starts_with("reversible_undo:\n")
+            } else {
+                assert r.stdout == ""
+            }
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--opsin-exposure=20"]))
+            assert r.code == 1
+            assert !r.out_exists
+            assert r.stderr.starts_with("jxltran: --opsin-exposure: value 20 out of range [-10, 10]\nError parsing flag --opsin-exposure=20\nUse '")
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--opsin-bias-x=0.01"]))
+            assert r.code == 1
+            assert r.stderr.starts_with("jxltran: --opsin-bias-x: value 0.01 out of range [-0.003, 0.003]\n")
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--opsin-exposure=abc"]))
+            assert r.code == 1
+            assert r.stderr.starts_with("jxltran: --opsin-exposure: expected a number, got 'abc'\n")
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--opsin-inverse"]))
+            assert r.code == 1
+            assert r.stderr == "jxltran: --opsin-inverse requires at least one of --opsin-exposure, --opsin-temperature, --opsin-tint, --opsin-hue\n"
+        }
+        {
+            let gl: Vec<u8> = read_fixture("testdata/gradient_lossless.jxl")?
+            let r: CliResult = run_case(gl.view_of(), args_of(["--opsin-exposure=1"]))
+            assert r.code == 1
+            assert r.stderr == "jxltran: opsin matrix adjustments require xyb_encoded=true (XYB / photographic mode)\n"
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--opsin-exposure=nan"]))
+            assert r.code == 0
+            assert r.stderr == ""
+            assert r.out_exists
+        }
+    }
+}
+
+test "photon noise iso and weights match reference bytes with reversible undo" {
+    provide { std.sys.SystemFs } {
+        let g: Vec<u8> = read_fixture("testdata/gradient_lossy.jxl")?
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--set-photon-noise-iso=400"]))
+            assert r.code == 0
+            assert r.stderr == ""
+            assert r.out_hash == "2641bca2ca04c22a0578496542e3893f20a23ef78ac96f36118ccab1ae8afe9b"
+            assert r.stdout.starts_with("reversible_undo:\n")
+            assert r.stdout.contains("--set-photon-noise-iso=0")
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--set-photon-noise-weights=0123456789abcdef0123"]))
+            assert r.code == 0
+            assert r.stderr == ""
+            assert r.out_hash == "1d91f42fd5852c7ea17a7d1b5118b0ed58eef76edeb3760cff8e3ddd5354b145"
+            assert r.stdout.starts_with("reversible_undo:\n")
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--set-photon-noise-iso=0"]))
+            assert r.code == 0
+            assert r.stdout == ""
+            assert r.out_hash == "0cd2f2eff5f1e951ade86f059c3a4d484faf2d29eae21f11a746100cc1a7a3b9"
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--set-photon-noise-iso=400", "--check_reversible"]))
+            assert r.code == 0
+            assert r.stdout.ends_with("reversible_check: ok\n")
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--set-photon-noise-iso=400", "--set-photon-noise-weights=1,2,3,4,5,6,7,8"]))
+            assert r.code == 1
+            assert r.stderr == "jxltran: use only one of --set-photon-noise-iso and --set-photon-noise-weights\n"
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--set-photon-noise-weights=bad"]))
+            assert r.code == 1
+            assert r.stderr == "jxltran: --set-photon-noise-weights expects eight comma-separated floats or 20 hex digits (verbatim 10-byte LUT), got 'bad'\n"
+        }
+        if file_exists_opt(fixture_path("testdata/corpus/jxl/features/photon_noise_iso400.jxl")) {
+            let p: Vec<u8> = read_fixture("testdata/corpus/jxl/features/photon_noise_iso400.jxl")?
+            {
+                let r: CliResult = run_case(p.view_of(), args_of(["--container=no", "--set-photon-noise-iso=0"]))
+                assert r.code == 0
+                assert r.stderr == ""
+                assert r.out_hash == "996cfd2cd58e1efe473a647e11adab36779cd8079b39972eaedb3fafa68a1c2d"
+                assert r.stdout.contains("--set-photon-noise-weights=0128504001062090c002")
+            }
+            {
+                let r: CliResult = run_case(p.view_of(), args_of(["--container=no", "--set-photon-noise-iso=0", "--check_reversible"]))
+                assert r.code == 0
+                assert r.stdout.ends_with("reversible_check: mismatch\n")
+            }
+        }
+    }
+}
+
+test "LF-global and spline edits match the reference bytes and undo lines" {
+    provide { std.sys.SystemFs } {
+        let g: Vec<u8> = read_fixture("testdata/gradient_lossy.jxl")?
+        let gl: Vec<u8> = read_fixture("testdata/gradient_lossless.jxl")?
+        let splines_path: str = fixture_path("testdata/corpus/jxl/features/splines.jxl")
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--lf-dc-quant-mul=2,0.5,1.5"]))
+            assert r.code == 0
+            assert r.stderr == ""
+            assert r.out_hash == "d648e9ffffa3062cdb81cc0c5a5b2940e1dfcac0887851ed470a3ca3424d2ce2"
+            assert r.stdout.contains("--lf-dc-quant-mul=0.5,2,0.66666668653488159")
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--lf-dc-quant-mul=1,1,1"]))
+            assert r.code == 0
+            assert r.out_hash == "0cd2f2eff5f1e951ade86f059c3a4d484faf2d29eae21f11a746100cc1a7a3b9"
+            assert r.stdout.contains("--lf-dc-quant-mul=1,1,1")
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--lf-global-scale=1000"]))
+            assert r.code == 0
+            assert r.stderr == ""
+            assert r.out_hash == "8f990739ebcc6600eb5d06f24f3258bb7c4a99cd972f13de33ab83431513209d"
+            assert r.stdout.contains("--lf-global-scale=5111")
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--lf-global-scale=32768"]))
+            assert r.code == 0
+            assert r.out_hash == "8c8b80bd5faa2c202ab44733234c75de36793978d45816ed43f2bce4319f5d7f"
+        }
+        {
+            let r: CliResult = run_case(gl.view_of(), args_of(["--lf-global-scale=1000"]))
+            assert r.code == 0
+            assert r.stdout == ""
+            assert r.out_hash == "d437876a3918b7a3261428141c8dbda7eb8af86604366cf5e0802281e8dbec4b"
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--lf-dc-quant-mul=1,0,1"]))
+            assert r.code == 1
+            assert r.stderr.starts_with("jxltran: --lf-dc-quant-mul: each value must be positive (decoder rejects non-positive LF dequant), got '1,0,1'\n")
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--lf-global-scale=40000"]))
+            assert r.code == 1
+            assert r.stderr.starts_with("jxltran: --lf-global-scale expects an integer 1..32768, got '40000'\n")
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--lf-global-chunk0-tail-trim-bytes=0:1"]))
+            assert r.code == 1
+            assert r.stderr == "jxltran: --lf-global-chunk0-tail-trim-bytes requires --clear-splines-frames or --lf-global-scale in the same invocation\n"
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--clear-splines-frames=0"]))
+            assert r.code == 1
+            assert r.stderr == "jxltran: --clear-splines-frames: frame 0 has no splines flag\n"
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--set-splines-from=/nonexistent.txt"]))
+            assert r.code == 1
+            assert r.stderr == "jxltran: could not open '/nonexistent.txt'\n"
+        }
+        if file_exists_opt(splines_path) {
+            let spl_bytes: Vec<u8> = read_fixture("testdata/corpus/jxl/features/splines.jxl")?
+            let ex: (u8, str) = extract_splines_text(spl_bytes.view_of())?
+            assert ex.0 == 0
+            assert ex.1.starts_with("# jxltran splines v1\nframe 0 quant 0\n")
+            assert sha256_hex(std.bytes.of_str(ex.1)) == "71bbd214735de1ff4fab5b845c1e7ee96ea9386ce7b9abc94c6f417ebdfb7f2a"
+            {
+                let files: Vec<(str, Vec<u8>)> = Vec.new()
+                files.push(("/splines.txt", std.bytes.of_str(ex.1)))
+                let r: CliResult = run_case_files(g.view_of(), args_of(["--set-splines-from=/splines.txt"]), files)
+                assert r.code == 0
+                assert r.stderr == ""
+                assert r.out_hash == "3063f5df8215a920445ace8b17034f7d06815e76f51b91220244587b5045c98c"
+                assert r.stdout.contains("--clear-splines-frames=0")
+            }
+            {
+                let r: CliResult = run_case(spl_bytes.view_of(), args_of(["--clear-splines-frames=0"]))
+                assert r.code == 0
+                assert r.stderr == ""
+                assert r.stdout == ""
+                assert r.out_hash == "d11a7c34270673c0150e06ed03f0bde70dec5bd0dbaa07d404e5abd60a27128c"
+            }
+            {
+                let r: CliResult = run_case(spl_bytes.view_of(), args_of(["--clear-splines-frames=0", "--lf-global-chunk0-tail-trim-bytes=0:1"]))
+                assert r.code == 0
+                assert r.stderr == ""
+                assert r.out_hash == "d11a7c34270673c0150e06ed03f0bde70dec5bd0dbaa07d404e5abd60a27128c"
+            }
+            {
+                let files: Vec<(str, Vec<u8>)> = Vec.new()
+                files.push(("/splines.txt", std.bytes.of_str(ex.1)))
+                let r: CliResult = run_case_files(spl_bytes.view_of(), args_of(["--set-splines-from=/splines.txt"]), files)
+                assert r.code == 0
+                assert r.stderr == ""
+                assert r.stdout == ""
+                assert r.out_hash == "2a9a826961c63c4219185577d78db0467a0ca0e3de6fc5c9600459d410b16b3d"
+            }
+            {
+                let r: CliResult = run_case(spl_bytes.view_of(), args_of(["--clear-splines-frames=0", "--check_reversible"]))
+                assert r.code == 0
+                assert r.stdout == "reversible_check: not_reversible\n"
+            }
+        }
+    }
+}
+
+test "set-frame-types, check_reversible and verbose trace match the reference" {
+    provide { std.sys.SystemFs } {
+        let g: Vec<u8> = read_fixture("testdata/gradient_lossy.jxl")?
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--set-frame-types=0:skip_prog"]))
+            assert r.code == 0
+            assert r.stderr == ""
+            assert r.out_hash == "75792ae919ff445ef2599bf88a8e4fc7c0069ba517a56c4e31b858a1f6fce81b"
+            assert r.stdout.starts_with("reversible_undo:\n")
+            assert r.stdout.contains("--set-frame-types=0:regular:last=1:blend=0:src=0:alpha=0:clamp=0:dur=0")
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--set-frame-types=0:regular"]))
+            assert r.code == 0
+            assert r.out_hash == "0cd2f2eff5f1e951ade86f059c3a4d484faf2d29eae21f11a746100cc1a7a3b9"
+            assert r.stdout.starts_with("reversible_undo:\n")
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--set-frame-types=0:ref_only"]))
+            assert r.code == 1
+            assert r.stderr == "jxltran: --set-frame-types: no frame is marked is_last, so the codestream would have no final frame (reference-only frames can never be last)\n"
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--set-frame-types=0:lf"]))
+            assert r.code == 1
+            assert r.stderr.starts_with("jxltran: --set-frame-types: 'lf' conversions are not supported (different TOC structure)\n")
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--set-frame-types=0:bogus"]))
+            assert r.code == 1
+            assert r.stderr.starts_with("jxltran: --set-frame-types: unknown type near 'bogus' (use regular, ref_only, or skip_prog)\n")
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--set-orientation=3", "--check_reversible"]))
+            assert r.code == 0
+            assert r.stderr == ""
+            assert r.out_hash == "666d43f232440ccc11e3b7629f26176b9e7c9fd989bc8ccf7bf5977d77ca452d"
+            assert r.stdout.ends_with("reversible_check: ok\n")
+            assert r.stdout.starts_with("reversible_undo:\n")
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--check_reversible"]))
+            assert r.code == 0
+            assert r.stdout == "reversible_check: ok\n"
+        }
+        {
+            let r: CliResult = run_inspect(g.view_of(), args_of(["--info", "-v"]))
+            assert r.code == 0
+            assert sha256_hex(std.bytes.of_str(r.stderr)) == "7b0ff267bd404e6bbaf54258d28e1a27783d7b22f759eb5e3bc3d76cf9dd3686"
+            assert r.stderr.starts_with("0+0 | read.codestream | size_bytes=458\n0+0 | read.image.signature | 0x0AFF\n")
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--set-orientation=3", "-v"]))
+            assert r.code == 0
+            assert sha256_hex(std.bytes.of_str(r.stderr)) == "1257f4b9d4a24c05fae4036e5e003d6b7b365431215774b5212ae4482ee40c96"
+            assert r.stderr.contains("12+2 | write.frame.splice_toc_bits | src_start_bit=90 count=22 reencode=0\n")
+        }
+        {
+            let r: CliResult = run_case(g.view_of(), args_of(["--opsin-exposure=1", "-v"]))
+            assert r.code == 0
+            assert sha256_hex(std.bytes.of_str(r.stderr)) == "a86852b4c47b102dc4a7136901d25e2eedda4124e858187fc1c69b37c528e07d"
         }
     }
 }

@@ -1,0 +1,371 @@
+namespace jxl
+
+// LF-global prefix edits: `--lf-dc-quant-mul`, `--lf-global-scale` and
+// `--lf-global-chunk0-tail-trim-bytes`.
+// Ported from the reference jxltran src/operations.cc (ApplyLfDcQuantMul,
+// ApplyLfGlobalScale, ApplyLfGlobalPhysicalChunk0TailTrim) and src/lfglobal.cc.
+
+pub const JXT_LF_DC_QUANT_WIRE_DEFAULT: [f32; 3] = [1.0f32 / 32.0f32, 1.0f32 / 4.0f32, 1.0f32 / 2.0f32]
+pub const JXT_LF_DC_QUANT_WIRE_MIN_POSITIVE: f32 = 1e-12f32
+
+/// Packs the 49-bit explicit LF dequant bundle: all_default=0 followed by three F16 values.
+pub fn jxt_pack_lf_dc_quant_new_region49(wire: [f32; 3]) -> Vec<u8> {
+    let bw: BitWriter = BitWriter.new()
+    bw.write(0, 1)
+    for c in 0..3u64 {
+        let bits: u16 = f32_to_f16_bits(wire[c])
+        bw.write(bits.to_u64(), 16)
+    }
+    bw.into_bytes()
+}
+
+/// U32 selector fits check (reference U32SelectorFits).
+pub fn jxt_u32_selector_fits(value: u32, d: U32Dist) -> bool {
+    if d.kind == 0 { return value == d.val }
+    if d.kind == 1 {
+        if d.bits >= 32 { return true }
+        return value.to_u64() < (1u64 << d.bits)
+    }
+    if value < d.offset { return false }
+    let diff: u64 = (value - d.offset).to_u64()
+    if d.bits >= 32 { return true }
+    diff < (1u64 << d.bits)
+}
+
+pub fn jxt_u32_selector_total_bits(d: U32Dist) -> u64 {
+    if d.kind == 0 { return 2 }
+    2u64 + d.bits.to_u64()
+}
+
+priv fn jxt_u32_write_at_selector(mut bw: BitWriter, value: u32, d: U32Dist, sel: u64) {
+    bw.write(sel, 2)
+    if d.kind == 0 { return }
+    if d.kind == 1 {
+        bw.write(value.to_u64(), d.bits)
+    } else {
+        bw.write((value - d.offset).to_u64(), d.bits)
+    }
+}
+
+/// Tries to pack (global_scale, quant_dc) so that the total bit-length change relative to
+/// `old_len_bits` is a multiple of 8. Returns None when no selector combination qualifies.
+pub fn jxt_pack_quantizer_params_byte_aligned(global_scale: u32, quant_dc: u32, old_len_bits: u64) -> Option<(Vec<u8>, u64)> {
+    let gs_dists: [U32Dist; 4] = [U32Dist.off(11, 1), U32Dist.off(11, 2049), U32Dist.off(12, 4097), U32Dist.off(16, 8193)]
+    let qd_dists: [U32Dist; 4] = [U32Dist.imm(16), U32Dist.off(5, 1), U32Dist.off(8, 1), U32Dist.off(16, 1)]
+    let best_sgs: i64 = -1
+    let best_sqd: i64 = -1
+    let best_bits: u64 = 0
+    let best_abs_delta: i64 = -1
+    for sgs in 0..4u64 {
+        if !jxt_u32_selector_fits(global_scale, gs_dists[sgs]) { continue }
+        let gs_bits: u64 = jxt_u32_selector_total_bits(gs_dists[sgs])
+        for sqd in 0..4u64 {
+            if !jxt_u32_selector_fits(quant_dc, qd_dists[sqd]) { continue }
+            let bits: u64 = gs_bits + jxt_u32_selector_total_bits(qd_dists[sqd])
+            let bit_delta: i64 = bits.to_i64() - old_len_bits.to_i64()
+            if (bit_delta % 8) != 0 { continue }
+            let ad: i64 = if bit_delta >= 0 { bit_delta } else { -bit_delta }
+            let better: bool = best_sgs < 0 || ad < best_abs_delta || (ad == best_abs_delta && bits < best_bits)
+            if better {
+                best_sgs = sgs.to_i64()
+                best_sqd = sqd.to_i64()
+                best_bits = bits
+                best_abs_delta = ad
+            }
+        }
+    }
+    if best_sgs < 0 { return .None }
+    let bw: BitWriter = BitWriter.new()
+    jxt_u32_write_at_selector(mut bw, global_scale, gs_dists[best_sgs.to_u64()], best_sgs.to_u64())
+    jxt_u32_write_at_selector(mut bw, quant_dc, qd_dists[best_sqd.to_u64()], best_sqd.to_u64())
+    .Some((bw.into_bytes(), best_bits))
+}
+
+/// Packs the quantizer bundle; returns (bytes, bit_len, tail_pad_bits).
+pub fn jxt_pack_quantizer_params_bundle(global_scale: u32, quant_dc: u32, old_len_bits: u64) -> (Vec<u8>, u64, u64) {
+    let aligned: Option<(Vec<u8>, u64)> = jxt_pack_quantizer_params_byte_aligned(global_scale, quant_dc, old_len_bits)
+    if aligned is .Some(a) {
+        return (a.0, a.1, 0)
+    }
+    let bw: BitWriter = BitWriter.new()
+    write_u32_dist(mut bw, global_scale, U32Dist.off(11, 1), U32Dist.off(11, 2049), U32Dist.off(12, 4097), U32Dist.off(16, 8193))
+    write_u32_dist(mut bw, quant_dc, U32Dist.imm(16), U32Dist.off(5, 1), U32Dist.off(8, 1), U32Dist.off(16, 1))
+    let nbits: u64 = bw.len_bits()
+    let bytes: Vec<u8> = bw.into_bytes()
+    let d: i64 = nbits.to_i64() - old_len_bits.to_i64()
+    let mut_r: i64 = d % 8
+    if mut_r < 0 { mut_r += 8 }
+    let tail_pad: u64 = (8u64 - mut_r.to_u64()) % 8u64
+    (bytes, nbits, tail_pad)
+}
+
+/// `--lf-dc-quant-mul`.
+pub fn jxt_apply_lf_dc_quant_mul(mut cs: JxtParsedCodestream, o: JxltranOptions, mul: [f32; 3]) -> bool needs { std.sys.Stdio } {
+    for fi in 0..cs.frames.len() {
+        if !jxt_frame_selected(o, fi) { continue }
+        let fu: JxtFramedUnit = cs.frames[fi].clone()
+        fu.lf_global_dc_quant_edit = false
+        fu.lf_global_dc_quant_delta_bytes = 0
+        fu.lf_global_dc_quant_toc_reencode = false
+        fu.lf_global_dc_quant_new_bits = Vec.new()
+        fu.lf_global_dc_quant_new_len_bits = 0
+        let ft: u32 = fu.frame.frame_type
+        if ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY {
+            cs.frames[fi] = fu
+            continue
+        }
+        if ft != JXT_FRAME_TYPE_REGULAR && ft != JXT_FRAME_TYPE_SKIP_PROG {
+            cs.frames[fi] = fu
+            continue
+        }
+        if !fu.lf_global_prefix_valid || fu.lf_global_dc_quant_old_len_bits == 0 {
+            std.sys.Stdio.eprintln("jxltran: --lf-dc-quant-mul: could not locate LF channel dequantization in frame ${fi} (LF-global prefix parse failed or unsupported layout)")
+            return false
+        }
+        if fu.spline_edit {
+            std.sys.Stdio.eprintln("jxltran: --lf-dc-quant-mul: cannot combine with spline edits on frame ${fi}")
+            return false
+        }
+        let old_len: u64 = fu.lf_global_dc_quant_old_len_bits
+        if old_len != 1 && old_len != 49 {
+            std.sys.Stdio.eprintln("jxltran: --lf-dc-quant-mul: unexpected LF dequant bundle length ${old_len} bits in frame ${fi}")
+            return false
+        }
+        let any_change: bool = false
+        for c in 0..3u64 {
+            if !mul[c].is_finite() {
+                std.sys.Stdio.eprintln("jxltran: --lf-dc-quant-mul: each factor must be a finite float")
+                return false
+            }
+            if mul[c] <= 0.0f32 {
+                std.sys.Stdio.eprintln("jxltran: --lf-dc-quant-mul: each factor must be positive (decoder rejects non-positive LF dequant); got non-positive on channel ${c} (frame ${fi})")
+                return false
+            }
+            if (mul[c] - 1.0f32).abs() > 1e-5f32 { any_change = true }
+        }
+        if !any_change {
+            cs.frames[fi] = fu
+            continue
+        }
+        let wire: [f32; 3] = [0.0f32; 3]
+        if fu.lf_global_dc_quant_all_default {
+            for c in 0..3u64 {
+                wire[c] = (JXT_LF_DC_QUANT_WIRE_DEFAULT[c].to_f64() * mul[c].to_f64()).to_f32()
+            }
+        } else {
+            for c in 0..3u64 {
+                let base: f64 = f16_bits_to_f32(fu.lf_global_dc_quant_f16_bits[c]).to_f64()
+                wire[c] = (base * mul[c].to_f64()).to_f32()
+            }
+        }
+        for c in 0..3u64 {
+            if !wire[c].is_finite() || wire[c] < JXT_LF_DC_QUANT_WIRE_MIN_POSITIVE {
+                std.sys.Stdio.eprintln("jxltran: --lf-dc-quant-mul: resulting channel ${c} wire value is non-finite or not positive (frame ${fi})")
+                return false
+            }
+            let d: f32 = JXT_LF_DC_QUANT_WIRE_DEFAULT[c]
+            if d > 0.0f32 && (mul[c] - 1.0f32).abs() > 1e-6f32 {
+                let ratio: f32 = wire[c] / d
+                if (ratio - 1.0f32).abs() < 2e-3f32 { wire[c] = d }
+            }
+        }
+        let implicit_default_wire: bool = f32_to_f16_bits(wire[0]) == f32_to_f16_bits(JXT_LF_DC_QUANT_WIRE_DEFAULT[0]) &&
+            f32_to_f16_bits(wire[1]) == f32_to_f16_bits(JXT_LF_DC_QUANT_WIRE_DEFAULT[1]) &&
+            f32_to_f16_bits(wire[2]) == f32_to_f16_bits(JXT_LF_DC_QUANT_WIRE_DEFAULT[2])
+        let packed: Vec<u8> = if implicit_default_wire {
+            let bwb: BitWriter = BitWriter.new()
+            bwb.write(1, 1)
+            bwb.into_bytes()
+        } else {
+            jxt_pack_lf_dc_quant_new_region49(wire)
+        }
+        let nbits: u64 = if implicit_default_wire { 1 } else { 49 }
+        let bit_delta: i64 = nbits.to_i64() - old_len.to_i64()
+        let delta_bytes: i64 = bit_delta / 8
+        if bit_delta != delta_bytes * 8 {
+            std.sys.Stdio.eprintln("jxltran: --lf-dc-quant-mul: internal bit delta error (frame ${fi})")
+            return false
+        }
+        let p0_opt: Option<u64> = jxt_physical_stream_index_for_logical0(fu)
+        if p0_opt is .None {
+            std.sys.Stdio.eprintln("jxltran: --lf-dc-quant-mul: invalid TOC (frame ${fi})")
+            return false
+        }
+        let p0: u64 = p0_opt ?? 0
+        if p0 >= fu.toc_decoded_sizes.len() {
+            std.sys.Stdio.eprintln("jxltran: --lf-dc-quant-mul: TOC index out of range (frame ${fi})")
+            return false
+        }
+        let new_sz: i64 = fu.toc_decoded_sizes[p0].to_i64() + delta_bytes
+        if new_sz < 0 || new_sz > 0xffffffff { 
+            std.sys.Stdio.eprintln("jxltran: --lf-dc-quant-mul: TOC section 0 size overflow (frame ${fi})")
+            return false
+        }
+        fu.toc_decoded_sizes[p0] = new_sz.to_u32()
+        let new_body: i64 = fu.body_bit_length.to_i64() + bit_delta
+        if new_body < 0 {
+            std.sys.Stdio.eprintln("jxltran: --lf-dc-quant-mul: body length underflow (frame ${fi})")
+            return false
+        }
+        fu.body_bit_length = new_body.to_u64()
+        fu.lf_global_dc_quant_edit = true
+        fu.lf_global_dc_quant_delta_bytes = delta_bytes.to_i32()
+        fu.lf_global_dc_quant_toc_reencode = delta_bytes != 0
+        fu.lf_global_dc_quant_new_bits = packed
+        fu.lf_global_dc_quant_new_len_bits = nbits
+        fu.toc_reencode = fu.toc_reencode || (delta_bytes != 0)
+        fu.verbatim = false
+        cs.frames[fi] = fu
+    }
+    true
+}
+
+/// `--lf-global-scale`.
+pub fn jxt_apply_lf_global_scale(mut cs: JxtParsedCodestream, o: JxltranOptions, global_scale: u32) -> bool needs { std.sys.Stdio } {
+    for fi in 0..cs.frames.len() {
+        if !jxt_frame_selected(o, fi) { continue }
+        let fu: JxtFramedUnit = cs.frames[fi].clone()
+        fu.lf_global_quantizer_edit = false
+        fu.lf_global_quantizer_delta_bytes = 0
+        fu.lf_global_quantizer_toc_reencode = false
+        fu.lf_global_quantizer_new_bits = Vec.new()
+        fu.lf_global_quantizer_new_len_bits = 0
+        fu.lf_global_quantizer_tail_pad_bits = 0
+        let ft: u32 = fu.frame.frame_type
+        if ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY {
+            cs.frames[fi] = fu
+            continue
+        }
+        if ft != JXT_FRAME_TYPE_REGULAR && ft != JXT_FRAME_TYPE_SKIP_PROG {
+            cs.frames[fi] = fu
+            continue
+        }
+        if fu.frame.encoding == JXT_ENC_MODULAR {
+            cs.frames[fi] = fu
+            continue
+        }
+        if !fu.lf_global_quantizer_parsed {
+            std.sys.Stdio.eprintln("jxltran: --lf-global-scale: VarDCT quantizer bundle not available in frame ${fi} (LF-global prefix parse failed, modular frame, or unsupported layout)")
+            return false
+        }
+        if fu.spline_edit {
+            std.sys.Stdio.eprintln("jxltran: --lf-global-scale: cannot combine with spline edits on frame ${fi}")
+            return false
+        }
+        if global_scale == fu.lf_global_global_scale {
+            cs.frames[fi] = fu
+            continue
+        }
+        if global_scale < 1u32 || global_scale > 32768u32 {
+            std.sys.Stdio.eprintln("jxltran: --lf-global-scale: value ${global_scale} out of range (use 1..32768, frame ${fi})")
+            return false
+        }
+        let old_len: u64 = fu.lf_global_quantizer_old_len_bits
+        if old_len == 0 {
+            std.sys.Stdio.eprintln("jxltran: --lf-global-scale: zero-length quantizer bundle in frame ${fi}")
+            return false
+        }
+        let qdc: u32 = fu.lf_global_quantizer_quant_dc
+        let packed: (Vec<u8>, u64, u64) = jxt_pack_quantizer_params_bundle(global_scale, qdc, old_len)
+        let new_bytes: Vec<u8> = packed.0
+        let nbits: u64 = packed.1
+        let tail_pad: u64 = packed.2
+        if tail_pad > 7u64 {
+            std.sys.Stdio.eprintln("jxltran: --lf-global-scale: internal tail padding error (frame ${fi})")
+            return false
+        }
+        let bit_delta: i64 = nbits.to_i64() - old_len.to_i64() + tail_pad.to_i64()
+        let delta_bytes: i64 = bit_delta / 8
+        if bit_delta != delta_bytes * 8 {
+            std.sys.Stdio.eprintln("jxltran: --lf-global-scale: internal bit delta error (frame ${fi})")
+            return false
+        }
+        let p0_opt: Option<u64> = jxt_physical_stream_index_for_logical0(fu)
+        if p0_opt is .None {
+            std.sys.Stdio.eprintln("jxltran: --lf-global-scale: invalid TOC (frame ${fi})")
+            return false
+        }
+        let p0: u64 = p0_opt ?? 0
+        if p0 >= fu.toc_decoded_sizes.len() {
+            std.sys.Stdio.eprintln("jxltran: --lf-global-scale: TOC index out of range (frame ${fi})")
+            return false
+        }
+        let new_sz: i64 = fu.toc_decoded_sizes[p0].to_i64() + delta_bytes
+        if new_sz < 0 || new_sz > 0xffffffff {
+            std.sys.Stdio.eprintln("jxltran: --lf-global-scale: TOC section 0 size overflow (frame ${fi})")
+            return false
+        }
+        fu.toc_decoded_sizes[p0] = new_sz.to_u32()
+        let new_body: i64 = fu.body_bit_length.to_i64() + bit_delta
+        if new_body < 0 {
+            std.sys.Stdio.eprintln("jxltran: --lf-global-scale: body length underflow (frame ${fi})")
+            return false
+        }
+        fu.body_bit_length = new_body.to_u64()
+        fu.lf_global_quantizer_edit = true
+        fu.lf_global_quantizer_delta_bytes = delta_bytes.to_i32()
+        fu.lf_global_quantizer_toc_reencode = delta_bytes != 0
+        fu.lf_global_quantizer_new_bits = new_bytes
+        fu.lf_global_quantizer_new_len_bits = nbits
+        fu.lf_global_quantizer_tail_pad_bits = tail_pad.to_u8()
+        fu.lf_global_global_scale = global_scale
+        fu.toc_reencode = fu.toc_reencode || (delta_bytes != 0)
+        fu.verbatim = false
+        cs.frames[fi] = fu
+    }
+    true
+}
+
+/// `--lf-global-chunk0-tail-trim-bytes`.
+pub fn jxt_apply_lf_global_chunk0_tail_trim(mut cs: JxtParsedCodestream, fi: u64, trim_bytes: u8) -> bool needs { std.sys.Stdio } {
+    if trim_bytes == 0 { return true }
+    if fi >= cs.frames.len() {
+        std.sys.Stdio.eprintln("jxltran: --lf-global-chunk0-tail-trim-bytes: frame ${fi} is out of range")
+        return false
+    }
+    let fu: JxtFramedUnit = cs.frames[fi].clone()
+    let spline_clear_tail: bool = fu.spline_edit && fu.spline_edit_new_mid_bits == 0
+    let quantizer_scale_tail: bool = fu.lf_global_quantizer_edit
+    if !spline_clear_tail && !quantizer_scale_tail {
+        std.sys.Stdio.eprintln("jxltran: --lf-global-chunk0-tail-trim-bytes: frame ${fi} must follow --clear-splines-frames or --lf-global-scale on the same pass")
+        return false
+    }
+    if fu.toc_decoded_sizes.len() == 0 {
+        std.sys.Stdio.eprintln("jxltran: --lf-global-chunk0-tail-trim-bytes: frame ${fi} has no TOC sizes or uses stripped TOC permutation")
+        return false
+    }
+    let p0_opt: Option<u64> = jxt_physical_stream_index_for_logical0(fu)
+    if p0_opt is .None {
+        std.sys.Stdio.eprintln("jxltran: --lf-global-chunk0-tail-trim-bytes: frame ${fi} has invalid TOC permutation")
+        return false
+    }
+    let p0: u64 = p0_opt ?? 0
+    if fu.toc_decoded_sizes[p0] < trim_bytes.to_u32() {
+        std.sys.Stdio.eprintln("jxltran: --lf-global-chunk0-tail-trim-bytes: frame ${fi} section 0 too small to trim")
+        return false
+    }
+    let bits: i64 = trim_bytes.to_i64() * 8
+    if fu.body_bit_length.to_i64() < bits {
+        std.sys.Stdio.eprintln("jxltran: --lf-global-chunk0-tail-trim-bytes: frame ${fi} body too small")
+        return false
+    }
+    fu.toc_decoded_sizes[p0] = (fu.toc_decoded_sizes[p0].to_i64() - trim_bytes.to_i64()).to_u32()
+    fu.body_bit_length = (fu.body_bit_length.to_i64() - bits).to_u64()
+    if spline_clear_tail {
+        fu.spline_edit_delta_bits = fu.spline_edit_delta_bits - bits
+        if !jxt_ensure_spline_edit_lf_chunk0_budget(mut fu) {
+            std.sys.Stdio.eprintln("jxltran: --lf-global-chunk0-tail-trim-bytes: frame ${fi} LF-global TOC budget does not match spline splice (internal)")
+            return false
+        }
+    } else {
+        fu.lf_global_quantizer_delta_bytes = fu.lf_global_quantizer_delta_bytes - trim_bytes.to_i32()
+        if fu.lf_global_quantizer_delta_bytes < 0 {
+            std.sys.Stdio.eprintln("jxltran: --lf-global-chunk0-tail-trim-bytes: frame ${fi} trim exceeds LF-global quantizer size delta")
+            return false
+        }
+    }
+    fu.toc_reencode = true
+    fu.verbatim = false
+    cs.frames[fi] = fu
+    true
+}

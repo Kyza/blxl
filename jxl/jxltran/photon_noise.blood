@@ -1,0 +1,379 @@
+namespace jxl
+
+// Photon noise simulation and 8x10-bit LUT encoding, plus the LF-global noise edits.
+// Ported from the reference jxltran src/photon_noise.cc / src/photon_noise.h and
+// src/operations.cc (PhotonNoiseApplyToFrame, ApplyPhotonNoiseIso/Weights).
+// Same model as libjxl lib/jxl/enc_photon_noise.cc (BSD-3-Clause).
+
+pub const JXT_NOISE_LUT_POINTS: u64 = 8
+pub const JXT_NOISE_PRECISION: f32 = 1024.0f32
+pub const JXT_NOISE_LUT_MAX: f32 = 1023.4999f32 / 1024.0f32
+
+const JXT_OPSIN_ABSORBANCE_BIAS1: f32 = 0.0037930732552754493f32
+const JXT_PHOTONS_PER_LX_S_PER_UM2: f32 = 11260.0f32
+const JXT_EFFECTIVE_QUANTUM_EFFICIENCY: f32 = 0.20f32
+const JXT_PHOTO_RESPONSE_NON_UNIFORMITY: f32 = 0.005f32
+const JXT_INPUT_REFERRED_READ_NOISE: f32 = 3.0f32
+const JXT_SENSOR_AREA_UM2: f32 = 36000.0f32 * 24000.0f32
+
+pub const JXT_PHOTON_OP_REMOVE: u32 = 0
+pub const JXT_PHOTON_OP_REPLACE: u32 = 1
+pub const JXT_PHOTON_OP_INSERT: u32 = 2
+
+/// Simulates the libjxl photon-noise LUT for `iso` at an image size.
+pub fn jxt_simulate_photon_noise(xsize: u64, ysize: u64, iso: f32) -> [f32; 8] {
+    let lut: [f32; 8] = [0.0f32; 8]
+    let opsin_cbrt: f32 = JXT_OPSIN_ABSORBANCE_BIAS1.cbrt()
+    let h_18: f32 = 10.0f32 / iso
+    let pixel_area_um2: f32 = JXT_SENSOR_AREA_UM2 / (xsize * ysize).to_f32()
+    let electrons_per_pixel_18: f32 = JXT_EFFECTIVE_QUANTUM_EFFICIENCY * JXT_PHOTONS_PER_LX_S_PER_UM2 * h_18 * pixel_area_um2
+    let read_noise_sq: f32 = JXT_INPUT_REFERRED_READ_NOISE * JXT_INPUT_REFERRED_READ_NOISE
+    let denom: f32 = 0.22f32 * (2.0f32).sqrt() * 1.13f32
+    for i in 0..8u64 {
+        let scaled_index: f32 = i.to_f32() / 6.0f32
+        let y: f32 = 2.0f32 * scaled_index
+        let d: f32 = y - opsin_cbrt
+        let cube_plus: f32 = d * d * d + JXT_OPSIN_ABSORBANCE_BIAS1
+        let linear: f32 = if cube_plus > 0.0f32 { cube_plus } else { 0.0f32 }
+        let e: f32 = electrons_per_pixel_18 * (linear / 0.18f32)
+        let prnu: f32 = JXT_PHOTO_RESPONSE_NON_UNIFORMITY * e
+        let noise: f32 = (read_noise_sq + e + prnu * prnu).sqrt()
+        let linear_noise: f32 = noise * (0.18f32 / electrons_per_pixel_18)
+        let c: f32 = (linear - JXT_OPSIN_ABSORBANCE_BIAS1).cbrt()
+        let opsin_derivative: f32 = (1.0f32 / 3.0f32) / (c * c)
+        let opsin_noise: f32 = linear_noise * opsin_derivative
+        let v: f32 = opsin_noise / denom
+        if v < 0.0f32 {
+            lut[i] = 0.0f32
+        } else if v > JXT_NOISE_LUT_MAX {
+            lut[i] = JXT_NOISE_LUT_MAX
+        } else {
+            lut[i] = v
+        }
+    }
+    lut
+}
+
+pub fn jxt_noise_lut_has_any(lut: [f32; 8]) -> bool {
+    for v in lut {
+        if v.abs() > 1e-3f32 { return true }
+    }
+    false
+}
+
+/// Encodes the 8x10-bit noise LUT to its 10-byte bitstream block.
+pub fn jxt_encode_noise_lut_bits(lut: [f32; 8]) -> [u8; 10] {
+    let out: [u8; 10] = [0; 10]
+    let bit_pos: u64 = 0
+    for i in 0..8u64 {
+        let q: i64 = (lut[i] * JXT_NOISE_PRECISION).round().to_i64()
+        for b in 0..10u64 {
+            let bit: i64 = (q >> b.to_i64()) & 1
+            if bit != 0 {
+                out[bit_pos / 8] = out[bit_pos / 8] | (1u32 << (bit_pos % 8).to_u32()).to_u8()
+            }
+            bit_pos += 1
+        }
+    }
+    out
+}
+
+pub fn jxt_photon_weights_has_any(bytes: [u8; 10]) -> bool {
+    let dec: [f32; 8] = decode_noise_lut_bits(bytes)
+    jxt_noise_lut_has_any(dec)
+}
+
+pub fn jxt_physical_stream_index_for_logical0(fu: JxtFramedUnit) -> Option<u64> {
+    if fu.toc_decoded_sizes.len() == 0 { return .None }
+    if fu.toc_perm.len() == 0 { return .Some(0) }
+    for p in 0..fu.toc_perm.len() {
+        if fu.toc_perm[p] == 0 { return .Some(p) }
+    }
+    .None
+}
+
+/// Body byte offset (within the frame body) of logical section 0, and its size.
+pub fn jxt_section0_body_span(fu: JxtFramedUnit) -> Option<(u64, u32)> {
+    let p0_opt: Option<u64> = jxt_physical_stream_index_for_logical0(fu)
+    if p0_opt is .None { return .None }
+    let p0: u64 = p0_opt ?? 0
+    if p0 >= fu.toc_decoded_sizes.len() { return .None }
+    let off: u64 = 0
+    for q in 0..p0 { off += fu.toc_decoded_sizes[q].to_u64() }
+    .Some((off, fu.toc_decoded_sizes[p0]))
+}
+
+/// Applies one photon-noise operation to a frame (reference PhotonNoiseApplyToFrame).
+pub fn jxt_photon_apply_to_frame(mut cs: JxtParsedCodestream, fi: u64, op: u32, bytes: [u8; 10], insert_allow_empty_lut: bool) -> bool needs { std.sys.Stdio } {
+    {
+        let fu0: JxtFramedUnit = cs.frames[fi].clone()
+        fu0.photon_noise_edit = false
+        fu0.photon_noise_delta_bytes = 0
+        fu0.photon_noise_new_bytes = [0; 10]
+        fu0.photon_noise_toc_reencode = false
+        cs.frames[fi] = fu0
+    }
+    let fh: JxtFrameHeader = cs.frames[fi].frame.clone()
+    let canvas_w: u32 = cs.image.size.width
+    let canvas_h: u32 = cs.image.size.height
+    let ft: u32 = fh.frame_type
+    if ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY { return true }
+    if ft != JXT_FRAME_TYPE_REGULAR && ft != JXT_FRAME_TYPE_SKIP_PROG { return true }
+
+    let p0_opt: Option<u64> = jxt_physical_stream_index_for_logical0(cs.frames[fi])
+    if p0_opt is .None {
+        std.sys.Stdio.eprintln("jxltran: photon noise: invalid TOC permutation")
+        return false
+    }
+    let p0: u64 = p0_opt ?? 0
+    let xsize_px: u64 = if fh.have_crop { fh.crop_width.to_u64() } else { canvas_w.to_u64() }
+    let ysize_px: u64 = if fh.have_crop { fh.crop_height.to_u64() } else { canvas_h.to_u64() }
+    if xsize_px == 0 || ysize_px == 0 {
+        std.sys.Stdio.eprintln("jxltran: photon noise: invalid frame dimensions")
+        return false
+    }
+    let prefix_ok: bool = cs.frames[fi].lf_global_noise_lut_abs_valid
+    if !prefix_ok {
+        if (fh.flags & JXT_FLAG_PATCHES) != 0 || (fh.flags & JXT_FLAG_SPLINES) != 0 {
+            std.sys.Stdio.eprintln("jxltran: photon noise: could not parse DC-global prefix (patches/splines); noise LUT position is unknown.")
+            return false
+        }
+    }
+    let had_noise: bool = (fh.flags & JXT_FLAG_NOISE) != 0
+    let s0_bits: u64 = cs.frames[fi].toc_decoded_sizes[p0].to_u64() * 8
+    let noise_rel: u64 = if prefix_ok { cs.frames[fi].lf_global_noise_lut_rel_bit } else { 0 }
+
+    if op == JXT_PHOTON_OP_REMOVE {
+        if !had_noise { return true }
+        if noise_rel + 80 > s0_bits {
+            std.sys.Stdio.eprintln("jxltran: photon noise: noise LUT extends past DC-global section")
+            return false
+        }
+        let s0: u32 = cs.frames[fi].toc_decoded_sizes[p0]
+        if s0 < 10u32 {
+            std.sys.Stdio.eprintln("jxltran: photon noise: DC global section too small to remove noise")
+            return false
+        }
+        let fu: JxtFramedUnit = cs.frames[fi].clone()
+        fu.frame.flags = fu.frame.flags & (~JXT_FLAG_NOISE)
+        fu.frame.all_default = false
+        fu.photon_noise_edit = true
+        fu.photon_noise_delta_bytes = -10
+        fu.photon_noise_toc_reencode = true
+        fu.toc_decoded_sizes[p0] = s0 - 10u32
+        fu.body_bit_length = fu.body_bit_length - 80
+        fu.toc_reencode = true
+        fu.verbatim = false
+        cs.frames[fi] = fu
+        return true
+    }
+
+    let dec: [f32; 8] = decode_noise_lut_bits(bytes)
+    if op == JXT_PHOTON_OP_INSERT {
+        if !insert_allow_empty_lut && !jxt_noise_lut_has_any(dec) {
+            return true
+        }
+    } else if op == JXT_PHOTON_OP_REPLACE {
+        if !jxt_noise_lut_has_any(dec) {
+            return jxt_photon_apply_to_frame(mut cs, fi, JXT_PHOTON_OP_REMOVE, bytes, false)
+        }
+    }
+
+    if op == JXT_PHOTON_OP_REPLACE {
+        if !had_noise {
+            std.sys.Stdio.eprintln("jxltran: photon noise: internal error (replace without prior noise)")
+            return false
+        }
+        if noise_rel + 80 > s0_bits {
+            std.sys.Stdio.eprintln("jxltran: photon noise: noise LUT extends past DC-global section")
+            return false
+        }
+        let fu: JxtFramedUnit = cs.frames[fi].clone()
+        fu.photon_noise_new_bytes = bytes
+        fu.frame.flags = fu.frame.flags | JXT_FLAG_NOISE
+        fu.frame.all_default = false
+        fu.photon_noise_edit = true
+        fu.photon_noise_delta_bytes = 0
+        fu.photon_noise_toc_reencode = false
+        fu.verbatim = false
+        cs.frames[fi] = fu
+        return true
+    }
+
+    // kInsertBytes
+    if had_noise {
+        std.sys.Stdio.eprintln("jxltran: photon noise: internal error (insert while noise flag set)")
+        return false
+    }
+    if noise_rel > s0_bits {
+        std.sys.Stdio.eprintln("jxltran: photon noise: noise insert point past DC-global section")
+        return false
+    }
+    let fu: JxtFramedUnit = cs.frames[fi].clone()
+    fu.photon_noise_new_bytes = bytes
+    fu.frame.flags = fu.frame.flags | JXT_FLAG_NOISE
+    fu.frame.all_default = false
+    fu.photon_noise_edit = true
+    fu.photon_noise_delta_bytes = 10
+    fu.photon_noise_toc_reencode = true
+    fu.toc_decoded_sizes[p0] = fu.toc_decoded_sizes[p0] + 10u32
+    fu.body_bit_length = fu.body_bit_length + 80
+    fu.toc_reencode = true
+    fu.verbatim = false
+    cs.frames[fi] = fu
+    true
+}
+
+/// `--set-photon-noise-iso`.
+pub fn jxt_apply_photon_noise_iso(mut cs: JxtParsedCodestream, o: JxltranOptions, iso: f32) -> bool needs { std.sys.Stdio } {
+    let canvas_w: u32 = cs.image.size.width
+    let canvas_h: u32 = cs.image.size.height
+    for fi in 0..cs.frames.len() {
+        if !jxt_frame_selected(o, fi) { continue }
+        let fh: JxtFrameHeader = cs.frames[fi].frame.clone()
+        let ft: u32 = fh.frame_type
+        if ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY { continue }
+        if ft != JXT_FRAME_TYPE_REGULAR && ft != JXT_FRAME_TYPE_SKIP_PROG { continue }
+        let xsize_px: u64 = if fh.have_crop { fh.crop_width.to_u64() } else { canvas_w.to_u64() }
+        let ysize_px: u64 = if fh.have_crop { fh.crop_height.to_u64() } else { canvas_h.to_u64() }
+        if xsize_px == 0 || ysize_px == 0 {
+            std.sys.Stdio.eprintln("jxltran: photon noise: invalid frame dimensions")
+            return false
+        }
+        if iso <= 0.0f32 {
+            if !jxt_photon_apply_to_frame(mut cs, fi, JXT_PHOTON_OP_REMOVE, cs.frames[fi].photon_noise_new_bytes, false) { return false }
+            continue
+        }
+        let lut: [f32; 8] = jxt_simulate_photon_noise(xsize_px, ysize_px, iso)
+        if !jxt_noise_lut_has_any(lut) {
+            if !jxt_photon_apply_to_frame(mut cs, fi, JXT_PHOTON_OP_REMOVE, cs.frames[fi].photon_noise_new_bytes, false) { return false }
+            continue
+        }
+        let enc: [u8; 10] = jxt_encode_noise_lut_bits(lut)
+        let had_noise: bool = (fh.flags & JXT_FLAG_NOISE) != 0
+        if had_noise {
+            if !jxt_photon_apply_to_frame(mut cs, fi, JXT_PHOTON_OP_REPLACE, enc, false) { return false }
+        } else {
+            if !jxt_photon_apply_to_frame(mut cs, fi, JXT_PHOTON_OP_INSERT, enc, false) { return false }
+        }
+    }
+    true
+}
+
+pub fn jxt_photon_weights_spec_is_hex20(s: str) -> bool {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == ' ' || c == '\t' { continue }
+        n += 1
+        if hex_nibble(c) < 0 { return false }
+    }
+    n == 20
+}
+
+pub fn jxt_parse_photon_weights_hex20(s: str) -> Option<[u8; 10]> {
+    let out: [u8; 10] = [0; 10]
+    let nibble: i32 = -1
+    let j: u64 = 0
+    for i in 0..s.len() {
+        let c: u8 = s.byte(i)
+        if c == ' ' || c == '\t' { continue }
+        let v: i32 = hex_nibble(c)
+        if v < 0 { return .None }
+        if nibble < 0 {
+            nibble = v
+        } else {
+            if j >= 10 { return .None }
+            out[j] = (((nibble << 4) | v) & 0xff).to_u8()
+            j += 1
+            nibble = -1
+        }
+    }
+    if nibble >= 0 { return .None }
+    if j != 10 { return .None }
+    .Some(out)
+}
+
+/// `--set-photon-noise-weights`.
+pub fn jxt_apply_photon_noise_weights(mut cs: JxtParsedCodestream, o: JxltranOptions, weights_spec: str) -> bool needs { std.sys.Stdio } {
+    if weights_spec.len() == 0 {
+        std.sys.Stdio.eprintln("jxltran: --set-photon-noise-weights: empty value")
+        return false
+    }
+    let enc: [u8; 10] = [0; 10]
+    if jxt_photon_weights_spec_is_hex20(weights_spec) {
+        let p: Option<[u8; 10]> = jxt_parse_photon_weights_hex20(weights_spec)
+        if p is .None {
+            std.sys.Stdio.eprintln("jxltran: --set-photon-noise-weights: invalid 20-hex-digit payload '${weights_spec}'")
+            return false
+        }
+        enc = p ?? [0; 10]
+    } else {
+        let lut: [f32; 8] = [0.0f32; 8]
+        let parts: Vec<str> = jxt_split(weights_spec, ',')
+        if parts.len() != 8 {
+            std.sys.Stdio.eprintln("jxltran: --set-photon-noise-weights expects eight comma-separated floats or 20 hex digits (verbatim 10-byte LUT), got '${weights_spec}'")
+            return false
+        }
+        for i in 0..8u64 {
+            let fv: Option<f32> = try { .Some(std.num.parse_f32(parts[i].trim())?) } catch { std.Malformed { .. } => .None }
+            if fv is .None {
+                std.sys.Stdio.eprintln("jxltran: --set-photon-noise-weights expects eight comma-separated floats or 20 hex digits (verbatim 10-byte LUT), got '${weights_spec}'")
+                return false
+            }
+            lut[i] = fv ?? 0.0
+        }
+        if !jxt_noise_lut_has_any(lut) {
+            for fi in 0..cs.frames.len() {
+                if !jxt_frame_selected(o, fi) { continue }
+                let fh: JxtFrameHeader = cs.frames[fi].frame.clone()
+                let ft: u32 = fh.frame_type
+                if ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY { continue }
+                if ft != JXT_FRAME_TYPE_REGULAR && ft != JXT_FRAME_TYPE_SKIP_PROG { continue }
+                if (fh.flags & JXT_FLAG_NOISE) == 0 { continue }
+                if !jxt_photon_apply_to_frame(mut cs, fi, JXT_PHOTON_OP_REMOVE, enc, false) { return false }
+            }
+            return true
+        }
+        enc = jxt_encode_noise_lut_bits(lut)
+    }
+
+    let dec: [f32; 8] = decode_noise_lut_bits(enc)
+    for fi in 0..cs.frames.len() {
+        if !jxt_frame_selected(o, fi) { continue }
+        let fh: JxtFrameHeader = cs.frames[fi].frame.clone()
+        let ft: u32 = fh.frame_type
+        if ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY { continue }
+        if ft != JXT_FRAME_TYPE_REGULAR && ft != JXT_FRAME_TYPE_SKIP_PROG { continue }
+        let had_noise: bool = (fh.flags & JXT_FLAG_NOISE) != 0
+        if !jxt_noise_lut_has_any(dec) {
+            if !jxt_photon_apply_to_frame(mut cs, fi, JXT_PHOTON_OP_REMOVE, enc, false) { return false }
+            continue
+        }
+        if had_noise {
+            if !jxt_photon_apply_to_frame(mut cs, fi, JXT_PHOTON_OP_REPLACE, enc, false) { return false }
+        } else {
+            if !jxt_photon_apply_to_frame(mut cs, fi, JXT_PHOTON_OP_INSERT, enc, false) { return false }
+        }
+    }
+    true
+}
+
+/// Direct per-frame photon-noise inverse for `--check_reversible` when the emitted undo line
+/// cannot express mixed per-frame forward kinds.
+pub fn jxt_apply_photon_undo_direct(mut cs: JxtParsedCodestream, photon_undos: Vec<JxtPhotonUndo>) -> bool needs { std.sys.Stdio } {
+    let k: u64 = photon_undos.len()
+    while k > 0 {
+        k -= 1
+        let pu: JxtPhotonUndo = photon_undos[k]
+        let ok: bool = if pu.forward_kind == 0 {
+            jxt_photon_apply_to_frame(mut cs, pu.frame_index, JXT_PHOTON_OP_REMOVE, [0; 10], false)
+        } else if pu.forward_kind == 1 {
+            jxt_photon_apply_to_frame(mut cs, pu.frame_index, JXT_PHOTON_OP_INSERT, pu.prior_bytes, true)
+        } else {
+            jxt_photon_apply_to_frame(mut cs, pu.frame_index, JXT_PHOTON_OP_REPLACE, pu.prior_bytes, true)
+        }
+        if !ok { return false }
+    }
+    true
+}
