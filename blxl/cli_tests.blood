@@ -486,6 +486,9 @@ priv fn container_with(cs: [u8], boxes: Vec<Vec<u8>>) -> Vec<u8> {
     let b: std.bytes.Bytes = std.bytes.Bytes.new()
     let sig: [u8; 12] = [0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a]
     b.push_bytes(sig)
+    // ftyp box: major brand "jxl ", minor version 0, compatible brand "jxl ".
+    let ftyp: [u8; 20] = [0, 0, 0, 0x14, 0x66, 0x74, 0x79, 0x70, 0x6a, 0x78, 0x6c, 0x20, 0, 0, 0, 0, 0x6a, 0x78, 0x6c, 0x20]
+    b.push_bytes(ftyp)
     for bx in boxes { b.push_bytes(bx.view_of()) }
     b.push_bytes(test_box("jxlc", cs).view_of())
     b.into_vec()
@@ -572,6 +575,212 @@ test "strip_exif_offset validates the Exif offset and TIFF header" {
         let out_bh: Vec<u8> = strip_exif_offset(bad_hdr)
         assert out_bh.len() == 16
         assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Warning: invalid TIFF header in Exif\n"
+    }
+}
+
+test "reset_exif_orientation resets little-endian and big-endian orientation to 1" {
+    let le: Vec<u8> = [
+        0x49, 0x49, 0x2a, 0x00,
+        8, 0, 0, 0,
+        1, 0,
+        0x12, 0x01,
+        3, 0,
+        1, 0, 0, 0,
+        6, 0, 0, 0,
+        0, 0, 0, 0,
+    ]
+    let got_le: Vec<u8> = reset_exif_orientation(le)
+    let expected_le: [u8; 26] = [
+        0x49, 0x49, 0x2a, 0x00,
+        8, 0, 0, 0,
+        1, 0,
+        0x12, 0x01,
+        3, 0,
+        1, 0, 0, 0,
+        1, 0, 0, 0,
+        0, 0, 0, 0,
+    ]
+    assert got_le.len() == 26
+    for i in 0..26u64 { assert got_le[i] == expected_le[i] }
+    let be: Vec<u8> = [
+        0x4d, 0x4d, 0x00, 0x2a,
+        0, 0, 0, 8,
+        0, 1,
+        0x01, 0x12,
+        0, 3,
+        0, 0, 0, 1,
+        0, 8, 0, 0,
+        0, 0, 0, 0,
+    ]
+    let got_be: Vec<u8> = reset_exif_orientation(be)
+    let expected_be: [u8; 26] = [
+        0x4d, 0x4d, 0x00, 0x2a,
+        0, 0, 0, 8,
+        0, 1,
+        0x01, 0x12,
+        0, 3,
+        0, 0, 0, 1,
+        0, 1, 0, 0,
+        0, 0, 0, 0,
+    ]
+    assert got_be.len() == 26
+    for i in 0..26u64 { assert got_be[i] == expected_be[i] }
+}
+
+test "reset_exif_orientation handles later tags and leaves non-matching or malformed Exif unchanged" {
+    // Orientation is the second entry, after ImageWidth.
+    let two_tags: Vec<u8> = [
+        0x49, 0x49, 0x2a, 0x00,
+        8, 0, 0, 0,
+        2, 0,
+        0x00, 0x01,
+        4, 0,
+        1, 0, 0, 0,
+        64, 0, 0, 0,
+        0x12, 0x01,
+        3, 0,
+        1, 0, 0, 0,
+        6, 0, 0, 0,
+        0, 0, 0, 0,
+    ]
+    let got_two: Vec<u8> = reset_exif_orientation(two_tags)
+    let expected_two: [u8; 38] = [
+        0x49, 0x49, 0x2a, 0x00,
+        8, 0, 0, 0,
+        2, 0,
+        0x00, 0x01,
+        4, 0,
+        1, 0, 0, 0,
+        64, 0, 0, 0,
+        0x12, 0x01,
+        3, 0,
+        1, 0, 0, 0,
+        1, 0, 0, 0,
+        0, 0, 0, 0,
+    ]
+    assert got_two.len() == 38
+    for i in 0..38u64 { assert got_two[i] == expected_two[i] }
+
+    // Orientation with type LONG (4) instead of SHORT (3): unchanged.
+    let wrong_type: Vec<u8> = [
+        0x49, 0x49, 0x2a, 0x00,
+        8, 0, 0, 0,
+        1, 0,
+        0x12, 0x01,
+        4, 0,
+        1, 0, 0, 0,
+        6, 0, 0, 0,
+        0, 0, 0, 0,
+    ]
+    let got_wt: Vec<u8> = reset_exif_orientation(wrong_type)
+    assert got_wt.len() == 26 && got_wt[18] == 6 && got_wt[19] == 0
+
+    // Orientation with count 2 instead of 1: unchanged.
+    let wrong_count: Vec<u8> = [
+        0x49, 0x49, 0x2a, 0x00,
+        8, 0, 0, 0,
+        1, 0,
+        0x12, 0x01,
+        3, 0,
+        2, 0, 0, 0,
+        6, 0, 0, 0,
+        0, 0, 0, 0,
+    ]
+    let got_wc: Vec<u8> = reset_exif_orientation(wrong_count)
+    assert got_wc.len() == 26 && got_wc[18] == 6 && got_wc[19] == 0
+
+    // IFD without an Orientation tag: unchanged.
+    let no_orient: Vec<u8> = [
+        0x49, 0x49, 0x2a, 0x00,
+        8, 0, 0, 0,
+        1, 0,
+        0x00, 0x01,
+        3, 0,
+        1, 0, 0, 0,
+        6, 0, 0, 0,
+        0, 0, 0, 0,
+    ]
+    let got_no: Vec<u8> = reset_exif_orientation(no_orient)
+    assert got_no.len() == 26 && got_no[18] == 6 && got_no[19] == 0
+
+    // Malformed, short, invalid and out-of-bounds inputs: unchanged.
+    let empty: Vec<u8> = Vec.new()
+    assert reset_exif_orientation(empty).len() == 0
+    let short: Vec<u8> = [0x49, 0x49, 0x2a]
+    let got_short: Vec<u8> = reset_exif_orientation(short)
+    assert got_short.len() == 3 && got_short[0] == 0x49
+    let bad_header: Vec<u8> = [
+        1, 2, 3, 4,
+        8, 0, 0, 0,
+        1, 0,
+        0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0,
+        0, 0, 0, 0,
+    ]
+    let got_bh: Vec<u8> = reset_exif_orientation(bad_header)
+    assert got_bh.len() == 26 && got_bh[18] == 6
+    let low_offset: Vec<u8> = [
+        0x49, 0x49, 0x2a, 0x00,
+        4, 0, 0, 0,
+        1, 0,
+        0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0,
+        0, 0, 0, 0,
+    ]
+    let got_lo: Vec<u8> = reset_exif_orientation(low_offset)
+    assert got_lo.len() == 26 && got_lo[18] == 6
+    let huge_offset: Vec<u8> = [
+        0x49, 0x49, 0x2a, 0x00,
+        0xff, 0xff, 0xff, 0xff,
+        1, 0,
+        0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0,
+        0, 0, 0, 0,
+    ]
+    let got_ho: Vec<u8> = reset_exif_orientation(huge_offset)
+    assert got_ho.len() == 26 && got_ho[18] == 6
+    // Entry starts with only 10 bytes left; libjxl requires more than 12.
+    let truncated: Vec<u8> = [
+        0x49, 0x49, 0x2a, 0x00,
+        8, 0, 0, 0,
+        1, 0,
+        0x12, 0x01, 3, 0, 1, 0, 0, 0, 6, 0,
+    ]
+    let got_trunc: Vec<u8> = reset_exif_orientation(truncated)
+    assert got_trunc.len() == 20 && got_trunc[18] == 6
+}
+
+test "djxl_run strips the Exif offset and resets the Orientation tag" {
+    let cs: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient_lossless.jxl")? }
+    let exif_payload: [u8; 30] = [
+        0, 0, 0, 0,
+        0x49, 0x49, 0x2a, 0x00,
+        8, 0, 0, 0,
+        1, 0,
+        0x12, 0x01,
+        3, 0,
+        1, 0, 0, 0,
+        6, 0, 0, 0,
+        0, 0, 0, 0,
+    ]
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        let boxes: Vec<Vec<u8>> = Vec.new()
+        boxes.push(test_box("Exif", exif_payload))
+        std.sys.Fs.write("/orient.jxl", container_with(cs.view_of(), boxes)) ?? ()
+        assert djxl_run(["--quiet", "--output_format=exif", "/orient.jxl", "/orient.exif"]) == 0
+        let got: Vec<u8> = std.sys.Fs.read("/orient.exif") ?? Vec.new()
+        assert got.len() == 26
+        assert got[0] == 0x49 && got[1] == 0x49 && got[2] == 0x2a && got[3] == 0x00
+        assert got[18] == 1 && got[19] == 0 && got[20] == 0 && got[21] == 0
+        let expected: [u8; 26] = [
+            0x49, 0x49, 0x2a, 0x00,
+            8, 0, 0, 0,
+            1, 0,
+            0x12, 0x01,
+            3, 0,
+            1, 0, 0, 0,
+            1, 0, 0, 0,
+            0, 0, 0, 0,
+        ]
+        for i in 0..26u64 { assert got[i] == expected[i] }
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == ""
     }
 }
 
