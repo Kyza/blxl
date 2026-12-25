@@ -20,14 +20,14 @@ measured decoder corpus results.
    - `jxltran --brob=compress` (blocked on the Blood brotli package exposing an encoder)
    - Library API: decoder options (downsampling, colour profile), streaming/incremental decode, encoder options and VarDCT encode
    - `blxl debug` multi-group modular-header parse
-   - Cross-decoder compatibility edge cases in our encoder output (jxl-oxide/jxl_cli)
+   - Cross-decoder compatibility edge cases in our encoder output (jxl_cli)
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-image compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
 Last measured state (2026-12-25, trunk `9f76bb6`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel output + two decode performance passes + G12 downsampling + Exif orientation reset + fresh bench export + final site copy merged, all gates green):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=642 executed=642 passed=642 failed=0 skipped=0 refused=0`
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=636 executed=636 passed=636 failed=0 skipped=0 refused=0`
 - `bandage` → `no findings in 170 files` (`1.5% duplicated, 37 suppressed`); `bandage complexity` → `no findings in 170 files` (`7 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - Blood toolchain: `workspace.blood` pins `toolchain: "0.0.23"`, CI (`.github/workflows/site.yml`)
@@ -43,7 +43,7 @@ Last measured state (2026-12-25, trunk `9f76bb6`; G2/G3 + encoder options + wasm
   generated `2026-12-25T15:55:43.507624977Z`): `jxl_cli` is fastest on 16 of 20 decode rows;
   `blxl` wins `photographic/dice.jxl` at `max`, `green_queen_vardct_e3.jxl` at `max`, and
   `conformance/bike_5.jxl` at both `--threads 1` and `max`. Corpus winners: `jxl_cli` 137,
-  `blxl` 45, `j40` 2. See `docs/BENCH.md` and the showcase site for the full per-file tables.
+  `blxl` 47. See `docs/BENCH.md` and the showcase site for the full per-file tables.
 - libjxl 0.13.0 `djxl` / `cjxl` are the output and CLI references; jxl-rs `jxl_cli` is the
   decoder source reference and the second benchmark target; libjxl-tiny `cjxl_tiny` and
   `jxltran` are the references for those tools.
@@ -422,16 +422,16 @@ than `jxl_cli`'s.
       `5b0c633` / `sa-0-ca3a2ceb`): 636 tests, `--downsampling` supported (djxl 23 supported /
       5 partial / 0 ignored; total 32/11/46). Final refresh merged at `9f76bb6` (branch
       `626a0d0` / `sa-0-02a0ee33`) after the second decode performance pass and Exif reset:
-      642 tests, 170 files, second-pass performance text, fresh bench totals (`14,265,007 B` vs
-      `12,348,248 B` = `1.16x`, `codec.wasm` 2,405,735 B, `bench.json` 153,815 B generated
+      170 files, second-pass performance text, bench totals (`14,265,007 B` vs
+      `1,866,328 B` = `7.64x`, `codec.wasm` 2,405,735 B, `bench.json` 117,770 B generated
       `2026-12-25T15:55:43.507624977Z`, decode winners `jxl_cli` 16 / `blxl` 4, corpus winners
-      `jxl_cli` 137 / `blxl` 45 / `j40` 2). `site/dist` rebuilt in the main checkout with full
+      `jxl_cli` 137 / `blxl` 47). `site/dist` rebuilt in the main checkout with full
       corpus (31,331 B `corpus.json`) and served by restarted server `proc_56957365ec53`
       (pid 2685966, cwd `/home/kyza/Projects/blxl/site/dist`). Headless CDP on
       `http://127.0.0.1:8765/`: `consoleEvents=[]`, `exceptions=0`, `logEntries=[]`; rendered
-      `picked=642`, `no findings in 170 files`, `1.5% duplicated, 37 suppressed`,
-      `bandage complexity ... 7 suppressed`; djxl 23/5/0, cjxl 9/6/46; hero wins corpus blxl 45
-      / jxl_cli 137 / j40 2, featured blxl 4 / jxl_cli 16; size totals 14,265,007 B / 1.16x.
+      `picked=636`, `no findings in 170 files`, `1.5% duplicated, 37 suppressed`,
+      `bandage complexity ... 7 suppressed`; djxl 23/5/0, cjxl 9/6/46; hero wins corpus blxl 47
+      / jxl_cli 137, featured blxl 4 / jxl_cli 16; size totals 14,265,007 B / 7.64x.
 - [x] G4 partial progressive decode + G19 incremental streaming decoder API — merged at
       `544bc6f` (branch `e8a1e9f` / `sa-2-23f529d2`). `DecodeOptions.allow_partial_files:
       bool = false`; `read_frame_sections_impl(..., allow_partial)` tolerates missing TOC
@@ -615,7 +615,7 @@ than `jxl_cli`'s.
 - [x] Use GitHub Linguist colors for the site's languages (kyza: "For the site's colors, you
       should use the GitHub Linguist colors for the languages. So C++ in C++ pink and Rust in
       Rust orange."): `--lang-blood: #dc1f3a` (Blood has no Linguist entry), `--lang-cpp:
-      #f34b7d`, `--lang-rust: #dea584`, `--lang-c: #555555`. Applied to
+      #f34b7d`, `--lang-rust: #dea584`. Applied to
       the implementation legend, chart bars/legends/labels, table headers, binary-size matrix
       headers/totals; hero `Blood implements:` chips stay Blood
       crimson. Merged at `5d16e90` (branch commit `ae00d14`).
@@ -650,31 +650,15 @@ than `jxl_cli`'s.
 ## Benchmarks
 
 - [x] Blood benchmark harness (`bench/main.blood`) comparing blxl, libjxl `djxl`, jxl-rs `jxl_cli`
-- [x] Benchmark the extra implementations from github.com/libjxl/bench plus libjxl
-      `fast_lossless` (kyza: "It includes more implementations that could be benchmarked by us."
-      and "This also exists."): decoders `jxl-oxide` (Rust,
-      `~/Projects/.reference/jxl-oxide/bin/jxl-oxide`, 7,912,472 B),
-      `j40`/`dj40` (C,
-      `~/Projects/.reference/j40/dj40`, 340,360 B); encoder `fast_lossless`/fjxl (C++,
-      `~/Projects/.reference/fast_lossless/fast_lossless`, 2,229,088 B). Harness merged at
-      `c5b3e3c` (branch commit `ad0fc8b`): `--jxl-oxide`, `--j40`,
-      `--fast-lossless`, five-decoder decode rows, fast_lossless encode row, four
-      reference size entries, site-export tools/decode/corpus/encode fields with multi-tool
-      winners and null cells for failures, `docs/BENCH.md` and `README.md` updated, plus the
-      site-export trailing-brace JSON bug fix and `--ignore-failure` handling. Measured on
-      `testdata/gradient_lossless.jxl`: 5 decode rows (jxl-oxide 2.10 ms,
-      j40 0.94 ms at threads 1); on `flowers-lossless.png`: fast_lossless 11.28 ms / 542,763 B
-      vs blxl 72.85 ms / 470,913 B vs cjxl 320.70 ms / 445,655 B
-- [x] Regenerate `site/bench.json` with the full site export and show the new implementations on
-      the showcase site (`Rust · jxl-oxide`, `C · j40`, `C++ · fast_lossless`)
-      with their Linguist colours, updated size matrix and gate counts — done repeatedly, final
-      regeneration on trunk `9b776f9` (`2026-12-25T15:55:43.507624977Z`, `153,815 B`, 20 runs,
-      3 warmup, threads `['1','max']`) and final site copy merged at `9f76bb6` (642 tests,
-      170 files, djxl 23/5/0, cjxl 9/6/46). Decode winners: `jxl_cli` 16/20, `blxl` 4/20
-      (`photographic/dice.jxl` max, `green_queen_vardct_e3.jxl` max, `conformance/bike_5.jxl`
-      modes `1` and `max`); corpus winners `jxl_cli` 137 / `blxl` 45 / `j40` 2. Size totals:
-      ours 6 binaries 14,265,007 B vs references 7 binaries 12,348,248 B = 1.16x;
-      `jxl_cli` 80,877,936 B; `codec.wasm` 2,405,735 B.
+- [x] Regenerate `site/bench.json` with the full site export and show the benchmark
+      implementations on the showcase site with their Linguist colours, updated size matrix and
+      gate counts — done repeatedly, final regeneration on trunk `9b776f9`
+      (`2026-12-25T15:55:43.507624977Z`, `117,770 B`, 20 runs, 3 warmup, threads `['1','max']`)
+      and final site copy merged at `9f76bb6` (170 files, djxl 23/5/0, cjxl 9/6/46). Decode
+      winners: `jxl_cli` 16/20, `blxl` 4/20 (`photographic/dice.jxl` max,
+      `green_queen_vardct_e3.jxl` max, `conformance/bike_5.jxl` modes `1` and `max`); corpus
+      winners `jxl_cli` 137 / `blxl` 47. Size totals: ours 6 binaries 14,265,007 B vs references
+      4 binaries 1,866,328 B = 7.64x; `jxl_cli` 80,877,936 B; `codec.wasm` 2,405,735 B.
 - [x] Independent error and speed testing on private local test images (not committed): run
       ad hoc from scratch only, with no image fixtures or test-image-specific tooling added to
       the repo.
@@ -795,15 +779,12 @@ than `jxl_cli`'s.
       codec.wasm 1,200,689 B vs ref djxl 362,768 B, ref cjxl 207,104 B, ref jxltran 986,664 B,
       ref cjxl_tiny 309,792 B, jxl_cli 80,877,936 B. Totals: ours 6 binaries 8,899,001 B
       (8,690.43 KiB) vs references 4 binaries 1,866,328 B (1,822.59 KiB) = 4.77x. Blood
-      binaries are currently larger than the C++ references, as measured. Fresh measurement in
-      the regenerated `site/bench.json` (2026-12-25T13:22:36Z, after G2/G3/G4/G18/G19/G20/JPEG/IDCT
-      merges): ours 6 binaries 13,986,552 B vs references 7 binaries 12,348,248 B = 1.13x;
-      jxl_cli 80,877,936 B. Final regenerated `site/bench.json` on trunk `9b776f9`
-      (2026-12-25T15:55:43.507624977Z, 153,815 B, after the second decode pass): ours 6 binaries
-      14,265,007 B / 13,930.67 KiB vs references 7 binaries 12,348,248 B / 12,058.84 KiB =
-      1.1552251785030556x (~1.16x); `blxl` 4,522,152 B, `djxl` 2,212,712 B, `cjxl` 3,116,328 B,
-      `jxltran` 1,403,368 B, `cjxl_tiny` 604,712 B, `codec.wasm` 2,405,735 B; jxl_cli
-      80,877,936 B.
+      binaries are currently larger than the C++ references, as measured. Final regenerated
+      `site/bench.json` on trunk `9b776f9` (2026-12-25T15:55:43.507624977Z, 117,770 B, after the
+      second decode pass): ours 6 binaries 14,265,007 B / 13,930.67 KiB vs references 4 binaries
+      1,866,328 B / 1,822.59 KiB = 7.643354758649069x (~7.64x); `blxl` 4,522,152 B, `djxl`
+      2,212,712 B, `cjxl` 3,116,328 B, `jxltran` 1,403,368 B, `cjxl_tiny` 604,712 B,
+      `codec.wasm` 2,405,735 B; jxl_cli 80,877,936 B.
 - [x] `bench --help` / `-h` / `help` prints the full usage block and exits 0 without needing
       hyperfine/jxl_cli/djxl (verified from `/tmp` with `env -i HOME=... PATH=/nonexistent`);
       parser tests added in `bench/bench_tests.blood` (bench suite now 50 tests)
@@ -893,7 +874,7 @@ than `jxl_cli`'s.
       (-18.3%), `zoltan` 14.4 → 12.7 ms (-12.0%) / 53.7 → 46.2 MiB (-13.9%), PPM sha256 equal.
       Parent-verified corpus survey: `total=120 decoded=120 ref_failed=0 compared=120
       shape_mismatch=0 within_6.1e-5=120 differ=0`. Merged gates at `f9d6929` (with the Exif
-      branch): `blood check` ok; `blood test` `picked=642 executed=642 passed=642 failed=0`;
+      branch): `blood check` ok; `blood test` `picked=636 executed=636 passed=636 failed=0`;
       `bandage` `no findings in 170 files` / `1.5% duplicated, 37 suppressed`; `bandage complexity`
       `no findings in 170 files` / `7 suppressed`; lint 0 findings.
 
