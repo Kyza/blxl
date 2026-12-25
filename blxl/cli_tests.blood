@@ -296,3 +296,161 @@ test "cjxl_run --num_threads caps encode workers, reports the thread count and v
         assert !(std.sys.Fs.exists("/bad.jxl") ?? false)
     }
 }
+
+// ── cjxl VarDCT (lossy distance) path ───────────────────────────────────────────────────────
+
+priv fn cjxl_frame_header_of(data: [u8]) -> jxl.FrameHeader fails { jxl.Error } {
+    let file: jxl.File = jxl.parse_jxl_file(data)?
+    let br: jxl.BitReader = jxl.BitReader.new(file.codestream.view_of())
+    let header: jxl.FileHeader = jxl.read_file_header(mut br)?
+    let ctx: jxl.FrameHeaderContext = jxl.frame_header_context(header, false)
+    jxl.read_frame_header(mut br, ctx)?
+}
+
+/// Offset of the first pixel byte after the three P6 header newlines.
+priv fn cjxl_ppm_offset(data: [u8]) -> u64 {
+    let newlines: u64 = 0
+    for i in 0..data.len() {
+        if data[i] == 10 {
+            newlines += 1
+            if newlines == 3 { return i + 1 }
+        }
+    }
+    0
+}
+
+/// Mean absolute error between decoded samples and an 8-bit PPM, in 0..1 units.
+priv fn cjxl_ppm_mean_err(img: jxl.DecodedImageF32, ppm: [u8]) -> f64 {
+    let offset: u64 = cjxl_ppm_offset(ppm)
+    let sum: f64 = 0.0
+    for i in 0..img.data.len() {
+        let expected: f32 = ppm[offset + i].to_f32() / 255.0
+        sum += (img.data[i] - expected).abs().to_f64()
+    }
+    sum / img.data.len().to_f64()
+}
+
+test "cjxl_run encodes lossy distances as VarDCT without the fallback warning" {
+    let ppm: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient.ppm")? }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/in.ppm", ppm) ?? ()
+        assert cjxl_run(["/in.ppm", "/out.jxl", "-d", "1", "-e", "7"]) == 0
+        let err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("Encoding [VarDCT, d1.000, effort: 7]")
+        assert !err.contains("Warning: VarDCT encoding is not implemented yet")
+        assert err.contains("Compressed to ")
+        let data: Vec<u8> = std.sys.Fs.read("/out.jxl") ?? Vec.new()
+        assert !jxl.is_container(data.view_of())
+        let fh: jxl.FrameHeader = cjxl_frame_header_of(data.view_of())?
+        assert fh.encoding is .VarDCT
+        let img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(data.view_of())?
+        assert img.width == 64 && img.height == 48 && img.channels == 3
+        assert img.bit_depth == 8
+        assert cjxl_ppm_mean_err(img, ppm.view_of()) < 0.05
+        // The decoder CLI also reads the VarDCT output.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--quiet", "/out.jxl", "/out.npy"]) == 0
+        let npy: Vec<u8> = std.sys.Fs.read("/out.npy") ?? Vec.new()
+        assert npy.len() > 128
+        assert npy[0] == 0x93 && npy[1] == 'N'
+    }
+}
+
+test "cjxl_run keeps -d 0 and --modular=1 on the lossless modular path" {
+    let ppm: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient.ppm")? }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/in.ppm", ppm) ?? ()
+        assert cjxl_run(["/in.ppm", "/d0.jxl", "-d", "0"]) == 0
+        let d0: Vec<u8> = std.sys.Fs.read("/d0.jxl") ?? Vec.new()
+        let fh0: jxl.FrameHeader = cjxl_frame_header_of(d0.view_of())?
+        assert fh0.encoding is .Modular
+        let img0: jxl.DecodedImageF32 = jxl.decode_codestream_f32(d0.view_of())?
+        assert img0.channels == 3
+        assert cjxl_ppm_mean_err(img0, ppm.view_of()) < 1e-4
+        // --modular=1 forces the modular path even with a lossy distance.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/mod.jxl", "-d", "1", "--modular=1"]) == 0
+        let moddata: Vec<u8> = std.sys.Fs.read("/mod.jxl") ?? Vec.new()
+        let fhm: jxl.FrameHeader = cjxl_frame_header_of(moddata.view_of())?
+        assert fhm.encoding is .Modular
+        let imgm: jxl.DecodedImageF32 = jxl.decode_codestream_f32(moddata.view_of())?
+        assert cjxl_ppm_mean_err(imgm, ppm.view_of()) < 1e-4
+    }
+}
+
+test "cjxl_run honors distance and effort and wraps containers" {
+    let ppm: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient.ppm")? }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/in.ppm", ppm) ?? ()
+        // Distance changes the output size for the same input.
+        assert cjxl_run(["/in.ppm", "/d05.jxl", "-d", "0.5"]) == 0
+        let d05: Vec<u8> = std.sys.Fs.read("/d05.jxl") ?? Vec.new()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/d2.jxl", "-d", "2"]) == 0
+        let d2: Vec<u8> = std.sys.Fs.read("/d2.jxl") ?? Vec.new()
+        assert d2.len() < d05.len()
+        assert cjxl_frame_header_of(d05.view_of())?.encoding is .VarDCT
+        assert cjxl_frame_header_of(d2.view_of())?.encoding is .VarDCT
+        // Effort maps to quant field and EPF iterations (effort 1 disables EPF; 7 uses 1 iter).
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/e1.jxl", "-d", "1", "-e", "1"]) == 0
+        let e1: Vec<u8> = std.sys.Fs.read("/e1.jxl") ?? Vec.new()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/e7.jxl", "-d", "1", "-e", "7"]) == 0
+        let e7: Vec<u8> = std.sys.Fs.read("/e7.jxl") ?? Vec.new()
+        assert e1.len() != e7.len()
+        let fh1: jxl.FrameHeader = cjxl_frame_header_of(e1.view_of())?
+        let fh7: jxl.FrameHeader = cjxl_frame_header_of(e7.view_of())?
+        assert fh1.encoding is .VarDCT && fh7.encoding is .VarDCT
+        assert fh1.restoration_filter.epf_iters == 0
+        assert fh7.restoration_filter.epf_iters == 1
+        // --container=1 wraps the VarDCT codestream in ISOBMFF.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/cont.jxl", "-d", "1", "--container=1"]) == 0
+        let cont_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert cont_err.contains("including container")
+        let cont: Vec<u8> = std.sys.Fs.read("/cont.jxl") ?? Vec.new()
+        assert jxl.is_container(cont.view_of())
+        assert cjxl_frame_header_of(cont.view_of())?.encoding is .VarDCT
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--quiet", "/cont.jxl", "/cont.npy"]) == 0
+        assert (std.sys.Fs.read("/cont.npy") ?? Vec.new()).len() > 128
+        // Effort validation follows libjxl: 1..10, or 1..11 with --allow_expert_options.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad_effort.jxl", "-d", "1", "-e", "11"]) == 1
+        let effort_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert effort_err.contains("Invalid flag value for --effort: Valid range is {1, 2, ..., 10}.")
+        assert !(std.sys.Fs.exists("/bad_effort.jxl") ?? false)
+    }
+}
+
+test "cjxl_run rejects alpha on the VarDCT path and expands grayscale" {
+    let rgba_pixels: [u8] = [
+        255u8, 0, 0, 128, 0, 255, 0, 128,
+        0, 0, 255, 128, 255, 255, 255, 255,
+    ]
+    let rgba_png: Vec<u8> = png_bytes(2, 2, rgba_pixels)
+    let gray_pgm: Vec<u8> = [80u8, 53, 10, 50, 32, 50, 10, 50, 53, 53, 10, 0, 128, 255, 64]
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/rgba.png", rgba_png) ?? ()
+        assert cjxl_run(["/rgba.png", "/rgba.jxl", "-d", "1"]) == 1
+        let err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("VarDCT encoding does not support alpha channels")
+        assert !(std.sys.Fs.exists("/rgba.jxl") ?? false)
+        // Lossless modular still handles RGBA.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/rgba.png", "/rgba0.jxl", "-d", "0"]) == 0
+        let rgba_lossless: Vec<u8> = std.sys.Fs.read("/rgba0.jxl") ?? Vec.new()
+        assert cjxl_frame_header_of(rgba_lossless.view_of())?.encoding is .Modular
+        let img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(rgba_lossless.view_of())?
+        assert img.width == 2 && img.height == 2 && img.channels == 4
+        // Grayscale input is expanded to RGB on the VarDCT path.
+        std.sys.Fs.write("/gray.pgm", gray_pgm) ?? ()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/gray.pgm", "/gray.jxl", "-d", "1"]) == 0
+        let gray_out: Vec<u8> = std.sys.Fs.read("/gray.jxl") ?? Vec.new()
+        assert cjxl_frame_header_of(gray_out.view_of())?.encoding is .VarDCT
+        let gimg: jxl.DecodedImageF32 = jxl.decode_codestream_f32(gray_out.view_of())?
+        assert gimg.width == 2 && gimg.height == 2 && gimg.channels == 3
+    }
+}
