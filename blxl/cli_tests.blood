@@ -199,3 +199,47 @@ test "djxl_run print_read_bytes and allow_partial_files messages" {
         assert with_flag.contains("DecompressJxlToPackedPixelFile failed")
     }
 }
+
+test "djxl_run --num_threads caps workers, reports the thread count and validates the value" {
+    let data: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient_lossy.jxl")? }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let pool: u64 = std.tasks.Tasks.width()
+        std.sys.Fs.write("/in.jxl", data) ?? ()
+        // Default (-1) prints the machine default thread count.
+        assert djxl_run(["/in.jxl", "/default.npy"]) == 0
+        let default_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert default_err.contains("64 x 48, ")
+        assert default_err.contains(" MP/s, ${pool} threads.")
+        // libjxl prints the requested worker count (0 when multithreading is disabled).
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--num_threads=1", "/in.jxl", "/t1.npy"]) == 0
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains(" MP/s, 1 threads.")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--num_threads=4", "/in.jxl", "/t4.npy"]) == 0
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains(" MP/s, 4 threads.")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--num_threads=0", "/in.jxl", "/t0.npy"]) == 0
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains(" MP/s, 0 threads.")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--num_threads=1000", "/in.jxl", "/t1000.npy"]) == 0
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains(" MP/s, 1000 threads.")
+        // Every thread count decodes to identical pixels.
+        let d0: Vec<u8> = std.sys.Fs.read("/t0.npy") ?? Vec.new()
+        let d1: Vec<u8> = std.sys.Fs.read("/t1.npy") ?? Vec.new()
+        let d4: Vec<u8> = std.sys.Fs.read("/t4.npy") ?? Vec.new()
+        let d1000: Vec<u8> = std.sys.Fs.read("/t1000.npy") ?? Vec.new()
+        let ddef: Vec<u8> = std.sys.Fs.read("/default.npy") ?? Vec.new()
+        assert d0.len() > 0
+        assert d0.len() == d1.len() && d0.len() == d4.len() && d0.len() == d1000.len() && d0.len() == ddef.len()
+        for i in 0..d0.len() {
+            assert d0[i] == d1[i] && d0[i] == d4[i] && d0[i] == d1000[i] && d0[i] == ddef[i]
+        }
+        // Values below -1 are rejected and write nothing.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--num_threads=-2", "/in.jxl", "/bad.npy"]) == 1
+        let bad_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert bad_err.contains("Invalid flag value for --num_threads: must be -1, 0 or positive.")
+        assert bad_err.contains("Use '")
+        assert !(std.sys.Fs.exists("/bad.npy") ?? false)
+    }
+}

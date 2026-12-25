@@ -176,3 +176,51 @@ test "decode large vardct image through PoolTasks" {
         assert imgf.data.len() == 896 * 1080 * 3
     }
 }
+
+test "worker limit resolver maps num_threads against the pool width" {
+    assert effective_worker_limit(-1, 24) == 24
+    assert effective_worker_limit(-1, 1) == 1
+    assert effective_worker_limit(0, 24) == 1
+    assert effective_worker_limit(1, 24) == 1
+    assert effective_worker_limit(4, 24) == 4
+    assert effective_worker_limit(4, 2) == 2
+    assert effective_worker_limit(1000, 24) == 24
+    assert effective_worker_limit(4, 0) == 1
+    // The status line prints the requested worker count like libjxl (0 = no multithreading).
+    assert reported_threads(-1, 24) == 24
+    assert reported_threads(0, 24) == 0
+    assert reported_threads(1, 24) == 1
+    assert reported_threads(4, 24) == 4
+    assert reported_threads(1000, 24) == 1000
+}
+
+test "LimitedTasks caps Tasks.width without changing the pool width" {
+    provide { std.tasks.PoolTasks } {
+        let pool: u64 = std.tasks.Tasks.width()
+        assert pool >= 1
+        let one: u64 = provide { LimitedTasks(1) } { std.tasks.Tasks.width() }
+        assert one == 1
+        let four: u64 = provide { LimitedTasks(4) } { std.tasks.Tasks.width() }
+        assert four == std.num.min(4, pool)
+        let uncapped: u64 = provide { LimitedTasks(0) } { std.tasks.Tasks.width() }
+        assert uncapped == pool
+        assert std.tasks.Tasks.width() == pool
+    }
+}
+
+test "decode pixels match across num_threads limits on a VarDCT file" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/.reference/jxl-rs/jxl/resources/test/zoltan_tasi_unsplash.jxl")?
+        let jf: File = parse_jxl_file(data.view_of())?
+        let base: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions { num_threads: -1 })?
+        assert base.width == 896 && base.height == 1080 && base.data.len() == 896 * 1080 * 3
+        let limits: [i64; 4] = [0, 1, 2, 4]
+        for limit in limits {
+            let img: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions { num_threads: limit })?
+            assert img.width == base.width && img.height == base.height && img.data.len() == base.data.len()
+            for i in 0..base.data.len() {
+                assert img.data[i] == base.data[i]
+            }
+        }
+    }
+}

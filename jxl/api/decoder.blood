@@ -70,10 +70,41 @@ pub struct DecodeOptions {
     /// Return straight (unpremultiplied) color channels when the file's first alpha
     /// channel is marked associated (`JxlDecoderSetUnpremultiplyAlpha`).
     pub unpremultiply_alpha: bool = false,
+    /// Worker limit, matching libjxl's `--num_threads=N`: -1 = machine default, 0 = do not
+    /// use multithreading (1 worker), N > 0 = at most N workers.
+    pub num_threads: i64 = -1,
 }
 
 pub fn DecodeOptions.default() -> DecodeOptions {
     DecodeOptions {}
+}
+
+/// Effective worker cap for a `num_threads` value against a pool of `pool_width` workers:
+/// -1 = machine default (the pool width), 0 = no multithreading (1 worker), N > 0 = at most
+/// N workers, never more than the pool width.
+pub fn effective_worker_limit(num_threads: i64, pool_width: u64) -> u64 {
+    let pool: u64 = if pool_width == 0 { 1 } else { pool_width }
+    if num_threads < 0 { return pool }
+    if num_threads == 0 { return 1 }
+    let requested: u64 = num_threads.to_u64()
+    if requested > pool { pool } else { requested }
+}
+
+/// Worker count libjxl's djxl prints in its status line: the requested `num_threads`, or the
+/// machine default for -1 (0 when multithreading is disabled).
+pub fn reported_threads(num_threads: i64, pool_width: u64) -> u64 {
+    if num_threads < 0 { pool_width } else { num_threads.to_u64() }
+}
+
+/// `std.tasks.Tasks` wrapper that caps `width()` at `limit` workers (0 = no cap). It scopes a
+/// `--num_threads` limit to one decode without changing the process-wide pool width
+/// (`BLOOD_THREADS` still sizes the underlying pool).
+pub layer LimitedTasks(limit: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 {
+        let w: u64 = std.tasks.Tasks.width()
+        if limit == 0 { w } else if limit < w { limit } else { w }
+    }
+    ..
 }
 
 /// Minimum element count before a stage splits its work across `std.tasks` workers;
@@ -439,10 +470,16 @@ pub fn unpremultiply_alpha_image(move img: DecodedImageF32, color_channels: u64,
     img
 }
 
-/// Decodes a bare JPEG XL codestream with explicit options (currently only alpha
-/// unpremultiplication, matching libjxl's default `JxlDecoderSetUnpremultiplyAlpha(false)`).
+/// Decodes a bare JPEG XL codestream with explicit options (alpha unpremultiplication,
+/// matching libjxl's default `JxlDecoderSetUnpremultiplyAlpha(false)`, and a `num_threads`
+/// worker limit like `--num_threads`).
 pub fn decode_codestream_f32_with_options(data: [u8], options: DecodeOptions) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
-    let img: DecodedImageF32 = decode_codestream_f32(data)?
+    let img: DecodedImageF32 = if options.num_threads < 0 {
+        decode_codestream_f32(data)?
+    } else {
+        let limit: u64 = effective_worker_limit(options.num_threads, std.tasks.Tasks.width())
+        provide { LimitedTasks(limit) } { decode_codestream_f32(data)? }
+    }
     if !options.unpremultiply_alpha || !img.alpha_premultiplied { return img }
     let br: BitReader = BitReader.new(data)
     let file: FileHeader = read_file_header(mut br)?
