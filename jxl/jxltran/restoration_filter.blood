@@ -1,0 +1,313 @@
+namespace jxl
+
+// Ported from the reference jxltran RestorationFilter (ISO/IEC 18181-1 Annex G), including the
+// IEEE binary16 helpers and the decoder-effective defaults used by `--info` and `--gab-*`.
+// Sources: jxltran src/restoration_filter.cc, src/restoration_filter.h, src/operations.cc.
+
+pub const JXT_EPF_SHARP_ENTRIES: u64 = 8
+pub const JXT_GAB_DEF1: f32 = 1.1 * 0.104699568
+pub const JXT_GAB_DEF2: f32 = 1.1 * 0.055680538
+pub const JXT_GAB_SUM_MIN: f32 = -0.4
+pub const JXT_GAB_SUM_MAX: f32 = 2.0
+pub const JXT_GAB_SUM_SPAN: f32 = 2.4
+pub const JXT_GAB_SNAP_EPS: f32 = 1.5e-4
+pub const JXT_EPF_QUANT_MUL_IMPLICIT: f32 = 0.46
+pub const JXT_EPF_SIGMA_MODULAR_IMPLICIT: f32 = 1.0
+pub const JXT_EPF_PASS0_SIGMA_DEFAULT: f32 = 0.9
+pub const JXT_EPF_PASS2_SIGMA_DEFAULT: f32 = 6.5
+pub const JXT_EPF_BORDER_SAD_DEFAULT: f32 = 2.0 / 3.0
+pub const JXT_EPF_AMP_SNAP_EPS: f32 = 1.5e-4
+
+pub fn f16_bits_to_f32(h: u16) -> f32 {
+    let s: u32 = (h.to_u32() >> 15) & 1
+    let e: u32 = (h.to_u32() >> 10) & 0x1f
+    let m: u32 = h.to_u32() & 0x3ff
+    if e == 0 {
+        if m == 0 { return if s != 0 { -0.0 } else { 0.0 } }
+        let mut_m: u32 = m
+        let exp: i32 = -14
+        while (mut_m & 0x400) == 0 {
+            mut_m = mut_m << 1
+            exp -= 1
+        }
+        mut_m = mut_m & 0x3ff
+        let f: u32 = (s << 31) | ((exp + 127).to_u32() << 23) | (mut_m << 13)
+        return std.f32.from_bits(f)
+    }
+    if e == 31 {
+        if m == 0 { return if s != 0 { -std.f32.INFINITY } else { std.f32.INFINITY } }
+        return std.f32.NAN
+    }
+    let f: u32 = (s << 31) | ((e.to_i32() - 15 + 127).to_u32() << 23) | (m << 13)
+    std.f32.from_bits(f)
+}
+
+/// Truncating float32 → binary16 conversion (reference `FloatToF16Bits`).
+pub fn f32_to_f16_bits(value: f32) -> u16 {
+    let f: u32 = value.to_bits()
+    let s: u32 = (f >> 16) & 0x8000
+    let e: u32 = (f >> 23) & 0xff
+    let m: u32 = f & 0x7fffff
+    if e == 255 {
+        return (s | 0x7c00 | if m != 0 { 0x200 } else { 0 }).to_u16()
+    }
+    if e == 0 && m == 0 { return s.to_u16() }
+    let new_e: i32 = e.to_i32() - 127 + 15
+    if new_e <= 0 {
+        let mm: u32 = m | 0x800000
+        let shift: i32 = 1 - new_e
+        if shift > 24 { return s.to_u16() }
+        let sm: u32 = mm >> shift.to_u32()
+        return (s | (sm >> 13)).to_u16()
+    }
+    if new_e >= 31 { return (s | 0x7c00).to_u16() }
+    (s | (new_e.to_u32() << 10) | (m >> 13)).to_u16()
+}
+
+pub fn jxt_gab_pair_ok(w1: f32, w2: f32) -> bool {
+    (1.0f32 + (w1 + w2) * 4.0f32).abs() >= 1e-8f32
+}
+
+pub struct JxtRestorationFilter {
+    pub all_default: bool = false,
+    pub gab: bool = false,
+    pub gab_custom: bool = false,
+    pub gab_x_weight1: f32 = 0.0,
+    pub gab_x_weight2: f32 = 0.0,
+    pub gab_y_weight1: f32 = 0.0,
+    pub gab_y_weight2: f32 = 0.0,
+    pub gab_b_weight1: f32 = 0.0,
+    pub gab_b_weight2: f32 = 0.0,
+    pub epf_iters: u32 = 0,
+    pub epf_sharp_custom: bool = false,
+    pub epf_sharp_lut: [f32; 8] = [0.0; 8],
+    pub epf_weight_custom: bool = false,
+    pub epf_channel_scale: [f32; 3] = [0.0; 3],
+    pub epf_pass1_zeroflush: f32 = 0.0,
+    pub epf_pass2_zeroflush: f32 = 0.0,
+    pub epf_sigma_custom: bool = false,
+    pub epf_quant_mul: f32 = 0.0,
+    pub epf_pass0_sigma_scale: f32 = 0.0,
+    pub epf_pass2_sigma_scale: f32 = 0.0,
+    pub epf_border_sad_mul: f32 = 0.0,
+    pub epf_sigma_for_modular: f32 = 0.0,
+    pub extensions_mask: u64 = 0,
+    pub extension_counts: Vec<u64>,
+    pub extension_payloads: Vec<Vec<u8>>,
+}
+
+pub fn JxtRestorationFilter.default() -> JxtRestorationFilter {
+    JxtRestorationFilter { extension_counts: Vec.new(), extension_payloads: Vec.new() }
+}
+
+/// libjxl decoder defaults when the bitstream uses restoration !all_default with implicit
+/// gab/EPF defaults (reference `DefaultRestorationFilter`).
+pub fn default_jxt_restoration_filter(modular_frame: bool) -> JxtRestorationFilter {
+    let rf: JxtRestorationFilter = JxtRestorationFilter.default()
+    rf.all_default = false
+    rf.gab = true
+    rf.gab_custom = false
+    rf.epf_iters = if modular_frame { 0 } else { 2 }
+    rf.epf_sharp_custom = false
+    rf.epf_weight_custom = false
+    rf.epf_sigma_custom = false
+    if modular_frame { rf.epf_sigma_for_modular = 1.0 }
+    rf.extensions_mask = 0
+    rf
+}
+
+priv fn read_rf_extensions(mut br: BitReader, mut rf: JxtRestorationFilter) fails { Error } {
+    rf.extensions_mask = read_varint(mut br)?
+    if rf.extensions_mask == 0 { return }
+    let rem: u64 = rf.extensions_mask
+    let count: u64 = jxt_popcount64(rem)
+    for _ in 0..count {
+        rf.extension_counts.push(read_varint(mut br)?)
+    }
+    for bc in rf.extension_counts {
+        let bytes: Vec<u8> = Vec.filled((bc + 7) / 8, 0)
+        for i in 0..bc {
+            let bit: u64 = br.read(1)?
+            if bit != 0 {
+                bytes[i / 8] = bytes[i / 8] | (1u32 << (i % 8).to_u32()).to_u8()
+            }
+        }
+        rf.extension_payloads.push(bytes)
+    }
+}
+
+pub fn read_jxt_restoration_filter(mut br: BitReader, modular_frame: bool) -> JxtRestorationFilter fails { Error } {
+    let rf: JxtRestorationFilter = JxtRestorationFilter.default()
+    rf.all_default = br.read(1)? != 0
+    if rf.all_default { return rf }
+    rf.gab = br.read(1)? != 0
+    if rf.gab {
+        rf.gab_custom = br.read(1)? != 0
+        if rf.gab_custom {
+            rf.gab_x_weight1 = f16_bits_to_f32(br.read(16)?.to_u16())
+            rf.gab_x_weight2 = f16_bits_to_f32(br.read(16)?.to_u16())
+            if !jxt_gab_pair_ok(rf.gab_x_weight1, rf.gab_x_weight2) { fail Error.FloatNaNOrInf }
+            rf.gab_y_weight1 = f16_bits_to_f32(br.read(16)?.to_u16())
+            rf.gab_y_weight2 = f16_bits_to_f32(br.read(16)?.to_u16())
+            if !jxt_gab_pair_ok(rf.gab_y_weight1, rf.gab_y_weight2) { fail Error.FloatNaNOrInf }
+            rf.gab_b_weight1 = f16_bits_to_f32(br.read(16)?.to_u16())
+            rf.gab_b_weight2 = f16_bits_to_f32(br.read(16)?.to_u16())
+            if !jxt_gab_pair_ok(rf.gab_b_weight1, rf.gab_b_weight2) { fail Error.FloatNaNOrInf }
+        }
+    }
+    rf.epf_iters = br.read(2)?.to_u32()
+    if rf.epf_iters > 0 {
+        if !modular_frame {
+            rf.epf_sharp_custom = br.read(1)? != 0
+            if rf.epf_sharp_custom {
+                for i in 0..JXT_EPF_SHARP_ENTRIES {
+                    rf.epf_sharp_lut[i] = f16_bits_to_f32(br.read(16)?.to_u16())
+                }
+            }
+        }
+        rf.epf_weight_custom = br.read(1)? != 0
+        if rf.epf_weight_custom {
+            for i in 0..3 {
+                rf.epf_channel_scale[i] = f16_bits_to_f32(br.read(16)?.to_u16())
+            }
+            rf.epf_pass1_zeroflush = f16_bits_to_f32(br.read(16)?.to_u16())
+            rf.epf_pass2_zeroflush = f16_bits_to_f32(br.read(16)?.to_u16())
+        }
+        rf.epf_sigma_custom = br.read(1)? != 0
+        if rf.epf_sigma_custom {
+            if !modular_frame {
+                rf.epf_quant_mul = f16_bits_to_f32(br.read(16)?.to_u16())
+            }
+            rf.epf_pass0_sigma_scale = f16_bits_to_f32(br.read(16)?.to_u16())
+            rf.epf_pass2_sigma_scale = f16_bits_to_f32(br.read(16)?.to_u16())
+            rf.epf_border_sad_mul = f16_bits_to_f32(br.read(16)?.to_u16())
+        }
+        if modular_frame {
+            rf.epf_sigma_for_modular = f16_bits_to_f32(br.read(16)?.to_u16())
+            if rf.epf_sigma_for_modular < 1e-8f32 { fail Error.FloatNaNOrInf }
+        }
+    }
+    read_rf_extensions(mut br, mut rf)?
+    rf
+}
+
+/// Writes the loop filter bundle. Returns false (no write) when a gab kernel is near-singular
+/// or the modular sigma is invalid; callers report the error.
+pub fn write_jxt_restoration_filter(mut bw: BitWriter, modular_frame: bool, rf: JxtRestorationFilter) -> bool {
+    bw.write(if rf.all_default { 1 } else { 0 }, 1)
+    if rf.all_default { return true }
+    bw.write(if rf.gab { 1 } else { 0 }, 1)
+    if rf.gab {
+        bw.write(if rf.gab_custom { 1 } else { 0 }, 1)
+        if rf.gab_custom {
+            if !jxt_gab_pair_ok(rf.gab_x_weight1, rf.gab_x_weight2) || !jxt_gab_pair_ok(rf.gab_y_weight1, rf.gab_y_weight2) || !jxt_gab_pair_ok(rf.gab_b_weight1, rf.gab_b_weight2) {
+                return false
+            }
+            bw.write(f32_to_f16_bits(rf.gab_x_weight1).to_u64(), 16)
+            bw.write(f32_to_f16_bits(rf.gab_x_weight2).to_u64(), 16)
+            bw.write(f32_to_f16_bits(rf.gab_y_weight1).to_u64(), 16)
+            bw.write(f32_to_f16_bits(rf.gab_y_weight2).to_u64(), 16)
+            bw.write(f32_to_f16_bits(rf.gab_b_weight1).to_u64(), 16)
+            bw.write(f32_to_f16_bits(rf.gab_b_weight2).to_u64(), 16)
+        }
+    }
+    bw.write((rf.epf_iters & 3).to_u64(), 2)
+    if rf.epf_iters > 0 {
+        if !modular_frame {
+            bw.write(if rf.epf_sharp_custom { 1 } else { 0 }, 1)
+            if rf.epf_sharp_custom {
+                for i in 0..JXT_EPF_SHARP_ENTRIES {
+                    bw.write(f32_to_f16_bits(rf.epf_sharp_lut[i]).to_u64(), 16)
+                }
+            }
+        }
+        bw.write(if rf.epf_weight_custom { 1 } else { 0 }, 1)
+        if rf.epf_weight_custom {
+            for i in 0..3 {
+                bw.write(f32_to_f16_bits(rf.epf_channel_scale[i]).to_u64(), 16)
+            }
+            bw.write(f32_to_f16_bits(rf.epf_pass1_zeroflush).to_u64(), 16)
+            bw.write(f32_to_f16_bits(rf.epf_pass2_zeroflush).to_u64(), 16)
+        }
+        bw.write(if rf.epf_sigma_custom { 1 } else { 0 }, 1)
+        if rf.epf_sigma_custom {
+            if !modular_frame {
+                bw.write(f32_to_f16_bits(rf.epf_quant_mul).to_u64(), 16)
+            }
+            bw.write(f32_to_f16_bits(rf.epf_pass0_sigma_scale).to_u64(), 16)
+            bw.write(f32_to_f16_bits(rf.epf_pass2_sigma_scale).to_u64(), 16)
+            bw.write(f32_to_f16_bits(rf.epf_border_sad_mul).to_u64(), 16)
+        }
+        if modular_frame {
+            if rf.epf_sigma_for_modular < 1e-8f32 { return false }
+            bw.write(f32_to_f16_bits(rf.epf_sigma_for_modular).to_u64(), 16)
+        }
+    }
+    write_jxt_varint(mut bw, rf.extensions_mask)
+    if rf.extensions_mask != 0 {
+        for c in rf.extension_counts { write_jxt_varint(mut bw, c) }
+        let pi: u64 = 0
+        for bc in rf.extension_counts {
+            let bytes: Vec<u8> = rf.extension_payloads[pi]
+            for i in 0..bc {
+                let byte32: u32 = bytes[i / 8].to_u32()
+                let bit: u64 = ((byte32 >> (i % 8).to_u32()) & 1).to_u64()
+                bw.write(bit, 1)
+            }
+            pi += 1
+        }
+    }
+    true
+}
+
+/// Effective gab weights (w1x, w2x, w1y, w2y, w1b, w2b) for `--info gab_effective`.
+priv fn jxt_gab_effective_weights6(modular_encoding: bool, restoration_all_default: bool, rf: JxtRestorationFilter) -> [f32; 6] {
+    let eff: JxtRestorationFilter = if restoration_all_default { default_jxt_restoration_filter(modular_encoding) } else { rf }
+    let out: [f32; 6] = [0.0; 6]
+    if !eff.gab { return out }
+    if !eff.gab_custom {
+        out[0] = JXT_GAB_DEF1
+        out[1] = JXT_GAB_DEF2
+        out[2] = JXT_GAB_DEF1
+        out[3] = JXT_GAB_DEF2
+        out[4] = JXT_GAB_DEF1
+        out[5] = JXT_GAB_DEF2
+        return out
+    }
+    out[0] = eff.gab_x_weight1
+    out[1] = eff.gab_x_weight2
+    out[2] = eff.gab_y_weight1
+    out[3] = eff.gab_y_weight2
+    out[4] = eff.gab_b_weight1
+    out[5] = eff.gab_b_weight2
+    out
+}
+
+/// Effective EPF amplitude for `--info epf_amp_effective`; None when EPF is off.
+priv fn jxt_epf_effective_amplitude_for_info(modular_encoding: bool, restoration_all_default: bool, rf: JxtRestorationFilter) -> Option<f32> {
+    let eff: JxtRestorationFilter = if restoration_all_default { default_jxt_restoration_filter(modular_encoding) } else { rf }
+    let it: u32 = if eff.epf_iters > 3 { 3 } else { eff.epf_iters }
+    if it == 0 { return .None }
+    if modular_encoding { return .Some(eff.epf_sigma_for_modular) }
+    if !eff.epf_sigma_custom { return .Some(JXT_EPF_QUANT_MUL_IMPLICIT) }
+    .Some(eff.epf_quant_mul)
+}
+
+/// Effective EPF sharpness uniformity for `--info epf_uniform_effective`.
+pub fn jxt_epf_sharp_uniformity_for_info(restoration_all_default: bool, rf: JxtRestorationFilter) -> f32 {
+    let eff: JxtRestorationFilter = if restoration_all_default { default_jxt_restoration_filter(false) } else { rf }
+    if eff.epf_iters == 0 { return 0.0 }
+    if !eff.epf_sharp_custom { return 0.0 }
+    let t: f32 = eff.epf_sharp_lut[0]
+    if t < 0.0 { return 0.0 }
+    if t > 1.0 { return 1.0 }
+    t
+}
+
+/// Effective EPF iteration count for `--info epf_iters`.
+pub fn jxt_epf_iters_effective_for_info(fh: JxtFrameHeader) -> u32 {
+    if fh.restoration.all_default {
+        return if fh.encoding == 1 { 0 } else { 2 }
+    }
+    fh.restoration.epf_iters
+}

@@ -1,0 +1,264 @@
+namespace jxl
+
+// General ISOBMFF box list for jxltran: keeps every box verbatim (including the
+// `JXL ` signature and `brob` wrappers) together with the codestream fragment mapping.
+// Ported from the reference jxltran sources src/box.cc and src/box.h.
+
+pub const KIND_BARE: u32 = 0
+pub const KIND_JXLC: u32 = 1
+pub const KIND_JXLP: u32 = 2
+
+/// One BMFF box. `raw` holds the exact input bytes (header + payload) when the box came from
+/// an input file, so unmodified boxes round-trip byte-for-byte; `payload` is the parsed payload
+/// (for `jxlp`, including the 4-byte counter).
+pub struct Box {
+    pub box_type: [u8; 4],
+    pub payload: Vec<u8>,
+    pub raw: Vec<u8>,
+    pub header_bytes: u64,
+    pub offset: u64,
+    pub size: u64,
+}
+
+/// Errors from parse_box_file.
+@derive(Copy)
+pub enum JxtBoxError {
+    InvalidSignature,
+    InvalidBox,
+}
+
+/// Maps a codestream byte range to the file payload that carries it.
+@derive(Copy)
+pub struct CodestreamFragment {
+    pub kind: u32,
+    pub jxlp_counter: u32,
+    pub jxlp_is_last: bool,
+    pub codestream_start: u64,
+    pub codestream_end: u64,
+    pub file_payload_start: u64,
+    pub file_payload_end: u64,
+}
+
+/// A parsed input JXL file: container boxes (empty for bare input) and the logical codestream.
+pub struct BoxFile {
+    pub is_container: bool,
+    pub boxes: Vec<Box>,
+    pub codestream: Vec<u8>,
+    pub fragments: Vec<CodestreamFragment>,
+    pub has_ftyp: bool,
+    pub ftyp_payload: Vec<u8>,
+}
+
+pub fn Box.new(box_type: [u8; 4], move payload: Vec<u8>) -> Box {
+    let size: u64 = 8 + payload.len()
+    Box { box_type, payload, raw: Vec.new(), header_bytes: 8, offset: 0, size }
+}
+
+pub fn Box.type_is(b: Box, name: str) -> bool {
+    box_type_str(b.box_type) == name
+}
+
+pub fn Box.clone_box(b: Box) -> Box {
+    Box {
+        box_type: b.box_type,
+        payload: b.payload.clone(),
+        raw: b.raw.clone(),
+        header_bytes: b.header_bytes,
+        offset: b.offset,
+        size: b.size,
+    }
+}
+
+/// Replaces a box's payload (clears the verbatim source bytes).
+pub fn Box.set_payload(mut b: Box, move payload: Vec<u8>) {
+    b.payload = payload
+    b.raw = Vec.new()
+    b.size = 8 + b.payload.len()
+}
+
+/// Serializes a box to BMFF bytes (reference `SerializeBox`: always rebuilt from type + payload).
+pub fn write_box(b: Box) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b.payload.len() + 8)
+    let total: u64 = b.payload.len() + 8
+    if total <= 0xffff_ffff {
+        push_be32(mut out, total.to_u32())
+        for x in b.box_type { out.push(x) }
+    } else {
+        push_be32(mut out, 1)
+        for x in b.box_type { out.push(x) }
+        push_be64(mut out, total + 8)
+    }
+    out.push_bytes(b.payload.view_of())
+    out
+}
+
+/// Serializes a box with an explicit payload, ignoring `raw`.
+pub fn write_box_payload(box_type: [u8; 4], payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(payload.len() + 8)
+    let total: u64 = payload.len() + 8
+    if total <= 0xffff_ffff {
+        push_be32(mut out, total.to_u32())
+        for x in box_type { out.push(x) }
+    } else {
+        push_be32(mut out, 1)
+        for x in box_type { out.push(x) }
+        push_be64(mut out, total + 8)
+    }
+    out.push_bytes(payload)
+    out
+}
+
+pub fn box_file_signature() -> Vec<u8> {
+    write_box_payload(box_type_from_str("JXL "), [0x0d, 0x0a, 0x87, 0x0a])
+}
+
+/// Minimal `ftyp` box: major brand `jxl `, minor version 0, one compatible brand `jxl `.
+pub fn ftyp_default() -> Vec<u8> {
+    let payload: Vec<u8> = Vec.with_capacity(12)
+    payload.push_bytes([0x6a, 0x78, 0x6c, 0x20, 0, 0, 0, 0, 0x6a, 0x78, 0x6c, 0x20])
+    write_box_payload(box_type_from_str("ftyp"), payload.view_of())
+}
+
+/// Rebuilds the `ftyp` payload with major brand `jxl `, minor version 0 and the original
+/// compatible brands (used when a codestream rewrite rebuilds the container).
+pub fn ftyp_rebuilt_payload(original_payload: [u8]) -> Vec<u8> {
+    let payload: Vec<u8> = Vec.with_capacity(12)
+    payload.push_bytes([0x6a, 0x78, 0x6c, 0x20, 0, 0, 0, 0])
+    if original_payload.len() > 8 {
+        payload.push_bytes(original_payload[8..original_payload.len()])
+    } else {
+        payload.push_bytes([0x6a, 0x78, 0x6c, 0x20])
+    }
+    payload
+}
+
+/// Parses a JXL file (bare codestream or ISOBMFF container) into its boxes and codestream.
+pub fn parse_box_file(data: [u8]) -> BoxFile fails { JxtBoxError } {
+    if is_bare_codestream(data) {
+        let cs: Vec<u8> = Vec.with_capacity(data.len())
+        cs.push_bytes(data)
+        let frags: Vec<CodestreamFragment> = Vec.new()
+        frags.push(CodestreamFragment {
+            kind: KIND_BARE,
+            jxlp_counter: 0,
+            jxlp_is_last: true,
+            codestream_start: 0,
+            codestream_end: data.len(),
+            file_payload_start: 0,
+            file_payload_end: data.len(),
+        })
+        return BoxFile {
+            is_container: false,
+            boxes: Vec.new(),
+            codestream: cs,
+            fragments: frags,
+            has_ftyp: false,
+            ftyp_payload: Vec.new(),
+        }
+    }
+    if !is_container(data) { fail JxtBoxError.InvalidSignature }
+    let boxes: Vec<Box> = Vec.new()
+    let pos: u64 = 0
+    let has_ftyp: bool = false
+    let ftyp_payload: Vec<u8> = Vec.new()
+    while pos < data.len() {
+        if data.len() - pos < 8 { fail JxtBoxError.InvalidBox }
+        let size32: u32 = read_be32(data, pos)
+        let ty: [u8; 4] = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]
+        let header_len: u64 = if size32 == 1 { 16 } else { 8 }
+        let size: u64 = if size32 == 0 {
+            data.len() - pos
+        } else if size32 == 1 {
+            if data.len() - pos < 16 { fail JxtBoxError.InvalidBox }
+            read_be64(data, pos + 8)
+        } else {
+            size32.to_u64()
+        }
+        if size < header_len { fail JxtBoxError.InvalidBox }
+        let payload_len: u64 = size - header_len
+        let payload_start: u64 = pos + header_len
+        if payload_start + payload_len > data.len() { fail JxtBoxError.InvalidBox }
+        let payload: Vec<u8> = Vec.with_capacity(payload_len)
+        payload.push_bytes(data[payload_start..payload_start + payload_len])
+        let raw: Vec<u8> = Vec.with_capacity(size)
+        raw.push_bytes(data[pos..pos + size])
+        boxes.push(Box {
+            box_type: ty,
+            payload,
+            raw,
+            header_bytes: header_len,
+            offset: pos,
+            size,
+        })
+        if box_type_is(ty, "ftyp") && !has_ftyp {
+            has_ftyp = true
+            ftyp_payload.push_bytes(data[payload_start..payload_start + payload_len])
+        }
+        pos += size
+    }
+
+    // Logical codestream: every jxlc payload in file order, then jxlp payloads in counter order.
+    let codestream: Vec<u8> = Vec.new()
+    let jxlc_list: Vec<u64> = Vec.new()
+    let jxlp_indices: Vec<u64> = Vec.new()
+    for i in 0..boxes.len() {
+        if boxes[i].type_is("jxlc") { jxlc_list.push(i) }
+        if boxes[i].type_is("jxlp") { jxlp_indices.push(i) }
+    }
+    // Sort jxlp indices by counter (stable for equal counters).
+    let sorted: Vec<u64> = Vec.with_capacity(jxlp_indices.len())
+    for idx in jxlp_indices { sorted.push(idx) }
+    sorted.sort_by { a, b => {
+        let ca: u32 = jxlp_counter_of(boxes[a].payload.view_of())
+        let cb: u32 = jxlp_counter_of(boxes[b].payload.view_of())
+        ca.cmp(cb)
+    } }
+
+    let fragments: Vec<CodestreamFragment> = Vec.new()
+    for i in 0..boxes.len() {
+        if !boxes[i].type_is("jxlc") { continue }
+        let p = boxes[i].payload.view_of()
+        let start: u64 = codestream.len()
+        codestream.push_bytes(p)
+        fragments.push(CodestreamFragment {
+            kind: KIND_JXLC,
+            jxlp_counter: 0,
+            jxlp_is_last: false,
+            codestream_start: start,
+            codestream_end: codestream.len(),
+            file_payload_start: boxes[i].offset + boxes[i].header_bytes,
+            file_payload_end: boxes[i].offset + boxes[i].offset + 0 + boxes[i].size,
+        })
+    }
+    for i in 0..sorted.len() {
+        let idx: u64 = sorted[i]
+        let p = boxes[idx].payload.view_of()
+        if p.len() < 4 { fail JxtBoxError.InvalidBox }
+        let start: u64 = codestream.len()
+        codestream.push_bytes(p[4..p.len()])
+        let raw_counter: u32 = read_be32(p, 0)
+        fragments.push(CodestreamFragment {
+            kind: KIND_JXLP,
+            jxlp_counter: raw_counter & 0x7fff_ffff,
+            jxlp_is_last: (raw_counter & 0x8000_0000) != 0,
+            codestream_start: start,
+            codestream_end: codestream.len(),
+            file_payload_start: boxes[idx].offset + boxes[idx].header_bytes + 4,
+            file_payload_end: boxes[idx].offset + boxes[idx].size,
+        })
+    }
+    if jxlc_list.len() == 0 && sorted.len() == 0 { fail JxtBoxError.InvalidBox }
+    BoxFile { is_container: true, boxes, codestream, fragments, has_ftyp, ftyp_payload }
+}
+
+/// The 31-bit jxlp counter stored in a jxlp payload (0 when the payload is too short).
+pub fn jxlp_counter_of(payload: [u8]) -> u32 {
+    if payload.len() < 4 { return 0 }
+    read_be32(payload, 0) & 0x7fff_ffff
+}
+
+/// True when a jxlp payload's high bit marks it as the last partial codestream box.
+pub fn jxlp_is_last_of(payload: [u8]) -> bool {
+    if payload.len() < 4 { return false }
+    (read_be32(payload, 0) & 0x8000_0000) != 0
+}

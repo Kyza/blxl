@@ -1,0 +1,1094 @@
+namespace jxl
+
+// Command line parser for the jxltran CLI.
+// Ported from the reference jxltran sources src/cmdline.cc (CommandLineParser::Parse),
+// src/cmdline.h and src/jxltran.cc option parsing.
+
+
+/// Splits `s` on single-byte `sep` (no empty trailing element).
+pub fn jxt_split(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == sep {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+pub fn jxt_eprintln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+pub fn jxt_eprint(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(s).view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn jxt_print_stdout(s: str) needs { std.sys.Stdio } {
+    let _: bool = jxt_write_stdout(s)
+}
+
+/// Prints the help text: "Usage: <argv0>" followed by the captured body.
+pub fn jxt_print_help(argv0: str, body: str) needs { std.sys.Stdio } {
+    let _: bool = jxt_write_stdout("Usage: ${argv0}${body}")
+}
+
+pub fn jxt_argv0() -> str needs { std.sys.Env } {
+    match std.os.argv0_bytes() {
+        .Some(b) => try { std.bytes.to_str(b.view_of())? } catch { std.Malformed { .. } => "jxltran" },
+        .None => "jxltran",
+    }
+}
+
+priv fn jxt_flag_inline_error(name: str) -> () needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("--${name} didn't expect any argument passed to it.")
+}
+
+priv fn jxt_take_value(args: [str], i: u64, arg: str, has_inline: bool, inline: str) -> Option<str> needs { std.sys.Stdio } {
+    if has_inline { return .Some(inline.clone()) }
+    if i + 1 >= args.len() {
+        std.sys.Stdio.eprintln("${arg} expected an argument but none passed.")
+        return .None
+    }
+    .Some(args[i + 1].clone())
+}
+
+/// Parses a 4-char box type list (`exif,xmp,...`). Returns None on error after printing.
+/// Returns the next comma-separated token from `s` starting at `p`: (token, next offset, was last).
+priv fn jxt_next_comma_token(s: str, p: u64) -> (str, u64, bool) {
+    let comma: i64 = -1
+    for k in p..s.len() {
+        if s.byte(k) == ',' && comma < 0 { comma = k.to_i64() }
+    }
+    let end: u64 = if comma >= 0 { comma.to_u64() } else { s.len() }
+    let tok: str = s[p..end].clone()
+    if comma < 0 { return (tok, s.len(), true) }
+    (tok, end + 1, false)
+}
+
+pub fn jxt_parse_box_type_list(s: str) -> Option<Vec<[u8; 4]>> needs { std.sys.Stdio } {
+    let out: Vec<[u8; 4]> = Vec.new()
+    let p: u64 = 0
+    while p < s.len() {
+        let (tok, next_p, done) = jxt_next_comma_token(s, p)
+        if tok.len() == 0 { break }
+        let parsed: Option<[u8; 4]> = jxt_parse_box_type(tok)
+        if parsed is .None { return .None }
+        out.push(parsed ?? [0, 0, 0, 0])
+        if done { break }
+        p = next_p
+    }
+    .Some(out)
+}
+
+/// Maps a friendly box type name or raw 4-char type to 4 bytes. Prints the reference error.
+pub fn jxt_parse_box_type(tok: str) -> Option<[u8; 4]> needs { std.sys.Stdio } {
+    if tok == "exif" { return .Some(box_type_from_str("Exif")) }
+    if tok == "xmp" { return .Some(box_type_from_str("xml ")) }
+    if tok == "jumbf" { return .Some(box_type_from_str("jumb")) }
+    if tok == "jumb" { return .Some(box_type_from_str("jumb")) }
+    if tok == "jbrd" { return .Some(box_type_from_str("jbrd")) }
+    if tok == "jxlc" { return .Some(box_type_from_str("jxlc")) }
+    if tok == "jxlp" { return .Some(box_type_from_str("jxlp")) }
+    if tok == "jxli" { return .Some(box_type_from_str("jxli")) }
+    if tok == "jxll" { return .Some(box_type_from_str("jxll")) }
+    if tok == "brob" { return .Some(box_type_from_str("brob")) }
+    if tok == "ftyp" { return .Some(box_type_from_str("ftyp")) }
+    if tok.len() == 4 { return .Some(box_type_from_str(tok)) }
+    std.sys.Stdio.eprintln("Unknown box type '${tok}'")
+    .None
+}
+
+/// Parses a strip flag value into a bit mask. Prints the reference error.
+pub fn jxt_parse_strip(s: str) -> Option<u32> needs { std.sys.Stdio } {
+    let mask: u32 = 0
+    let p: u64 = 0
+    while p < s.len() {
+        let (tok, next_p, done) = jxt_next_comma_token(s, p)
+        if tok == "exif" {
+            mask = mask | JXT_STRIP_EXIF
+        } else if tok == "xmp" {
+            mask = mask | JXT_STRIP_XMP
+        } else if tok == "jumbf" {
+            mask = mask | JXT_STRIP_JUMBF
+        } else if tok == "jbrd" {
+            mask = mask | JXT_STRIP_JBRD
+        } else if tok == "all" {
+            return .Some(JXT_STRIP_ALL)
+        } else {
+            std.sys.Stdio.eprintln("Unknown --strip type '${tok}'. Expected: exif, xmp, jumbf, jbrd, all")
+            return .None
+        }
+        if done { break }
+        p = next_p
+    }
+    .Some(mask)
+}
+
+/// Parses `--set-frame-blends` (reference ParseSetFrameBlendsArg).
+pub fn jxt_parse_set_frame_blends(s: str) -> Option<Vec<JxtFrameBlendOverride>> needs { std.sys.Stdio } {
+    let out: Vec<JxtFrameBlendOverride> = Vec.new()
+    if s.len() == 0 {
+        std.sys.Stdio.eprintln("jxltran: --set-frame-blends expects INDEX:MODE[,FIELD=VAL...] entries\n    (comma-separated frames; optional alpha=, clamp=, source=, target= per frame)")
+        return .None
+    }
+    let p: u64 = 0
+    while p < s.len() {
+        while p < s.len() && (s.byte(p) == ' ' || s.byte(p) == '\t') { p += 1 }
+        if p >= s.len() { break }
+        let fstart: u64 = p
+        while p < s.len() && s.byte(p) >= '0' && s.byte(p) <= '9' { p += 1 }
+        if p == fstart {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-blends: expected frame index near '${s[fstart..s.len()]}'")
+            return .None
+        }
+        let fi: Option<u64> = parse_u64_opt(s[fstart..p])
+        if fi is .None || (fi ?? 0) > 0xffffffff {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-blends: frame index out of range near '${s[fstart..s.len()]}'")
+            return .None
+        }
+        while p < s.len() && (s.byte(p) == ' ' || s.byte(p) == '\t') { p += 1 }
+        if p >= s.len() || s.byte(p) != ':' {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-blends: expected ':' after frame index near '${s[p..s.len()]}'")
+            return .None
+        }
+        p += 1
+        while p < s.len() && (s.byte(p) == ' ' || s.byte(p) == '\t') { p += 1 }
+        let mode_start: u64 = p
+        while p < s.len() {
+            let c: u8 = s.byte(p)
+            if c == ',' || c == ' ' || c == '\t' { break }
+            p += 1
+        }
+        if p == mode_start {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-blends: missing blend mode after ':'")
+            return .None
+        }
+        let mode_tok: str = s[mode_start..p]
+        let mode: Option<u32> = jxt_parse_blend_mode_token(mode_tok)
+        if mode is .None { return .None }
+        let o: JxtFrameBlendOverride = JxtFrameBlendOverride { frame_index: (fi ?? 0), mode: mode ?? 0 }
+        let done_frame: bool = false
+        while !done_frame {
+            while p < s.len() && (s.byte(p) == ' ' || s.byte(p) == '\t') { p += 1 }
+            if p >= s.len() {
+                out.push(o)
+                done_frame = true
+                break
+            }
+            if s.byte(p) == ',' {
+                if p + 1 < s.len() && jxt_looks_like_frame_index_colon(s, p + 1) {
+                    p += 1
+                    out.push(o)
+                    done_frame = true
+                    break
+                }
+                p += 1
+                continue
+            }
+            if jxt_looks_like_frame_index_colon(s, p) {
+                out.push(o)
+                done_frame = true
+                break
+            }
+            let key_start: u64 = p
+            while p < s.len() {
+                let c: u8 = s.byte(p)
+                if c == '=' || c == ',' || c == ' ' || c == '\t' { break }
+                p += 1
+            }
+            if p >= s.len() || s.byte(p) != '=' {
+                std.sys.Stdio.eprintln("jxltran: --set-frame-blends: expected key=value near '${s[key_start..s.len()]}'")
+                return .None
+            }
+            let key: str = s[key_start..p]
+            p += 1
+            let val_start: u64 = p
+            while p < s.len() {
+                let c: u8 = s.byte(p)
+                if c == ',' || c == ' ' || c == '\t' { break }
+                p += 1
+            }
+            if p == val_start {
+                std.sys.Stdio.eprintln("jxltran: --set-frame-blends: empty value for key '${key}'")
+                return .None
+            }
+            let val: str = s[val_start..p]
+            if !jxt_apply_blend_kv(mut o, key, val) { return .None }
+        }
+    }
+    if out.len() == 0 {
+        std.sys.Stdio.eprintln("jxltran: --set-frame-blends needs at least one entry")
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn jxt_looks_like_frame_index_colon(s: str, start: u64) -> bool {
+    let p: u64 = start
+    while p < s.len() && (s.byte(p) == ' ' || s.byte(p) == '\t') { p += 1 }
+    if p >= s.len() { return false }
+    let d0: u64 = p
+    while p < s.len() && s.byte(p) >= '0' && s.byte(p) <= '9' { p += 1 }
+    if p == d0 { return false }
+    while p < s.len() && (s.byte(p) == ' ' || s.byte(p) == '\t') { p += 1 }
+    p < s.len() && s.byte(p) == ':'
+}
+
+pub fn jxt_parse_blend_mode_token(tok: str) -> Option<u32> needs { std.sys.Stdio } {
+    let num: Option<u64> = parse_u64_opt(tok)
+    if num is .Some(v) {
+        if v <= 4 { return .Some(v.to_u32()) }
+        std.sys.Stdio.eprintln("jxltran: blend mode must be 0–4 or a slug (replace, add, …), got '${tok}'")
+        return .None
+    }
+    if tok == "replace" { return .Some(0) }
+    if tok == "add" { return .Some(1) }
+    if tok == "blend" { return .Some(2) }
+    if tok == "alpha_weighted_add" { return .Some(3) }
+    if tok == "mul" { return .Some(4) }
+    std.sys.Stdio.eprintln("jxltran: unknown blend mode '${tok}' (use 0–4 or replace|add|blend|alpha_weighted_add|mul)")
+    .None
+}
+
+priv fn jxt_apply_blend_kv(mut o: JxtFrameBlendOverride, key: str, val: str) -> bool needs { std.sys.Stdio } {
+    if key == "alpha" {
+        let v: Option<u64> = parse_u64_opt(val)
+        if v is .None || (v ?? 0) > 0xffffffff {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-blends: alpha= expects a non-negative integer, got '${val}'")
+            return false
+        }
+        o.set_alpha = true
+        o.alpha = (v ?? 0).to_u32()
+        return true
+    }
+    if key == "clamp" {
+        let b: bool = false
+        if val == "1" || val == "true" || val == "yes" {
+            b = true
+        } else if val == "0" || val == "false" || val == "no" {
+            b = false
+        } else {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-blends: clamp= expects 0|1|true|false|yes|no, got '${val}'")
+            return false
+        }
+        o.set_clamp = true
+        o.clamp = b
+        return true
+    }
+    if key == "source" {
+        let v: Option<u64> = parse_u64_opt(val)
+        if v is .None || (v ?? 0) > 0xffffffff {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-blends: source= expects an integer, got '${val}'")
+            return false
+        }
+        o.set_source = true
+        o.source = (v ?? 0).to_u32()
+        return true
+    }
+    if key == "target" || key == "save_as_reference" {
+        let v: Option<u64> = parse_u64_opt(val)
+        if v is .None {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-blends: target= expects an integer 0–3, got '${val}'")
+            return false
+        }
+        if (v ?? 0) > 3 {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-blends: target= must be in range 0–3")
+            return false
+        }
+        o.set_target = true
+        o.target = (v ?? 0).to_u32()
+        return true
+    }
+    std.sys.Stdio.eprintln("jxltran: --set-frame-blends: unknown field '${key}' (use alpha=, clamp=, source=, target=)")
+    false
+}
+
+/// Parses `--set-frame-durations` (INDEX:TICKS,...).
+pub fn jxt_parse_set_frame_durations(s: str) -> Option<Vec<JxtFrameDuration>> needs { std.sys.Stdio } {
+    let out: Vec<JxtFrameDuration> = Vec.new()
+    if s.len() == 0 {
+        std.sys.Stdio.eprintln("jxltran: --set-frame-durations expects INDEX:TICKS pairs (comma-separated)")
+        return .None
+    }
+    for item in jxt_split(s, ',') {
+        let t: str = item.trim()
+        if t.len() == 0 { continue }
+        let colon: i64 = -1
+        for k in 0..t.len() {
+            if t.byte(k) == ':' && colon < 0 { colon = k.to_i64() }
+        }
+        if colon < 0 {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-durations: expected ':' after frame index near '${t}'")
+            return .None
+        }
+        let fi: Option<u64> = parse_u64_opt(t[0..colon.to_u64()])
+        if fi is .None {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-durations: expected frame index near '${t}'")
+            return .None
+        }
+        let ticks: Option<u64> = parse_u64_opt(t[colon.to_u64() + 1..t.len()])
+        if ticks is .None {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-durations: missing tick count after ':'")
+            return .None
+        }
+        if (ticks ?? 0) > 0xffffffff {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-durations: duration out of uint32 range")
+            return .None
+        }
+        out.push(JxtFrameDuration { frame_index: fi ?? 0, ticks: (ticks ?? 0).to_u32() })
+    }
+    if out.len() == 0 {
+        std.sys.Stdio.eprintln("jxltran: --set-frame-durations needs at least one pair")
+        return .None
+    }
+    .Some(out)
+}
+
+pub fn hex_nibble(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_i32() }
+    if c >= 'a' && c <= 'f' { return (10 + c - 'a').to_i32() }
+    if c >= 'A' && c <= 'F' { return (10 + c - 'A').to_i32() }
+    -1
+}
+
+/// Parses `--set-frame-names` (INDEX:VALUE,...). VALUE is even-length hex, a bare literal, or
+/// a double-quoted literal; `INDEX:` alone clears.
+pub fn jxt_parse_set_frame_names(s: str) -> Option<Vec<JxtFrameName>> needs { std.sys.Stdio } {
+    let out: Vec<JxtFrameName> = Vec.new()
+    if s.len() == 0 {
+        std.sys.Stdio.eprintln("jxltran: --set-frame-names expects INDEX:VALUE pairs (comma-separated); VALUE is an even-length hex string (UTF-8 bytes, same as --info name_hex=), a literal UTF-8 run when it is not even-length all-hex, or a double-quoted literal (spaces, commas, hex-like ASCII, …; use \\\" and \\\\ inside quotes); use INDEX: alone to clear the name")
+        return .None
+    }
+    let p: u64 = 0
+    while p < s.len() {
+        while p < s.len() && (s.byte(p) == ' ' || s.byte(p) == '\t') { p += 1 }
+        if p >= s.len() { break }
+        let fstart: u64 = p
+        while p < s.len() && s.byte(p) >= '0' && s.byte(p) <= '9' { p += 1 }
+        if p == fstart {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-names: expected frame index near '${s[fstart..s.len()]}'")
+            return .None
+        }
+        let fi: Option<u64> = parse_u64_opt(s[fstart..p])
+        if fi is .None {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-names: frame index out of range near '${s[fstart..s.len()]}'")
+            return .None
+        }
+        while p < s.len() && (s.byte(p) == ' ' || s.byte(p) == '\t') { p += 1 }
+        if p >= s.len() || s.byte(p) != ':' {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-names: expected ':' after frame index near '${s[p..s.len()]}'")
+            return .None
+        }
+        p += 1
+        while p < s.len() && (s.byte(p) == ' ' || s.byte(p) == '\t') { p += 1 }
+        let name: Vec<u8> = Vec.new()
+        if p < s.len() && s.byte(p) == '"' {
+            p += 1
+            loop {
+                if p >= s.len() {
+                    std.sys.Stdio.eprintln("jxltran: --set-frame-names: unterminated quoted value in '${s}'")
+                    return .None
+                }
+                if s.byte(p) == '"' {
+                    p += 1
+                    break
+                }
+                if s.byte(p) == '\\' && p + 1 < s.len() {
+                    p += 1
+                    name.push(s.byte(p))
+                    p += 1
+                    continue
+                }
+                name.push(s.byte(p))
+                p += 1
+            }
+        } else {
+            let tok_start: u64 = p
+            while p < s.len() && s.byte(p) != ',' { p += 1 }
+            let tok_end: u64 = p
+            while tok_end > tok_start && (s.byte(tok_end - 1) == ' ' || s.byte(tok_end - 1) == '\t') { tok_end -= 1 }
+            let len: u64 = tok_end - tok_start
+            if len > 0 {
+                let all_hex: bool = true
+                for k in 0..len {
+                    if hex_nibble(s.byte(tok_start + k)) < 0 { all_hex = false }
+                }
+                if all_hex && (len % 2) == 0 {
+                    let k: u64 = 0
+                    while k < len {
+                        let hi: i32 = hex_nibble(s.byte(tok_start + k))
+                        let lo: i32 = hex_nibble(s.byte(tok_start + k + 1))
+                        name.push(((hi << 4) | lo).to_u8())
+                        k += 2
+                    }
+                } else {
+                    for k in 0..len { name.push(s.byte(tok_start + k)) }
+                }
+            }
+        }
+        out.push(JxtFrameName { frame_index: fi ?? 0, name })
+        while p < s.len() && (s.byte(p) == ' ' || s.byte(p) == '\t') { p += 1 }
+        if p < s.len() && s.byte(p) == ',' {
+            p += 1
+            continue
+        }
+        if p >= s.len() { break }
+        std.sys.Stdio.eprintln("jxltran: --set-frame-names: expected ',' or end of string near '${s[p..s.len()]}'")
+        return .None
+    }
+    if out.len() == 0 {
+        std.sys.Stdio.eprintln("jxltran: --set-frame-names needs at least one pair")
+        return .None
+    }
+    .Some(out)
+}
+
+/// Parses `--set-frame-region` (INDEX:WxH+X+Y,...).
+pub fn jxt_parse_set_frame_regions(s: str) -> Option<Vec<JxtFrameRegion>> needs { std.sys.Stdio } {
+    let out: Vec<JxtFrameRegion> = Vec.new()
+    if s.len() == 0 {
+        std.sys.Stdio.eprintln("jxltran: --set-frame-region expects INDEX:WxH+X+Y (comma-separated entries allowed)")
+        return .None
+    }
+    let p: u64 = 0
+    while p < s.len() {
+        while p < s.len() && (s.byte(p) == ' ' || s.byte(p) == '\t') { p += 1 }
+        if p >= s.len() { break }
+        let fstart: u64 = p
+        while p < s.len() && s.byte(p) >= '0' && s.byte(p) <= '9' { p += 1 }
+        if p == fstart {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-region: expected frame index near '${s[fstart..s.len()]}'")
+            return .None
+        }
+        let fi: Option<u64> = parse_u64_opt(s[fstart..p])
+        while p < s.len() && (s.byte(p) == ' ' || s.byte(p) == '\t') { p += 1 }
+        if p >= s.len() || s.byte(p) != ':' {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-region: expected ':' after frame index near '${s[p..s.len()]}'")
+            return .None
+        }
+        p += 1
+        let crop_start: u64 = p
+        while p < s.len() {
+            if s.byte(p) == ',' && p + 1 < s.len() && jxt_looks_like_frame_index_colon(s, p + 1) { break }
+            p += 1
+        }
+        let mut_end: u64 = p
+        while mut_end > crop_start && (s.byte(mut_end - 1) == ' ' || s.byte(mut_end - 1) == '\t') { mut_end -= 1 }
+        let crop_str: str = s[crop_start..mut_end]
+        if crop_str.len() == 0 {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-region: missing WxH+X+Y after frame index")
+            return .None
+        }
+        let parsed: Option<(i32, i32, u32, u32)> = jxt_parse_crop_quiet(crop_str)
+        if parsed is .None {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-region: expected WxH or WxH with two signed offsets (e.g. 3000x2000+5-3), got '${crop_str}'")
+            return .None
+        }
+        let cr = parsed ?? (0, 0, 0, 0)
+        out.push(JxtFrameRegion { frame_index: fi ?? 0, x: cr.0, y: cr.1, w: cr.2, h: cr.3 })
+        while p < s.len() && (s.byte(p) == ' ' || s.byte(p) == '\t') { p += 1 }
+        if p >= s.len() { break }
+        if s.byte(p) == ',' {
+            p += 1
+            continue
+        }
+        std.sys.Stdio.eprintln("jxltran: --set-frame-region: expected end or ',' before '${s[p..s.len()]}'")
+        return .None
+    }
+    if out.len() == 0 {
+        std.sys.Stdio.eprintln("jxltran: --set-frame-region needs at least one entry")
+        return .None
+    }
+    .Some(out)
+}
+
+/// Parses WxH[+-X+-Y] without printing errors (used by --set-frame-region).
+pub fn jxt_parse_crop_quiet(s: str) -> Option<(i32, i32, u32, u32)> {
+    let parts_opt: Option<(str, str, str)> = jxt_split_crop(s)
+    if parts_opt is .None { return .None }
+    let parts: (str, str, str) = parts_opt ?? ("", "", "")
+    let w: Option<u64> = parse_u64_opt(parts.0)
+    let h: Option<u64> = parse_u64_opt(parts.1)
+    if w is .None || h is .None || (w ?? 0) == 0 || (h ?? 0) == 0 { return .None }
+    let tail: str = parts.2
+    if tail.len() == 0 { return .Some((0, 0, (w ?? 1).to_u32(), (h ?? 1).to_u32())) }
+    if !(tail.byte(0) == '+' || tail.byte(0) == '-') { return .None }
+    let x_end: u64 = find_offset_end(tail, 0)
+    let xv: Option<f64> = parse_f64_opt(tail[0..x_end])
+    if xv is .None { return .None }
+    let rest2: str = tail[x_end..tail.len()]
+    if rest2.len() == 0 || !(rest2.byte(0) == '+' || rest2.byte(0) == '-') { return .None }
+    let y_end: u64 = find_offset_end(rest2, 0)
+    let yv: Option<f64> = parse_f64_opt(rest2[0..y_end])
+    if yv is .None || y_end != rest2.len() { return .None }
+    .Some(((xv ?? 0.0).to_i32(), (yv ?? 0.0).to_i32(), (w ?? 1).to_u32(), (h ?? 1).to_u32()))
+}
+
+/// Parses the full jxltran argument list. Prints the reference error messages.
+pub fn parse_jxltran_args(args: [str], mut o: JxltranOptions) -> bool needs { std.sys.Stdio } {
+    let parse_options: bool = true
+    let i: u64 = 0
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        if arg == "-h" || arg == "--help" {
+            o.help = true
+            i += 1
+            continue
+        }
+        if arg == "--" {
+            parse_options = false
+            i += 1
+            continue
+        }
+        let parse_this: bool = arg != "-"
+        if parse_options && parse_this && arg.len() > 0 && arg.byte(0) == '-' {
+            if arg == "-v" {
+                o.verbosity += 1
+                o.verbose = true
+                i += 1
+                continue
+            }
+            if !(arg.len() >= 2 && arg.byte(1) == '-') {
+                std.sys.Stdio.eprintln("Unknown argument: ${arg}")
+                return false
+            }
+            let eq: i64 = -1
+            for k in 0..arg.len() {
+                if arg.byte(k) == '=' && eq < 0 { eq = k.to_i64() }
+            }
+            let name: str = if eq >= 0 { arg[2..eq.to_u64()] } else { arg[2..arg.len()] }
+            let has_inline: bool = eq >= 0
+            let inline: str = if eq >= 0 { arg[eq.to_u64() + 1..arg.len()].clone() } else { "" }
+
+            // Flags (no value).
+            if name == "info" || name == "info-structure" || name == "verbose" || name == "keep-listed-frames" || name == "append-jxl-skip-compat-check" || name == "append-dummy-tail" || name == "opsin-inverse" || name == "check_reversible" {
+                if has_inline {
+                    jxt_flag_inline_error(name)
+                    std.sys.Stdio.eprintln("Error parsing flag ${arg}")
+                    return false
+                }
+                if name == "info" { o.info = true }
+                if name == "info-structure" { o.info_structure = true }
+                if name == "verbose" {
+                    o.verbosity += 1
+                    o.verbose = true
+                }
+                if name == "keep-listed-frames" { o.keep_listed_frames = true }
+                if name == "append-jxl-skip-compat-check" { o.append_jxl_skip_compat_check = true }
+                if name == "append-dummy-tail" { o.append_dummy_tail = true }
+                if name == "opsin-inverse" { o.opsin_inverse = true }
+                if name == "check_reversible" { o.check_reversible = true }
+                i += 1
+                continue
+            }
+
+            // Known value options.
+            let is_value_opt: bool = name == "extract-icc" || name == "extract-exif" || name == "extract-xmp" || name == "extract-jumbf" || name == "extract-splines" || name == "container" || name == "jxlp" || name == "strip" || name == "box-order" || name == "brob" || name == "set-exif" || name == "set-xmp" || name == "set-jumbf" || name == "set-orientation" || name == "set-orientation-relative" || name == "set-bits-per-sample" || name == "set-main-float" || name == "set-main-exp" || name == "set-num-loops" || name == "set-tps" || name == "set-intensity-target" || name == "set-extra-channel" || name == "opsin-exposure" || name == "opsin-temperature" || name == "opsin-tint" || name == "opsin-hue" || name == "opsin-bias-x" || name == "opsin-bias-y" || name == "opsin-bias-b" || name == "opsin-quant-bias-0" || name == "opsin-quant-bias-1" || name == "opsin-quant-bias-2" || name == "opsin-quant-bias-3" || name == "crop" || name == "frames" || name == "keep-frames" || name == "append-jxl" || name == "set-frame-blends" || name == "set-frame-durations" || name == "set-frame-names" || name == "set-frame-types" || name == "set-frame-region" || name == "group_order" || name == "group_order_list" || name == "center_x" || name == "center_y" || name == "set-photon-noise-iso" || name == "set-photon-noise-weights" || name == "lf-dc-quant-mul" || name == "lf-global-scale" || name == "set-epf-iters" || name == "set-epf-amplitude-scale" || name == "set-epf-uniformity" || name == "gab-blur" || name == "gab-sharpen" || name == "gab-weights" || name == "set-splines-from" || name == "clear-splines-frames" || name == "lf-global-chunk0-tail-trim-bytes"
+            if !is_value_opt {
+                std.sys.Stdio.eprintln("Unknown argument: ${arg}")
+                return false
+            }
+            let val_opt: Option<str> = jxt_take_value(args, i, arg, has_inline, inline)
+            if val_opt is .None {
+                std.sys.Stdio.eprintln("Error parsing flag ${arg}")
+                return false
+            }
+            let v: str = val_opt ?? ""
+            let consumed: u64 = if has_inline { 1 } else { 2 }
+            let ok: bool = apply_jxltran_option(name, v, mut o)
+            if !ok {
+                std.sys.Stdio.eprintln("Error parsing flag ${arg}")
+                return false
+            }
+            i += consumed
+            continue
+        }
+        // Positional argument.
+        if !o.have_in {
+            o.file_in = arg.clone()
+            o.have_in = true
+        } else if !o.have_out {
+            o.file_out = arg.clone()
+            o.have_out = true
+        } else {
+            std.sys.Stdio.eprintln("Unknown argument: ${arg}")
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+// bandage-ignore-next-line high-complexity -- option dispatcher mirrors jxltran.cc cmdline option list
+priv fn apply_jxltran_option(name: str, v: str, mut o: JxltranOptions) -> bool needs { std.sys.Stdio } {
+    if name == "extract-icc" {
+        o.extract_icc = v.clone()
+        o.extract_icc_set = true
+        return true
+    }
+    if name == "extract-exif" {
+        o.extract_exif = v.clone()
+        o.extract_exif_set = true
+        return true
+    }
+    if name == "extract-xmp" {
+        o.extract_xmp = v.clone()
+        o.extract_xmp_set = true
+        return true
+    }
+    if name == "extract-jumbf" {
+        o.extract_jumbf = v.clone()
+        o.extract_jumbf_set = true
+        return true
+    }
+    if name == "extract-splines" {
+        o.extract_splines = v.clone()
+        o.extract_splines_set = true
+        return true
+    }
+    if name == "container" {
+        if v == "keep" || v == "as-is" {
+            o.container = CONTAINER_KEEP
+            return true
+        }
+        if v == "no" {
+            o.container = CONTAINER_NO
+            return true
+        }
+        if v == "yes" {
+            o.container = CONTAINER_YES
+            return true
+        }
+        if v == "if-needed" {
+            o.container = CONTAINER_IF_NEEDED
+            return true
+        }
+        std.sys.Stdio.eprintln("Unknown --container value '${v}'. Expected: keep, no, yes, if-needed")
+        return false
+    }
+    if name == "jxlp" {
+        if v == "keep" || v == "as-is" {
+            o.jxlp = JXLP_KEEP
+            return true
+        }
+        if v == "sort" {
+            o.jxlp = JXLP_SORT
+            return true
+        }
+        if v == "merge" {
+            o.jxlp = JXLP_MERGE
+            return true
+        }
+        std.sys.Stdio.eprintln("Unknown --jxlp value '${v}'. Expected: keep, sort, merge")
+        return false
+    }
+    if name == "strip" {
+        let m: Option<u32> = jxt_parse_strip(v)
+        if m is .None { return false }
+        o.strip = m ?? 0
+        return true
+    }
+    if name == "box-order" {
+        if v == "keep" || v == "as-is" {
+            o.box_order = BOX_ORDER_KEEP
+            return true
+        }
+        if v == "before-codestream" {
+            o.box_order = BOX_ORDER_BEFORE
+            return true
+        }
+        if v == "after-codestream" {
+            o.box_order = BOX_ORDER_AFTER
+            return true
+        }
+        let types: Option<Vec<[u8; 4]>> = jxt_parse_box_type_list(v)
+        if types is .None { return false }
+        o.box_order = BOX_ORDER_EXPLICIT
+        o.box_order_types = types ?? Vec.new()
+        return true
+    }
+    if name == "brob" {
+        if v == "keep" || v == "as-is" {
+            o.brob = BROB_KEEP
+            return true
+        }
+        if v == "decompress" {
+            o.brob = BROB_DECOMPRESS
+            return true
+        }
+        if v == "compress" {
+            o.brob = BROB_COMPRESS
+            return true
+        }
+        if v.starts_with("compress:") {
+            let types: Option<Vec<[u8; 4]>> = jxt_parse_box_type_list(v[9..v.len()])
+            if types is .None { return false }
+            o.brob = BROB_COMPRESS
+            o.brob_types = types ?? Vec.new()
+            return true
+        }
+        std.sys.Stdio.eprintln("Unknown --brob value '${v}'. Expected: keep, compress, compress:TYPE[,...], decompress")
+        return false
+    }
+    if name == "set-exif" {
+        o.set_exif = v.clone()
+        o.set_exif_set = true
+        return true
+    }
+    if name == "set-xmp" {
+        o.set_xmp = v.clone()
+        o.set_xmp_set = true
+        return true
+    }
+    if name == "set-jumbf" {
+        o.set_jumbf = v.clone()
+        o.set_jumbf_set = true
+        return true
+    }
+    if name == "set-orientation" {
+        let p: Option<u32> = jxt_parse_orientation(v)
+        if p is .None { return false }
+        o.set_orientation = p ?? 0
+        return true
+    }
+    if name == "set-orientation-relative" {
+        let p: Option<u32> = jxt_parse_orientation(v)
+        if p is .None { return false }
+        o.rel_orientation = p ?? 0
+        return true
+    }
+    if name == "set-bits-per-sample" {
+        let p: Option<u32> = jxt_parse_bits_per_sample(v)
+        if p is .None { return false }
+        o.set_bits_per_sample = p ?? 0
+        return true
+    }
+    if name == "set-main-float" {
+        let p: Option<bool> = jxt_parse_main_float(v)
+        if p is .None { return false }
+        o.main_float_set = true
+        o.main_float = p ?? false
+        return true
+    }
+    if name == "set-main-exp" {
+        let p: Option<u32> = jxt_parse_main_exp(v)
+        if p is .None { return false }
+        o.main_exp_set = true
+        o.main_exp = p ?? 5
+        return true
+    }
+    if name == "set-num-loops" {
+        let p: Option<u32> = jxt_parse_num_loops(v)
+        if p is .None { return false }
+        o.num_loops_set = true
+        o.num_loops = p ?? 0
+        return true
+    }
+    if name == "set-tps" {
+        return jxt_parse_tps(v, mut o)
+    }
+    if name == "set-intensity-target" {
+        return jxt_parse_intensity_target(v, mut o)
+    }
+    if name == "set-extra-channel" {
+        o.extra_channel_specs.push(v.clone())
+        return true
+    }
+    if name == "opsin-exposure" {
+        let p: Option<f32> = jxt_parse_opsin_slider(v, "--opsin-exposure", -10.0, 10.0)
+        if p is .None { return false }
+        o.opsin_exposure_set = true
+        return true
+    }
+    if name == "opsin-temperature" {
+        let p: Option<f32> = jxt_parse_opsin_slider(v, "--opsin-temperature", -100.0, 100.0)
+        if p is .None { return false }
+        o.opsin_temperature_set = true
+        return true
+    }
+    if name == "opsin-tint" {
+        let p: Option<f32> = jxt_parse_opsin_slider(v, "--opsin-tint", -100.0, 100.0)
+        if p is .None { return false }
+        o.opsin_tint_set = true
+        return true
+    }
+    if name == "opsin-hue" {
+        let p: Option<f32> = jxt_parse_opsin_slider(v, "--opsin-hue", -100.0, 100.0)
+        if p is .None { return false }
+        o.opsin_hue_set = true
+        return true
+    }
+    if name == "opsin-bias-x" {
+        let p: Option<f32> = jxt_parse_opsin_slider(v, "--opsin-bias-x", -0.003, 0.003)
+        if p is .None { return false }
+        o.opsin_bias_x_set = true
+        return true
+    }
+    if name == "opsin-bias-y" {
+        let p: Option<f32> = jxt_parse_opsin_slider(v, "--opsin-bias-y", -0.003, 0.003)
+        if p is .None { return false }
+        o.opsin_bias_y_set = true
+        return true
+    }
+    if name == "opsin-bias-b" {
+        let p: Option<f32> = jxt_parse_opsin_slider(v, "--opsin-bias-b", -0.03, 0.03)
+        if p is .None { return false }
+        o.opsin_bias_b_set = true
+        return true
+    }
+    if name == "opsin-quant-bias-0" {
+        let p: Option<f32> = jxt_parse_opsin_slider(v, "--opsin-quant-bias-0", -20.0, 20.0)
+        if p is .None { return false }
+        o.opsin_quant_bias_0_set = true
+        return true
+    }
+    if name == "opsin-quant-bias-1" {
+        let p: Option<f32> = jxt_parse_opsin_slider(v, "--opsin-quant-bias-1", -20.0, 20.0)
+        if p is .None { return false }
+        o.opsin_quant_bias_1_set = true
+        return true
+    }
+    if name == "opsin-quant-bias-2" {
+        let p: Option<f32> = jxt_parse_opsin_slider(v, "--opsin-quant-bias-2", -20.0, 20.0)
+        if p is .None { return false }
+        o.opsin_quant_bias_2_set = true
+        return true
+    }
+    if name == "opsin-quant-bias-3" {
+        let p: Option<f32> = jxt_parse_opsin_slider(v, "--opsin-quant-bias-3", -20.0, 20.0)
+        if p is .None { return false }
+        o.opsin_quant_bias_3_set = true
+        return true
+    }
+    if name == "crop" {
+        let p: Option<(i32, i32, u32, u32)> = jxt_parse_crop(v)
+        if p is .None { return false }
+        let c = p ?? (0, 0, 0, 0)
+        o.crop_set = true
+        o.crop_x = c.0
+        o.crop_y = c.1
+        o.crop_w = c.2
+        o.crop_h = c.3
+        return true
+    }
+    if name == "frames" {
+        o.frames_set = true
+        let p: Option<(Vec<u32>, Vec<u32>)> = jxt_parse_frame_list("--frames", v)
+        if p is .None { return false }
+        let r = p ?? (Vec.new(), Vec.new())
+        o.frames = r.0
+        o.frames_ordered = r.1
+        return true
+    }
+    if name == "keep-frames" {
+        o.keep_frames_set = true
+        let p: Option<(Vec<u32>, Vec<u32>)> = jxt_parse_frame_list("--keep-frames", v)
+        if p is .None { return false }
+        let r = p ?? (Vec.new(), Vec.new())
+        o.keep_frames = r.0
+        o.keep_frames_ordered = r.1
+        return true
+    }
+    if name == "append-jxl" {
+        o.append_jxl_set = true
+        o.append_jxl = v.clone()
+        return true
+    }
+    if name == "set-frame-blends" {
+        o.set_frame_blends_set = true
+        let p: Option<Vec<JxtFrameBlendOverride>> = jxt_parse_set_frame_blends(v)
+        if p is .None { return false }
+        o.set_frame_blends = p ?? Vec.new()
+        return true
+    }
+    if name == "set-frame-durations" {
+        o.set_frame_durations_set = true
+        let p: Option<Vec<JxtFrameDuration>> = jxt_parse_set_frame_durations(v)
+        if p is .None { return false }
+        o.set_frame_durations = p ?? Vec.new()
+        return true
+    }
+    if name == "set-frame-names" {
+        o.set_frame_names_set = true
+        let p: Option<Vec<JxtFrameName>> = jxt_parse_set_frame_names(v)
+        if p is .None { return false }
+        o.set_frame_names = p ?? Vec.new()
+        return true
+    }
+    if name == "set-frame-types" {
+        o.set_frame_types_set = true
+        return true
+    }
+    if name == "set-frame-region" {
+        o.set_frame_regions_set = true
+        let p: Option<Vec<JxtFrameRegion>> = jxt_parse_set_frame_regions(v)
+        if p is .None { return false }
+        o.set_frame_regions = p ?? Vec.new()
+        return true
+    }
+    if name == "group_order" {
+        if v == "keep" {
+            o.group_order = GROUP_ORDER_KEEP
+            return true
+        }
+        if v == "0" {
+            o.group_order = GROUP_ORDER_0
+            return true
+        }
+        if v == "1" {
+            o.group_order = GROUP_ORDER_1
+            return true
+        }
+        if v == "progressive" {
+            o.group_order = GROUP_ORDER_PROGRESSIVE
+            return true
+        }
+        if v == "custom" {
+            o.group_order = GROUP_ORDER_CUSTOM
+            return true
+        }
+        std.sys.Stdio.eprintln("jxltran: --group_order expects keep|0|1|progressive|custom, got '${v}'")
+        return false
+    }
+    if name == "group_order_list" {
+        o.group_order_list_set = true
+        let groups: Vec<u64> = Vec.new()
+        for item in jxt_split(v, ',') {
+            let t: str = item.trim()
+            if t.len() == 0 { continue }
+            let g: Option<u64> = parse_u64_opt(t)
+            if g is .None {
+                std.sys.Stdio.eprintln("jxltran: --group_order_list expects comma-separated AC group indices, got '${v}'")
+                return false
+            }
+            groups.push(g ?? 0)
+        }
+        if groups.len() == 0 {
+            std.sys.Stdio.eprintln("jxltran: --group_order_list is empty")
+            return false
+        }
+        o.group_order_list = groups
+        return true
+    }
+    if name == "center_x" {
+        let p: Option<i64> = parse_i64_opt(v)
+        if p is .None {
+            std.sys.Stdio.eprintln("jxltran: expected integer, got '${v}'")
+            return false
+        }
+        o.center_x = p ?? -1
+        return true
+    }
+    if name == "center_y" {
+        let p: Option<i64> = parse_i64_opt(v)
+        if p is .None {
+            std.sys.Stdio.eprintln("jxltran: expected integer, got '${v}'")
+            return false
+        }
+        o.center_y = p ?? -1
+        return true
+    }
+    if name == "set-photon-noise-iso" {
+        let p: Option<f64> = parse_f64_opt(v)
+        if p is .None || (p ?? -1.0) < 0.0 {
+            std.sys.Stdio.eprintln("jxltran: --set-photon-noise-iso expects a non-negative finite float (0 = remove synthetic noise, >0 = nominal ISO), got '${v}'")
+            return false
+        }
+        o.photon_iso_set = true
+        o.photon_iso = (p ?? 0.0).to_f32()
+        return true
+    }
+    if name == "set-photon-noise-weights" {
+        o.photon_weights_set = true
+        o.photon_weights = v.clone()
+        return true
+    }
+    if name == "lf-dc-quant-mul" {
+        o.lf_dc_quant_mul_set = true
+        return true
+    }
+    if name == "lf-global-scale" {
+        o.lf_global_scale_set = true
+        return true
+    }
+    if name == "set-epf-iters" {
+        let p: Option<u64> = parse_u64_opt(v)
+        if p is .None || (p ?? 99) > 3 {
+            std.sys.Stdio.eprintln("jxltran: --set-epf-iters expects 0, 1, 2, or 3, got '${v}'")
+            return false
+        }
+        o.epf_iters_set = true
+        o.epf_iters = (p ?? 0).to_u32()
+        return true
+    }
+    if name == "set-epf-amplitude-scale" {
+        let p: Option<f64> = parse_f64_opt(v)
+        if p is .None || !((p ?? 0.0) > 0.0) || (p ?? 0.0) != (p ?? 0.0) || (p ?? 0.0) > 3.4e38 {
+            std.sys.Stdio.eprintln("jxltran: --set-epf-amplitude-scale expects a positive finite float, got '${v}'")
+            return false
+        }
+        o.epf_amp_set = true
+        o.epf_amp = (p ?? 1.0).to_f32()
+        return true
+    }
+    if name == "set-epf-uniformity" {
+        let p: Option<f64> = parse_f64_opt(v)
+        if p is .None || (p ?? -1.0) < 0.0 || (p ?? 2.0) > 1.0 {
+            std.sys.Stdio.eprintln("jxltran: --set-epf-uniformity expects a float in [0,1], got '${v}'")
+            return false
+        }
+        o.epf_uniform_set = true
+        o.epf_uniform = (p ?? 0.0).to_f32()
+        return true
+    }
+    if name == "gab-blur" {
+        o.gab_blur_set = true
+        o.gab_blur = v.clone()
+        return true
+    }
+    if name == "gab-sharpen" {
+        o.gab_sharpen_set = true
+        o.gab_sharpen = v.clone()
+        return true
+    }
+    if name == "gab-weights" {
+        o.gab_weights_set = true
+        o.gab_weights = v.clone()
+        return true
+    }
+    if name == "set-splines-from" {
+        o.set_splines_from_set = true
+        o.set_splines_from = v.clone()
+        return true
+    }
+    if name == "clear-splines-frames" {
+        o.clear_splines_frames_set = true
+        return true
+    }
+    if name == "lf-global-chunk0-tail-trim-bytes" {
+        o.lf_chunk0_tail_trim_set = true
+        return true
+    }
+    true
+}
+
+pub fn jxt_parse_opsin_slider(s: str, flag: str, min_v: f32, max_v: f32) -> Option<f32> needs { std.sys.Stdio } {
+    let p: Option<f64> = parse_f64_opt(s)
+    if p is .None {
+        std.sys.Stdio.eprintln("jxltran: ${flag}: expected a number, got '${s}'")
+        return .None
+    }
+    let v: f32 = (p ?? 0.0).to_f32()
+    if v < min_v || v > max_v {
+        std.sys.Stdio.eprintln("jxltran: ${flag}: value ${fmt_g9(v.to_f64())} out of range [${fmt_g9(min_v.to_f64())}, ${fmt_g9(max_v.to_f64())}]")
+        return .None
+    }
+    .Some(v)
+}

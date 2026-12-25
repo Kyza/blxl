@@ -1,0 +1,507 @@
+namespace jxl
+
+// Ported from the reference jxltran box/container operations: src/box.cc, src/box.h and the
+// output assembly in src/jxltran.cc.
+
+pub const JXT_STRIP_EXIF: u32 = 1
+pub const JXT_STRIP_XMP: u32 = 2
+pub const JXT_STRIP_JUMBF: u32 = 4
+pub const JXT_STRIP_JBRD: u32 = 8
+pub const JXT_STRIP_ALL: u32 = 0xffff_ffff
+
+/// True for structural container boxes (`JXL `, `ftyp`, `jxll`, `jxlc`, `jxlp`).
+pub fn jxt_is_structural_type(t: [u8; 4]) -> bool {
+    box_type_is(t, "JXL ") || box_type_is(t, "ftyp") || box_type_is(t, "jxll") || box_type_is(t, "jxlc") || box_type_is(t, "jxlp")
+}
+
+pub fn jxt_is_codestream_type(t: [u8; 4]) -> bool {
+    box_type_is(t, "jxlc") || box_type_is(t, "jxlp")
+}
+
+/// Reassembles the logical codestream from jxlc/jxlp boxes (reference ReassembleCodestream).
+pub fn jxt_reassemble_codestream(boxes: Vec<Box>) -> Vec<u8> needs { std.sys.Stdio } fails { Error } {
+    let has_jxlc: bool = false
+    let has_jxlp: bool = false
+    for b in boxes {
+        if b.type_is("jxlc") { has_jxlc = true }
+        if b.type_is("jxlp") { has_jxlp = true }
+    }
+    if has_jxlc && has_jxlp { fail Error.InvalidBox }
+    let codestream: Vec<u8> = Vec.new()
+    if has_jxlc {
+        for b in boxes {
+            if b.type_is("jxlc") { codestream.push_bytes(b.payload.view_of()) }
+        }
+        return codestream
+    }
+    if has_jxlp {
+        let by_index: Vec<(u32, u64)> = Vec.new()
+        let seen_last: bool = false
+        for i in 0..boxes.len() {
+            if !boxes[i].type_is("jxlp") { continue }
+            if boxes[i].payload.len() < 4 {
+                std.sys.Stdio.eprintln("jxlp box too small")
+                fail Error.InvalidBox
+            }
+            let word: u32 = read_be32(boxes[i].payload.view_of(), 0)
+            let index: u32 = word & 0x7fff_ffff
+            for e in by_index {
+                if e.0 == index {
+                    std.sys.Stdio.eprintln("Duplicate jxlp counter ${index}")
+                    fail Error.InvalidBox
+                }
+            }
+            by_index.push((index, i))
+            if (word & 0x8000_0000) != 0 { seen_last = true }
+        }
+        if !seen_last {
+            std.sys.Stdio.eprintln("Warning: no jxlp box with last-box flag set")
+        }
+        by_index.sort_by { a, b => a.0.cmp(b.0) }
+        for e in by_index {
+            let p: [u8] = boxes[e.1].payload.view_of()
+            codestream.push_bytes(p[4..p.len()])
+        }
+        return codestream
+    }
+    fail Error.InvalidBox
+}
+
+/// True when the container holds a non-structural box (reference HasMetadataBoxes).
+pub fn jxt_has_metadata_boxes(boxes: Vec<Box>) -> bool {
+    for b in boxes {
+        if !jxt_is_structural_type(b.box_type) { return true }
+    }
+    false
+}
+
+/// Removes metadata boxes matching `flags` (reference StripBoxesByType).
+pub fn jxt_strip_boxes(boxes: Vec<Box>, flags: u32) -> Vec<Box> {
+    if flags == 0 { return boxes.clone() }
+    let out: Vec<Box> = Vec.new()
+    for b in boxes {
+        if jxt_matches_strip_flag(b, flags) { continue }
+        out.push(b.clone_box())
+    }
+    out
+}
+
+priv fn jxt_matches_strip_flag(b: Box, flags: u32) -> bool {
+    if jxt_is_structural_type(b.box_type) { return false }
+    if flags == JXT_STRIP_ALL { return true }
+    let eff: [u8; 4] = if b.type_is("brob") && b.payload.len() >= 4 {
+        [b.payload[0], b.payload[1], b.payload[2], b.payload[3]]
+    } else {
+        b.box_type
+    }
+    if (flags & JXT_STRIP_EXIF) != 0 && box_type_is(eff, "Exif") { return true }
+    if (flags & JXT_STRIP_XMP) != 0 && box_type_is(eff, "xml ") { return true }
+    if (flags & JXT_STRIP_JUMBF) != 0 && box_type_is(eff, "jumb") { return true }
+    if (flags & JXT_STRIP_JBRD) != 0 && box_type_is(eff, "jbrd") { return true }
+    false
+}
+
+/// Reorders jxlp boxes by counter (reference SortJxlpBoxes). Non-jxlp boxes before the first
+/// codestream box stay as a prefix, boxes after the last as a suffix.
+pub fn jxt_sort_jxlp_boxes(boxes: Vec<Box>) -> Vec<Box> fails { Error } {
+    let by_index: Vec<(u32, Vec<u8>)> = Vec.new()
+    for b in boxes {
+        if !b.type_is("jxlp") { continue }
+        if b.payload.len() < 4 { fail Error.InvalidBox }
+        let index: u32 = read_be32(b.payload.view_of(), 0) & 0x7fff_ffff
+        for e in by_index {
+            if e.0 == index { fail Error.InvalidBox }
+        }
+        let part: Vec<u8> = Vec.new()
+        part.push_bytes(b.payload.view_of()[4..b.payload.len()])
+        by_index.push((index, part))
+    }
+    if by_index.len() == 0 { return boxes.clone() }
+    let prefix: Vec<Box> = Vec.new()
+    let suffix: Vec<Box> = Vec.new()
+    let in_cs: bool = false
+    for b in boxes {
+        let is_cs: bool = b.type_is("jxlp") || b.type_is("jxlc")
+        if is_cs {
+            in_cs = true
+        } else if !in_cs {
+            prefix.push(b.clone_box())
+        } else {
+            suffix.push(b.clone_box())
+        }
+    }
+    by_index.sort_by { a, b => a.0.cmp(b.0) }
+    let last_index: u32 = by_index[by_index.len() - 1].0
+    let out: Vec<Box> = Vec.new()
+    for b in prefix { out.push(b.clone_box()) }
+    for e in by_index {
+        let payload: Vec<u8> = Vec.with_capacity(e.1.len() + 4)
+        let word: u32 = e.0 | if e.0 == last_index { 0x8000_0000 } else { 0 }
+        push_be32(mut payload, word)
+        payload.push_bytes(e.1.view_of())
+        out.push(Box.new(box_type_from_str("jxlp"), move payload))
+    }
+    for b in suffix { out.push(b.clone_box()) }
+    out
+}
+
+/// Replaces all jxlp/jxlc boxes with one jxlc (reference MergeJxlpBoxes).
+pub fn jxt_merge_jxlp_boxes(boxes: Vec<Box>) -> Vec<Box> needs { std.sys.Stdio } fails { Error } {
+    let codestream: Vec<u8> = jxt_reassemble_codestream(boxes)?
+    let result: Vec<Box> = Vec.new()
+    let inserted: bool = false
+    for b in boxes {
+        let is_cs: bool = b.type_is("jxlc") || b.type_is("jxlp")
+        if is_cs {
+            if !inserted {
+                result.push(Box.new(box_type_from_str("jxlc"), move codestream.clone()))
+                inserted = true
+            }
+        } else {
+            result.push(b.clone_box())
+        }
+    }
+    result
+}
+
+/// Reorders boxes (reference ReorderBoxes). `mode`: 0 = keep, 1 = before-codestream,
+/// 2 = after-codestream, 3 = explicit type list.
+pub fn jxt_reorder_boxes(boxes: Vec<Box>, mode: u32, types: Vec<[u8; 4]>) -> Vec<Box> {
+    if mode == 0 { return boxes.clone() }
+    let prefix: Vec<Box> = Vec.new()
+    let pool: Vec<Box> = Vec.new()
+    for b in boxes {
+        if jxt_is_structural_type(b.box_type) {
+            prefix.push(b.clone_box())
+        } else {
+            pool.push(b.clone_box())
+        }
+    }
+    let out: Vec<Box> = Vec.new()
+    for b in prefix { out.push(b.clone_box()) }
+    if mode == 3 {
+        let used: Vec<bool> = Vec.filled(pool.len(), false)
+        for t in types {
+            for i in 0..pool.len() {
+                if !used[i] && pool[i].box_type == t {
+                    out.push(pool[i].clone_box())
+                    used[i] = true
+                }
+            }
+        }
+        for i in 0..pool.len() {
+            if !used[i] { out.push(pool[i].clone_box()) }
+        }
+        return out
+    }
+    let cs: Vec<Box> = Vec.new()
+    let meta: Vec<Box> = Vec.new()
+    for b in pool {
+        if jxt_is_codestream_type(b.box_type) { cs.push(b.clone_box()) } else { meta.push(b.clone_box()) }
+    }
+    if mode == 2 {
+        for b in cs { out.push(b.clone_box()) }
+        for b in meta { out.push(b.clone_box()) }
+    } else {
+        for b in meta { out.push(b.clone_box()) }
+        for b in cs { out.push(b.clone_box()) }
+    }
+    out
+}
+
+/// Patches the `ftyp` minor version field to `version` (reference PatchFtypMinorVersion).
+pub fn jxt_patch_ftyp_minor_version(boxes: Vec<Box>, version: u32) -> Vec<Box> {
+    let out: Vec<Box> = Vec.new()
+    for b in boxes {
+        if b.type_is("ftyp") && b.payload.len() >= 8 {
+            let p: Vec<u8> = b.payload.clone()
+            p[4] = ((version >> 24) & 0xff).to_u8()
+            p[5] = ((version >> 16) & 0xff).to_u8()
+            p[6] = ((version >> 8) & 0xff).to_u8()
+            p[7] = (version & 0xff).to_u8()
+            out.push(Box.new(b.box_type, move p))
+            continue
+        }
+        out.push(b.clone_box())
+    }
+    out
+}
+
+/// Replaces (or adds) a metadata box (reference ReplaceMetadataBox). New boxes are inserted
+/// before the first jxlc/jxlp box.
+pub fn jxt_replace_metadata_box(boxes: Vec<Box>, target_type: [u8; 4], move payload: Vec<u8>) -> Vec<Box> {
+    let flags: u32 = if box_type_is(target_type, "Exif") {
+        1
+    } else if box_type_is(target_type, "xml ") {
+        2
+    } else if box_type_is(target_type, "jumb") {
+        4
+    } else {
+        0
+    }
+    if flags == 0 { return boxes.clone() }
+    let stripped: Vec<Box> = jxt_strip_boxes(boxes, flags)
+    let out: Vec<Box> = Vec.new()
+    let inserted: bool = false
+    for b in stripped {
+        if !inserted && jxt_is_codestream_type(b.box_type) {
+            out.push(Box.new(target_type, move payload.clone()))
+            inserted = true
+        }
+        out.push(b.clone_box())
+    }
+    if !inserted {
+        out.push(Box.new(target_type, move payload))
+    }
+    out
+}
+
+/// Extracts the first metadata box payload of `want_type` (or brob-wrapped), returning None
+/// when absent. Brotli decompression of brob wrappers is done by the caller.
+pub fn jxt_find_metadata_box(boxes: Vec<Box>, want_type: [u8; 4]) -> Option<Box> {
+    for b in boxes {
+        if b.type_is("brob") {
+            if b.payload.len() < 4 { continue }
+            let inner: [u8; 4] = [b.payload[0], b.payload[1], b.payload[2], b.payload[3]]
+            if inner == want_type { return .Some(b.clone_box()) }
+        } else if b.box_type == want_type {
+            return .Some(b.clone_box())
+        }
+    }
+    .None
+}
+
+/// Replaces all jxlc/jxlp boxes with one `jxlc` holding `codestream`, inserted after the
+/// last structural prefix box (reference ReplaceCodestreamInBoxes).
+pub fn jxt_replace_codestream_in_boxes(boxes: Vec<Box>, move codestream: Vec<u8>) -> Vec<Box> {
+    let kept: Vec<Box> = Vec.new()
+    for b in boxes {
+        if b.type_is("jxlc") || b.type_is("jxlp") { continue }
+        kept.push(b.clone_box())
+    }
+    let insert_at: u64 = 0
+    for i in 0..kept.len() {
+        if kept[i].type_is("JXL ") || kept[i].type_is("ftyp") || kept[i].type_is("jxll") {
+            insert_at = i + 1
+        }
+    }
+    let out: Vec<Box> = Vec.new()
+    for i in 0..kept.len() {
+        if i == insert_at {
+            out.push(Box.new(box_type_from_str("jxlc"), move codestream.clone()))
+        }
+        out.push(kept[i].clone_box())
+    }
+    if insert_at >= kept.len() {
+        out.push(Box.new(box_type_from_str("jxlc"), move codestream))
+    }
+    jxt_patch_ftyp_minor_version(out, 0)
+}
+
+/// Serializes a box list (reference: `SerializeBox` for each box in order).
+pub fn jxt_serialize_boxes(boxes: Vec<Box>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    for b in boxes {
+        out.push_bytes(write_box(b).view_of())
+    }
+    out
+}
+
+/// Wraps a bare codestream in a minimal container (signature, ftyp, jxlc).
+pub fn jxt_wrap_bare_codestream(move codestream: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(box_file_signature().view_of())
+    out.push_bytes(ftyp_default().view_of())
+    out.push_bytes(write_box_payload(box_type_from_str("jxlc"), codestream.view_of()).view_of())
+    out
+}
+/// Decompresses all `brob` boxes (reference DecompressBrobBoxes) using the pure-Blood brotli
+/// decoder. Prints the reference error messages and returns None on failure.
+pub fn jxt_decompress_brob_boxes(boxes: Vec<Box>) -> Option<Vec<Box>> needs { std.sys.Stdio } {
+    let out: Vec<Box> = Vec.new()
+    for b in boxes {
+        if !b.type_is("brob") {
+            out.push(b.clone_box())
+            continue
+        }
+        if b.payload.len() < 4 {
+            std.sys.Stdio.eprintln("brob box too small")
+            return .None
+        }
+        let inner: [u8; 4] = [b.payload[0], b.payload[1], b.payload[2], b.payload[3]]
+        try {
+            let dec: Vec<u8> = brotli.decompress(b.payload.view_of()[4..b.payload.len()], brotli.DEFAULT_MAX_OUT)?
+            out.push(Box.new(inner, move dec))
+        } catch { e => {
+            std.sys.Stdio.eprintln("Brotli decompression failed")
+            return .None
+        } }
+    }
+    .Some(out)
+}
+
+/// Effective metadata type of a box (`brob` unwraps its 4-byte inner type).
+pub fn jxt_effective_box_type(b: Box) -> [u8; 4] {
+    if b.type_is("brob") && b.payload.len() >= 4 {
+        return [b.payload[0], b.payload[1], b.payload[2], b.payload[3]]
+    }
+    b.box_type
+}
+
+// ── --append-jxl / --append-dummy-tail (reference operations.cc) ───────────────────────────────
+
+/// Errors from jxt_append_codestream_merge (the message is already printed).
+@derive(Copy)
+pub enum JxtAppendError {
+    Failed,
+}
+
+/// 42x3 modular zero frame; decoded from base64 "/woQAFIASAgGAQAMAEsgGA==".
+pub const JXT_DUMMY_TAIL: [u8; 16] = [0xff, 0x0a, 0x10, 0x00, 0x52, 0x00, 0x48, 0x08, 0x06, 0x01, 0x00, 0x0c, 0x00, 0x4b, 0x20, 0x18]
+
+priv fn jxt_append_headers_compatible(a: JxtImageHeader, b: JxtImageHeader) -> str {
+    let ma: JxtImageMetadata = a.metadata
+    let mb: JxtImageMetadata = b.metadata
+    if ma.ec_info.len() != mb.ec_info.len() { return "extra channel count mismatch" }
+    if ma.xyb_encoded != mb.xyb_encoded { return "xyb_encoded mismatch (need both XYB or both non-XYB)" }
+    if !ma.xyb_encoded {
+        if ma.bit_depth.bits_per_sample != mb.bit_depth.bits_per_sample || ma.bit_depth.float_sample != mb.bit_depth.float_sample || ma.bit_depth.exp_bits != mb.bit_depth.exp_bits {
+            return "main bit_depth mismatch (required when not XYB)"
+        }
+    }
+    ""
+}
+
+priv fn jxt_append_materialize_crops(mut frames: Vec<JxtFramedUnit>, file_canvas_w: u32, file_canvas_h: u32, merged_w: u32, merged_h: u32) {
+    if file_canvas_w >= merged_w && file_canvas_h >= merged_h { return }
+    for i in 0..frames.len() {
+        let ft: u32 = frames[i].frame.frame_type
+        if ft != JXT_FRAME_TYPE_REGULAR && ft != JXT_FRAME_TYPE_SKIP_PROG { continue }
+        if frames[i].frame.have_crop { continue }
+        frames[i].frame.have_crop = true
+        frames[i].frame.ux0 = jxt_pack_signed(0)
+        frames[i].frame.uy0 = jxt_pack_signed(0)
+        frames[i].frame.crop_width = file_canvas_w
+        frames[i].frame.crop_height = file_canvas_h
+        frames[i].verbatim = false
+    }
+}
+
+/// Like jxt_reassemble_codestream, but returns None instead of failing (printing the same
+/// message as the other container reassembly call sites).
+pub fn jxt_reassemble_codestream_opt(boxes: Vec<Box>) -> Option<Vec<u8>> needs { std.sys.Stdio } {
+    try {
+        .Some(jxt_reassemble_codestream(boxes)?)
+    } catch { _ => {
+        std.sys.Stdio.eprintln("Error reassembling codestream from container")
+        .None
+    } }
+}
+
+/// Concatenates the frames of an append codestream after the primary codestream
+/// (reference AppendCodestreamMerge). `label` is "--append-jxl" or "--append-dummy-tail"
+/// for error messages. Prints the reference error and fails with Error.InvalidBox on error.
+pub fn jxt_append_codestream_merge(primary: [u8], append: [u8], skip_header_compat: bool, label: str) -> Vec<u8> needs { std.sys.Stdio } fails { JxtAppendError } {
+    let a: JxtParsedCodestream = try { read_jxt_codestream(primary)? } catch { _ => {
+        std.sys.Stdio.eprintln("jxltran: ${label}: failed to parse primary codestream")
+        fail JxtAppendError.Failed
+    } }
+    let b: JxtParsedCodestream = try { read_jxt_codestream(append)? } catch { _ => {
+        std.sys.Stdio.eprintln("jxltran: ${label}: failed to parse append codestream")
+        fail JxtAppendError.Failed
+    } }
+    if a.frames.len() == 0 || b.frames.len() == 0 {
+        std.sys.Stdio.eprintln("jxltran: ${label}: empty frame list")
+        fail JxtAppendError.Failed
+    }
+    if !skip_header_compat {
+        let compat_err: str = jxt_append_headers_compatible(a.image, b.image)
+        if compat_err.len() != 0 {
+            std.sys.Stdio.eprintln("jxltran: ${label}: ${compat_err}")
+            fail JxtAppendError.Failed
+        }
+    }
+    let aw: u32 = a.image.size.width
+    let ah: u32 = a.image.size.height
+    let bw: u32 = b.image.size.width
+    let bh: u32 = b.image.size.height
+    let merged_w: u32 = if aw >= bw { aw } else { bw }
+    let merged_h: u32 = if ah >= bh { ah } else { bh }
+    let a_frames: Vec<JxtFramedUnit> = a.frames.clone()
+    let b_frames: Vec<JxtFramedUnit> = b.frames.clone()
+    jxt_append_materialize_crops(mut a_frames, aw, ah, merged_w, merged_h)
+    jxt_append_materialize_crops(mut b_frames, bw, bh, merged_w, merged_h)
+    let ft_last: u32 = a_frames[a_frames.len() - 1].frame.frame_type
+    if ft_last == JXT_FRAME_TYPE_LF || ft_last == JXT_FRAME_TYPE_REF_ONLY {
+        std.sys.Stdio.eprintln("jxltran: ${label}: primary codestream's last frame must be regular or skip-progressive")
+        fail JxtAppendError.Failed
+    }
+    if !b_frames[b_frames.len() - 1].frame.is_last {
+        std.sys.Stdio.eprintln("jxltran: ${label}: append codestream has no terminal is_last frame")
+        fail JxtAppendError.Failed
+    }
+    let cut_b: u64 = b_frames[0].original_frame_byte_offset
+    if cut_b > append.len() {
+        std.sys.Stdio.eprintln("jxltran: ${label}: invalid first-frame offset in append codestream")
+        fail JxtAppendError.Failed
+    }
+    if primary.len() < cut_b {
+        std.sys.Stdio.eprintln("jxltran: ${label}: invalid append layout (negative offset delta)")
+        fail JxtAppendError.Failed
+    }
+    let byte_delta: u64 = primary.len() - cut_b
+    let combined: Vec<u8> = Vec.with_capacity(primary.len() + (append.len() - cut_b))
+    combined.push_bytes(primary)
+    combined.push_bytes(append[cut_b..append.len()])
+    a_frames[a_frames.len() - 1].frame.is_last = false
+    a_frames[a_frames.len() - 1].verbatim = false
+    let merged_frames: Vec<JxtFramedUnit> = Vec.with_capacity(a_frames.len() + b_frames.len())
+    for fu in a_frames { merged_frames.push(fu.clone()) }
+    for fu in b_frames {
+        let shifted: JxtFramedUnit = fu.clone()
+        shifted.original_frame_byte_offset = shifted.original_frame_byte_offset + byte_delta
+        // The appended frame's header is rewritten against the merged image metadata
+        // (the reference Writer always re-emits regular frame headers).
+        shifted.verbatim = false
+        merged_frames.push(shifted)
+    }
+    // Builtin dummy tail becomes a kAdd overlay on reference slot 1.
+    let append_is_dummy: bool = append.len() == JXT_DUMMY_TAIL.len()
+    if append_is_dummy {
+        for i in 0..JXT_DUMMY_TAIL.len() {
+            if append[i] != JXT_DUMMY_TAIL[i] { append_is_dummy = false }
+        }
+    }
+    if append_is_dummy {
+        if merged_frames.len() < 2 {
+            std.sys.Stdio.eprintln("jxltran: ${label}: internal error: builtin dummy append without prior frame")
+            fail JxtAppendError.Failed
+        }
+        let pi: u64 = merged_frames.len() - 2
+        let pft: u32 = merged_frames[pi].frame.frame_type
+        if pft == JXT_FRAME_TYPE_REGULAR || pft == JXT_FRAME_TYPE_SKIP_PROG {
+            merged_frames[pi].frame.save_as_reference = 1
+            merged_frames[pi].verbatim = false
+        }
+        let li: u64 = merged_frames.len() - 1
+        let lft: u32 = merged_frames[li].frame.frame_type
+        if lft == JXT_FRAME_TYPE_REGULAR || lft == JXT_FRAME_TYPE_SKIP_PROG {
+            merged_frames[li].frame.blending_info.mode = 1
+            merged_frames[li].frame.blending_info.source = 1
+            merged_frames[li].verbatim = false
+        }
+    }
+    if !merged_frames[merged_frames.len() - 1].frame.is_last {
+        std.sys.Stdio.eprintln("jxltran: ${label}: internal error: merged last frame is not is_last")
+        fail JxtAppendError.Failed
+    }
+    let merged: JxtParsedCodestream = JxtParsedCodestream { image: a.image, frames: merged_frames }
+    merged.image.size.width = merged_w
+    merged.image.size.height = merged_h
+    try {
+        write_jxt_codestream(merged, combined.view_of())?
+    } catch { _ => {
+        std.sys.Stdio.eprintln("jxltran: ${label}: failed to rewrite merged codestream")
+        fail JxtAppendError.Failed
+    } }
+}

@@ -1,0 +1,813 @@
+namespace jxl
+
+// Tests for the Blood jxltran port (codestream/box model and CLI).
+// Deterministic CLI tests run over std.sys.MemFs + std.sys.Stdio.Capture; expected
+// stdout hashes and output-file hashes were captured from the reference jxltran binary.
+
+priv fn fixture_path(rel: str) -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = Vec.new()
+    candidates.push(rel.clone())
+    candidates.push("jxl/${rel}")
+    candidates.push("/home/kyza/Projects/blxl/${rel}")
+    for p in candidates {
+        let exists: bool = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+        if exists { return p.clone() }
+    }
+    rel.clone()
+}
+
+priv fn ref_path(rel: str) -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = Vec.new()
+    candidates.push("/home/kyza/Projects/.reference/conformance/testcases/${rel}")
+    candidates.push("/home/kyza/Projects/blxl/.reference/${rel}")
+    for p in candidates {
+        let exists: bool = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+        if exists { return p.clone() }
+    }
+    "/nonexistent/${rel}"
+}
+
+priv fn read_fixture(rel: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(fixture_path(rel))?
+}
+
+priv fn sha256_hex(data: [u8]) -> str {
+    hex_encode(std.crypto.sha256(data))
+}
+
+priv struct CliResult {
+    code: u8,
+    stdout: str,
+    stderr: str,
+    out_exists: bool,
+    out_hash: str,
+}
+
+priv fn cli_args(extra: Vec<str>) -> Vec<str> {
+    let argv: Vec<str> = Vec.new()
+    argv.push("/in.jxl")
+    argv.push("/out.jxl")
+    for a in extra { argv.push(a.clone()) }
+    argv
+}
+
+priv fn ref_fixture_opt(rel: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path: str = ref_path(rel)
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    .Some(std.sys.Fs.read(path)?)
+}
+
+priv fn bytes_copy(data: [u8]) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.with_capacity(data.len())
+    buf.push_bytes(data)
+    buf
+}
+
+/// Runs jxltran_run over MemFs + Stdio.Capture. Caller provides MemFs and Stdio.Capture.
+priv fn run_cli(in_bytes: [u8], argv: [str], files: Vec<(str, Vec<u8>)>) -> CliResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Stdio.CaptureControl } {
+    std.sys.Fs.write("/in.jxl", bytes_copy(in_bytes)) ?? ()
+    for f in files {
+        let p: str = f.0
+        let content: Vec<u8> = f.1
+        std.sys.Fs.write(p, content) ?? ()
+    }
+    let code: u8 = jxltran_run(argv)
+    let out: str = try { std.sys.Stdio.Capture.stdout_text()? } catch { std.Malformed { .. } => "<malformed>" }
+    let err: str = try { std.sys.Stdio.Capture.stderr_text()? } catch { std.Malformed { .. } => "<malformed>" }
+    let out_exists: bool = try { std.sys.Fs.exists("/out.jxl")? } catch { std.sys.IoError { .. } => false }
+    let out_hash: str = ""
+    if out_exists {
+        let bytes: Vec<u8> = try { std.sys.Fs.read("/out.jxl")? } catch { std.sys.IoError { .. } => Vec.new() }
+        out_hash = sha256_hex(bytes.view_of())
+    }
+    CliResult { code, stdout: out, stderr: err, out_exists, out_hash }
+}
+
+priv fn no_files() -> Vec<(str, Vec<u8>)> {
+    let v: Vec<(str, Vec<u8>)> = Vec.new()
+    v
+}
+
+priv fn run_case(in_bytes: [u8], extra: Vec<str>) -> CliResult {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        run_cli(in_bytes, cli_args(extra).view_of(), no_files())
+    }
+}
+
+priv fn run_case_files(in_bytes: [u8], extra: Vec<str>, files: Vec<(str, Vec<u8>)>) -> CliResult {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        run_cli(in_bytes, cli_args(extra).view_of(), files)
+    }
+}
+
+priv fn run_inspect(in_bytes: [u8], args: Vec<str>) -> CliResult {
+    let argv: Vec<str> = Vec.new()
+    argv.push("/in.jxl")
+    for a in args { argv.push(a.clone()) }
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        run_cli(in_bytes, argv.view_of(), no_files())
+    }
+}
+
+priv struct TransformCase {
+    name: str,
+    input: str,
+    args: Vec<str>,
+    expected_hash: str,
+    expects_undo: bool,
+}
+
+priv fn tcase(name: str, input: str, expected: str, expects_undo: bool, args: Vec<str>) -> TransformCase {
+    TransformCase { name: name.clone(), input: input.clone(), args: args.clone(), expected_hash: expected.clone(), expects_undo }
+}
+
+// ── Codestream round-trip ───────────────────────────────────────────────────────────────────────
+
+test "codestream round-trip is byte-identical" {
+    provide { std.sys.SystemFs } {
+        let files: Vec<str> = Vec.new()
+        files.push(fixture_path("testdata/gradient_lossless.jxl"))
+        files.push(fixture_path("testdata/gradient_lossy.jxl"))
+        files.push(fixture_path("testdata/jxl-rs/3x3_srgb_lossless.jxl"))
+        files.push(fixture_path("testdata/jxl-rs/named_frame_test.jxl"))
+        files.push(fixture_path("testdata/jxl-rs/has_permutation.jxl"))
+        files.push(fixture_path("testdata/jxl-rs/extra_channels.jxl"))
+        files.push(fixture_path("testdata/jxl-rs/orientation2_flip_horizontal.jxl"))
+        files.push(ref_path("bench_oriented_brg/input.jxl"))
+        files.push(ref_path("animation_spline/input.jxl"))
+        files.push(ref_path("alpha_premultiplied/input.jxl"))
+        files.push(ref_path("patches_lossless/input.jxl"))
+        for path in files {
+            let data: Vec<u8> = std.sys.Fs.read(path)?
+            let bf: BoxFile = parse_box_file(data.view_of())?
+            let cs: Vec<u8> = bf.codestream
+            let parsed: JxtParsedCodestream = read_jxt_codestream(cs.view_of())?
+            let out: Vec<u8> = write_jxt_codestream(parsed, cs.view_of())?
+            assert out.len() == cs.len()
+            for i in 0..cs.len() {
+                if out[i] != cs[i] {
+                    let _ = dbg("round-trip mismatch at ${i} in ${path}")
+                    assert out[i] == cs[i]
+                }
+            }
+        }
+    }
+}
+
+// ── --info / --info-structure ─────────────────────────────────────────────────────────────────
+
+test "--info matches the reference on container, bare, oriented, alpha and permuted files" {
+    provide { std.sys.SystemFs } {
+        let cases: Vec<(str, str)> = Vec.new()
+        cases.push(("testdata/gradient_lossless.jxl", "54108409193408a08b87ccf09f78a6b3283687d00440a7ae8a91622309c19aa6"))
+        cases.push(("testdata/gradient_lossy.jxl", "e2dc13fc2151d7ef1299d2ed1a51a9668527a19d4963b0abd2a99f3088758c29"))
+        cases.push(("testdata/jxl-rs/named_frame_test.jxl", "e08df22839560d8a13dd4bb194543bb95dcb7c23db9d75a681d55ee1bb0b7afa"))
+        cases.push(("testdata/jxl-rs/extra_channels.jxl", "e926849271f20369b3cd4966c00aa4bedda8f1d53a78e84c038775a7f39d8ad9"))
+        cases.push(("testdata/jxl-rs/orientation2_flip_horizontal.jxl", "3a1da49fd8d6bde3fa0973c845a46a802f6f88b2aa496a43b3e9d57cea5f12a6"))
+        cases.push(("testdata/jxl-rs/has_permutation.jxl", "0f2867203204de7b4ac1c6703a5b3c0fb19f2cc52dcc993a5aa5aa3b4cc489f1"))
+        cases.push(("testdata/jxl-rs/gray_alpha_lossless.jxl", "7f11e98f1b76d159d4f40905a88d79831753e3deca2996a881f48e4dc88d5a52"))
+        for c in cases {
+            let data: Vec<u8> = read_fixture(c.0)?
+            let args: Vec<str> = Vec.new()
+            args.push("--info")
+            let r: CliResult = run_inspect(data, args)
+            if r.code != 0 || r.stderr != "" {
+                let _ = dbg("--info failed on ${c.0}: code=${r.code} stderr=${r.stderr}")
+            }
+            assert r.code == 0
+            assert r.stderr == ""
+            assert sha256_hex(std.bytes.of_str(r.stdout)) == c.1
+        }
+    }
+    }
+
+test "--info on gradient_lossless prints the exact reference lines" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = read_fixture("testdata/gradient_lossless.jxl")?
+        let args: Vec<str> = Vec.new()
+        args.push("--info")
+        let r: CliResult = run_inspect(data, args)
+        let expected: str = "dimensions: 64 x 48\nexif_orientation: 1\nanimation: no\nxyb_encoded: no\nmain_colour: label=RGB bits=8 float_sample=no want_icc=no\nnum_extra: 0\ntone_mapping: default\nhas_alpha_channel: no\nframe_region: 0 64x48+0+0\nframe_upsampling: 0 1\nframe_layer: 0 type=regular encoding=modular blend=replace duration=0 alpha_ch=0 clamp=0 source=0 target=0 is_last=1\ngab_effective: 0 0,0,0,0,0,0\nepf_iters: 0 0\nepf_uniform_applies: 0 0\nnoise_lut: 0 none\n"
+        assert r.code == 0
+        assert r.stdout == expected
+        assert r.stderr == ""
+    }
+    }
+
+test "--info-structure matches the reference JSON" {
+    provide { std.sys.SystemFs } {
+        let cases: Vec<(str, str)> = Vec.new()
+        cases.push(("testdata/gradient_lossless.jxl", "56d386cb5cada8d4da271a4a1c08f353d01e4f08ca6909a6b2def1a7490e9895"))
+        cases.push(("testdata/jxl-rs/named_frame_test.jxl", "c6a158d2d6d913ed6eb01a5ace127e913357a811a58ecf1b8e207caef87ee6b9"))
+        for c in cases {
+            let data: Vec<u8> = read_fixture(c.0)?
+            let args: Vec<str> = Vec.new()
+            args.push("--info-structure")
+            let r: CliResult = run_inspect(data, args)
+            assert r.code == 0
+            assert r.stderr == ""
+            assert sha256_hex(std.bytes.of_str(r.stdout)) == c.1
+        }
+    }
+    }
+
+test "--info on an animated file prints every frame_region and matches the reference" {
+    provide { std.sys.SystemFs } {
+        let path: str = ref_path("animation_icos4d/input.jxl")
+        if !std.sys.Fs.exists(path)? { return }
+        let data: Vec<u8> = std.sys.Fs.read(path)?
+        let args: Vec<str> = Vec.new()
+        args.push("--info")
+        let r: CliResult = run_inspect(data, args)
+        assert r.code == 0
+        assert r.stderr == ""
+        // Many frames: frame 0 is the 128x128 canvas, later frames are cropped regions.
+        assert r.stdout.contains("dimensions: 128 x 128\n")
+        assert r.stdout.contains("animation: yes\n")
+        assert r.stdout.contains("frame_region: 0 128x128+0+0\n")
+        assert r.stdout.contains("frame_region: 1 105x103+12+17\n")
+        assert r.stdout.contains("frame_region: 47 105x100+11+18\n")
+        assert sha256_hex(std.bytes.of_str(r.stdout)) == "6ca675e3b789c3c044864d110dd237deee73f40c21bab8b78e944046bb7072fc"
+    }
+}
+
+// ── Transform parity (exact output bytes, sha256 from the reference binary) ────────────────────
+
+test "container, box and metadata transforms match the reference bytes" {
+    provide { std.sys.SystemFs } {
+        let cases: Vec<TransformCase> = Vec.new()
+        cases.push(tcase("container=no", "testdata/jxl-rs/named_frame_test.jxl", "630c7139f7326a13cd8fefe7f9ba2c5860b1a72076b0c16086f5ada3667f4d9b", false, ["--container=no"]))
+        cases.push(tcase("container=yes", "testdata/gradient_lossless.jxl", "8215fcd11c7205d4aece8595b6d1e1056119b2b389181d8b0ad73339471511f1", false, ["--container=yes"]))
+        cases.push(tcase("container=if-needed container", "testdata/jxl-rs/named_frame_test.jxl", "630c7139f7326a13cd8fefe7f9ba2c5860b1a72076b0c16086f5ada3667f4d9b", false, ["--container=if-needed"]))
+        cases.push(tcase("container=if-needed bare", "testdata/gradient_lossless.jxl", "d437876a3918b7a3261428141c8dbda7eb8af86604366cf5e0802281e8dbec4b", false, ["--container=if-needed"]))
+        cases.push(tcase("strip=all", "testdata/jxl-rs/named_frame_test.jxl", "7df442b0a8fa55db080744772f7345eb44261bf645a39d167fd41549c49cfe72", false, ["--strip=all"]))
+        cases.push(tcase("box-order=after-codestream", "testdata/jxl-rs/named_frame_test.jxl", "7df442b0a8fa55db080744772f7345eb44261bf645a39d167fd41549c49cfe72", false, ["--box-order=after-codestream"]))
+        cases.push(tcase("set-exif on bare", "testdata/gradient_lossless.jxl", "19a7431e8c0432eed01dbbe85efd59d5d05173ff9ffcf28b314469c404f83147", false, ["--set-exif=/exif.bin"]))
+        cases.push(tcase("set-xmp on bare", "testdata/gradient_lossless.jxl", "9764c301cd8e92d7dce9006d8db66efd5b413e79af493bb9d96328005ab6cb7d", false, ["--set-xmp=/xmp.bin"]))
+        cases.push(tcase("set-jumbf on bare", "testdata/gradient_lossless.jxl", "2d88a2fb794a3a03a6873c7e6112090b77e41a29d3669523bac8bcf7808bdcf9", false, ["--set-jumbf=/jumbf.bin"]))
+        cases.push(tcase("set-exif+xmp+jumbf on bare", "testdata/gradient_lossless.jxl", "e9027d4c8c02f63bc819321c9c44630da7f71305fdc812c9d0c5e13977d3fefd", false, ["--set-exif=/exif.bin", "--set-xmp=/xmp.bin", "--set-jumbf=/jumbf.bin"]))
+        for c in cases {
+            let data: Vec<u8> = read_fixture(c.input)?
+            let files: Vec<(str, Vec<u8>)> = Vec.new()
+            files.push(("/exif.bin", std.bytes.of_str("Exif\x00\x00MM\x00*\x00\x00\x00\x08\x00\x00")))
+            files.push(("/xmp.bin", std.bytes.of_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>")))
+            files.push(("/jumbf.bin", std.bytes.of_str("\x00\x00\x00\x10jumb\x00\x00\x00\x08\x00\x00\x00\x00")))
+            let args: Vec<str> = c.args.clone()
+            let r: CliResult = run_case_files(data, args, files)
+            if r.code != 0 || r.stderr != "" || r.out_hash != c.expected_hash {
+                let _ = dbg("case ${c.name}: code=${r.code} stderr=${r.stderr} hash=${r.out_hash}")
+            }
+            assert r.code == 0
+            assert r.stderr == ""
+            assert r.stdout == ""
+            assert r.out_exists
+            assert r.out_hash == c.expected_hash
+        }
+    }
+    }
+
+test "orientation, crop, frame and filter transforms match the reference bytes" {
+    provide { std.sys.SystemFs } {
+        let cases: Vec<TransformCase> = Vec.new()
+        cases.push(tcase("orientation=6", "testdata/gradient_lossy.jxl", "b1ac33362512ecf6245e8715c51050b52c073ab881ccae242c8f600a10bd7d84", true, ["--set-orientation=6"]))
+        cases.push(tcase("orientation=180", "testdata/jxl-rs/orientation2_flip_horizontal.jxl", "afb4079648e84c57d9283c08599e15af803c41e8b30c3df0424c0a099b943573", true, ["--set-orientation=180"]))
+        cases.push(tcase("orientation-relative=90", "testdata/jxl-rs/orientation2_flip_horizontal.jxl", "cccd67a2a771f6cbcb0a3213181676123443c18a9da13827cbdd0e09fe061b98", true, ["--set-orientation-relative=90"]))
+        cases.push(tcase("orientation-relative=270", "testdata/jxl-rs/orientation2_flip_horizontal.jxl", "dbec1f57131b1a84ae315337163d53f51a601317a5339beaad7c88b8fb825c85", true, ["--set-orientation-relative=270"]))
+        cases.push(tcase("crop lossy", "testdata/gradient_lossy.jxl", "1d976c34004c5a135caf9dacae551d66558f50cd085165e215564b2509abfbe6", true, ["--crop=32x24+4+4"]))
+        cases.push(tcase("crop lossless", "testdata/gradient_lossless.jxl", "3c3defd7a635ecbfbdf14b23ba76296a86d5c0a08de8436115db367226195288", true, ["--crop=32x24+4+4"]))
+        cases.push(tcase("crop oriented", "testdata/jxl-rs/orientation2_flip_horizontal.jxl", "32dfa823dc45f137a4b7496bdef04b08e40bcbf2a57a0a6799fc961847997671", true, ["--crop=50x100+5+7"]))
+        cases.push(tcase("crop + orientation=6", "testdata/gradient_lossy.jxl", "b07182cefb6492da505c3200560b6b99f51581f00ad10bbf64ffc652b2a1b5a6", true, ["--crop=24x32+4+4", "--set-orientation=6"]))
+        cases.push(tcase("frame names", "testdata/jxl-rs/named_frame_test.jxl", "624fa82c4b25721df5a771cdafe202005e38c596a468839711f9040bb055cb9d", true, ["--set-frame-names=0:hello"]))
+        cases.push(tcase("frame region same", "testdata/jxl-rs/named_frame_test.jxl", "7df442b0a8fa55db080744772f7345eb44261bf645a39d167fd41549c49cfe72", true, ["--set-frame-region=0:8x8+0+0"]))
+        cases.push(tcase("combined names + orientation", "testdata/jxl-rs/named_frame_test.jxl", "3f5d1fbe3a5d672f37e2fe75c5fe9d9a48722725d795313a66869b2d455624f5", true, ["--set-frame-names=0:a", "--set-orientation=6"]))
+        cases.push(tcase("bits-per-sample=10", "testdata/gradient_lossy.jxl", "75f4f27a4fef8cabf466aefc47cec55b05bff9a1c00e62d95056c18b49a30ad1", true, ["--set-bits-per-sample=10"]))
+        cases.push(tcase("main-exp=5", "testdata/gradient_lossy.jxl", "0cd2f2eff5f1e951ade86f059c3a4d484faf2d29eae21f11a746100cc1a7a3b9", true, ["--set-main-exp=5"]))
+        cases.push(tcase("intensity=500", "testdata/gradient_lossy.jxl", "be6964dc726923db1bbcdc41ac42f9ce912e9bcc4731eedab8160c72fe28010e", true, ["--set-intensity-target=500"]))
+        cases.push(tcase("intensity=default", "testdata/gradient_lossy.jxl", "0cd2f2eff5f1e951ade86f059c3a4d484faf2d29eae21f11a746100cc1a7a3b9", true, ["--set-intensity-target=default"]))
+        cases.push(tcase("gab-blur", "testdata/gradient_lossy.jxl", "47f04afa75af13a2ab123c9fbbee48a03df712c5b6d76e1ba70eff326e73b5b3", true, ["--gab-blur=0.5"]))
+        cases.push(tcase("gab-sharpen", "testdata/gradient_lossy.jxl", "6f6fd184aafb350b166359196c2524416805aa89da3b06ba85d8a6defc1bbc20", true, ["--gab-sharpen=0.25"]))
+        cases.push(tcase("gab-weights", "testdata/gradient_lossy.jxl", "c8033ae8fb7703820db93c045ad77899a516a30388e702909b7dd1dee7478565", false, ["--gab-weights=0.2,0.1,0.2,0.1,0.2,0.1"]))
+        cases.push(tcase("epf-iters=2", "testdata/gradient_lossy.jxl", "c4d4170dea2d9923e409ff9a9d50f7fad52aa3c5f1ef5428f0e49f3778d53dbe", true, ["--set-epf-iters=2"]))
+        cases.push(tcase("epf-amplitude=0.5", "testdata/gradient_lossy.jxl", "2d73a95692bda5e63fdec232d2a88fb1568eda99495009103aa61efd1e5c3f05", true, ["--set-epf-amplitude-scale=0.5"]))
+        cases.push(tcase("epf-uniformity=0.5", "testdata/gradient_lossy.jxl", "902004fe2920839e2f32404ca6d2210f5db764336a3bf415abd896883556b470", false, ["--set-epf-uniformity=0.5"]))
+        for c in cases {
+            let data: Vec<u8> = read_fixture(c.input)?
+            let args: Vec<str> = c.args.clone()
+            let r: CliResult = run_case(data, args)
+            if r.code != 0 || r.stderr != "" || r.out_hash != c.expected_hash {
+                let _ = dbg("case ${c.name}: code=${r.code} stderr=${r.stderr} stdout=${r.stdout} hash=${r.out_hash}")
+            }
+            assert r.code == 0
+            assert r.stderr == ""
+            if c.expects_undo {
+                assert r.stdout.starts_with("reversible_undo:\n")
+            } else {
+                assert r.stdout == ""
+            }
+            assert r.out_exists
+            assert r.out_hash == c.expected_hash
+        }
+    }
+    }
+
+test "group order rewrites match the reference bytes" {
+    provide { std.sys.SystemFs } {
+        let cases: Vec<TransformCase> = Vec.new()
+        cases.push(tcase("group_order=1", "testdata/jxl-rs/has_permutation.jxl", "8535268e3c78254947e49d17924c2458514d0ff5c3c973c4db888c88372493ef", false, ["--group_order=1"]))
+        cases.push(tcase("group_order=0", "testdata/jxl-rs/has_permutation.jxl", "cef66fefdf43290a17762d866a538cb2f8a4962154127bbc5e9ce6676f2669a7", false, ["--group_order=0"]))
+        cases.push(tcase("group_order=1 centered", "testdata/jxl-rs/has_permutation.jxl", "7ef8b701e453ac046f76c13f40f865f417f3e0e39c10f421f933f2383480199e", false, ["--group_order=1", "--center_x=200", "--center_y=300"]))
+        cases.push(tcase("group_order=custom", "testdata/jxl-rs/has_permutation.jxl", "438bfb591163c6745adf5691caa3c68927830fa6d323745349583e1e766fedcb", false, ["--group_order=custom", "--group_order_list=0,1,2"]))
+        for c in cases {
+            let data: Vec<u8> = read_fixture(c.input)?
+            let args: Vec<str> = c.args.clone()
+            let r: CliResult = run_case(data, args)
+            if r.code != 0 || r.stderr != "" || r.out_hash != c.expected_hash {
+                let _ = dbg("case ${c.name}: code=${r.code} stderr=${r.stderr} hash=${r.out_hash}")
+            }
+            assert r.code == 0
+            assert r.stderr == ""
+            assert r.stdout == ""
+            assert r.out_hash == c.expected_hash
+        }
+    }
+    }
+
+// ── Error cases ───────────────────────────────────────────────────────────────────────────────
+
+priv fn assert_error(in_bytes: [u8], args: Vec<str>, expected_prefix: str) {
+    let r: CliResult = run_inspect(in_bytes, args)
+    if r.code != 1 || !r.stderr.starts_with(expected_prefix) {
+        let _ = dbg("error case ${args}: code=${r.code} stderr=${r.stderr}")
+    }
+    assert r.code == 1
+    assert r.stderr.starts_with(expected_prefix)
+    assert r.stdout == ""
+    assert !r.out_exists
+}
+
+test "error cases print the reference message and exit 1 without writing OUTPUT" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = read_fixture("testdata/gradient_lossless.jxl")?
+        {
+            let a: Vec<str> = Vec.new()
+            assert_error(data, a, "No output file specified.\n")
+        }
+        {
+            let a: Vec<str> = Vec.new()
+            a.push("/out.jxl")
+            a.push("--info")
+            assert_error(data, a, "jxltran: --info, --info-structure, and --extract-* options do not take an output file; omit OUTPUT.\n")
+        }
+        {
+            let a: Vec<str> = Vec.new()
+            a.push("/out.jxl")
+            a.push("--set-orientation=9")
+            assert_error(data, a, "orientation value: expected [1,8] or 90, 180, or 270 (degrees clockwise), got '9'\n")
+        }
+        {
+            let a: Vec<str> = Vec.new()
+            a.push("/out.jxl")
+            a.push("--set-tps=2/3")
+            assert_error(data, a, "jxltran: --set-tps requires an animated image (have_animation=true)\n")
+        }
+        {
+            let a: Vec<str> = Vec.new()
+            a.push("/out.jxl")
+            a.push("--set-num-loops=2")
+            assert_error(data, a, "jxltran: --set-num-loops requires an animated image (have_animation=true)\n")
+        }
+        {
+            let a: Vec<str> = Vec.new()
+            a.push("/out.jxl")
+            a.push("--set-main-float=1")
+            assert_error(data, a, "jxltran: invalid main bit depth (integer: 1..32 bits; float: same rules as extra channels: total bits 5..32, exp_bits 2..8, mantissa 2..23)\n")
+        }
+        {
+            let a: Vec<str> = Vec.new()
+            a.push("/out.jxl")
+            a.push("--bogus=1")
+            let r: CliResult = run_inspect(data, a)
+            assert r.code == 1
+            assert r.stderr.starts_with("Unknown argument: --bogus=1\nUse '")
+            assert r.stderr.ends_with(" -h' for more information.\n")
+            assert !r.out_exists
+        }
+        {
+            let a: Vec<str> = Vec.new()
+            a.push("/out.jxl")
+            a.push("--container")
+            let r: CliResult = run_inspect(data, a)
+            assert r.code == 1
+            assert r.stderr.starts_with("--container expected an argument but none passed.\nError parsing flag --container\n")
+            assert !r.out_exists
+        }
+        {
+            let a: Vec<str> = Vec.new()
+            a.push("/out.jxl")
+            a.push("--set-exif=/missing.bin")
+            assert_error(data, a, "Failed to open '/missing.bin' for reading\n")
+        }
+    }
+    }
+
+test "--help prints the full reference help text" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = read_fixture("testdata/gradient_lossless.jxl")?
+        let a: Vec<str> = Vec.new()
+        a.push("--help")
+        let r: CliResult = run_inspect(data, a)
+        assert r.code == 0
+        assert r.stderr == ""
+        assert r.stdout.starts_with("Usage: ")
+        assert r.stdout.contains(" INPUT [OUTPUT] [OPTIONS...]\n")
+        assert r.stdout.contains(" --info-structure\n")
+        assert r.stdout.contains(" --group_order=keep|0|1|progressive|custom\n")
+        assert r.stdout.ends_with(" -h, --help\n    Prints this help message. All options are shown above.\n")
+        // The body after the Usage line is the reference help text verbatim.
+        let body: str = JXLTRAN_HELP_BODY
+        let expected_suffix: str = body
+        assert r.stdout.ends_with(expected_suffix)
+        let usage_prefix: str = r.stdout[0..r.stdout.len() - expected_suffix.len()]
+        assert usage_prefix.starts_with("Usage: ")
+        assert usage_prefix.len() > 7
+    }
+    }
+
+// ── jxlp containers ────────────────────────────────────────────────────────────────────────────
+
+/// Builds a container with the lossy gradient codestream split into 3 out-of-order jxlp boxes
+/// (sequence numbers 2, 0, 1; no last-box flag set, like an OOO delivery).
+priv fn make_jxlp_container(cs: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(box_file_signature().view_of())
+    out.push_bytes(ftyp_default().view_of())
+    let n: u64 = cs.len()
+    let order: [u32; 3] = [2, 0, 1]
+    for seq in order {
+        let start: u64 = if seq == 0 { 0 } else if seq == 1 { 150 } else { 300 }
+        let end: u64 = if seq == 0 { 150 } else if seq == 1 { 300 } else { n }
+        let payload: Vec<u8> = Vec.with_capacity(4 + (end - start))
+        push_be32(mut payload, seq)
+        payload.push_bytes(cs[start..end])
+        let bx: Box = Box.new(box_type_from_str("jxlp"), move payload)
+        out.push_bytes(write_box(bx).view_of())
+    }
+    out
+}
+
+test "jxlp sort, merge and keep match the reference bytes" {
+    provide { std.sys.SystemFs } {
+        let cs: Vec<u8> = read_fixture("testdata/gradient_lossy.jxl")?
+        let jxlp: Vec<u8> = make_jxlp_container(cs.view_of())
+        assert is_container(jxlp.view_of())
+        {
+            let a: Vec<str> = Vec.new()
+            a.push("--jxlp=sort")
+            let r: CliResult = run_case(jxlp.view_of(), a)
+            assert r.code == 0
+            assert r.stderr == ""
+            assert r.stdout == ""
+            assert r.out_hash == "0dbe26af07dbab944206c68197df3d926eaa337b0b0208b93d551f7daaddef46"
+        }
+        {
+            let a: Vec<str> = Vec.new()
+            a.push("--jxlp=merge")
+            let r: CliResult = run_case(jxlp.view_of(), a)
+            assert r.code == 0
+            assert r.stderr == "Warning: no jxlp box with last-box flag set
+"
+            assert r.stdout == ""
+            assert r.out_hash == "b1f0658bf5f1c51604e1db9966e3c0f2d208da38560e3e0fff57d323a6570099"
+        }
+        {
+            let a: Vec<str> = Vec.new()
+            a.push("--jxlp=sort")
+            a.push("--container=no")
+            let r: CliResult = run_case(jxlp.view_of(), a)
+            assert r.code == 0
+            assert r.stderr == ""
+            assert r.stdout == ""
+            assert r.out_hash == "0cd2f2eff5f1e951ade86f059c3a4d484faf2d29eae21f11a746100cc1a7a3b9"
+        }
+        {
+            let a: Vec<str> = Vec.new()
+            a.push("--set-orientation=6")
+            let r: CliResult = run_case(jxlp.view_of(), a)
+            assert r.code == 0
+            assert r.stdout.starts_with("reversible_undo:\n")
+            assert r.stderr == "Warning: no jxlp box with last-box flag set\nWarning: no jxlp box with last-box flag set\n"
+            assert r.out_hash == "759fc25cd78cd11432d76ad387c9408284b03338989f677d7865460002b92602"
+        }
+        {
+            let a: Vec<str> = Vec.new()
+            a.push("--info")
+            let r: CliResult = run_inspect(jxlp.view_of(), a)
+            assert r.code == 0
+            assert r.stdout.starts_with("dimensions: 64 x 48\n")
+        }
+    }
+}
+
+// ── Chained metadata edits and extraction ────────────────────────────────────────────────────
+
+priv fn run_on_mem(input_bytes: [u8], argv: Vec<str>, files: Vec<(str, Vec<u8>)>) -> CliResult {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        run_cli(input_bytes, argv.view_of(), files)
+    }
+}
+
+test "metadata set, strip, box-order and extract work together and match the reference" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = read_fixture("testdata/gradient_lossless.jxl")?
+        let exif: Vec<u8> = std.bytes.of_str("Exif\x00\x00MM\x00*\x00\x00\x00\x08\x00\x00")
+        let xmp: Vec<u8> = std.bytes.of_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>")
+        let jumbf: Vec<u8> = std.bytes.of_str("\x00\x00\x00\x10jumb\x00\x00\x00\x08\x00\x00\x00\x00")
+        let files: Vec<(str, Vec<u8>)> = Vec.new()
+        files.push(("/exif.bin", exif.clone()))
+        files.push(("/xmp.bin", xmp.clone()))
+        files.push(("/jumbf.bin", jumbf.clone()))
+        // Step 1: wrap the bare codestream with all three metadata boxes.
+        let a1: Vec<str> = Vec.new()
+        a1.push("/in.jxl")
+        a1.push("/out.jxl")
+        a1.push("--set-exif=/exif.bin")
+        a1.push("--set-xmp=/xmp.bin")
+        a1.push("--set-jumbf=/jumbf.bin")
+        let r1: CliResult = run_on_mem(data.view_of(), a1, files)
+        assert r1.code == 0
+        assert r1.out_hash == "e9027d4c8c02f63bc819321c9c44630da7f71305fdc812c9d0c5e13977d3fefd"
+        // Produce the same container again and read its bytes back through MemFs.
+        let container: Vec<u8> = provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+            std.sys.Fs.write("/c.jxl", bytes_copy(data.view_of())) ?? ()
+            std.sys.Fs.write("/exif.bin", bytes_copy(exif.view_of())) ?? ()
+            std.sys.Fs.write("/xmp.bin", bytes_copy(xmp.view_of())) ?? ()
+            std.sys.Fs.write("/jumbf.bin", bytes_copy(jumbf.view_of())) ?? ()
+            let a: Vec<str> = Vec.new()
+            a.push("/c.jxl")
+            a.push("/o.jxl")
+            a.push("--set-exif=/exif.bin")
+            a.push("--set-xmp=/xmp.bin")
+            a.push("--set-jumbf=/jumbf.bin")
+            let _ = jxltran_run(a.view_of())
+            std.sys.Fs.read("/o.jxl") ?? Vec.new()
+        }
+        assert container.len() > 0
+        // Step 2: chained edits on the container.
+        let chains: Vec<TransformCase> = Vec.new()
+        chains.push(tcase("strip all", "x", "8215fcd11c7205d4aece8595b6d1e1056119b2b389181d8b0ad73339471511f1", false, ["--strip=all"]))
+        chains.push(tcase("box-order after", "x", "c1850c10f25a3ed18c4265a58b340264cb53680110f421be00d2659d7bccedc3", false, ["--box-order=after-codestream"]))
+        chains.push(tcase("orientation=6", "x", "8ee434f9303ab72d8138142d2647c8595b0d19a78ea6a944bc8a1b37ce5c9c49", true, ["--set-orientation=6"]))
+        chains.push(tcase("container=no", "x", "d437876a3918b7a3261428141c8dbda7eb8af86604366cf5e0802281e8dbec4b", false, ["--container=no"]))
+        for c in chains {
+            let r: CliResult = run_on_mem(container.view_of(), cli_args(c.args), no_files())
+            if r.code != 0 || r.out_hash != c.expected_hash || r.stderr != "" {
+                let _ = dbg("chain ${c.name}: code=${r.code} stderr=${r.stderr} hash=${r.out_hash}")
+            }
+            assert r.code == 0
+            assert r.stderr == ""
+            assert r.out_hash == c.expected_hash
+        }
+        // Step 3: extract each metadata box from the container.
+        {
+            let ex: Vec<u8> = provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+                std.sys.Fs.write("/c.jxl", bytes_copy(container.view_of())) ?? ()
+                let a: Vec<str> = Vec.new()
+                a.push("/c.jxl")
+                a.push("--extract-exif=/x.bin")
+                let code: u8 = jxltran_run(a.view_of())
+                assert code == 0
+                std.sys.Fs.read("/x.bin") ?? Vec.new()
+            }
+            assert ex.len() == exif.len()
+            for i in 0..exif.len() { assert ex[i] == exif[i] }
+        }
+        {
+            let got: Vec<u8> = provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+                std.sys.Fs.write("/c.jxl", bytes_copy(container.view_of())) ?? ()
+                let a: Vec<str> = Vec.new()
+                a.push("/c.jxl")
+                a.push("--extract-xmp=/x.bin")
+                let code: u8 = jxltran_run(a.view_of())
+                assert code == 0
+                std.sys.Fs.read("/x.bin") ?? Vec.new()
+            }
+            assert got.len() == xmp.len()
+            for i in 0..xmp.len() { assert got[i] == xmp[i] }
+        }
+        {
+            let got: Vec<u8> = provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+                std.sys.Fs.write("/c.jxl", bytes_copy(container.view_of())) ?? ()
+                let a: Vec<str> = Vec.new()
+                a.push("/c.jxl")
+                a.push("--extract-jumbf=/x.bin")
+                let code: u8 = jxltran_run(a.view_of())
+                assert code == 0
+                std.sys.Fs.read("/x.bin") ?? Vec.new()
+            }
+            assert got.len() == jumbf.len()
+            for i in 0..jumbf.len() { assert got[i] == jumbf[i] }
+        }
+    }
+}
+
+// ── Conformance testcases (skipped when the external corpus is absent) ───────────────────────
+
+test "conformance animation edits match the reference bytes" {
+    provide { std.sys.SystemFs } {
+    let anim_opt: Option<Vec<u8>> = ref_fixture_opt("animation_icos4d/input.jxl")?
+    if anim_opt is .None { return }
+    let anim: Vec<u8> = anim_opt ?? Vec.new()
+    let cases: Vec<TransformCase> = Vec.new()
+    cases.push(tcase("durations", "anim", "e76413a6dfd5dd9fb3b4a1ab9182434d86bc842896833866108a53947b28c0e7", false, ["--set-frame-durations=0:1,1:2,2:3"]))
+    cases.push(tcase("durations 2", "anim", "c0996087b5f5b535f27c66b6eccb8488ce2646a91628e70179d6d6b5487b9322", false, ["--set-frame-durations=0:7,1:3"]))
+    cases.push(tcase("blends", "anim", "6df934e61b07779626988daa0c4a9f05f89e6142a030f915e8b8ea52c37b3fe2", true, ["--set-frame-blends=1:0"]))
+    cases.push(tcase("keep 0,1", "anim", "fc0a46c600f899327c292583649fe53a80bfece101adf88975bddbf83c6c5cf9", false, ["--keep-frames=0,1", "--keep-listed-frames"]))
+    cases.push(tcase("keep reorder 2,0", "anim", "022ecf7b6aa1bace4a7355a4bc30a118ca09aa83bd66b1287f34704ecdf8a3b5", false, ["--keep-frames=2,0", "--keep-listed-frames"]))
+    cases.push(tcase("keep 0,1 + names", "anim", "1214e6b3b0935ede6553ffbb2300a2fa682483a43976ed0df6aa7a08f3422fb2", false, ["--keep-frames=0,1", "--keep-listed-frames", "--set-frame-names=1:hi"]))
+    cases.push(tcase("frames=1 + names", "anim", "70986e62a00d58326261205acfa72af76bf83831fe21967db604fa8f99a7d1c5", true, ["--frames=1", "--set-frame-names=1:hi"]))
+    cases.push(tcase("frame-region move", "anim", "877d9f2aa80e7ea512e527fe40fc55e299a7ddae74dedbb5d6fc519e88c2fc36", true, ["--set-frame-region=1:105x103+20+20"]))
+    cases.push(tcase("frame-region + blend", "anim", "61851ddbf704b087bc36f5f11a0de553d951ff518fbe5e7f5fb88b8827e19227", true, ["--set-frame-region=1:105x103+20+20", "--set-frame-blends=1:add"]))
+    cases.push(tcase("tps 50%", "anim", "3f03a0093c7dfb78569d8aec04df4c42f9432e5ce6723de6daf65ce96ab2f5a8", true, ["--set-tps=50%"]))
+    cases.push(tcase("num-loops 3", "anim", "6875622423385eeb98fecde2119852f66b6af78c282b69ab2e1d60100dd369ff", true, ["--set-num-loops=3"]))
+    cases.push(tcase("frames=1 epf-iters=0", "anim", "405ff25ffc0de660f30334bd8fd3ce54165eac3952764552ac23063ae1bfda12", true, ["--frames=1", "--set-epf-iters=0"]))
+    cases.push(tcase("strip all", "anim", "6df934e61b07779626988daa0c4a9f05f89e6142a030f915e8b8ea52c37b3fe2", false, ["--strip=all"]))
+    cases.push(tcase("container=no", "anim", "6df934e61b07779626988daa0c4a9f05f89e6142a030f915e8b8ea52c37b3fe2", false, ["--container=no"]))
+    for c in cases {
+        let r: CliResult = run_case(anim.view_of(), c.args)
+        if r.code != 0 || r.stderr != "" || r.out_hash != c.expected_hash {
+            let _ = dbg("anim case ${c.name}: code=${r.code} stderr=${r.stderr} hash=${r.out_hash}")
+        }
+        assert r.code == 0
+        assert r.stderr == ""
+        if c.expects_undo {
+            assert r.stdout.starts_with("reversible_undo:\n")
+        } else {
+            assert r.stdout == ""
+        }
+        assert r.out_hash == c.expected_hash
+    }
+    // --info on the animation.
+    let info_args: Vec<str> = Vec.new()
+    info_args.push("--info")
+    let ri: CliResult = run_inspect(anim.view_of(), info_args)
+    assert ri.code == 0
+    assert ri.stderr == ""
+    assert sha256_hex(std.bytes.of_str(ri.stdout)) == "6ca675e3b789c3c044864d110dd237deee73f40c21bab8b78e944046bb7072fc"
+    }
+}
+
+test "conformance spot, alpha, bench and progressive edits match the reference bytes" {
+    provide { std.sys.SystemFs } {
+    let spot_opt: Option<Vec<u8>> = ref_fixture_opt("spot/input.jxl")?
+    if spot_opt is .None { return }
+    let spot: Vec<u8> = spot_opt ?? Vec.new()
+    let alpha: Vec<u8> = ref_fixture_opt("alpha_premultiplied/input.jxl")? ?? Vec.new()
+    let bench: Vec<u8> = ref_fixture_opt("bench_oriented_brg/input.jxl")? ?? Vec.new()
+    let prog: Vec<u8> = ref_fixture_opt("progressive/input.jxl")? ?? Vec.new()
+    {
+        let a: Vec<str> = Vec.new()
+        a.push("--info")
+        let r: CliResult = run_inspect(spot.view_of(), a)
+        assert r.code == 0
+        assert sha256_hex(std.bytes.of_str(r.stdout)) == "a7955c1fad12e144c62fa7b5d4ac7dae7f366bafe78e8f213f170d3080bcfd2c"
+    }
+    let cases: Vec<TransformCase> = Vec.new()
+    cases.push(tcase("spot extra channel", "spot", "251f275f940cb025ccec63a9ae08a79a42bae4fcf4d3af2fe26e2f476f3b0b9b", true, ["--set-extra-channel=1:spot_r=0.5,spot_g=0.25,spot_b=0.125,spot_a=0.5"]))
+    cases.push(tcase("alpha assoc", "alpha", "fda3017041a9cb117337f77eedf87a4e45d3a1a35e61ce819d1896abd9f1b7d3", true, ["--set-extra-channel=0:type=alpha,assoc=1"]))
+    cases.push(tcase("bench crop", "bench", "e786e2d24fabc891db865d2604877d10dac29fa3f59c3bee3d855d3a274ee585", true, ["--crop=100x80+5+7"]))
+    cases.push(tcase("progressive group_order=1", "prog", "bb4722ab780dce609a7b007fe7fe235962b351691f60ffb2cde7b4808c8601e1", false, ["--group_order=1"]))
+    for c in cases {
+        let r: CliResult = if c.input == "spot" {
+            run_case(spot.view_of(), c.args)
+        } else if c.input == "alpha" {
+            run_case(alpha.view_of(), c.args)
+        } else if c.input == "bench" {
+            run_case(bench.view_of(), c.args)
+        } else {
+            run_case(prog.view_of(), c.args)
+        }
+        if r.code != 0 || r.stderr != "" || r.out_hash != c.expected_hash {
+            let _ = dbg("case ${c.name}: code=${r.code} stderr=${r.stderr} hash=${r.out_hash}")
+        }
+        assert r.code == 0
+        assert r.stderr == ""
+        assert r.out_hash == c.expected_hash
+    }
+    // Progressive file frame 0 is a reference-only frame: renaming it fails like the reference.
+    {
+        let a: Vec<str> = Vec.new()
+        a.push("--frames=0")
+        a.push("--set-frame-names=0:hi")
+        let r: CliResult = run_case(prog.view_of(), a)
+        assert r.code == 1
+        assert r.stderr == "jxltran: --set-frame-names: frame 0 is not regular/skip-progressive\n"
+        assert !r.out_exists
+    }
+    }
+}
+
+test "--extract-icc writes the embedded ICC profile and unsupported options fail clearly" {
+    provide { std.sys.SystemFs } {
+        let bench_opt: Option<Vec<u8>> = ref_fixture_opt("bench_oriented_brg/input.jxl")?
+        if bench_opt is .Some(b) {
+            let bench: Vec<u8> = bench_opt ?? Vec.new()
+            let got: Vec<u8> = provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+                std.sys.Fs.write("/in.jxl", bytes_copy(bench.view_of())) ?? ()
+                let a: Vec<str> = Vec.new()
+                a.push("/in.jxl")
+                a.push("--extract-icc=/out.icc")
+                let code: u8 = jxltran_run(a.view_of())
+                assert code == 0
+                std.sys.Fs.read("/out.icc") ?? Vec.new()
+            }
+            assert sha256_hex(got.view_of()) == "6603ae12a4ac1ac742cacd887e9b35552a12c354ff25a00cae069ad4b932e6cc"
+        }
+        let data: Vec<u8> = read_fixture("testdata/gradient_lossless.jxl")?
+        {
+            let a: Vec<str> = Vec.new()
+            a.push("--set-photon-noise-iso=100")
+            let r: CliResult = run_case(data.view_of(), a)
+            assert r.code == 1
+            assert r.stderr.contains("--set-photon-noise-iso/--set-photon-noise-weights are not supported")
+        }
+        {
+            let container_data: Vec<u8> = read_fixture("testdata/jxl-rs/named_frame_test.jxl")?
+            let a: Vec<str> = Vec.new()
+            a.push("--brob=compress")
+            let r: CliResult = run_case(container_data.view_of(), a)
+            assert r.code == 1
+            assert r.stderr == "jxltran: brotli compression is not available in this build; --brob=compress is not supported\n"
+            assert !r.out_exists
+        }
+        {
+            let a: Vec<str> = Vec.new()
+            a.push("--brob=decompress")
+            let r: CliResult = run_case(data.view_of(), a)
+            assert r.code == 0
+            assert r.stderr == ""
+            assert r.out_hash == "d437876a3918b7a3261428141c8dbda7eb8af86604366cf5e0802281e8dbec4b"
+        }
+        {
+            let a: Vec<str> = Vec.new()
+            a.push("--info")
+            a.push("--info-structure")
+            let r: CliResult = run_inspect(data.view_of(), a)
+            assert r.code == 1
+            assert r.stderr == "jxltran: use only one of --info and --info-structure.\n"
+        }
+    }
+}
+test "append-jxl and append-dummy-tail merge codestreams like the reference" {
+    provide { std.sys.SystemFs } {
+        let g: Vec<u8> = read_fixture("testdata/gradient_lossless.jxl")?
+        let gl: Vec<u8> = read_fixture("testdata/gradient_lossy.jxl")?
+        let nf: Vec<u8> = read_fixture("testdata/jxl-rs/named_frame_test.jxl")?
+        {
+            let a: Vec<str> = Vec.new()
+            a.push("--append-dummy-tail")
+            let r: CliResult = run_case(g.view_of(), a)
+            assert r.code == 0
+            assert r.out_hash == "3c5cf1c93a72d3cb53802af3bd50919cb42fbc8eac1398fa017aeba49b76d432"
+        }
+        {
+            let files: Vec<(str, Vec<u8>)> = Vec.new()
+            files.push(("/app.jxl", bytes_copy(nf.view_of())))
+            let a: Vec<str> = Vec.new()
+            a.push("--append-jxl=/app.jxl")
+            let r: CliResult = run_case_files(nf.view_of(), a, files)
+            assert r.code == 0
+            assert r.out_hash == "7160647b0ab6bbcecf99e6d00facc4a513686c43b35b16e620f720712cb90066"
+        }
+        {
+            let files: Vec<(str, Vec<u8>)> = Vec.new()
+            files.push(("/app.jxl", bytes_copy(gl.view_of())))
+            let a: Vec<str> = Vec.new()
+            a.push("--append-jxl=/app.jxl")
+            a.push("--append-jxl-skip-compat-check")
+            let r: CliResult = run_case_files(g.view_of(), a, files)
+            assert r.code == 0
+            assert r.out_hash == "5ccab82b30b2cf50ec0af03c608376dfce154d80ce882d02c28e8c0cc4be0c66"
+        }
+        {
+            let files: Vec<(str, Vec<u8>)> = Vec.new()
+            files.push(("/app.jxl", bytes_copy(gl.view_of())))
+            let a: Vec<str> = Vec.new()
+            a.push("--append-jxl=/app.jxl")
+            let r: CliResult = run_case_files(g.view_of(), a, files)
+            assert r.code == 1
+            assert r.stderr == "jxltran: --append-jxl: xyb_encoded mismatch (need both XYB or both non-XYB)\n"
+            assert !r.out_exists
+        }
+        {
+            let files: Vec<(str, Vec<u8>)> = Vec.new()
+            files.push(("/bad.bin", std.bytes.of_str("hello")))
+            let a: Vec<str> = Vec.new()
+            a.push("--append-jxl=/bad.bin")
+            let r: CliResult = run_case_files(g.view_of(), a, files)
+            assert r.code == 1
+            assert r.stderr == "jxltran: --append-jxl: not a JPEG XL file\n"
+            assert !r.out_exists
+        }
+    }
+}

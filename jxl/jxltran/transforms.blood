@@ -1,0 +1,1497 @@
+namespace jxl
+
+// Ported from the reference jxltran codestream transforms: src/operations.cc,
+// src/operations.h, src/toc_group_order.cc, src/toc_group_order.h,
+// src/restoration_filter.cc and src/orientation_compose.cc. Covers header mods, crop,
+// frame region, frame names/durations/blends, keep-listed, gab/EPF restoration edits,
+// extra-channel patches and TOC group order (canonical, progressive, center-first, custom).
+
+pub const JXT_GAB_NONE: u32 = 0
+pub const JXT_GAB_BLUR: u32 = 1
+pub const JXT_GAB_SHARPEN: u32 = 2
+pub const JXT_GAB_CUSTOM: u32 = 3
+
+@derive(Copy)
+pub struct JxtGabArgs {
+    pub kind: u32 = 0,
+    pub amount: f32 = 0.0,
+    pub custom: [f32; 6] = [0.0; 6],
+}
+
+pub struct JxtExtraChannelPatch {
+    pub index: u64 = 0,
+    pub set_d_alpha: bool = false,
+    pub d_alpha: bool = false,
+    pub set_type: bool = false,
+    pub ec_type: u32 = 0,
+    pub set_bits: bool = false,
+    pub bits: u32 = 0,
+    pub set_float: bool = false,
+    pub float_sample: bool = false,
+    pub set_exp: bool = false,
+    pub exp_bits: u32 = 5,
+    pub set_assoc: bool = false,
+    pub assoc: bool = false,
+    pub set_name: bool = false,
+    pub name: Vec<u8>,
+    pub set_cfa: bool = false,
+    pub cfa_channel: u32 = 1,
+    pub set_spot_r: bool = false,
+    pub spot_r: f32 = 0.0,
+    pub set_spot_g: bool = false,
+    pub spot_g: f32 = 0.0,
+    pub set_spot_b: bool = false,
+    pub spot_b: f32 = 0.0,
+    pub set_spot_solidity: bool = false,
+    pub spot_solidity: f32 = 0.0,
+}
+
+// ── Orientation composition ────────────────────────────────────────────────────────────────────
+
+const JXT_COMPOSE_AFTER: [[u32; 8]; 8] = [
+    [1, 2, 3, 4, 5, 6, 7, 8],
+    [2, 1, 4, 3, 8, 7, 6, 5],
+    [3, 4, 1, 2, 7, 8, 5, 6],
+    [4, 3, 2, 1, 6, 5, 8, 7],
+    [5, 6, 7, 8, 1, 2, 3, 4],
+    [6, 5, 8, 7, 4, 3, 2, 1],
+    [7, 8, 5, 6, 3, 4, 1, 2],
+    [8, 7, 6, 5, 2, 1, 4, 3],
+]
+
+/// Composes EXIF orientations: first `current`, then `delta` (reference ComposeExifOrientationAfter).
+pub fn jxt_compose_orientation_after(current: u32, delta: u32) -> u32 {
+    let c: u32 = if current < 1 || current > 8 { 1 } else { current }
+    let d: u32 = if delta < 1 || delta > 8 { 1 } else { delta }
+    JXT_COMPOSE_AFTER[c - 1][d - 1]
+}
+
+// ── Bit depth checks ───────────────────────────────────────────────────────────────────────────
+
+pub fn jxt_bit_depth_ok_extra(bd: JxtBitDepth) -> bool {
+    if bd.float_sample {
+        if bd.bits_per_sample < 5 || bd.bits_per_sample > 32 { return false }
+        if bd.exp_bits < 2 || bd.exp_bits > 8 { return false }
+        let mant: i32 = bd.bits_per_sample.to_i32() - bd.exp_bits.to_i32() - 1
+        if mant < 2 || mant > 23 { return false }
+        return true
+    }
+    bd.bits_per_sample >= 1 && bd.bits_per_sample <= 31
+}
+
+pub fn jxt_bit_depth_ok_main(bd: JxtBitDepth) -> bool {
+    if bd.float_sample { return jxt_bit_depth_ok_extra(bd) }
+    bd.bits_per_sample >= 1 && bd.bits_per_sample <= 32
+}
+
+pub fn jxt_normalized_tone_mapping(tm: JxtToneMapping) -> JxtToneMapping {
+    if tm.all_default { return tm }
+    if tm.relative_to_max_display { return tm }
+    if tm.min_nits != 0u16 { return tm }
+    if tm.linear_below != 0u16 { return tm }
+    let it: f32 = f16_bits_to_f32(tm.intensity_target)
+    if it != it { return tm }
+    if (it - 255.0f32).abs() > 1e-3f32 { return tm }
+    JxtToneMapping { all_default: true, intensity_target: 0, min_nits: 0, relative_to_max_display: false, linear_below: 0 }
+}
+
+// ── TPS ──────────────────────────────────────────────────────────────────────────────────────────
+
+pub fn jxt_gcd_u64(a: u64, b: u64) -> u64 {
+    let x: u64 = a
+    let y: u64 = b
+    while y != 0 {
+        let t: u64 = x % y
+        x = y
+        y = t
+    }
+    x
+}
+
+pub fn jxt_resolve_tps(o: JxltranOptions, meta: JxtImageMetadata, mut tps_num: u32, mut tps_den: u32) -> bool needs { std.sys.Stdio } {
+    if !o.tps_relative { return true }
+    if !meta.have_animation {
+        std.sys.Stdio.eprintln("jxltran: --set-tps: percentage values require an animated image (have_animation=true)")
+        return false
+    }
+    let on: u32 = meta.animation.tps_numerator
+    let od: u32 = meta.animation.tps_denominator
+    if on == 0 || od == 0 {
+        std.sys.Stdio.eprintln("jxltran: --set-tps: ticks per second in file is zero/invalid")
+        return false
+    }
+    let cur: f64 = on.to_f64() / od.to_f64()
+    let next: f64 = cur * (o.tps_percent / 100.0)
+    if !(next > 0.0) { 
+        std.sys.Stdio.eprintln("jxltran: --set-tps: invalid scaled TPS")
+        return false
+    }
+    let scale: f64 = 1000000.0
+    let n0: u64 = (next * scale).round().to_u64()
+    let n: u64 = if n0 == 0 { 1 } else { n0 }
+    let d: u64 = 1000000
+    let g: u64 = jxt_gcd_u64(n, d)
+    let nn: u64 = n / g
+    let dd: u64 = d / g
+    if nn > 0xffffffff || dd > 0xffffffff {
+        std.sys.Stdio.eprintln("jxltran: --set-tps: scaled TPS exceeds uint32 range; try a smaller percentage or use N/D")
+        return false
+    }
+    tps_num = nn.to_u32()
+    tps_den = dd.to_u32()
+    true
+}
+
+// ── Header modifications ───────────────────────────────────────────────────────────────────────
+
+/// Applies `--set-orientation` / `--set-orientation-relative` / `--set-bits-per-sample` /
+/// `--set-main-float` / `--set-main-exp` / `--set-num-loops` / `--set-tps` /
+/// `--set-intensity-target` to the image header.
+pub fn jxt_apply_header_mod(o: JxltranOptions, mut cs: JxtParsedCodestream, mut undo: JxtUndoState) -> bool needs { std.sys.Stdio } {
+    let m: JxtImageMetadata = cs.image.metadata.clone()
+    if o.set_orientation != 0 {
+        if o.set_orientation < 1 || o.set_orientation > 8 {
+            std.sys.Stdio.eprintln("jxltran: --set-orientation value ${o.set_orientation} is out of range [1,8]")
+            return false
+        }
+        m.orientation = o.set_orientation
+        if o.set_orientation != 1 { m.all_default = false }
+    } else if o.rel_orientation != 0 {
+        let cur: u32 = if m.orientation < 1 || m.orientation > 8 { 1 } else { m.orientation }
+        m.orientation = jxt_compose_orientation_after(cur, o.rel_orientation)
+        if m.orientation != 1 { m.all_default = false }
+    }
+    if o.set_orientation != 0 || o.rel_orientation != 0 {
+        let oa: u32 = if m.orientation >= 1 && m.orientation <= 8 { m.orientation } else { 1 }
+        if oa != undo.orient_before {
+            undo.undo_orientation = true
+            undo.has_any = true
+        }
+    }
+    if o.set_bits_per_sample != 0 {
+        m.bit_depth.bits_per_sample = o.set_bits_per_sample
+        m.all_default = false
+    }
+    if o.main_float_set {
+        m.bit_depth.float_sample = o.main_float
+        m.all_default = false
+    }
+    if o.main_exp_set {
+        m.bit_depth.exp_bits = o.main_exp
+        m.all_default = false
+    }
+    if o.set_bits_per_sample != 0 || o.main_float_set || o.main_exp_set {
+        undo.undo_main_bit_depth = true
+        undo.has_any = true
+    }
+    if o.set_bits_per_sample != 0 || o.main_float_set || o.main_exp_set {
+        if !jxt_bit_depth_ok_main(m.bit_depth) {
+            std.sys.Stdio.eprintln("jxltran: invalid main bit depth (integer: 1..32 bits; float: same rules as extra channels: total bits 5..32, exp_bits 2..8, mantissa 2..23)")
+            return false
+        }
+    }
+    if o.num_loops_set {
+        if !m.have_animation {
+            std.sys.Stdio.eprintln("jxltran: --set-num-loops requires an animated image (have_animation=true)")
+            return false
+        }
+        m.animation.num_loops = o.num_loops
+        undo.undo_loops = true
+        undo.has_any = true
+    }
+    if o.tps_set {
+        let tn: u32 = o.tps_num
+        let td: u32 = o.tps_den
+        if o.tps_relative {
+            if !jxt_resolve_tps(o, m, mut tn, mut td) { return false }
+        }
+        if !m.have_animation {
+            std.sys.Stdio.eprintln("jxltran: --set-tps requires an animated image (have_animation=true)")
+            return false
+        }
+        m.animation.tps_numerator = tn
+        m.animation.tps_denominator = td
+        undo.undo_tps = true
+        undo.has_any = true
+    }
+    if o.intensity_set {
+        if m.all_default {
+            if o.intensity_default {
+                undo.undo_intensity = true
+                undo.has_any = true
+                return true
+            }
+            m.all_default = false
+        }
+        undo.undo_intensity = true
+        undo.has_any = true
+        if o.intensity_default {
+            m.tone_mapping.all_default = true
+            m.tone_mapping.intensity_target = 0
+            m.tone_mapping.min_nits = 0
+            m.tone_mapping.relative_to_max_display = false
+            m.tone_mapping.linear_below = 0
+        } else {
+            if !(o.intensity_nits > 0.0f32) {
+                std.sys.Stdio.eprintln("jxltran: --set-intensity-target: expected a finite value > 0 (nits), or 'default'")
+                return false
+            }
+            if m.tone_mapping.all_default {
+                m.tone_mapping.all_default = false
+                m.tone_mapping.intensity_target = f32_to_f16_bits(o.intensity_nits)
+                m.tone_mapping.min_nits = 0
+                m.tone_mapping.relative_to_max_display = false
+                m.tone_mapping.linear_below = 0
+            } else {
+                m.tone_mapping.all_default = false
+                m.tone_mapping.intensity_target = f32_to_f16_bits(o.intensity_nits)
+            }
+            m.tone_mapping = jxt_normalized_tone_mapping(m.tone_mapping)
+        }
+    }
+    for spec in o.extra_channel_specs {
+        let p: Option<JxtExtraChannelPatch> = jxt_parse_extra_channel_patch(spec)
+        if p is .None { return false }
+        let patch: JxtExtraChannelPatch = p ?? JxtExtraChannelPatch { name: Vec.new() }
+        if patch.index < m.ec_info.len() {
+            let dup: bool = false
+            for prev in undo.extra_channel_undos {
+                if prev.index == patch.index { dup = true }
+            }
+            if !dup {
+                undo.extra_channel_undos.push(JxtExtraChannelUndo { index: patch.index, ec: m.ec_info[patch.index].clone() })
+                undo.undo_extra_channels = true
+                undo.has_any = true
+            }
+        }
+        if !jxt_apply_extra_channel_patch(patch, mut m, cs.image) { return false }
+    }
+    cs.image.metadata = m
+    true
+}
+
+// ── Extra channel patch ───────────────────────────────────────────────────────────────────────
+
+pub fn jxt_parse_extra_channel_patch(spec: str) -> Option<JxtExtraChannelPatch> needs { std.sys.Stdio } {
+    let colon: i64 = -1
+    for i in 0..spec.len() {
+        if spec.byte(i) == ':' && colon < 0 { colon = i.to_i64() }
+    }
+    if colon < 0 {
+        std.sys.Stdio.eprintln("jxltran: --set-extra-channel: expected INDEX:key=value,... got '${spec}'")
+        return .None
+    }
+    let idx: Option<u64> = parse_u64_opt(spec[0..colon.to_u64()])
+    if idx is .None {
+        std.sys.Stdio.eprintln("jxltran: --set-extra-channel: bad channel index before ':' in '${spec}'")
+        return .None
+    }
+    let p: JxtExtraChannelPatch = JxtExtraChannelPatch { index: idx ?? 0, name: Vec.new() }
+    let q: u64 = colon.to_u64() + 1
+    while q < spec.len() {
+        while q < spec.len() && (spec.byte(q) == ' ' || spec.byte(q) == '\t' || spec.byte(q) == ',') { q += 1 }
+        if q >= spec.len() { break }
+        let eq: i64 = -1
+        for i in q..spec.len() {
+            if spec.byte(i) == '=' {
+                eq = i.to_i64()
+                break
+            }
+            if spec.byte(i) == ',' { break }
+        }
+        if eq < 0 {
+            std.sys.Stdio.eprintln("jxltran: --set-extra-channel: expected key=value in '${spec}'")
+            return .None
+        }
+        let key: str = spec[q..eq.to_u64()].trim_end()
+        let val_start: u64 = eq.to_u64() + 1
+        let val_end: u64 = 0
+        while val_start + val_end < spec.len() && spec.byte(val_start + val_end) != ',' { val_end += 1 }
+        let v: str = spec[val_start..val_start + val_end].trim()
+        q = val_start + val_end
+        let kl: str = lower_ascii_str(key)
+        if kl == "dim_shift" {
+            std.sys.Stdio.eprintln("jxltran: --set-extra-channel: dim_shift cannot be changed (per-channel subsampling is fixed in the codestream)")
+            return .None
+        }
+        if kl == "d_alpha" {
+            if v != "0" && v != "1" {
+                std.sys.Stdio.eprintln("jxltran: --set-extra-channel: d_alpha must be 0 or 1")
+                return .None
+            }
+            p.set_d_alpha = true
+            p.d_alpha = v == "1"
+        } else if kl == "type" {
+            let tl: str = lower_ascii_str(v)
+            let tt: i32 = -1
+            if tl == "alpha" { tt = 0 } else if tl == "depth" { tt = 1 } else if tl == "spot" { tt = 2 } else if tl == "selection" { tt = 3 } else if tl == "black" { tt = 4 } else if tl == "cfa" { tt = 5 } else if tl == "thermal" { tt = 6 } else if tl == "optional" { tt = 16 } else if tl == "nonoptional" { tt = 15 }
+            if tt < 0 {
+                std.sys.Stdio.eprintln("jxltran: --set-extra-channel: unknown type '${v}' (use alpha, depth, spot, selection, black, cfa, thermal, optional, nonoptional)")
+                return .None
+            }
+            p.set_type = true
+            p.ec_type = tt.to_u32()
+        } else if kl == "bits" {
+            let bv: Option<u64> = parse_u64_opt(v)
+            if bv is .None || (bv ?? 0) > 32 {
+                std.sys.Stdio.eprintln("jxltran: --set-extra-channel: bits= expects integer 1..32")
+                return .None
+            }
+            p.set_bits = true
+            p.bits = (bv ?? 0).to_u32()
+        } else if kl == "float" {
+            if v != "0" && v != "1" {
+                std.sys.Stdio.eprintln("jxltran: --set-extra-channel: float= must be 0 or 1")
+                return .None
+            }
+            p.set_float = true
+            p.float_sample = v == "1"
+        } else if kl == "exp" {
+            let ev: Option<u64> = parse_u64_opt(v)
+            if ev is .None || (ev ?? 99) > 15 {
+                std.sys.Stdio.eprintln("jxltran: --set-extra-channel: exp= expects small integer (float exponent bits)")
+                return .None
+            }
+            p.set_exp = true
+            p.exp_bits = (ev ?? 0).to_u32()
+        } else if kl == "assoc" || kl == "alpha_associated" {
+            if v != "0" && v != "1" {
+                std.sys.Stdio.eprintln("jxltran: --set-extra-channel: assoc= must be 0 or 1")
+                return .None
+            }
+            p.set_assoc = true
+            p.assoc = v == "1"
+        } else if kl == "name_hex" {
+            if (v.len() % 2) != 0 {
+                std.sys.Stdio.eprintln("jxltran: --set-extra-channel: name_hex must have even length")
+                return .None
+            }
+            p.set_name = true
+            let k: u64 = 0
+            while k < v.len() {
+                let hi: i32 = hex_nibble(v.byte(k))
+                let lo: i32 = hex_nibble(v.byte(k + 1))
+                if hi < 0 || lo < 0 {
+                    std.sys.Stdio.eprintln("jxltran: --set-extra-channel: invalid hex in name_hex")
+                    return .None
+                }
+                p.name.push(((hi << 4) | lo).to_u8())
+                k += 2
+            }
+        } else if kl == "cfa" {
+            let cv: Option<u64> = parse_u64_opt(v)
+            if cv is .None || (cv ?? 0) == 0 {
+                std.sys.Stdio.eprintln("jxltran: --set-extra-channel: cfa= expects uint >= 1")
+                return .None
+            }
+            p.set_cfa = true
+            p.cfa_channel = (cv ?? 1).to_u32()
+        } else if kl == "spot_r" || kl == "spot_g" || kl == "spot_b" || kl == "spot_solidity" || kl == "spot_a" {
+            let fv: Option<f64> = parse_f64_opt(v)
+            if fv is .None {
+                std.sys.Stdio.eprintln("jxltran: --set-extra-channel: ${key}= expects a finite float")
+                return .None
+            }
+            if kl == "spot_r" {
+                p.set_spot_r = true
+                p.spot_r = (fv ?? 0.0).to_f32()
+            } else if kl == "spot_g" {
+                p.set_spot_g = true
+                p.spot_g = (fv ?? 0.0).to_f32()
+            } else if kl == "spot_b" {
+                p.set_spot_b = true
+                p.spot_b = (fv ?? 0.0).to_f32()
+            } else {
+                p.set_spot_solidity = true
+                p.spot_solidity = (fv ?? 0.0).to_f32()
+            }
+        } else {
+            std.sys.Stdio.eprintln("jxltran: --set-extra-channel: unknown key '${key}' (keys: d_alpha, type, bits, float, exp, assoc, name_hex, cfa, spot_r, spot_g, spot_b, spot_solidity)")
+            return .None
+        }
+    }
+    .Some(p)
+}
+
+priv fn jxt_apply_extra_channel_patch(p: JxtExtraChannelPatch, mut m: JxtImageMetadata, image: JxtImageHeader) -> bool needs { std.sys.Stdio } {
+    if p.index >= m.ec_info.len() {
+        std.sys.Stdio.eprintln("jxltran: --set-extra-channel: channel index ${p.index} is out of range (num_extra=${m.ec_info.len()})")
+        return false
+    }
+    let ec: JxtExtraChannelInfo = m.ec_info[p.index].clone()
+    if p.set_d_alpha {
+        ec.d_alpha = p.d_alpha
+        if ec.d_alpha {
+            ec.ec_type = 0
+            ec.name = Vec.new()
+            ec.bit_depth = m.bit_depth
+            ec.alpha_associated = false
+            ec.spot_red = 0
+            ec.spot_green = 0
+            ec.spot_blue = 0
+            ec.spot_solidity = 0
+            ec.cfa_channel = 1
+        }
+    }
+    if !ec.d_alpha {
+        if p.set_type { ec.ec_type = p.ec_type }
+        if p.set_bits || p.set_float || p.set_exp {
+            let merged: JxtBitDepth = JxtBitDepth { bits_per_sample: ec.bit_depth.bits_per_sample, float_sample: ec.bit_depth.float_sample, exp_bits: ec.bit_depth.exp_bits }
+            if p.set_bits { merged.bits_per_sample = p.bits }
+            if p.set_float { merged.float_sample = p.float_sample }
+            if p.set_exp { merged.exp_bits = p.exp_bits }
+            if !jxt_bit_depth_ok_extra(merged) {
+                std.sys.Stdio.eprintln("jxltran: --set-extra-channel: invalid bit depth (integer channels: 1..31 bits; float: total bits 5..32, exp_bits 2..8, mantissa 2..23)")
+                return false
+            }
+            ec.bit_depth = merged
+        }
+        if p.set_name { ec.name = p.name.clone() }
+        if p.set_assoc {
+            if ec.ec_type != 0 {
+                std.sys.Stdio.eprintln("jxltran: --set-extra-channel: alpha_associated applies only to type alpha")
+                return false
+            }
+            ec.alpha_associated = p.assoc
+        }
+        if p.set_spot_r { ec.spot_red = f32_to_f16_bits(p.spot_r) }
+        if p.set_spot_g { ec.spot_green = f32_to_f16_bits(p.spot_g) }
+        if p.set_spot_b { ec.spot_blue = f32_to_f16_bits(p.spot_b) }
+        if p.set_spot_solidity { ec.spot_solidity = f32_to_f16_bits(p.spot_solidity) }
+        if p.set_cfa { ec.cfa_channel = p.cfa_channel }
+    }
+    m.ec_info[p.index] = ec
+    m.all_default = false
+    let _ = image
+    true
+}
+
+// ── Crop and frame region ─────────────────────────────────────────────────────────────────────
+
+pub fn jxt_clear_redundant_full_canvas_crop(mut fh: JxtFrameHeader, canvas_w: u32, canvas_h: u32) -> () {
+    if !fh.have_crop { return }
+    if fh.frame_type == JXT_FRAME_TYPE_LF || fh.frame_type == JXT_FRAME_TYPE_REF_ONLY { return }
+    let x0: i32 = jxl.unpack_signed(fh.ux0)
+    let y0: i32 = jxl.unpack_signed(fh.uy0)
+    if x0 == 0 && y0 == 0 && fh.crop_width == canvas_w && fh.crop_height == canvas_h {
+        fh.have_crop = false
+        fh.ux0 = 0
+        fh.uy0 = 0
+        fh.crop_width = 0
+        fh.crop_height = 0
+    }
+}
+
+/// Applies a stored-canvas crop: output pixel (px,py) samples input (px+dx, py+dy).
+pub fn jxt_apply_crop(mut cs: JxtParsedCodestream, dx: i32, dy: i32, new_w: u32, new_h: u32, mut undo: JxtUndoState) -> bool needs { std.sys.Stdio } {
+    let old_w: u32 = cs.image.size.width
+    let old_h: u32 = cs.image.size.height
+    if new_w == 0 || new_h == 0 {
+        std.sys.Stdio.eprintln("jxltran: crop dimensions must be non-zero")
+        return false
+    }
+    if new_w == old_w && new_h == old_h && dx == 0 && dy == 0 { return true }
+    undo.crop_undo = true
+    undo.crop_old_w = old_w
+    undo.crop_old_h = old_h
+    undo.crop_dx = dx
+    undo.crop_dy = dy
+    undo.has_any = true
+    cs.image.size.width = new_w
+    cs.image.size.height = new_h
+    for fi in 0..cs.frames.len() {
+        let fh: JxtFrameHeader = cs.frames[fi].frame.clone()
+        let ft: u32 = fh.frame_type
+        if ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY { continue }
+        if ft != JXT_FRAME_TYPE_REGULAR && ft != JXT_FRAME_TYPE_SKIP_PROG { continue }
+        let x0: i64 = if fh.have_crop { jxl.unpack_signed(fh.ux0).to_i64() } else { 0 }
+        let y0: i64 = if fh.have_crop { jxl.unpack_signed(fh.uy0).to_i64() } else { 0 }
+        let fw: u32 = if fh.have_crop { fh.crop_width } else { old_w }
+        let fhh: u32 = if fh.have_crop { fh.crop_height } else { old_h }
+        let nx: i64 = x0 - dx.to_i64()
+        let ny: i64 = y0 - dy.to_i64()
+        if nx < std.i32.MIN.to_i64() || nx > std.i32.MAX.to_i64() || ny < std.i32.MIN.to_i64() || ny > std.i32.MAX.to_i64() {
+            std.sys.Stdio.eprintln("jxltran: crop: frame origin overflow")
+            return false
+        }
+        fh.all_default = false
+        fh.have_crop = true
+        fh.ux0 = jxt_pack_signed(nx.to_i32())
+        fh.uy0 = jxt_pack_signed(ny.to_i32())
+        fh.crop_width = fw
+        fh.crop_height = fhh
+        jxt_clear_redundant_full_canvas_crop(mut fh, new_w, new_h)
+        cs.frames[fi].frame = fh
+        cs.frames[fi].verbatim = false
+    }
+    true
+}
+
+/// Applies `--set-frame-region`: moves a regular/skip frame so its display-space AABB has the
+/// given top-left corner, keeping the frame's rect size.
+pub fn jxt_apply_set_frame_region(mut cs: JxtParsedCodestream, frame_index: u64, display_orientation: u32, display_x: i32, display_y: i32, display_w: u32, display_h: u32, mut undo: JxtUndoState) -> bool needs { std.sys.Stdio } {
+    if frame_index >= cs.frames.len() {
+        std.sys.Stdio.eprintln("jxltran: --set-frame-region: frame index ${frame_index} out of range")
+        return false
+    }
+    let fu: JxtFramedUnit = cs.frames[frame_index].clone()
+    let fh: JxtFrameHeader = fu.frame
+    let ft: u32 = fh.frame_type
+    if ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY {
+        std.sys.Stdio.eprintln("jxltran: --set-frame-region: frame ${frame_index} cannot be repositioned (LF or reference-only)")
+        return false
+    }
+    if ft != JXT_FRAME_TYPE_REGULAR && ft != JXT_FRAME_TYPE_SKIP_PROG {
+        std.sys.Stdio.eprintln("jxltran: --set-frame-region: frame ${frame_index} has unsupported type")
+        return false
+    }
+    let orient: u32 = if display_orientation < 1 || display_orientation > 8 { 1 } else { display_orientation }
+    let canvas_w: u32 = cs.image.size.width
+    let canvas_h: u32 = cs.image.size.height
+    let sx_old: i64 = if fh.have_crop { jxl.unpack_signed(fh.ux0).to_i64() } else { 0 }
+    let sy_old: i64 = if fh.have_crop { jxl.unpack_signed(fh.uy0).to_i64() } else { 0 }
+    let rw: u64 = if fh.have_crop { fh.crop_width.to_u64() } else { canvas_w.to_u64() }
+    let rh: u64 = if fh.have_crop { fh.crop_height.to_u64() } else { canvas_h.to_u64() }
+    // The displayed AABB of the current frame rect.
+    let (cur_dx, cur_dy, cur_dw, cur_dh) = jxt_storage_rect_to_display_aabb(orient, canvas_w, canvas_h, sx_old, sy_old, rw, rh)
+    undo.frame_region_undos.push(JxtFrameRegionUndo { frame_index, display_w: cur_dw, display_h: cur_dh, old_display_x: cur_dx, old_display_y: cur_dy })
+    undo.has_any = true
+    if !fh.have_crop {
+        if display_w.to_u64() != cur_dw || display_h.to_u64() != cur_dh {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-region: frame ${frame_index} covers the full canvas; only the current WxH+offsets are allowed (reposition is not supported)")
+            return false
+        }
+        if display_x.to_i64() == cur_dx && display_y.to_i64() == cur_dy {
+            return true
+        }
+        std.sys.Stdio.eprintln("jxltran: --set-frame-region: frame ${frame_index} covers the full canvas; cannot change origin")
+        return false
+    }
+    if display_w.to_u64() != cur_dw || display_h.to_u64() != cur_dh {
+        std.sys.Stdio.eprintln("jxltran: --set-frame-region: frame ${frame_index} display size must stay ${cur_dw} x ${cur_dh} (got ${display_w} x ${display_h})")
+        return false
+    }
+    let (req_sx, req_sy) = try { jxt_display_aabb_min_to_storage_crop_origin(orient, canvas_w, canvas_h, display_x.to_i64(), display_y.to_i64(), rw, rh)? } catch { e => {
+        std.sys.Stdio.eprintln("jxltran: --set-frame-region: requested region cannot be represented for orientation ${orient}")
+        return false
+    } }
+    if req_sx == sx_old.to_i32() && req_sy == sy_old.to_i32() {
+        return true
+    }
+    fh.all_default = false
+    fh.have_crop = true
+    fh.ux0 = jxt_pack_signed(req_sx)
+    fh.uy0 = jxt_pack_signed(req_sy)
+    fh.crop_width = rw.to_u32()
+    fh.crop_height = rh.to_u32()
+    jxt_clear_redundant_full_canvas_crop(mut fh, canvas_w, canvas_h)
+    cs.frames[frame_index].frame = fh
+    cs.frames[frame_index].verbatim = false
+    true
+}
+
+// ── Frame selection ───────────────────────────────────────────────────────────────────────────
+
+pub fn jxt_frame_selected(o: JxltranOptions, index: u64) -> bool {
+    if !o.frames_set { return true }
+    for f in o.frames {
+        if f.to_u64() == index { return true }
+    }
+    false
+}
+
+// ── Frame overrides ───────────────────────────────────────────────────────────────────────────
+
+pub fn jxt_apply_frame_blends(mut cs: JxtParsedCodestream, overrides: Vec<JxtFrameBlendOverride>, mut undo: JxtUndoState) -> bool needs { std.sys.Stdio } {
+    let cw: u32 = cs.image.size.width
+    let ch: u32 = cs.image.size.height
+    let nx: u64 = cs.image.metadata.ec_info.len()
+    {
+        let seen_b: Vec<bool> = Vec.filled(cs.frames.len(), false)
+        for ov in overrides {
+            if ov.frame_index < cs.frames.len() && !seen_b[ov.frame_index] {
+                seen_b[ov.frame_index] = true
+                let fh0: JxtFrameHeader = cs.frames[ov.frame_index].frame.clone()
+                let ec_ok: bool = true
+                for bi in fh0.ec_blending_info {
+                    if bi.mode != fh0.blending_info.mode || bi.alpha_channel != fh0.blending_info.alpha_channel || bi.clamp != fh0.blending_info.clamp || bi.source != fh0.blending_info.source {
+                        ec_ok = false
+                    }
+                }
+                undo.blend_undos.push(JxtBlendUndo { frame_index: ov.frame_index, num_extra: nx.to_u32(), is_last: fh0.is_last, main: fh0.blending_info, save_as_reference: fh0.save_as_reference, ec_match_main: ec_ok })
+                undo.has_any = true
+            }
+        }
+    }
+    for o in overrides {
+        if o.frame_index >= cs.frames.len() {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-blends: frame index ${o.frame_index} out of range (codestream has ${cs.frames.len()} frames)")
+            return false
+        }
+        if o.mode > 4u32 {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-blends: blend mode ${o.mode} invalid (expect 0–4)")
+            return false
+        }
+        let fh: JxtFrameHeader = cs.frames[o.frame_index].frame.clone()
+        if fh.frame_type != JXT_FRAME_TYPE_REGULAR && fh.frame_type != JXT_FRAME_TYPE_SKIP_PROG {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-blends: frame ${o.frame_index} is not regular/skip-progressive")
+            return false
+        }
+        let partial: bool = jxt_frame_needs_blending_source_field(fh, cw, ch)
+        normalize_jxt_blending(o.mode, nx.to_u32(), partial, mut fh.blending_info)
+        if fh.ec_blending_info.len() != nx {
+            let fresh: Vec<JxtBlendingInfo> = Vec.with_capacity(nx)
+            for _ in 0..nx { fresh.push(JxtBlendingInfo {}) }
+            fh.ec_blending_info = fresh
+        }
+        for e in 0..nx {
+            let bi: JxtBlendingInfo = fh.ec_blending_info[e]
+            normalize_jxt_blending(o.mode, nx.to_u32(), partial, mut bi)
+            fh.ec_blending_info[e] = bi
+        }
+        if o.set_alpha { fh.blending_info.alpha_channel = o.alpha }
+        if o.set_clamp { fh.blending_info.clamp = o.clamp }
+        if o.set_source { fh.blending_info.source = o.source }
+        for e in 0..nx {
+            let bi: JxtBlendingInfo = fh.ec_blending_info[e]
+            if o.set_alpha { bi.alpha_channel = o.alpha }
+            if o.set_clamp { bi.clamp = o.clamp }
+            if o.set_source { bi.source = o.source }
+            fh.ec_blending_info[e] = bi
+        }
+        if o.set_target {
+            if fh.is_last {
+                std.sys.Stdio.eprintln("jxltran: --set-frame-blends: target= applies only when the frame is not the last in the codestream (is_last is false)")
+                return false
+            }
+            if o.target > 3u32 {
+                std.sys.Stdio.eprintln("jxltran: --set-frame-blends: target= must be in range 0–3")
+                return false
+            }
+            fh.save_as_reference = o.target & 3u32
+        }
+        cs.frames[o.frame_index].frame = fh
+        cs.frames[o.frame_index].verbatim = false
+    }
+    true
+}
+
+pub fn normalize_jxt_blending(mode: u32, num_extra: u32, is_partial: bool, mut bi: JxtBlendingInfo) -> () {
+    bi.mode = mode
+    let has_alpha: bool = num_extra > 0 && (mode == 2 || mode == 3)
+    let has_clamp: bool = num_extra > 0 && (mode == 2 || mode == 3 || mode == 4)
+    if !has_alpha { bi.alpha_channel = 0 }
+    if !has_clamp { bi.clamp = false }
+    if mode == 0 && !is_partial {
+        bi.source = 0
+    } else {
+        bi.source = bi.source & 3u32
+    }
+}
+
+pub fn jxt_apply_frame_durations(mut cs: JxtParsedCodestream, pairs: Vec<JxtFrameDuration>) -> bool needs { std.sys.Stdio } {
+    if !cs.image.metadata.have_animation {
+        std.sys.Stdio.eprintln("jxltran: --set-frame-durations requires an animated image (have_animation)")
+        return false
+    }
+    for p in pairs {
+        if p.frame_index >= cs.frames.len() {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-durations: frame index ${p.frame_index} out of range (codestream has ${cs.frames.len()} frames)")
+            return false
+        }
+        let fh: JxtFrameHeader = cs.frames[p.frame_index].frame.clone()
+        if fh.frame_type != JXT_FRAME_TYPE_REGULAR && fh.frame_type != JXT_FRAME_TYPE_SKIP_PROG {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-durations: frame ${p.frame_index} is not regular/skip-progressive")
+            return false
+        }
+        fh.duration = p.ticks
+        cs.frames[p.frame_index].frame = fh
+        cs.frames[p.frame_index].verbatim = false
+    }
+    true
+}
+
+pub fn jxt_apply_frame_names(mut cs: JxtParsedCodestream, pairs: Vec<JxtFrameName>, mut undo: JxtUndoState) -> bool needs { std.sys.Stdio } {
+    for p in pairs {
+        if p.frame_index >= cs.frames.len() {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-names: frame index ${p.frame_index} out of range (codestream has ${cs.frames.len()} frames)")
+            return false
+        }
+        let fh: JxtFrameHeader = cs.frames[p.frame_index].frame.clone()
+        if fh.frame_type != JXT_FRAME_TYPE_REGULAR && fh.frame_type != JXT_FRAME_TYPE_SKIP_PROG {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-names: frame ${p.frame_index} is not regular/skip-progressive")
+            return false
+        }
+        if p.name.len() > 4096 {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-names: name for frame ${p.frame_index} exceeds 4096 bytes")
+            return false
+        }
+        undo.frame_name_undos.push(JxtFrameNameUndo { frame_index: p.frame_index, old_name: fh.name.clone() })
+        undo.has_any = true
+        fh.name = p.name.clone()
+        cs.frames[p.frame_index].frame = fh
+        cs.frames[p.frame_index].verbatim = false
+    }
+    true
+}
+
+/// Reorders/filters frames according to `order` (reference ApplyKeepListedFrames).
+pub fn jxt_apply_keep_listed_frames(mut cs: JxtParsedCodestream, order_in: Vec<u32>, mut undo: JxtUndoState) -> bool needs { std.sys.Stdio } {
+    if order_in.len() == 0 {
+        std.sys.Stdio.eprintln("jxltran: --keep-listed-frames requires a non-empty --keep-frames or --frames list")
+        return false
+    }
+    let n_src: u64 = cs.frames.len()
+    let order: Vec<u64> = Vec.new()
+    for idx in order_in {
+        if idx.to_u64() >= n_src {
+            std.sys.Stdio.eprintln("jxltran: --frames/--keep-frames: index ${idx} out of range (codestream has ${n_src} frames)")
+            return false
+        }
+        let seen: bool = false
+        for prior in order {
+            if prior == idx.to_u64() { seen = true }
+        }
+        if !seen { order.push(idx.to_u64()) }
+    }
+    // Record a full bijective reorder for undo when possible.
+    if order.len() == n_src {
+        let inv: Vec<u64> = Vec.filled(n_src, n_src)
+        let bijective: bool = true
+        for j in 0..order.len() {
+            if order[j] >= n_src || inv[order[j]] != n_src {
+                bijective = false
+            } else {
+                inv[order[j]] = j
+            }
+        }
+        if bijective {
+            undo.keep_reorder_undo = true
+            undo.keep_inverse = inv
+            undo.has_any = true
+        } else {
+            // A partial keep (or a non-bijective list) is not reversible; the reference
+            // marks the codestream not reversible and prints no reversible_undo line.
+            undo.cs_ok = false
+        }
+    } else {
+        // Subset of frames: no inverse reorder exists.
+        undo.cs_ok = false
+    }
+    let src: Vec<JxtFramedUnit> = cs.frames.clone()
+    let out: Vec<JxtFramedUnit> = Vec.with_capacity(order.len())
+    for idx in order {
+        let got: Option<JxtFramedUnit> = src.get_cloned(idx)
+        if got is .Some(u) { out.push(u) }
+    }
+    cs.frames = out
+    for vi in 0..cs.frames.len() {
+        let ftmp: u32 = cs.frames[vi].frame.frame_type
+        if ftmp != JXT_FRAME_TYPE_LF && ftmp != JXT_FRAME_TYPE_REF_ONLY {
+            cs.frames[vi].verbatim = false
+        }
+    }
+    let last_ft: u32 = cs.frames[cs.frames.len() - 1].frame.frame_type
+    if last_ft != JXT_FRAME_TYPE_REGULAR && last_ft != JXT_FRAME_TYPE_SKIP_PROG {
+        std.sys.Stdio.eprintln("jxltran: --keep-listed-frames: the last kept frame must be regular or skip-progressive (got frame_type=${last_ft})")
+        return false
+    }
+    let canvas_w: u32 = cs.image.size.width
+    let canvas_h: u32 = cs.image.size.height
+    for i in 0..cs.frames.len() {
+        let fh: JxtFrameHeader = cs.frames[i].frame.clone()
+        let ft: u32 = fh.frame_type
+        if ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY { continue }
+        let last: bool = i + 1 == cs.frames.len()
+        fh.is_last = last
+        if last {
+            fh.save_as_reference = 0
+        } else {
+            let nfh: JxtFrameHeader = cs.frames[i + 1].frame.clone()
+            let nft: u32 = nfh.frame_type
+            let slot: u32 = fh.save_as_reference & 3u32
+            if nft == JXT_FRAME_TYPE_REGULAR || nft == JXT_FRAME_TYPE_SKIP_PROG {
+                let partial_next: bool = jxt_frame_needs_blending_source_field(nfh, canvas_w, canvas_h)
+                if nfh.blending_info.mode != 0 || partial_next {
+                    fh.save_as_reference = nfh.blending_info.source & 3u32
+                } else {
+                    fh.save_as_reference = slot
+                }
+            } else {
+                fh.save_as_reference = slot
+            }
+            if cs.image.metadata.have_animation && fh.duration != 0 && fh.save_as_reference == 0 {
+                fh.save_as_reference = 1
+            }
+        }
+        cs.frames[i].frame = fh
+        cs.frames[i].verbatim = false
+    }
+    true
+}
+
+// ── Gab / EPF ──────────────────────────────────────────────────────────────────────────────────
+
+pub fn jxt_parse_gab_args(o: JxltranOptions) -> Option<JxtGabArgs> needs { std.sys.Stdio } {
+    let g: JxtGabArgs = JxtGabArgs {}
+    if o.gab_weights_set {
+        let parts: Vec<str> = jxt_split(o.gab_weights, ',')
+        if parts.len() != 6 {
+            std.sys.Stdio.eprintln("jxltran: --gab-weights expects six comma-separated floats (gab_x_weight1,2, gab_y_weight1,2, gab_b_weight1,2), got '${o.gab_weights}'")
+            return .None
+        }
+        for i in 0..6 {
+            let p: Option<f64> = parse_f64_opt(parts[i].trim())
+            if p is .None {
+                std.sys.Stdio.eprintln("jxltran: --gab-weights expects six comma-separated floats (gab_x_weight1,2, gab_y_weight1,2, gab_b_weight1,2), got '${o.gab_weights}'")
+                return .None
+            }
+            g.custom[i] = (p ?? 0.0).to_f32()
+        }
+        g.kind = JXT_GAB_CUSTOM
+        return .Some(g)
+    }
+    if o.gab_blur_set {
+        let p: Option<f64> = parse_f64_opt(o.gab_blur)
+        if p is .None || (p ?? -1.0) < 0.0 {
+            std.sys.Stdio.eprintln("jxltran: --gab-blur expects a non-negative float, got '${o.gab_blur}'")
+            return .None
+        }
+        g.kind = JXT_GAB_BLUR
+        g.amount = (p ?? 0.0).to_f32()
+        return .Some(g)
+    }
+    if o.gab_sharpen_set {
+        let p: Option<f64> = parse_f64_opt(o.gab_sharpen)
+        if p is .None || (p ?? -1.0) < 0.0 {
+            std.sys.Stdio.eprintln("jxltran: --gab-sharpen expects a non-negative float, got '${o.gab_sharpen}'")
+            return .None
+        }
+        g.kind = JXT_GAB_SHARPEN
+        g.amount = (p ?? 0.0).to_f32()
+        return .Some(g)
+    }
+    .Some(g)
+}
+
+priv fn jxt_gab_sum_to_u(s_in: f32) -> f32 {
+    let s: f32 = if s_in < JXT_GAB_SUM_MIN { JXT_GAB_SUM_MIN } else if s_in > JXT_GAB_SUM_MAX { JXT_GAB_SUM_MAX } else { s_in }
+    let p: f32 = (s - JXT_GAB_SUM_MIN) / JXT_GAB_SUM_SPAN
+    if p < 1e-7f32 { p = 1e-7f32 }
+    if p > 1.0f32 - 1e-7f32 { p = 1.0f32 - 1e-7f32 }
+    (p / (1.0f32 - p)).ln()
+}
+
+priv fn jxt_gab_u_to_sum(u: f32) -> f32 {
+    let p: f32 = 1.0f32 / (1.0f32 + (-u).exp())
+    JXT_GAB_SUM_MIN + p * JXT_GAB_SUM_SPAN
+}
+
+priv fn jxt_gab_unit_step_u() -> f32 {
+    let def_sum: f32 = JXT_GAB_DEF1 + JXT_GAB_DEF2
+    jxt_gab_sum_to_u(def_sum) - jxt_gab_sum_to_u((def_sum + JXT_GAB_SUM_MIN) * 0.5f32)
+}
+
+priv fn jxt_gab_rescale(w1: f32, w2: f32, s_new: f32) -> (f32, f32) {
+    let s_old: f32 = w1 + w2
+    let def_sum: f32 = JXT_GAB_DEF1 + JXT_GAB_DEF2
+    if s_old.abs() < 1e-20f32 {
+        let inv: f32 = 1.0f32 / def_sum
+        return (JXT_GAB_DEF1 * inv * s_new, JXT_GAB_DEF2 * inv * s_new)
+    }
+    let scale: f32 = s_new / s_old
+    (w1 * scale, w2 * scale)
+}
+
+pub fn jxt_apply_gab_args(mut cs: JxtParsedCodestream, o: JxltranOptions, g: JxtGabArgs, mut undo: JxtUndoState) -> bool needs { std.sys.Stdio } {
+    if g.kind == JXT_GAB_NONE { return true }
+    if g.kind == JXT_GAB_CUSTOM {
+        undo.cs_ok = false
+    } else if g.kind == JXT_GAB_BLUR {
+        undo.gab_undo = true
+        undo.gab_undo_sharpen = true
+        undo.gab_undo_amount = g.amount
+        undo.has_any = true
+    } else if g.kind == JXT_GAB_SHARPEN {
+        undo.gab_undo = true
+        undo.gab_undo_sharpen = false
+        undo.gab_undo_amount = g.amount
+        undo.has_any = true
+    }
+    let applied: u64 = 0
+    for fi in 0..cs.frames.len() {
+        if !jxt_frame_selected(o, fi) { continue }
+        let fu: JxtFramedUnit = cs.frames[fi].clone()
+        let fh: JxtFrameHeader = fu.frame
+        let ft: u32 = fh.frame_type
+        if ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY { continue }
+        if fh.restoration.all_default {
+            fh.restoration = default_jxt_restoration_filter(fh.encoding == JXT_ENC_MODULAR)
+        }
+        let rf: JxtRestorationFilter = fh.restoration
+        if g.kind == JXT_GAB_CUSTOM {
+            rf.all_default = false
+            rf.gab = true
+            rf.gab_custom = true
+            rf.gab_x_weight1 = g.custom[0]
+            rf.gab_x_weight2 = g.custom[1]
+            rf.gab_y_weight1 = g.custom[2]
+            rf.gab_y_weight2 = g.custom[3]
+            rf.gab_b_weight1 = g.custom[4]
+            rf.gab_b_weight2 = g.custom[5]
+        } else {
+            let ew: [f32; 6] = jxt_gab_effective_weights6(false, false, rf)
+            let cur_w1: [f32; 3] = [ew[0], ew[2], ew[4]]
+            let cur_w2: [f32; 3] = [ew[1], ew[3], ew[5]]
+            let step_u: f32 = jxt_gab_unit_step_u()
+            let du: f32 = g.amount * step_u * (if g.kind == JXT_GAB_BLUR { 1.0f32 } else { -1.0f32 })
+            let w1: [f32; 3] = [0.0f32; 3]
+            let w2: [f32; 3] = [0.0f32; 3]
+            for c in 0..3 {
+                let s: f32 = cur_w1[c] + cur_w2[c]
+                let u: f32 = jxt_gab_sum_to_u(s) + du
+                let s_new: f32 = jxt_gab_u_to_sum(u)
+                if s_new < JXT_GAB_SUM_MIN { s_new = JXT_GAB_SUM_MIN }
+                if s_new > JXT_GAB_SUM_MAX { s_new = JXT_GAB_SUM_MAX }
+                let (o1, o2) = jxt_gab_rescale(cur_w1[c], cur_w2[c], s_new)
+                w1[c] = o1
+                w2[c] = o2
+            }
+            rf.all_default = false
+            rf.gab = true
+            rf.gab_custom = true
+            rf.gab_x_weight1 = w1[0]
+            rf.gab_x_weight2 = w2[0]
+            rf.gab_y_weight1 = w1[1]
+            rf.gab_y_weight2 = w2[1]
+            rf.gab_b_weight1 = w1[2]
+            rf.gab_b_weight2 = w2[2]
+        }
+        // Snap to implicit default when all six weights are near kGabDef1/2.
+        if rf.gab && rf.gab_custom {
+            if (rf.gab_x_weight1 - JXT_GAB_DEF1).abs() <= JXT_GAB_SNAP_EPS &&
+               (rf.gab_x_weight2 - JXT_GAB_DEF2).abs() <= JXT_GAB_SNAP_EPS &&
+               (rf.gab_y_weight1 - JXT_GAB_DEF1).abs() <= JXT_GAB_SNAP_EPS &&
+               (rf.gab_y_weight2 - JXT_GAB_DEF2).abs() <= JXT_GAB_SNAP_EPS &&
+               (rf.gab_b_weight1 - JXT_GAB_DEF1).abs() <= JXT_GAB_SNAP_EPS &&
+               (rf.gab_b_weight2 - JXT_GAB_DEF2).abs() <= JXT_GAB_SNAP_EPS {
+                rf.gab_custom = false
+            }
+        }
+        if rf.gab && rf.gab_custom {
+            if !jxt_gab_pair_ok(rf.gab_x_weight1, rf.gab_x_weight2) || !jxt_gab_pair_ok(rf.gab_y_weight1, rf.gab_y_weight2) || !jxt_gab_pair_ok(rf.gab_b_weight1, rf.gab_b_weight2) {
+                std.sys.Stdio.eprintln("jxltran: Gaborish kernel is near-singular: require |1+4*(weight1+weight2)| >= 1e-8 per XYB channel (same as libjxl decode). Reduce --gab-sharpen / --gab-blur or adjust --gab-weights.")
+                return false
+            }
+        }
+        fh.restoration = rf
+        fh.rf_reencode = true
+        cs.frames[fi].frame = fh
+        cs.frames[fi].verbatim = false
+        applied += 1
+    }
+    if applied == 0 {
+        std.sys.Stdio.eprintln("jxltran: no regular or skip-progressive frames to edit (only LF or reference-only frames).")
+        return false
+    }
+    true
+}
+
+/// Header clone of a selected regular/skip-progressive frame, with default restoration expanded.
+priv fn jxt_selected_restoration_header(o: JxltranOptions, cs: JxtParsedCodestream, fi: u64) -> Option<JxtFrameHeader> {
+    if !jxt_frame_selected(o, fi) { return .None }
+    let fh: JxtFrameHeader = cs.frames[fi].frame.clone()
+    let ft: u32 = fh.frame_type
+    if ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY { return .None }
+    if fh.restoration.all_default {
+        fh.restoration = default_jxt_restoration_filter(fh.encoding == JXT_ENC_MODULAR)
+    }
+    .Some(fh)
+}
+
+pub fn jxt_apply_epf_iters(mut cs: JxtParsedCodestream, o: JxltranOptions, iters: u32, mut undo: JxtUndoState) -> bool needs { std.sys.Stdio } {
+    // Capture prior effective iterations across selected frames.
+    let seen_any: bool = false
+    let prior: u32 = 0
+    let same: bool = true
+    for fi in 0..cs.frames.len() {
+        if !jxt_frame_selected(o, fi) { continue }
+        let fh0: JxtFrameHeader = cs.frames[fi].frame.clone()
+        let ft0: u32 = fh0.frame_type
+        if ft0 == JXT_FRAME_TYPE_LF || ft0 == JXT_FRAME_TYPE_REF_ONLY { continue }
+        let it0: u32 = if fh0.restoration.all_default {
+            if fh0.encoding == JXT_ENC_MODULAR { 0 } else { 2 }
+        } else if fh0.restoration.epf_iters > 3 {
+            3
+        } else {
+            fh0.restoration.epf_iters
+        }
+        if !seen_any {
+            prior = it0
+            seen_any = true
+        } else if prior != it0 {
+            same = false
+        }
+    }
+    undo.epf_prior_ok = seen_any && same
+    undo.epf_prior_iters = prior
+    undo.epf_mask = undo.epf_mask | 1u32
+    if undo.epf_mask != 0 { undo.has_any = true }
+    let applied: u64 = 0
+    for fi in 0..cs.frames.len() {
+        let fh_opt: Option<JxtFrameHeader> = jxt_selected_restoration_header(o, cs, fi)
+        if fh_opt is .None { continue }
+        let fh: JxtFrameHeader = fh_opt ?? cs.frames[fi].frame.clone()
+        fh.restoration.all_default = false
+        fh.restoration.epf_iters = iters & 3u32
+        if fh.encoding == JXT_ENC_MODULAR && (iters & 3u32) > 0 && fh.restoration.epf_sigma_for_modular < 1e-8f32 {
+            fh.restoration.epf_sigma_for_modular = 1.0f32
+        }
+        fh.rf_reencode = true
+        cs.frames[fi].frame = fh
+        cs.frames[fi].verbatim = false
+        applied += 1
+    }
+    if applied == 0 {
+        std.sys.Stdio.eprintln("jxltran: no regular or skip-progressive frames to edit (only LF or reference-only frames).")
+        return false
+    }
+    true
+}
+
+priv fn jxt_f32_near(a: f32, b: f32) -> bool {
+    (a - b).abs() <= JXT_EPF_AMP_SNAP_EPS
+}
+
+priv fn jxt_maybe_snap_epf_amplitude_defaults(modular: bool, mut rf: JxtRestorationFilter) -> () {
+    if rf.epf_iters == 0 { return }
+    if modular {
+        if jxt_f32_near(rf.epf_sigma_for_modular, JXT_EPF_SIGMA_MODULAR_IMPLICIT) {
+            rf.epf_sigma_for_modular = JXT_EPF_SIGMA_MODULAR_IMPLICIT
+        }
+        if !rf.epf_sigma_custom { return }
+        if jxt_f32_near(rf.epf_pass0_sigma_scale, JXT_EPF_PASS0_SIGMA_DEFAULT) &&
+           jxt_f32_near(rf.epf_pass2_sigma_scale, JXT_EPF_PASS2_SIGMA_DEFAULT) &&
+           jxt_f32_near(rf.epf_border_sad_mul, JXT_EPF_BORDER_SAD_DEFAULT) &&
+           jxt_f32_near(rf.epf_sigma_for_modular, JXT_EPF_SIGMA_MODULAR_IMPLICIT) {
+            rf.epf_sigma_custom = false
+        }
+        return
+    }
+    if !rf.epf_sigma_custom { return }
+    if jxt_f32_near(rf.epf_quant_mul, JXT_EPF_QUANT_MUL_IMPLICIT) &&
+       jxt_f32_near(rf.epf_pass0_sigma_scale, JXT_EPF_PASS0_SIGMA_DEFAULT) &&
+       jxt_f32_near(rf.epf_pass2_sigma_scale, JXT_EPF_PASS2_SIGMA_DEFAULT) &&
+       jxt_f32_near(rf.epf_border_sad_mul, JXT_EPF_BORDER_SAD_DEFAULT) {
+        rf.epf_sigma_custom = false
+    }
+}
+
+pub fn jxt_apply_epf_amp_scale(mut cs: JxtParsedCodestream, o: JxltranOptions, factor: f32, mut undo: JxtUndoState) -> bool needs { std.sys.Stdio } {
+    if !(factor > 0.0f32) || !factor.is_finite() {
+        std.sys.Stdio.eprintln("jxltran: --set-epf-amplitude-scale expects a positive finite float")
+        return false
+    }
+    if factor == 1.0f32 { return true }
+    undo.epf_mask = undo.epf_mask | 2u32
+    undo.epf_amp_undo = true
+    undo.epf_amp_factor = factor
+    undo.has_any = true
+    let applied: u64 = 0
+    for fi in 0..cs.frames.len() {
+        let fh_opt: Option<JxtFrameHeader> = jxt_selected_restoration_header(o, cs, fi)
+        if fh_opt is .None { continue }
+        let fh: JxtFrameHeader = fh_opt ?? cs.frames[fi].frame.clone()
+        let rf: JxtRestorationFilter = fh.restoration
+        let iters: u32 = if rf.epf_iters > 3 { 3 } else { rf.epf_iters }
+        if iters == 0 { continue }
+        let modular: bool = fh.encoding == JXT_ENC_MODULAR
+        rf.all_default = false
+        if modular {
+            let s: f32 = rf.epf_sigma_for_modular * factor
+            if !(s > 1e-8f32) || !s.is_finite() {
+                std.sys.Stdio.eprintln("jxltran: --set-epf-amplitude-scale produced an invalid epf_sigma_for_modular for frame ${fi}")
+                return false
+            }
+            rf.epf_sigma_for_modular = s
+            jxt_maybe_snap_epf_amplitude_defaults(true, mut rf)
+        } else {
+            let base: f32 = if rf.epf_sigma_custom { rf.epf_quant_mul } else { JXT_EPF_QUANT_MUL_IMPLICIT }
+            let new_q: f32 = base * factor
+            if !(new_q > 0.0f32) || !new_q.is_finite() {
+                std.sys.Stdio.eprintln("jxltran: --set-epf-amplitude-scale produced an invalid epf_quant_mul for frame ${fi}")
+                return false
+            }
+            if !rf.epf_sigma_custom {
+                rf.epf_pass0_sigma_scale = JXT_EPF_PASS0_SIGMA_DEFAULT
+                rf.epf_pass2_sigma_scale = JXT_EPF_PASS2_SIGMA_DEFAULT
+                rf.epf_border_sad_mul = JXT_EPF_BORDER_SAD_DEFAULT
+            }
+            rf.epf_sigma_custom = true
+            rf.epf_quant_mul = new_q
+            jxt_maybe_snap_epf_amplitude_defaults(false, mut rf)
+        }
+        fh.restoration = rf
+        fh.rf_reencode = true
+        cs.frames[fi].frame = fh
+        cs.frames[fi].verbatim = false
+        applied += 1
+    }
+    if applied == 0 {
+        std.sys.Stdio.eprintln("jxltran: --set-epf-amplitude-scale: no frames with EPF enabled (epf_iters==0 on all edited frames, or only LF / reference-only).")
+        return false
+    }
+    true
+}
+
+pub fn jxt_apply_epf_sharp_uniformity(mut cs: JxtParsedCodestream, o: JxltranOptions, uniformity: f32, mut undo: JxtUndoState) -> (bool, bool) needs { std.sys.Stdio } {
+    let changed: bool = false
+    if !uniformity.is_finite() || uniformity < 0.0f32 || uniformity > 1.0f32 {
+        std.sys.Stdio.eprintln("jxltran: --set-epf-uniformity expects a float in [0,1]")
+        return (false, false)
+    }
+    let eps: f32 = 1e-6f32
+    let u: f32 = if uniformity <= eps { 0.0f32 } else if uniformity + eps >= 1.0f32 { 1.0f32 } else { uniformity }
+    let eligible: u64 = 0
+    for fi in 0..cs.frames.len() {
+        if !jxt_frame_selected(o, fi) { continue }
+        let fh: JxtFrameHeader = cs.frames[fi].frame.clone()
+        let ft: u32 = fh.frame_type
+        if ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY { continue }
+        if fh.encoding == JXT_ENC_MODULAR { continue }
+        if fh.restoration.all_default {
+            fh.restoration = default_jxt_restoration_filter(false)
+        }
+        let rf: JxtRestorationFilter = fh.restoration
+        let iters: u32 = if rf.epf_iters > 3 { 3 } else { rf.epf_iters }
+        if iters == 0 { continue }
+        eligible += 1
+        rf.all_default = false
+        if u == 0.0f32 {
+            if rf.epf_sharp_custom {
+                rf.epf_sharp_custom = false
+                fh.rf_reencode = true
+                changed = true
+                undo.epf_mask = undo.epf_mask | 4u32
+                undo.has_any = true
+            }
+        } else {
+            rf.epf_sharp_custom = true
+            for ii in 0..8u64 {
+                let d: f32 = ii.to_f32() / 7.0f32
+                rf.epf_sharp_lut[ii] = (1.0f32 - u) * d + u
+            }
+            // Snap to implicit ramp when all entries match i/7 within 1.5e-4.
+            let snap: bool = true
+            for ii in 0..8u64 {
+                let d: f32 = ii.to_f32() / 7.0f32
+                if (rf.epf_sharp_lut[ii] - d).abs() > 1.5e-4f32 { snap = false }
+            }
+            if snap { rf.epf_sharp_custom = false }
+            fh.rf_reencode = true
+            changed = true
+            undo.epf_mask = undo.epf_mask | 4u32
+            undo.has_any = true
+        }
+        fh.restoration = rf
+        cs.frames[fi].frame = fh
+        cs.frames[fi].verbatim = false
+    }
+    if u > 0.0f32 && eligible == 0 {
+        std.sys.Stdio.eprintln("jxltran: --set-epf-uniformity: no VarDCT frames with EPF (epf_iters==0 on all edited VarDCT frames, or only modular / LF / reference-only).")
+        return (false, false)
+    }
+    (true, changed)
+}
+
+// ── Canonical TOC group order (--group_order=0) ───────────────────────────────────────────────
+
+/// Strips the TOC permutation of every eligible frame with a multi-entry TOC: the body is
+/// reordered to logical order and the TOC re-encoded unpermuted. Returns (ok, changed).
+/// True when the stream order already puts all LF groups before any AC group.
+pub fn toc_stream_order_looks_progressive(fu: JxtFramedUnit, tm: JxtFrameTocMetrics) -> bool {
+    if fu.toc_decoded_sizes.len() == 0 { return true }
+    if tm.num_toc_entries == 0 { return true }
+    if fu.toc_decoded_sizes.len() != tm.num_toc_entries { return true }
+    let n: u64 = fu.toc_decoded_sizes.len()
+    if fu.toc_perm.len() != 0 && fu.toc_perm.len() != n { return true }
+    let ndc: u64 = tm.num_dc_groups
+    if ndc >= 63 { return true }
+    let first_hf_spatial: u64 = 2 + ndc
+    let need_mask: u64 = (1u64 << (ndc + 1).to_u32()) - 1u64
+    let seen: u64 = 0
+    for s in 0..n {
+        let l: u64 = if fu.toc_perm.len() == 0 { s } else if s < fu.toc_perm.len() { fu.toc_perm[s].to_u64() } else { s }
+        if l <= ndc {
+            seen = seen | (1u64 << l.to_u32())
+        } else if l >= first_hf_spatial {
+            if (seen & need_mask) != need_mask { return false }
+        }
+    }
+    true
+}
+
+pub fn jxt_apply_group_order_0(mut cs: JxtParsedCodestream, o: JxltranOptions, original: [u8], mut undo: JxtUndoState, strip_only_if_not_progressive: bool) -> (bool, bool) needs { std.sys.Stdio } {
+    let changed: bool = false
+    for fi in 0..cs.frames.len() {
+        if !jxt_frame_selected(o, fi) { continue }
+        let fu: JxtFramedUnit = cs.frames[fi].clone()
+        let fh: JxtFrameHeader = fu.frame
+        let ft: u32 = fh.frame_type
+        if ft != JXT_FRAME_TYPE_REGULAR && ft != JXT_FRAME_TYPE_SKIP_PROG { continue }
+        if fh.encoding != JXT_ENC_VARDCT && ft != JXT_FRAME_TYPE_SKIP_PROG { continue }
+        let tm: JxtFrameTocMetrics = compute_jxt_frame_toc_metrics(fh, cs.image.metadata, cs.image.size.width, cs.image.size.height)
+        if tm.num_toc_entries <= 1 { continue }
+        if strip_only_if_not_progressive && toc_stream_order_looks_progressive(fu, tm) { continue }
+        if fu.toc_perm.len() == 0 { continue }
+        let n: u64 = fu.toc_perm.len()
+        if fu.toc_decoded_sizes.len() != n {
+            std.sys.Stdio.eprintln("jxltran: TOC permutation/size count mismatch")
+            return (false, false)
+        }
+        // stream_of_logical[L] = stream slot s with toc_perm[s] == L
+        let stream_of_logical: Vec<u64> = Vec.filled(n, n)
+        for s in 0..n {
+            let l: u64 = fu.toc_perm[s].to_u64()
+            if l >= n || stream_of_logical[l] != n {
+                std.sys.Stdio.eprintln("jxltran: invalid TOC permutation")
+                return (false, false)
+            }
+            stream_of_logical[l] = s
+        }
+        for l in 0..n {
+            if stream_of_logical[l] == n {
+                std.sys.Stdio.eprintln("jxltran: invalid TOC permutation")
+                return (false, false)
+            }
+        }
+        // Source section bytes in stream order.
+        let body0_byte: u64 = fu.original_frame_byte_offset + (fu.toc_start_bit + fu.toc_bit_length) / 8
+        let logical_sizes: Vec<u32> = Vec.with_capacity(n)
+        let new_body: Vec<u8> = Vec.with_capacity(fu.body_bit_length / 8)
+        for l in 0..n {
+            let s: u64 = stream_of_logical[l]
+            let sz: u32 = fu.toc_decoded_sizes[s]
+            logical_sizes.push(sz)
+            let off: u64 = 0
+            for q in 0..s { off += fu.toc_decoded_sizes[q].to_u64() }
+            let start: u64 = body0_byte + off
+            let bytes_avail: u64 = original.len()
+            if start + sz.to_u64() > bytes_avail {
+                std.sys.Stdio.eprintln("jxltran: TOC body section out of range")
+                return (false, false)
+            }
+            new_body.push_bytes(original[start..start + sz.to_u64()])
+        }
+        cs.frames[fi].toc_decoded_sizes = logical_sizes
+        cs.frames[fi].toc_perm = Vec.new()
+        cs.frames[fi].toc_reencode = true
+        cs.frames[fi].body_override = new_body
+        cs.frames[fi].verbatim = false
+        undo.cs_ok = false
+        changed = true
+    }
+    (true, changed)
+}
+// ── Center-first TOC group order (--group_order=1 / custom) ────────────────────────────────────
+
+const JXT_PI: f64 = 3.1415926535897932384626433832795
+
+priv fn jxt_fmod(a: f64, b: f64) -> f64 {
+    a - (a / b).trunc() * b
+}
+
+priv fn jxt_remainder(a: f64, b: f64) -> f64 {
+    a - (a / b).round_ties_even() * b
+}
+
+/// Builds the move permutation: `perm_move[logical]` = target stream slot (reference
+/// BuildLibjxlMovePermutation). Returns None on error (message already printed).
+pub fn jxt_build_move_permutation(tm: JxtFrameTocMetrics, center_x: i64, center_y: i64, custom: [u64], has_custom: bool, frame_index: u64) -> Option<Vec<u64>> needs { std.sys.Stdio } {
+    let perm_move: Vec<u64> = Vec.new()
+    let ndc: u64 = tm.num_dc_groups
+    let ng: u64 = tm.num_groups
+    let np: u64 = tm.num_passes
+    if tm.all_in_one_section || tm.num_toc_entries <= 1 { return .Some(perm_move) }
+    if ng == 1 && np == 1 { return .Some(perm_move) }
+    let group_dim: u64 = tm.group_dim
+    if group_dim == 0 { return .None }
+    let imag_cx: i64 = if center_x >= 0 && center_x.to_u64() < tm.xsize { center_x } else { (tm.xsize / 2).to_i64() }
+    let imag_cy: i64 = if center_y >= 0 && center_y.to_u64() < tm.ysize { center_y } else { (tm.ysize / 2).to_i64() }
+    let gd: i64 = group_dim.to_i64()
+    let cx: i64 = (imag_cx / gd) * gd + gd / 2
+    let cy: i64 = (imag_cy / gd) * gd + gd / 2
+    let direction: f64 = -((imag_cy - cy).to_f64().atan2((imag_cx - cx).to_f64()))
+    let side_d: f64 = jxt_fmod(direction + 5.0 * JXT_PI / 4.0, 2.0 * JXT_PI) * 2.0 / JXT_PI
+    let side: i64 = side_d.to_i64()
+    // Distance keys.
+    let dist_max: Vec<i64> = Vec.with_capacity(ng)
+    let angles: Vec<f64> = Vec.with_capacity(ng)
+    for gid in 0..ng {
+        let gx: u64 = gid % tm.xsize_groups
+        let gy: u64 = gid / tm.xsize_groups
+        let gcx: i64 = (gx * group_dim).to_i64() + gd / 2
+        let gcy: i64 = (gy * group_dim).to_i64() + gd / 2
+        let dx: i64 = gcx - cx
+        let dy: i64 = gcy - cy
+        let adx: i64 = if dx >= 0 { dx } else { -dx }
+        let ady: i64 = if dy >= 0 { dy } else { -dy }
+        let dm: i64 = if adx > ady { adx } else { ady }
+        let angle: f64 = jxt_remainder(dy.to_f64().atan2(dx.to_f64()) + JXT_PI / 4.0 + side.to_f64() * (JXT_PI / 2.0), 2.0 * JXT_PI)
+        dist_max.push(dm)
+        angles.push(angle)
+    }
+    let ac_order: Vec<u64> = Vec.with_capacity(ng)
+    for gid in 0..ng { ac_order.push(gid) }
+    ac_order.sort_by { a, b => {
+        if dist_max[a] != dist_max[b] { return dist_max[a].cmp(dist_max[b]) }
+        if angles[a] < angles[b] { return std.Ordering.Less }
+        if angles[a] > angles[b] { return std.Ordering.Greater }
+        std.Ordering.Equal
+    } }
+    if has_custom {
+        let listed: Vec<bool> = Vec.filled(ng, false)
+        let custom_out: Vec<u64> = Vec.with_capacity(ng)
+        for gid in custom {
+            if gid >= ng {
+                std.sys.Stdio.eprintln("jxltran: --group_order_list: group ${gid} is out of range for frame ${frame_index} (${ng} AC groups, ${tm.xsize_groups}x${ng / (if tm.xsize_groups != 0 { tm.xsize_groups } else { 1 })}); use --frames=N to reorder only the frame the list was made for")
+                return .None
+            }
+            if listed[gid] {
+                std.sys.Stdio.eprintln("jxltran: --group_order_list: group ${gid} is listed twice")
+                return .None
+            }
+            listed[gid] = true
+            custom_out.push(gid)
+        }
+        for gid in ac_order {
+            if !listed[gid] { custom_out.push(gid) }
+        }
+        ac_order = custom_out
+    }
+    let inv_ac: Vec<u64> = Vec.filled(ng, 0)
+    for i in 0..ac_order.len() {
+        inv_ac[ac_order[i]] = i
+    }
+    for i in 0..(ndc + 2) { perm_move.push(i) }
+    for pass in 0..np {
+        let pass_start: u64 = perm_move.len()
+        for gid in 0..ng {
+            perm_move.push(pass_start + inv_ac[gid])
+        }
+    }
+    if perm_move.len() != tm.num_toc_entries {
+        std.sys.Stdio.eprintln("jxltran: internal error: center-first permutation size ${perm_move.len()} != toc_entries ${tm.num_toc_entries}")
+        return .None
+    }
+    .Some(perm_move)
+}
+
+/// Reorders a frame's sections to center-first order (reference ApplyCenterFirstOnFrame).
+/// Returns (ok, mutated).
+pub fn jxt_apply_center_first_frame(mut fu: JxtFramedUnit, tm: JxtFrameTocMetrics, center_x: i64, center_y: i64, custom: [u64], has_custom: bool, frame_index: u64, original: [u8]) -> (bool, bool) needs { std.sys.Stdio } {
+    if tm.all_in_one_section || tm.num_toc_entries <= 1 { return (true, false) }
+    let n: u64 = fu.toc_decoded_sizes.len()
+    if n == 0 || n != tm.num_toc_entries {
+        std.sys.Stdio.eprintln("jxltran: --group_order: TOC size mismatch (got ${fu.toc_decoded_sizes.len()}, expected ${tm.num_toc_entries})")
+        return (false, false)
+    }
+    let pm_opt: Option<Vec<u64>> = jxt_build_move_permutation(tm, center_x, center_y, custom, has_custom, frame_index)
+    if pm_opt is .None { return (false, false) }
+    let perm_move: Vec<u64> = pm_opt ?? Vec.new()
+    if perm_move.len() == 0 { return (true, false) }
+    let logical_at_target_stream: Vec<u64> = Vec.filled(n, n)
+    for logical in 0..n {
+        let d: u64 = perm_move[logical]
+        if d >= n || logical_at_target_stream[d] != n {
+            std.sys.Stdio.eprintln("jxltran: --group_order: invalid move permutation")
+            return (false, false)
+        }
+        logical_at_target_stream[d] = logical
+    }
+    let src_sizes: Vec<u32> = fu.toc_decoded_sizes.clone()
+    // old_stream_for_logical
+    let old_stream_for_logical: Vec<u64> = Vec.filled(n, n)
+    if fu.toc_perm.len() == 0 {
+        for l in 0..n { old_stream_for_logical[l] = l }
+    } else {
+        for s in 0..fu.toc_perm.len() {
+            let l: u64 = fu.toc_perm[s].to_u64()
+            if l < n { old_stream_for_logical[l] = s }
+        }
+    }
+    let shuffle: Vec<u64> = Vec.with_capacity(n)
+    let identity_shuffle: bool = true
+    for new_s in 0..n {
+        let logical: u64 = logical_at_target_stream[new_s]
+        if logical >= n {
+            std.sys.Stdio.eprintln("jxltran: --group_order: invalid move permutation")
+            return (false, false)
+        }
+        let old_s: u64 = old_stream_for_logical[logical]
+        if old_s >= n {
+            std.sys.Stdio.eprintln("jxltran: --group_order: could not map logical ${logical} to a stream slot")
+            return (false, false)
+        }
+        shuffle.push(old_s)
+        if old_s != new_s { identity_shuffle = false }
+    }
+    if identity_shuffle { return (true, false) }
+    let new_perm: Vec<u32> = Vec.with_capacity(n)
+    let new_sizes: Vec<u32> = Vec.with_capacity(n)
+    for new_s in 0..n {
+        let logical: u64 = logical_at_target_stream[new_s]
+        let old_s: u64 = shuffle[new_s]
+        new_sizes.push(src_sizes[old_s])
+        new_perm.push(logical.to_u32())
+    }
+    // Build the reordered body from the original stream-order sections.
+    let body0_byte: u64 = fu.original_frame_byte_offset + (fu.toc_start_bit + fu.toc_bit_length) / 8
+    let offsets: Vec<u64> = Vec.with_capacity(n)
+    {
+        let acc: u64 = 0
+        for s in 0..n {
+            offsets.push(acc)
+            acc += src_sizes[s].to_u64()
+        }
+    }
+    let new_body: Vec<u8> = Vec.with_capacity(fu.body_bit_length / 8)
+    for new_s in 0..n {
+        let old_s: u64 = shuffle[new_s]
+        let start: u64 = body0_byte + offsets[old_s]
+        let sz: u64 = src_sizes[old_s].to_u64()
+        if start + sz > original.len() { return (false, false) }
+        new_body.push_bytes(original[start..start + sz])
+    }
+    fu.toc_decoded_sizes = new_sizes
+    fu.toc_perm = new_perm
+    fu.toc_reencode = true
+    fu.body_override = new_body
+    fu.verbatim = false
+    (true, true)
+}
+
+/// Applies the center-first / custom group order across selected frames.
+pub fn jxt_apply_group_order_center(mut cs: JxtParsedCodestream, o: JxltranOptions, original: [u8], mut undo: JxtUndoState, has_custom: bool) -> (bool, bool) needs { std.sys.Stdio } {
+    let changed: bool = false
+    let cw: u32 = cs.image.size.width
+    let ch: u32 = cs.image.size.height
+    let custom_list: Vec<u64> = o.group_order_list.clone()
+    for fi in 0..cs.frames.len() {
+        if !jxt_frame_selected(o, fi) { continue }
+        let fu: JxtFramedUnit = cs.frames[fi].clone()
+        let ft: u32 = fu.frame.frame_type
+        if ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY { continue }
+        if ft != JXT_FRAME_TYPE_REGULAR && ft != JXT_FRAME_TYPE_SKIP_PROG { continue }
+        let tm: JxtFrameTocMetrics = compute_jxt_frame_toc_metrics(fu.frame, cs.image.metadata, cw, ch)
+        if tm.all_in_one_section || tm.num_toc_entries <= 1 { continue }
+        let (ok, mutated) = jxt_apply_center_first_frame(mut fu, tm, o.center_x, o.center_y, custom_list.view_of(), has_custom, fi, original)
+        if !ok { return (false, false) }
+        if mutated {
+            cs.frames[fi] = fu
+            undo.cs_ok = false
+            changed = true
+        }
+    }
+    (true, changed)
+}
