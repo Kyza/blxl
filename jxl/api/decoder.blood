@@ -40,6 +40,26 @@ pub struct DecodedImage {
     pub bytes_read: u64,
 }
 
+/// A decoded image: interleaved 16-bit samples (1 = grayscale, 3 = RGB, 4 = RGBA).
+pub struct DecodedImage16 {
+    pub width: u64,
+    pub height: u64,
+    pub channels: u64,
+    /// Output bit depth: samples are scaled to `0 .. (2^bit_depth - 1)`.
+    pub bit_depth: u32,
+    pub data: Vec<u16>,
+    /// ICC profile for the output colour encoding (see `DecodedImage.icc`).
+    pub icc: Vec<u8>,
+    /// ICC profile for the file's original colour encoding (see `DecodedImage.orig_icc`).
+    pub orig_icc: Vec<u8> = Vec.new(),
+    /// Per visible frame metadata, in output order.
+    pub frames: Vec<FrameMetadata>,
+    /// True when the first alpha extra channel is marked premultiplied (alpha_associated).
+    pub alpha_premultiplied: bool,
+    /// Bytes of the codestream consumed by decoding (through the end of the last frame).
+    pub bytes_read: u64,
+}
+
 /// A decoded image: interleaved float samples (1 = grayscale, 3 = RGB, 4 = RGBA).
 /// Multi-frame images are frame-major: frame * height * width * channels.
 pub struct DecodedImageF32 {
@@ -124,6 +144,9 @@ pub struct DecodeOptions {
     /// Desired display peak luminance in nits for tone mapping; 0 = use the file's target
     /// (`JxlDecoderSetDesiredIntensityTarget`).
     pub desired_intensity_target: f32 = 0.0,
+    /// Keep the codestream's stored orientation instead of applying it to the output
+    /// (`JxlDecoderSetKeepOrientation`). Output keeps the coded width/height and pixel order.
+    pub keep_orientation: bool = false,
 }
 
 /// Output colour configuration threaded through the decoder state.
@@ -270,6 +293,33 @@ pub fn decoded_f32_to_u8(img: DecodedImageF32) -> DecodedImage needs { std.tasks
         height: img.height,
         channels: img.channels,
         bit_depth: img.bit_depth,
+        data: out,
+        icc: img.icc.clone(),
+        orig_icc: img.orig_icc.clone(),
+        frames: img.frames.clone(),
+        alpha_premultiplied: img.alpha_premultiplied,
+        bytes_read: img.bytes_read,
+    }
+}
+
+/// Converts float samples to 16-bit integer samples, matching the 16-bit CLI writer
+/// (`blxl/djxl.blood` `to_u16_out`): clamp to [0, 1], scale by `2^bits_per_sample - 1`,
+/// round ties to even.
+pub fn decoded_f32_to_u16(img: DecodedImageF32, bits_per_sample: u32) -> DecodedImage16 {
+    // 0 means the natural 16-bit output; >16 cannot be represented in u16.
+    let bits: u32 = if bits_per_sample == 0 { 16 } else if bits_per_sample > 16 { 16 } else { bits_per_sample }
+    let maxval: f32 = ((1u64 << bits) - 1).to_f32()
+    let total: u64 = img.data.len()
+    let out: Vec<u16> = Vec.with_capacity(total)
+    for i in 0..total {
+        let v: f32 = img.data[i].clamp(0.0, 1.0)
+        out.push((v * maxval).round_ties_even().to_u32().to_u16())
+    }
+    DecodedImage16 {
+        width: img.width,
+        height: img.height,
+        channels: img.channels,
+        bit_depth: bits,
         data: out,
         icc: img.icc.clone(),
         orig_icc: img.orig_icc.clone(),
@@ -433,6 +483,7 @@ pub struct DecodeState {
     pub downsampling_shift: u64,
     pub render_spotcolors: bool,
     pub coalescing: bool,
+    pub keep_orientation: bool = false,
     pub color: DecodeColorSettings = DecodeColorSettings.default(),
 }
 
@@ -442,13 +493,25 @@ pub fn decode_codestream(data: [u8]) -> DecodedImage needs { std.tasks.Tasks } f
     decoded_f32_to_u8(f32img)
 }
 
+/// Decodes a bare JPEG XL codestream into 16-bit samples (all frames, frame-major).
+pub fn decode_codestream16(data: [u8]) -> DecodedImage16 needs { std.tasks.Tasks } fails { Error } {
+    let f32img: DecodedImageF32 = decode_codestream_f32(data)?
+    decoded_f32_to_u16(f32img, 16)
+}
+
+/// Decodes a bare JPEG XL codestream into 16-bit samples with explicit options.
+pub fn decode_codestream16_with_options(data: [u8], options: DecodeOptions) -> DecodedImage16 needs { std.tasks.Tasks } fails { Error } {
+    let f32img: DecodedImageF32 = decode_codestream_f32_with_options(data, options)?
+    decoded_f32_to_u16(f32img, 16)
+}
+
 /// Decodes every visible frame of a bare JPEG XL codestream into coalesced float samples.
 pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
-    decode_codestream_f32_shifted(data, 0, true, true, DecodeColorSettings.default())?
+    decode_codestream_f32_shifted(data, 0, true, true, false, DecodeColorSettings.default())?
 }
 
 /// Decodes every visible frame at 1/2^downsampling_shift resolution.
-priv fn decode_codestream_f32_shifted(data: [u8], downsampling_shift: u64, render_spotcolors: bool, coalescing: bool, color_settings: DecodeColorSettings) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+priv fn decode_codestream_f32_shifted(data: [u8], downsampling_shift: u64, render_spotcolors: bool, coalescing: bool, keep_orientation: bool, color_settings: DecodeColorSettings) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
     let br: BitReader = BitReader.new(data)
     let file: FileHeader = read_file_header(mut br)?
     let embedded_icc: Vec<u8> = if file.image_metadata.color_encoding.want_icc {
@@ -512,6 +575,7 @@ priv fn decode_codestream_f32_shifted(data: [u8], downsampling_shift: u64, rende
         downsampling_shift,
         render_spotcolors,
         coalescing,
+        keep_orientation,
         color: settings,
     }
 
@@ -587,10 +651,10 @@ pub fn decode_codestream_f32_with_options(data: [u8], options: DecodeOptions) ->
         embedded_icc: Vec.new(),
     }
     let img: DecodedImageF32 = if options.num_threads < 0 {
-        decode_codestream_f32_shifted(data, options.downsampling_shift, options.render_spotcolors, options.coalescing, settings)?
+        decode_codestream_f32_shifted(data, options.downsampling_shift, options.render_spotcolors, options.coalescing, options.keep_orientation, settings)?
     } else {
         let limit: u64 = effective_worker_limit(options.num_threads, std.tasks.Tasks.width())
-        provide { LimitedTasks(limit) } { decode_codestream_f32_shifted(data, options.downsampling_shift, options.render_spotcolors, options.coalescing, settings)? }
+        provide { LimitedTasks(limit) } { decode_codestream_f32_shifted(data, options.downsampling_shift, options.render_spotcolors, options.coalescing, options.keep_orientation, settings)? }
     }
     if !options.unpremultiply_alpha || !img.alpha_premultiplied { return img }
     let br: BitReader = BitReader.new(data)
@@ -599,6 +663,54 @@ pub fn decode_codestream_f32_with_options(data: [u8], options: DecodeOptions) ->
     if alpha_idx < 0 { return img }
     let color_channels: u64 = if file.image_metadata.color_encoding.color_space is .Gray { 1 } else { 3 }
     unpremultiply_alpha_image(move img, color_channels, color_channels + alpha_idx.to_u64())
+}
+
+/// Decodes every visible frame of a bare JPEG XL codestream separately, preserving the
+/// frame order and geometry of the non-coalesced decode (`DecodeOptions.coalescing = false`).
+/// Each returned image holds one frame's samples and a single FrameMetadata entry.
+pub fn decode_codestream_frames_f32(data: [u8], options: DecodeOptions) -> Vec<DecodedImageF32> needs { std.tasks.Tasks } fails { Error } {
+    let frame_options: DecodeOptions = DecodeOptions {
+        unpremultiply_alpha: options.unpremultiply_alpha,
+        num_threads: options.num_threads,
+        downsampling_shift: options.downsampling_shift,
+        render_spotcolors: options.render_spotcolors,
+        coalescing: false,
+        output_color: options.output_color,
+        use_output_color: options.use_output_color,
+        desired_intensity_target: options.desired_intensity_target,
+        keep_orientation: options.keep_orientation,
+    }
+    let all: DecodedImageF32 = decode_codestream_f32_with_options(data, frame_options)?
+    let out: Vec<DecodedImageF32> = Vec.with_capacity(all.num_frames)
+    for f in 0..all.num_frames {
+        let (w, h) = frame_dimensions(all, f)
+        let count: u64 = w * h * all.channels
+        let off: u64 = frame_data_offset(all, f)
+        let frame_data: Vec<f32> = Vec.filled(count, 0.0)
+        if count > 0 {
+            let _ = std.slice.copy_from(mut frame_data.view_of_mut(), all.data[off..off + count])
+        }
+        let frame_meta: Vec<FrameMetadata> = Vec.with_capacity(1)
+        if f < all.frames.len() {
+            frame_meta.push(all.frames[f].clone())
+        } else {
+            frame_meta.push(FrameMetadata { name: Vec.new(), duration: 0, timecode: 0, width: w, height: h, x0: 0, y0: 0 })
+        }
+        out.push(DecodedImageF32 {
+            width: w,
+            height: h,
+            channels: all.channels,
+            num_frames: 1,
+            bit_depth: all.bit_depth,
+            data: frame_data,
+            icc: all.icc.clone(),
+            orig_icc: all.orig_icc.clone(),
+            frames: frame_meta,
+            alpha_premultiplied: all.alpha_premultiplied,
+            bytes_read: all.bytes_read,
+        })
+    }
+    out
 }
 
 /// Decodes only the preview frame of a codestream (fails when the file has no preview).
@@ -634,6 +746,7 @@ pub fn decode_preview_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks
         downsampling_shift: 0,
         render_spotcolors: true,
         coalescing: true,
+        keep_orientation: false,
         color: DecodeColorSettings.default(),
     }
     for _ in 0..4 { st.lf_frames.push(Vec.new()) }
@@ -652,6 +765,14 @@ pub fn decode_preview_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks
         alpha_premultiplied: alpha_premultiplied_in(file.image_metadata),
         bytes_read: (br.total_bits_read() + total * 8 + 7) / 8,
     }
+}
+
+/// True when the container has a box with the given 4-character type.
+pub fn File.has_box(f: File, box_type: str) -> bool {
+    for b in f.boxes {
+        if box_type_is(b.box_type, box_type) { return true }
+    }
+    false
 }
 
 /// True for the simple single-frame XYB case whose interleaved RGB rows can be streamed
@@ -1013,7 +1134,7 @@ priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes,
         }
         if visible || !st.coalescing {
             if st.render_spotcolors { apply_spot_colors(mut canvas_color, canvas_extra, metadata)? }
-            let frame_img: DecodedImageF32 = interleave_frame_in_space(canvas_color, canvas_extra, metadata, out_ce.color_space)?
+            let frame_img: DecodedImageF32 = interleave_frame_in_space(canvas_color, canvas_extra, metadata, out_ce.color_space, st.keep_orientation)?
             append_frame_output(mut st, mut frame_img, fh)
         }
     }

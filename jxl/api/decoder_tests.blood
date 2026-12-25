@@ -550,3 +550,226 @@ test "decode honors desired intensity target" {
         for i in 0..default_img.data.len() { assert default_img.data[i] == negative.data[i] }
     }
 }
+
+priv fn u16_scaling_test_image() -> DecodedImageF32 {
+    let data: Vec<f32> = Vec.with_capacity(3)
+    data.push(-0.1f32)
+    data.push(0.5f32)
+    data.push(1.1f32)
+    let icc: Vec<u8> = Vec.with_capacity(2)
+    icc.push(1u8)
+    icc.push(2u8)
+    let orig_icc: Vec<u8> = Vec.with_capacity(2)
+    orig_icc.push(3u8)
+    orig_icc.push(4u8)
+    DecodedImageF32 {
+        width: 3,
+        height: 1,
+        channels: 1,
+        num_frames: 1,
+        bit_depth: 8,
+        data,
+        icc,
+        orig_icc,
+        frames: Vec.new(),
+        alpha_premultiplied: true,
+        bytes_read: 7,
+    }
+}
+
+test "decoded_f32_to_u16 scales, clamps and rounds like the 16-bit CLI writer" {
+    let img: DecodedImageF32 = u16_scaling_test_image()
+    let out16: DecodedImage16 = decoded_f32_to_u16(img, 16)
+    assert out16.width == 3 && out16.height == 1 && out16.channels == 1
+    assert out16.bit_depth == 16
+    assert out16.data.len() == 3
+    assert out16.data[0] == 0 && out16.data[1] == 32768 && out16.data[2] == 65535
+    assert out16.icc.len() == 2 && out16.icc[0] == 1 && out16.icc[1] == 2
+    assert out16.orig_icc.len() == 2 && out16.orig_icc[0] == 3 && out16.orig_icc[1] == 4
+    assert out16.frames.len() == 0
+    assert out16.alpha_premultiplied
+    assert out16.bytes_read == 7
+
+    let out8: DecodedImage16 = decoded_f32_to_u16(img, 8)
+    assert out8.bit_depth == 8
+    assert out8.data[0] == 0 && out8.data[1] == 128 && out8.data[2] == 255
+
+    let out2: DecodedImage16 = decoded_f32_to_u16(img, 2)
+    assert out2.bit_depth == 2
+    assert out2.data[0] == 0 && out2.data[1] == 2 && out2.data[2] == 3
+
+    // 0 means the natural 16-bit output; >16 clamps to what a u16 holds.
+    assert decoded_f32_to_u16(img, 0).bit_depth == 16
+    assert decoded_f32_to_u16(img, 32).bit_depth == 16
+    assert decoded_f32_to_u16(img, 0).data[1] == 32768
+}
+
+test "decode_codestream16 matches the lossless float samples exactly" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let data: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("gradient_lossless.jxl"))?
+        let jf: File = parse_jxl_file(data.view_of())?
+        let f32img: DecodedImageF32 = decode_codestream_f32(jf.codestream.view_of())?
+        let img16: DecodedImage16 = decode_codestream16(jf.codestream.view_of())?
+        assert img16.width == 64 && img16.height == 48 && img16.channels == 3
+        assert img16.bit_depth == 16
+        assert img16.data.len() == 64 * 48 * 3
+        assert img16.icc.len() == f32img.icc.len()
+        assert img16.orig_icc.len() == f32img.orig_icc.len()
+        for y in 0..48u64 {
+            for x in 0..64u64 {
+                let base: u64 = (y * 64 + x) * 3
+                let expected: [u64; 3] = [(x * 4) % 256, (y * 5) % 256, ((x + y) * 3) % 256]
+                for c in 0..3u64 {
+                    assert img16.data[base + c].to_u64() == expected[c] * 257
+                    let back: f32 = img16.data[base + c].to_u32().to_f32() / 65535.0f32
+                    assert (back - f32img.data[base + c]).abs() <= 1.0f32 / 65535.0f32
+                }
+            }
+        }
+        let via_conv: DecodedImage16 = decoded_f32_to_u16(f32img, 16)
+        for i in 0..img16.data.len() { assert via_conv.data[i] == img16.data[i] }
+        let downsampled: DecodedImage16 = decode_codestream16_with_options(jf.codestream.view_of(), DecodeOptions { downsampling_shift: 1 })?
+        assert downsampled.width == 32 && downsampled.height == 24
+        assert downsampled.bit_depth == 16 && downsampled.data.len() == 32 * 24 * 3
+    }
+}
+
+test "decode_codestream16 matches libjxl on the 16-bit fixture" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let path: str = decoder_testdata_path("corpus/jxl/features/bitdepth_16.jxl")
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            let _ = dbg("skipping 16-bit fixture test: testdata/corpus not fetched")
+            return
+        }
+        let data: Vec<u8> = std.sys.Fs.read(path)?
+        let jf: File = parse_jxl_file(data.view_of())?
+        let img: DecodedImage16 = decode_codestream16(jf.codestream.view_of())?
+        assert img.width == 2268 && img.height == 1512 && img.channels == 3
+        assert img.bit_depth == 16
+        assert img.data.len() == 2268 * 1512 * 3
+        // libjxl djxl --bits_per_sample=16 bitdepth_16.jxl out.ppm
+        assert img.data[0] == 28013 && img.data[1] == 26985 && img.data[2] == 26728
+        assert img.data[1000] == 31611 && img.data[1001] == 30583 && img.data[1002] == 30069
+        assert img.data[(756 * 2268 + 1134) * 3] == 32896
+        assert img.data[(1000 * 2268 + 2000) * 3] == 29041
+        let via_opts: DecodedImage16 = decode_codestream16_with_options(jf.codestream.view_of(), DecodeOptions.default())?
+        assert via_opts.width == img.width && via_opts.height == img.height
+        for i in 0..img.data.len() { assert via_opts.data[i] == img.data[i] }
+    }
+}
+
+test "decode keep_orientation keeps coded dimensions and pixel order" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let data: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("jxl-rs/orientation2_flip_horizontal.jxl"))?
+        let jf: File = parse_jxl_file(data.view_of())?
+        let hbr: BitReader = BitReader.new(jf.codestream.view_of())
+        let header: FileHeader = read_file_header(mut hbr)?
+        assert header.size.xsize == 100 && header.size.ysize == 256
+        assert header.image_metadata.orientation is .FlipHorizontal
+        assert !DecodeOptions.default().keep_orientation
+        let oriented: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions.default())?
+        let kept: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions { keep_orientation: true })?
+        // Flip-horizontal keeps both dimensions; default output mirrors x, kept output does not.
+        assert oriented.width == 100 && oriented.height == 256
+        assert kept.width == 100 && kept.height == 256
+        assert oriented.channels == 3 && kept.channels == 3
+        let differs: bool = false
+        for y in 0..256u64 {
+            for x in 0..100u64 {
+                for c in 0..3u64 {
+                    let oi: u64 = (y * 100 + (99 - x)) * 3 + c
+                    let ki: u64 = (y * 100 + x) * 3 + c
+                    assert oriented.data[oi] == kept.data[ki]
+                    if oriented.data[ki] != kept.data[ki] { differs = true }
+                }
+            }
+        }
+        assert differs
+    }
+}
+
+test "decode keep_orientation reports coded dimensions for a transposing orientation" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let path: str = decoder_testdata_path("corpus/jxl/features/orientation6_rotate_90_cw.jxl")
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            let _ = dbg("skipping keep_orientation transpose test: testdata/corpus not fetched")
+            return
+        }
+        let data: Vec<u8> = std.sys.Fs.read(path)?
+        let jf: File = parse_jxl_file(data.view_of())?
+        let hbr: BitReader = BitReader.new(jf.codestream.view_of())
+        let header: FileHeader = read_file_header(mut hbr)?
+        assert header.size.xsize == 100 && header.size.ysize == 256
+        assert header.image_metadata.orientation is .Rotate90Cw
+        let oriented: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions.default())?
+        let kept: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions { keep_orientation: true })?
+        assert oriented.width == 256 && oriented.height == 100
+        assert kept.width == 100 && kept.height == 256
+        for y in 0..256u64 {
+            for x in 0..100u64 {
+                for c in 0..3u64 {
+                    let oi: u64 = (x * 256 + (255 - y)) * 3 + c
+                    let ki: u64 = (y * 100 + x) * 3 + c
+                    assert oriented.data[oi] == kept.data[ki]
+                }
+            }
+        }
+    }
+}
+
+test "decode_codestream_frames_f32 returns one image per visible frame" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let gdata: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("gradient_lossless.jxl"))?
+        let gjf: File = parse_jxl_file(gdata.view_of())?
+        let full: DecodedImageF32 = decode_codestream_f32(gjf.codestream.view_of())?
+        let single: Vec<DecodedImageF32> = decode_codestream_frames_f32(gjf.codestream.view_of(), DecodeOptions.default())?
+        assert single.len() == 1
+        assert single[0].width == 64 && single[0].height == 48 && single[0].channels == 3
+        assert single[0].num_frames == 1 && single[0].frames.len() == 1
+        assert single[0].frames[0].width == 64 && single[0].frames[0].height == 48
+        assert single[0].data.len() == full.data.len()
+        assert single[0].bit_depth == full.bit_depth
+        assert single[0].icc.len() == full.icc.len()
+        assert single[0].orig_icc.len() == full.orig_icc.len()
+        for i in 0..full.data.len() { assert single[0].data[i] == full.data[i] }
+
+        let path: str = decoder_testdata_path("corpus/jxl/features/multiple_layers_noise_spline.jxl")
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            let _ = dbg("skipping per-frame test: testdata/corpus not fetched")
+            return
+        }
+        let data: Vec<u8> = std.sys.Fs.read(path)?
+        let jf: File = parse_jxl_file(data.view_of())?
+        let layers: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions { coalescing: false })?
+        assert layers.num_frames == 5
+        let frames: Vec<DecodedImageF32> = decode_codestream_frames_f32(jf.codestream.view_of(), DecodeOptions.default())?
+        assert frames.len() == 5
+        // libjxl djxl --no_coalescing multiple_layers_noise_spline.jxl out.ppm writes:
+        // -0 2048x1152, -1..-4 1024x576.
+        let expected_w: [u64; 5] = [2048, 1024, 1024, 1024, 1024]
+        let expected_h: [u64; 5] = [1152, 576, 576, 576, 576]
+        let expected_x: [i64; 5] = [0, 512, 512, 512, 1860]
+        let expected_y: [i64; 5] = [0, 164, 640, 164, 950]
+        let offset: u64 = 0
+        for f in 0..5u64 {
+            let img: DecodedImageF32 = frames[f]
+            assert img.width == expected_w[f] && img.height == expected_h[f]
+            assert img.channels == layers.channels && img.num_frames == 1
+            assert img.bit_depth == layers.bit_depth
+            assert img.icc.len() == layers.icc.len()
+            assert img.orig_icc.len() == layers.orig_icc.len()
+            assert img.frames.len() == 1
+            assert img.frames[0].width == expected_w[f] && img.frames[0].height == expected_h[f]
+            assert img.frames[0].x0 == expected_x[f] && img.frames[0].y0 == expected_y[f]
+            assert img.data.len() == expected_w[f] * expected_h[f] * layers.channels
+            for i in 0..img.data.len() {
+                assert img.data[i] == layers.data[offset + i]
+            }
+            offset += img.data.len()
+        }
+        assert offset == layers.data.len()
+    }
+}
