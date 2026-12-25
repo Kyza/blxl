@@ -875,11 +875,11 @@ const DJXL_OPTIONS = [
     syntax: "-s 1|2|4|8, --downsampling=1|2|4|8",
     name: "--downsampling",
     short: "-s",
-    status: "partial",
-    note: "wasm converter: 2/4/8 map to downsampling_shift 1/2/3 (1 and others = 0); native djxl: parsed, ignored (libjxl progressive-pass hint)",
+    status: "supported",
+    note: "native djxl: libjxl progressive-pass hint (full output dimensions; ds8 DC pause); wasm converter maps 2/4/8 to downsampling_shift 1/2/3",
     token: "--downsampling=2",
     example: "./djxl in.jxl out.png --downsampling=2",
-    desc: "If the input JXL stream contains hints for target downsampling ratios, only decode what is needed to produce an image intended for this downsampling ratio. In the wasm converter this applies as real output downsampling (1/2/4/8); native libjxl uses it as a progressive-pass hint.",
+    desc: "If the input JXL stream contains hints for target downsampling ratios, only decode what is needed to produce an image intended for this downsampling ratio. Native djxl follows libjxl's progressive-pass pause points (full output dimensions); the wasm converter applies real output downsampling (1/2/4/8).",
   },
   {
     group: "Advanced options",
@@ -1118,20 +1118,20 @@ const ENCODER_FACTS = [
 
 const LIMITATIONS = [
   ['encoder', 'VarDCT lossy uses the libjxl-tiny-derived encoder; VarDCT rejects alpha (use -d 0 or --modular=1 for modular lossless). No JPEG/GIF metadata passthrough; APNG/GIF input uses the first frame only; JPEG input is a pixel re-encode, not lossless transcode. G20 remaining: frame settings, upsampling mode, progressive/group order, resampling, output streaming, debug/stats, JPEG transcode.'],
-  ['decoder', '120/120 corpus within 6.1e-5 (max 5.9773e-05). CMS converts matrix/TRC ICC profiles and --display_nits applies the Rec.2408 tone map; CMYK/LUT ICC profiles are not converted. JPEG pixel output is implemented (-j/--pixels_to_jpeg, -q/--jpeg_quality, .jpg/.jpeg, --output_format=jpg|jpeg; grayscale input writes 3-component RGB). Still missing: lossless JPEG reconstruction from jbrd · image-out callbacks · --downsampling progressive semantics.'],
-  ['cli', '--num_threads is honored by djxl and cjxl. --color_space, --display_nits and --allow_partial_files are wired in djxl (--allow_partial_files native only); --codestream_level and --premultiply are wired in cjxl (native only); --downsampling is parsed but native djxl ignores it (wasm uses downsampling_shift). Ignored flags: see option suites; all 11 cjxl -vvvv modular flags are parsed and validated with no effect.'],
+  ['decoder', '120/120 corpus within 6.1e-5 (max 5.9773e-05). CMS converts matrix/TRC ICC profiles and --display_nits applies the Rec.2408 tone map; CMYK/LUT ICC profiles are not converted. JPEG pixel output is implemented (-j/--pixels_to_jpeg, -q/--jpeg_quality, .jpg/.jpeg, --output_format=jpg|jpeg; grayscale input writes 3-component RGB). Still missing: lossless JPEG reconstruction from jbrd · image-out callbacks.'],
+  ['cli', '--num_threads is honored by djxl and cjxl. --color_space, --display_nits and --allow_partial_files are wired in djxl (--allow_partial_files native only); --codestream_level and --premultiply are wired in cjxl (native only); --downsampling is wired in native djxl (libjxl progressive-pass hint, full output dimensions; ds8 DC pause) and mapped to downsampling_shift in the wasm converter. Ignored flags: see option suites; all 11 cjxl -vvvv modular flags are parsed and validated with no effect.'],
   ['performance', 'Post-parity decode regression was recovered in the IDCT and dequant kernels (scratch reuse, straight-line 8/16/32-point IDCT kernels, f32 approx reciprocal correction, vector dequant fast path); wasm is still somewhat slower than pre-parity on some files because parity-required FMA lowers to software fmaf. Per-row decoder/encoder winners are highlighted in the benchmark tables and blxl is not fastest on every image.'],
   ['site', 'no size cap; bounded by browser memory.'],
 ]
 
 const ROADMAP = [
   'jxltran --brob=compress (Blood brotli has no encoder).',
-  'CMYK/LUT ICC profiles · lossless JPEG reconstruction from jbrd · image-out callbacks · remaining G20 encoder items · --downsampling progressive semantics.',
+  'CMYK/LUT ICC profiles · lossless JPEG reconstruction from jbrd · image-out callbacks · remaining G20 encoder items.',
 ]
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=630 executed=630 passed=630 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'blood test → picked=636 executed=636 passed=636 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
   'bandage → no findings in 169 files · 1.5% duplicated, 37 suppressed',
   'bandage complexity → no findings in 169 files · 7 suppressed',
   'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',
@@ -3065,7 +3065,7 @@ function decoderBand() {
     ),
     div({ class: 'callout warn' },
       span({ class: 'callout-title' }, 'not yet'),
-      'lossless JPEG reconstruction from jbrd · image-out callbacks · --downsampling progressive semantics.',
+      'lossless JPEG reconstruction from jbrd · image-out callbacks.',
     ),
     codePanel('Blood · blxl commands', [
       './blxl info FILE.jxl',
