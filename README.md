@@ -9,6 +9,7 @@ blood check && blood test
 blood build blxl.main -o ./blxl        # combined CLI
 blood build djxl.main -o ./djxl        # drop-in djxl
 blood build cjxl.main -o ./cjxl        # drop-in cjxl
+blood build jxltran.main -o ./jxltran  # drop-in jxltran
 blood run site.main                    # writes the showcase site to site/dist
 ```
 
@@ -28,8 +29,8 @@ blood run site.main                    # writes the showcase site to site/dist
   palette transform, opt-in squeeze transform and optional ISOBMFF container wrapping;
   deterministic output that round-trips pixel-exactly through the Blood decoder, `jxl_cli`
   and `djxl`.
-- **Drop-in CLIs**: `blxl`, `djxl`, `cjxl` reproduce libjxl v0.13.0's help text, option
-  parsing, output formats and messages for the supported feature set.
+- **Drop-in CLIs**: `blxl`, `djxl`, `cjxl`, `jxltran` reproduce libjxl v0.13.0's help text,
+  option parsing, output formats and messages for the supported feature set.
 - **Self-contained WebAssembly converter**: `jxl_wasm` exports `blxl_decode` / `blxl_encode`;
   the showcase site is a plain HTML/CSS/JS page driven by vendored VanJS 1.5.2 (single file,
   no transpiler) and runs the codec in a Web Worker (`codec-worker.js` + `codec.wasm`).
@@ -38,15 +39,14 @@ blood run site.main                    # writes the showcase site to site/dist
 
 In progress / next (see `docs/CHECKLIST.md` for the full deliverable list):
 
-- **libjxl-tiny-style VarDCT encoder**: Blood implementation of the simple
-  photographic encoder (PFM linear-sRGB input, no alpha; DCT8/8×16/16×8, gradient DC predictor,
-  default block context model, ANS), exposed as a `cjxl_tiny` drop-in binary and inside `blxl`,
-  with speed and peak-memory benchmarks against the reference `cjxl_tiny`.
-- **jxltran**: lossless JPEG XL container/codestream rewriting (ISOBMFF remux, `jxlp`
-  sort/merge, metadata box edit/strip/extract, orientation/crop, Gaborish/EPF/photon-noise
-  parameters, frame selection/TOC order, blends/durations/names/regions, LF-global splines)
-  as `blxl jxltran` and a drop-in `jxltran` binary, with speed and peak-memory benchmarks
-  against the reference `jxltran`.
+- **libjxl-tiny-style VarDCT encoder**: implemented in `jxl/encode/tiny.blood` with PFM input
+  in `jxl/encode/pfm.blood` (PFM linear-sRGB input, no alpha; DCT8, fixed 89-node DC context
+  tree, default block contexts, ANS, multi-group); the `cjxl_tiny` drop-in CLI is next.
+- **jxltran**: Blood port in `jxl/jxltran/` exposed as `blxl jxltran` and a drop-in `jxltran`
+  binary (container/box remux, `jxlp` sort/merge, metadata extract/set/strip, orientation/crop,
+  frame selection/TOC order, frame blends/durations/names/regions, Gaborish/EPF). Remaining
+  reference options (splines, photon noise, opsin adjustments, `--brob=compress`, full `-v`
+  trace) are tracked in `docs/CHECKLIST.md`.
 - **Binary size benchmarks**: measure the size of every blxl CLI binary and the wasm builds
   against the reference tools (`cjxl`, `djxl`, `cjxl_tiny`, `jxltran`, `jxl_cli`).
 - **One-command benchmark suite**: `./bin/bench --all` auto-fetches the pinned corpus when
@@ -108,6 +108,11 @@ In progress / next (see `docs/CHECKLIST.md` for the full deliverable list):
 # combined binary
 ./blxl djxl image.jxl out.png
 ./blxl cjxl photo.png photo.jxl -d 0
+./blxl jxltran image.jxl out.jxl --set-orientation=6
+
+# jxltran drop-in
+./jxltran image.jxl --info
+./jxltran image.jxl out.jxl --container=no
 ```
 
 Dev tools:

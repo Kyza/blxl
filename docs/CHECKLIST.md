@@ -184,12 +184,39 @@ than `jxl_cli`'s.
 
 ## CLI / library API (libjxl drop-in)
 
-- [x] `blxl` combined binary: `info`, `decode`, `debug`, `djxl`, `cjxl`, `version`
-- [ ] `blxl jxltran ARGS...` subcommand + standalone `jxltran` drop-in binary (Blood jxltran
-      implementation: container/box remux, `jxlp` handling, metadata extract/set/strip,
-      orientation/crop, codestream frame edits, Gaborish/EPF/noise/spline parameters),
-      matching the reference jxltran behavior, with tests and faster/lower-memory benchmarks
-      than the reference
+- [x] `blxl` combined binary: `info`, `decode`, `debug`, `djxl`, `cjxl`, `jxltran`, `version`
+- [x] `blxl jxltran ARGS...` subcommand + standalone `jxltran` drop-in binary — merged at
+      `4077ea4` (commit `61846f5`): `jxl/jxltran/` (18 files: box, image_header, frame_header,
+      restoration_filter, codestream, toc_encode, transforms, undo, info, help, cli_parse,
+      cli_options, cli, util, tests), `blxl/jxltran.blood`, `blxl/main.blood` dispatch + help,
+      `jxltran/` wrapper package, `docs/reference/jxltran-help.txt` (379 lines, byte-identical
+      to reference help after argv0), `jxl/package.blood` `brotli` dep (`pkg/brotli` v0.0.22).
+      Implemented and verified against the reference binary: `--info`, `--info-structure`,
+      `--extract-icc/exif/xmp/jumbf`, `--container`, `--jxlp keep|sort|merge`, `--strip`,
+      `--box-order`, `--brob=keep|decompress`, `--set-exif/xmp/jumbf`, `--set-orientation`,
+      `--set-orientation-relative`, `--set-bits-per-sample`, `--set-main-float`,
+      `--set-main-exp`, `--set-extra-channel`, `--set-num-loops`, `--set-tps`, `--crop`,
+      `--set-intensity-target`, `--frames`, `--keep-frames`, `--keep-listed-frames`,
+      `--append-jxl`, `--append-jxl-skip-compat-check`, `--append-dummy-tail`, `--group_order`,
+      `--group_order_list`, `--center_x/y`, `--set-frame-blends/durations/names/region`,
+      `--gab-blur/sharpen/weights`, `--set-epf-iters/amplitude-scale/uniformity`.
+      Tests: `jxl/jxltran/jxltran_tests.blood` 14 tests + `jxltran_crip_tests.blood` 5 crip
+      tests. Parity: 28/28 final cases matched reference exit/stdout/stderr/output SHA-256;
+      append 14/14; /tmp/jxt/run_ops.py 89 pass + 1 intentional unsupported `--brob=compress`
+      fail; run_more.py 74/74. Parent spot check on merged trunk: `--set-orientation=6` output
+      sha256 `b1ac33362512ecf6245e8715c51050b52c073ab881ccae242c8f600a10bd7d84` identical to
+      reference. Performance on merged trunk (`./bin/bench --transcode`,
+      `--runs 5 --warmup 2`): `gradient_lossless.jxl` ours 1.84 ± 0.35 ms / 3.90 MiB mean RSS
+      vs reference 1.03 ± 0.17 ms / 4.67 MiB (slower, less memory);
+      `conformance/bench_oriented_brg.jxl` ours 2.40 ± 0.12 ms / 3.94 MiB vs reference
+      1.45 ± 0.35 ms / 5.00 MiB. Lower memory but not yet faster in every op
+- [ ] jxltran remaining reference options (currently print a clear "not supported in this Blood
+      port" error and exit non-zero instead of ignoring): `--extract-splines`, `--set-splines-from`,
+      `--brob=compress` (Blood brotli package has no encoder), opsin adjustments
+      (`--opsin-exposure/temperature/tint/hue/inverse`), photon noise
+      (`--set-photon-noise-iso/weights`), `--set-frame-types`, `--lf-dc-quant-mul`,
+      `--lf-global-scale`, `--lf-global-chunk0-tail-trim-bytes`, `--check_reversible`
+      verification, and the full bit-level `-v` parse/rewrite trace
 - [x] `djxl` / `cjxl` help text matches libjxl 0.13.0 at all verbosity levels (line 1 is the
       blxl version string)
 - [x] `--version` format and error messages (`SelectFormat failed`, `DecompressJxlToPackedPixelFile failed`, …)
@@ -287,8 +314,12 @@ than `jxl_cli`'s.
       `--json` report (`docs/BENCH.md`, exit code 1 if a conformance case or section fails)
 - [ ] Decode/encode/transcode benchmarks for `cjxl_tiny` and `jxltran` against the reference
       binaries (time, peak RSS, output size), plus roadmap/docs updates — bench modes `--tiny`
-      and `--transcode` are implemented and tested (`bench/bench_tests.blood`); the actual
-      measurements wait for the `cjxl_tiny`/`jxltran` branches
+      and `--transcode` are implemented and tested (`bench/bench_tests.blood`). `--transcode`
+      measured on merged trunk (`4077ea4`, hyperfine `--runs 5 --warmup 2`): `gradient_lossless.jxl`
+      ours 1.84 ± 0.35 ms / 3.90 MiB RSS vs reference 1.03 ± 0.17 ms / 4.67 MiB;
+      `conformance/bench_oriented_brg.jxl` ours 2.40 ± 0.12 ms / 3.94 MiB vs reference
+      1.45 ± 0.35 ms / 5.00 MiB. `--tiny` waits for the `cjxl_tiny` CLI branch
+      (`sa-0-7397f10b`)
 
 ## Performance (SIMD / parallelism)
 
@@ -426,15 +457,18 @@ because crip's `FsRival` calls `std.sys.Fs` internally).
       `site/site_crip_tests.blood` (4 tests): Fs/Env/Stdio rivals over MemFs; covers `read_text`,
       `write_text`, `find_pkg_dir`, `site.main` missing-source failure; registered in the site
       tests batch
-- [ ] Every new test suite added by the tiny encoder / jxltran / bench / checklist work uses
-      crip where it exercises services
+- [x] Every new test suite added by the tiny encoder / jxltran / bench / checklist work uses
+      crip where it exercises services — tiny encoder (`tiny_tests.blood`, `pfm_tests.blood`
+      2 crip tests), jxltran (`jxltran_crip_tests.blood` 5 crip tests), bench
+      (`bench_crip_tests.blood` 10 crip tests), site (`site_crip_tests.blood` 2 crip tests),
+      blxl (`blxl_crip_tests.blood` 4 crip tests)
 - [x] All crip tests pass under `BLOOD_NO_VERDICT_CACHE=1 blood test` (paste counts), with
-      `blood check`, `bandage` and `blood lint` green — at `01304af`:
-      `ok listed=0 picked=376 executed=376 passed=376 failed=0 skipped=0 refused=0`
-      (350 before + 26 crip tests: jxl 3, blxl 4, jxl_tools 7, bench 8, site 4); `blood check`
-      → `ok: check`; `bandage` → `no findings in 110 files`, `1.7% duplicated, 24 suppressed`;
-      `blood lint jxl blxl djxl cjxl tools jxl_wasm site bench` → `ok: 0 lint findings`.
-      `jxl_wasm` needs no crip tests: it has no `std.sys` service boundaries (`test_caps: []`)
+      `blood check`, `bandage` and `blood lint` green — at `4077ea4` (after crip + site + tiny
+      + jxltran merges): `ok listed=0 picked=437 executed=437 passed=437 failed=0 skipped=0
+      refused=0`; `blood check` → `ok: check`; `bandage` → `no findings in 135 files`,
+      `1.3% duplicated, 29 suppressed`; `blood lint jxl blxl djxl cjxl jxltran tools jxl_wasm
+      site bench` → `ok: 0 lint findings`. `jxl_wasm` needs no crip tests: it has no `std.sys`
+      service boundaries (`test_caps: []`)
 
 crip usage rules for this repo: `provide { crip.Plot.Live } { crip.assault("name", .{ ... }) {
 provide { <fakes>, <rivals> } { ...work...; crip.Plot.truce(); <check rules> } }
