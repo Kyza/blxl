@@ -9,6 +9,42 @@ priv const QW_LOG2_NUM_QUANT_MODES: u32 = 3
 priv const QW_SQRT_2: f32 = 1.4142135623730951
 priv const QW_BLOCK_SIZE: u64 = 64
 
+priv const QW_POW2F_NUMER_COEFFS: [f32; 3] = [1.01749063e1, 4.88687798e1, 9.85506591e1]
+priv const QW_POW2F_DENOM_COEFFS: [f32; 4] = [2.10242958e-1, -2.22328856e-2, -1.94414990e1, 9.85506633e1]
+priv const QW_LOG2F_P: [f32; 3] = [-1.8503833400518310e-6, 1.4287160470083755, 7.4245873327820566e-1]
+priv const QW_LOG2F_Q: [f32; 3] = [9.9032814277590719e-1, 1.0096718572241148, 1.7409343003366853e-1]
+
+// libjxl `FastLog2f`/`FastPow2f` (lib/jxl/base/fast_math-inl.h), FMA order.
+priv fn qw_fast_log2f(x: f32) -> f32 {
+    let x_bits: i32 = x.to_bits().to_i32()
+    let exp_bits: i32 = x_bits.wrapping_sub(0x3f2aaaab)
+    let exp_shifted: i32 = exp_bits >> 23
+    let mantissa: f32 = std.f32.from_bits(x_bits.wrapping_sub(exp_shifted << 23).to_u32())
+    let m: f32 = mantissa - 1.0
+    let yp0: f32 = fma32(fma32(QW_LOG2F_P[2], m,  QW_LOG2F_P[1]), m,  QW_LOG2F_P[0])
+    let yq0: f32 = fma32(fma32(QW_LOG2F_Q[2], m,  QW_LOG2F_Q[1]), m,  QW_LOG2F_Q[0])
+    (yp0 / yq0) + exp_shifted.to_f32()
+}
+
+priv fn qw_fast_pow2f(x: f32) -> f32 {
+    let x_floor: f32 = x.floor()
+    let exp: f32 = std.f32.from_bits((x_floor.to_i32().wrapping_add(127)).to_u32() << 23)
+    let frac: f32 = x - x_floor
+    let num: f32 = frac + QW_POW2F_NUMER_COEFFS[0]
+    let num1: f32 = fma32(num, frac,  QW_POW2F_NUMER_COEFFS[1])
+    let num2: f32 = fma32(num1, frac,  QW_POW2F_NUMER_COEFFS[2])
+    let num3: f32 = num2 * exp
+    let den: f32 = fma32(QW_POW2F_DENOM_COEFFS[0], frac,  QW_POW2F_DENOM_COEFFS[1])
+    let den1: f32 = fma32(den, frac,  QW_POW2F_DENOM_COEFFS[2])
+    let den2: f32 = fma32(den1, frac,  QW_POW2F_DENOM_COEFFS[3])
+    num3 / den2
+}
+
+// libjxl `FastPowf`.
+priv fn qw_fast_powf(base: f32, exp: f32) -> f32 {
+    qw_fast_pow2f(qw_fast_log2f(base) * exp)
+}
+
 pub const QUANT_REQUIRED_SIZE_X: [u64; 17] = [1, 1, 1, 1, 2, 4, 1, 1, 2, 1, 1, 8, 4, 16, 8, 32, 16]
 pub const QUANT_REQUIRED_SIZE_Y: [u64; 17] = [1, 1, 1, 1, 2, 4, 2, 4, 4, 1, 1, 8, 8, 16, 16, 32, 32]
 
@@ -408,11 +444,12 @@ priv fn mult(v: f32) -> f32 {
     }
 }
 
-priv fn interpolate_vec(scaled_pos: f32, array: [f32], log_ratios: [f64]) -> f32 {
+priv fn interpolate_vec(scaled_pos: f32, array: [f32]) -> f32 {
     let idx: u64 = scaled_pos.to_u64()
     let frac: f32 = scaled_pos - idx.to_f32()
     let a: f32 = array[idx]
-    (frac.to_f64() * log_ratios[idx]).exp2().to_f32() * a
+    let b: f32 = array[idx + 1]
+    a * qw_fast_powf(b / a, frac)
 }
 
 priv fn interpolate(pos: f32, max: f32, array: [f32]) -> f32 {
@@ -420,14 +457,13 @@ priv fn interpolate(pos: f32, max: f32, array: [f32]) -> f32 {
     let idx: u64 = scaled_pos.to_u64()
     let a: f32 = array[idx]
     let b: f32 = array[idx + 1]
-    a * (b / a).pow(scaled_pos - idx.to_f32())
+    a * qw_fast_powf(b / a, scaled_pos - idx.to_f32())
 }
 
 @overflow(wrap)
 priv fn get_quant_weights(rows: u64, cols: u64, distance_bands: DctQuantWeightParams, mut out: Vec<f32>) fails { Error } {
     let num_bands: u64 = distance_bands.num_bands
     let bands_all: [[f32; 17]; 3] = [[0.0; 17], [0.0; 17], [0.0; 17]]
-    let log_ratios_all: [[f64; 17]; 3] = [[0.0; 17], [0.0; 17], [0.0; 17]]
     for c in 0..3 {
         bands_all[c][0] = distance_bands.params[c][0]
         if bands_all[c][0] < QW_ALMOST_ZERO {
@@ -437,13 +473,6 @@ priv fn get_quant_weights(rows: u64, cols: u64, distance_bands: DctQuantWeightPa
             bands_all[c][i] = bands_all[c][i - 1] * mult(distance_bands.params[c][i])
             if bands_all[c][i] < QW_ALMOST_ZERO {
                 fail Error.HfQuantFactorTooSmall
-            }
-        }
-        // log2(band[i+1] / band[i]) hoisted out of the per-pixel interpolation (f64 keeps it
-        // bit-identical to f32 pow after rounding).
-        for i in 0..num_bands {
-            if i + 1 < num_bands {
-                log_ratios_all[c][i] = (bands_all[c][i + 1] / bands_all[c][i]).to_f64().log2()
             }
         }
     }
@@ -456,12 +485,12 @@ priv fn get_quant_weights(rows: u64, cols: u64, distance_bands: DctQuantWeightPa
         let dy2: f32 = dy * dy
         for x in 0..cols {
             let dx: f32 = x.to_f32() * rcpcol
-            let scaled_distance: f32 = (dx * dx + dy2).sqrt()
+            let scaled_distance: f32 = fma32(dx, dx, dy2).sqrt()
             for c in 0..3 {
                 let weight: f32 = if num_bands == 1 {
                     bands_all[c][0]
                 } else {
-                    interpolate_vec(scaled_distance, bands_all[c], log_ratios_all[c])
+                    interpolate_vec(scaled_distance, bands_all[c])
                 }
                 out[c * plane + y * cols + x] = weight
             }

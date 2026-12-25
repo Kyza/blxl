@@ -86,48 +86,55 @@ pub fn output_color_info_from_header(header: FileHeader) -> OutputColorInfo fail
 @derive(Copy)
 pub struct XybParams {
     pub mat: [f32; 9],
+    pub opsin_bias: [f32; 3],
     pub bias_cbrt: [f32; 3],
-    pub scaled_bias: [f32; 3],
-    pub intensity_scale: f32,
 }
 
 pub fn XybParams.new(opsin: OpsinInverseMatrix, intensity_target: f32) -> XybParams {
+    // libjxl folds the intensity scale into the inverse matrix (`InitSIMDInverseMatrix`) and
+    // keeps the unscaled opsin bias for the cubic term.
     let intensity_scale: f32 = 255.0 / intensity_target
     XybParams {
-        mat: opsin.inverse_matrix,
+        mat: [
+            opsin.inverse_matrix[0] * intensity_scale,
+            opsin.inverse_matrix[1] * intensity_scale,
+            opsin.inverse_matrix[2] * intensity_scale,
+            opsin.inverse_matrix[3] * intensity_scale,
+            opsin.inverse_matrix[4] * intensity_scale,
+            opsin.inverse_matrix[5] * intensity_scale,
+            opsin.inverse_matrix[6] * intensity_scale,
+            opsin.inverse_matrix[7] * intensity_scale,
+            opsin.inverse_matrix[8] * intensity_scale,
+        ],
+        opsin_bias: [
+            opsin.opsin_biases[0],
+            opsin.opsin_biases[1],
+            opsin.opsin_biases[2],
+        ],
         bias_cbrt: [
             opsin.opsin_biases[0].cbrt(),
             opsin.opsin_biases[1].cbrt(),
             opsin.opsin_biases[2].cbrt(),
         ],
-        scaled_bias: [
-            opsin.opsin_biases[0] * intensity_scale,
-            opsin.opsin_biases[1] * intensity_scale,
-            opsin.opsin_biases[2] * intensity_scale,
-        ],
-        intensity_scale,
     }
 }
 
 /// Converts one XYB pixel to linear RGB using the opsin inverse matrix.
 pub fn xyb_to_linear_rgb(p: XybParams, x: f32, y: f32, b: f32) -> [f32; 3] {
-    let l0: f32 = y + x - p.bias_cbrt[0]
-    let m0: f32 = y - x - p.bias_cbrt[1]
+    let l0: f32 = (y + x) - p.bias_cbrt[0]
+    let m0: f32 = (y - x) - p.bias_cbrt[1]
     let s0: f32 = b - p.bias_cbrt[2]
 
     let l2: f32 = l0 * l0
     let m2: f32 = m0 * m0
     let s2: f32 = s0 * s0
-    let scaled_l: f32 = l0 * p.intensity_scale
-    let scaled_m: f32 = m0 * p.intensity_scale
-    let scaled_s: f32 = s0 * p.intensity_scale
-    let l: f32 = fma32(l2, scaled_l,  p.scaled_bias[0])
-    let m: f32 = fma32(m2, scaled_m,  p.scaled_bias[1])
-    let s: f32 = fma32(s2, scaled_s,  p.scaled_bias[2])
+    let l: f32 = fma32(l2, l0,  p.opsin_bias[0])
+    let m: f32 = fma32(m2, m0,  p.opsin_bias[1])
+    let s: f32 = fma32(s2, s0,  p.opsin_bias[2])
 
-    let r: f32 = fma32(p.mat[0], l,  fma32(p.mat[1], m,  p.mat[2] * s))
-    let g: f32 = fma32(p.mat[3], l,  fma32(p.mat[4], m,  p.mat[5] * s))
-    let b2: f32 = fma32(p.mat[6], l,  fma32(p.mat[7], m,  p.mat[8] * s))
+    let r: f32 = fma32(p.mat[2], s,  fma32(p.mat[1], m,  p.mat[0] * l))
+    let g: f32 = fma32(p.mat[5], s,  fma32(p.mat[4], m,  p.mat[3] * l))
+    let b2: f32 = fma32(p.mat[8], s,  fma32(p.mat[7], m,  p.mat[6] * l))
     [r, g, b2]
 }
 
@@ -144,13 +151,12 @@ priv fn tf_kind_of(info: OutputColorInfo) -> u32 {
 
 /// Splatted per-frame XYB constants for the 8-wide vector loop.
 priv struct XybSimd {
+    cbrt0: simd<f32, 8>,
+    cbrt1: simd<f32, 8>,
+    cbrt2: simd<f32, 8>,
     bias0: simd<f32, 8>,
     bias1: simd<f32, 8>,
     bias2: simd<f32, 8>,
-    iscale: simd<f32, 8>,
-    sb0: simd<f32, 8>,
-    sb1: simd<f32, 8>,
-    sb2: simd<f32, 8>,
     mat0: simd<f32, 8>,
     mat1: simd<f32, 8>,
     mat2: simd<f32, 8>,
@@ -164,13 +170,12 @@ priv struct XybSimd {
 
 priv fn XybSimd.new(params: XybParams) -> XybSimd {
     XybSimd {
-        bias0: std.simd.f32x8.splat(params.bias_cbrt[0]),
-        bias1: std.simd.f32x8.splat(params.bias_cbrt[1]),
-        bias2: std.simd.f32x8.splat(params.bias_cbrt[2]),
-        iscale: std.simd.f32x8.splat(params.intensity_scale),
-        sb0: std.simd.f32x8.splat(params.scaled_bias[0]),
-        sb1: std.simd.f32x8.splat(params.scaled_bias[1]),
-        sb2: std.simd.f32x8.splat(params.scaled_bias[2]),
+        cbrt0: std.simd.f32x8.splat(params.bias_cbrt[0]),
+        cbrt1: std.simd.f32x8.splat(params.bias_cbrt[1]),
+        cbrt2: std.simd.f32x8.splat(params.bias_cbrt[2]),
+        bias0: std.simd.f32x8.splat(params.opsin_bias[0]),
+        bias1: std.simd.f32x8.splat(params.opsin_bias[1]),
+        bias2: std.simd.f32x8.splat(params.opsin_bias[2]),
         mat0: std.simd.f32x8.splat(params.mat[0]),
         mat1: std.simd.f32x8.splat(params.mat[1]),
         mat2: std.simd.f32x8.splat(params.mat[2]),
@@ -187,21 +192,18 @@ priv fn XybSimd.new(params: XybParams) -> XybSimd {
 @overflow(wrap)
 @inline(always)
 priv fn xyb_rgb_x8(p: XybSimd, xv: simd<f32, 8>, yv: simd<f32, 8>, bv: simd<f32, 8>, tf_kind: u32) -> [simd<f32, 8>; 3] {
-    let l0 = (yv + xv) - p.bias0
-    let m0 = (yv - xv) - p.bias1
-    let s0 = bv - p.bias2
+    let l0 = (yv + xv) - p.cbrt0
+    let m0 = (yv - xv) - p.cbrt1
+    let s0 = bv - p.cbrt2
     let l2 = l0 * l0
     let m2 = m0 * m0
     let s2 = s0 * s0
-    let sl = l0 * p.iscale
-    let sm = m0 * p.iscale
-    let ss = s0 * p.iscale
-    let l = std.simd.f32x8.fma(l2, sl, p.sb0)
-    let m = std.simd.f32x8.fma(m2, sm, p.sb1)
-    let s = std.simd.f32x8.fma(s2, ss, p.sb2)
-    let r = std.simd.f32x8.fma(p.mat0, l, std.simd.f32x8.fma(p.mat1, m, p.mat2 * s))
-    let g = std.simd.f32x8.fma(p.mat3, l, std.simd.f32x8.fma(p.mat4, m, p.mat5 * s))
-    let b = std.simd.f32x8.fma(p.mat6, l, std.simd.f32x8.fma(p.mat7, m, p.mat8 * s))
+    let l = std.simd.f32x8.fma(l2, l0, p.bias0)
+    let m = std.simd.f32x8.fma(m2, m0, p.bias1)
+    let s = std.simd.f32x8.fma(s2, s0, p.bias2)
+    let r = std.simd.f32x8.fma(p.mat2, s, std.simd.f32x8.fma(p.mat1, m, p.mat0 * l))
+    let g = std.simd.f32x8.fma(p.mat5, s, std.simd.f32x8.fma(p.mat4, m, p.mat3 * l))
+    let b = std.simd.f32x8.fma(p.mat8, s, std.simd.f32x8.fma(p.mat7, m, p.mat6 * l))
     let out_r = if tf_kind == 0 { linear_to_srgb_x8(r) } else if tf_kind == 1 { linear_to_bt709_x8(r) } else { r }
     let out_g = if tf_kind == 0 { linear_to_srgb_x8(g) } else if tf_kind == 1 { linear_to_bt709_x8(g) } else { g }
     let out_b = if tf_kind == 0 { linear_to_srgb_x8(b) } else if tf_kind == 1 { linear_to_bt709_x8(b) } else { b }
@@ -398,3 +400,5 @@ pub fn xyb_color_convert(mut channels: Vec<ImageF32>, info: OutputColorInfo) -> 
     channels[1] = p1
     channels[2] = p2
 }
+
+namespace jxl

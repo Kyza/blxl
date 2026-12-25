@@ -290,10 +290,8 @@ test "tf_apply matches transfer functions" {
 
     let pqtf: Tf = Tf.Pq { intensity_target: 10000.0 }
     let pq: [f32; 3] = tf_apply(pqtf, rgb[0], rgb[1], rgb[2])
-    let pq_expected: [f32; 3] = [rgb[0], rgb[1], rgb[2]]
-    linear_to_pq_precise(10000.0, mut pq_expected)
     for i in 0..3 {
-        tf_assert_close(pq[i], pq_expected[i], 0.0)
+        tf_assert_close(pq[i], linear_to_pq(10000.0, rgb[i]), 0.0)
     }
 
     let hlg: Tf = Tf.Hlg { intensity_target: 1000.0, luminance_rgb: [0.2627, 0.6780, 0.0593] }
@@ -319,4 +317,42 @@ test "gamma transfer clamps negative linear values" {
 
     let linear: [f32; 3] = tf_apply(Tf.Gamma { g: 1.0 }, -0.25, 0.5, 1.0)
     assert linear[0] == -0.25
+}
+
+test "pq encoded matches libjxl polynomial" {
+    // libjxl `TF_PQ::EncodedFromDisplay` (v0.13.0 branch threshold: unscaled x < 1e-4).
+    let inputs: [f32; 11] = [
+        0.0,
+        0.00005,
+        0.0001,
+        0.00012792882,
+        0.001,
+        0.01,
+        0.1,
+        1.0,
+        10.0,
+        100.0,
+        -0.5,
+    ]
+    let expected_1000: [f32; 11] = [
+        2.92520525e-07,
+        0.0461113937,
+        0.0624340065,
+        0.0691717640,
+        0.149946406,
+        0.299699187,
+        0.508078456,
+        0.751827001,
+        0.999999881,
+        1.22709334,
+        -0.676584780,
+    ]
+    for i in 0..11u64 {
+        assert linear_to_pq(1000.0, inputs[i]) == expected_1000[i]
+    }
+    assert linear_to_pq(10000.0, 0.00005) == 0.11745959520339966
+    assert linear_to_pq(10000.0, 0.0001) == 0.1499464064836502
+    assert linear_to_pq(10000.0, 0.1) == 0.7518270015716553
+    assert linear_to_pq(10000.0, 1.0) == 0.9999998807907104
+    assert linear_to_pq(10000.0, -0.5) == -0.9265466928482056
 }

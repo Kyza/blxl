@@ -155,6 +155,55 @@ pub fn pq_to_linear_precise(intensity_target: f32, mut samples: [f32]) -> () {
     }
 }
 
+priv const TF_PQ_P: [f32; 5] = [
+    1.351392e-02,
+    -1.095778e+00,
+    5.522776e+01,
+    1.492516e+02,
+    4.838434e+01,
+]
+
+priv const TF_PQ_Q: [f32; 5] = [
+    1.012416e+00,
+    2.016708e+01,
+    9.263710e+01,
+    1.120607e+02,
+    2.590418e+01,
+]
+
+priv const TF_PQ_PLO: [f32; 5] = [
+    9.863406e-06,
+    3.881234e-01,
+    1.352821e+02,
+    6.889862e+04,
+    -2.864824e+05,
+]
+
+priv const TF_PQ_QLO: [f32; 5] = [
+    3.371868e+01,
+    1.477719e+03,
+    1.608477e+04,
+    -4.389884e+04,
+    -2.072546e+05,
+]
+
+/// Linear to PQ transfer curve. Port of libjxl `TF_PQ::EncodedFromDisplay`
+/// (`lib/jxl/cms/transfer_functions-inl.h`): a 4-over-4-degree rational
+/// polynomial on `x_scaled**0.25`, with the low polynomial selected below
+/// `x < 1e-4` (the libjxl v0.13.0 threshold; newer libjxl compares the scaled
+/// value against 1.2e-4 instead).
+pub fn linear_to_pq(intensity_target: f32, x: f32) -> f32 {
+    let a: f32 = x.abs()
+    let x_scaled: f32 = a * (intensity_target * (1.0f32 / 10000.0f32))
+    let xto025: f32 = x_scaled.sqrt().sqrt()
+    let magnitude: f32 = if 1e-4f32 > a {
+        tf_eval_rational_poly(xto025, TF_PQ_PLO, TF_PQ_QLO)
+    } else {
+        tf_eval_rational_poly(xto025, TF_PQ_P, TF_PQ_Q)
+    }
+    magnitude.copysign(x)
+}
+
 /// Converts linear samples to PQ signal (OETF), where linear 1.0 represents
 /// `intensity_target` display nits. f64 arithmetic internally.
 pub fn linear_to_pq_precise(intensity_target: f32, mut samples: [f32]) -> () {
@@ -280,11 +329,11 @@ pub fn tf_apply(tf: Tf, r: f32, g: f32, b: f32) -> [f32; 3] {
     match tf {
         .Bt709 => [linear_to_bt709(r), linear_to_bt709(g), linear_to_bt709(b)],
         .Srgb => [linear_to_srgb(r), linear_to_srgb(g), linear_to_srgb(b)],
-        .Pq { intensity_target } => {
-            let samples: [f32; 3] = [r, g, b]
-            linear_to_pq_precise(intensity_target, mut samples)
-            samples
-        },
+        .Pq { intensity_target } => [
+            linear_to_pq(intensity_target, r),
+            linear_to_pq(intensity_target, g),
+            linear_to_pq(intensity_target, b),
+        ],
         .Hlg { intensity_target, luminance_rgb } => {
             let scene: [f32; 3] = hlg_display_to_scene(intensity_target, luminance_rgb, [r, g, b])
             [scene_to_hlg(scene[0]), scene_to_hlg(scene[1]), scene_to_hlg(scene[2])]
