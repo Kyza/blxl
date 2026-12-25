@@ -24,11 +24,11 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-screenshot compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-25, trunk `7d70f24`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + site refresh + JPEG pixel output merged, all gates green):
+Last measured state (2026-12-25, trunk `b9e8117`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel output + IDCT/dequant perf recovery merged, all gates green):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=629 executed=629 passed=629 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 168 files` (`0.8% duplicated, 29 suppressed`); `bandage complexity` → `no findings in 168 files` (`7 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=630 executed=630 passed=630 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 169 files` (`1.5% duplicated, 37 suppressed`); `bandage complexity` → `no findings in 169 files` (`7 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
   decode, **0** shape mismatches; **120 / 120** match `djxl` within 6.1e-5 max abs error
@@ -834,16 +834,26 @@ than `jxl_cli`'s.
 - [x] Cut allocation churn (profile now: 1.5k heap allocs, 2 buffer copies per 1 MP decode;
       was 169.4k heap allocs, 81.0k buffer copies)
 - [x] Re-run `./bin/bench` (hyperfine) and record the new numbers
-- [ ] Recover decode speed after the 7-file parity rewrite (`669f463`). Same Node wasm harness:
-      current trunk vs pre-parity `2167613` wasm: `green_queen_vardct_e3.jxl` 61.04 vs 38.06 ms
-      (1.60x slower), `zoltan_tasi_unsplash.jxl` 174.71 vs 99.90 ms (1.75x),
-      `has_permutation.jxl` 700.41 vs 298.37 ms (2.35x), `tirr_photo.jxl` 10296.61 vs
-      7691.68 ms (1.34x). Native `blxl djxl --num_threads=1`: `green_queen` 34.52 vs 21.41 ms
-      (1.61x), `zoltan` 90.63 vs 65.32 ms (1.39x), `has_permutation` 232.71 vs 140.03 ms
-      (1.66x). NOT caused by the AVX2 reciprocal shim: table/formula/exact wasm medians for
-      `has_permutation.jxl` are 700.41 / 704.21 / 686.24 ms. Likely the new recursive
-      `idct_1d_libjxl_mul` in `jxl/vardct/transforms.blood` (allocates and zeroes
-      `[f32; 256]` per call, scalar FMA order); profile and optimize while holding output parity.
+- [x] Recover decode speed after the 7-file parity rewrite (`669f463`) — FIXED in `b9e8117`
+      (branch `de1a844` / `sa-2-8cc6910d`, `perf: recover post-parity decode speed in IDCT and
+      dequant`). Profiling (`blood profile blxl.main --release --lines --callers`) showed
+      `idct_1d_libjxl_mul` at 41.0% self / 77.4% inclusive on `has_permutation.jxl` because the
+      recursive 1D IDCT allocated and zeroed `[f32; 256]` at every recursion level, plus scalar
+      integer division in `approx_reciprocal`. Changes: `jxl/vardct/transforms.blood` reuses
+      caller-provided scratch buffers and dispatches fixed sizes; new
+      `jxl/vardct/idct_kernels.blood` (905 lines) provides straight-line libjxl-ordered 8/16/32
+      point scalar and 8-column SIMD IDCT kernels; `jxl/vardct/approx_rcp.blood` uses an exact
+      f32 quotient plus integer correction (exhaustively tested for all 2048 mantissa indices);
+      `jxl/vardct/group.blood` uses a vector dequant fast path when all 8 lanes are in `-1..1`.
+      Parent-verified with hyperfine (`BLOOD_THREADS=1`, `--warmup 1 --runs 5`, baseline
+      `bin/blxl` from `5521450` vs merged trunk build): `has_permutation.jxl` mean 219.3 → 115.4 ms
+      (1.9x, 83.9→83.9 MiB); `zoltan_tasi_unsplash.jxl` 78.6 → 53.7 ms (1.5x, 34.4→34.5 MiB);
+      `green_queen_vardct_e3.jxl` 26.1 → 15.5 ms (1.7x, 13.3→13.4 MiB). PPM outputs are
+      byte-identical between baseline and optimized builds for all three files. Corpus survey after
+      merge: `total=120 decoded=120 ref_failed=0 compared=120 shape_mismatch=0 within_6.1e-5=120
+      differ=0`. Full child measurements over all 4 images (including default threads, `tirr_photo`,
+      wasm pre-parity/baseline/optimized) are in the branch report; remaining wasm gap is ~13–24%
+      vs pre-parity on gq/zt/hp because parity-required FMA lowers to software `fmaf` on wasm.
 
 ### SIMD / speed diagnosis (saved per kyza's request)
 
