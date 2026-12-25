@@ -350,6 +350,87 @@ pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Ta
     }
 }
 
+/// True for the simple single-frame XYB case whose interleaved RGB rows can be streamed
+/// without materializing the full interleaved image (same conditions as the fused path in
+/// `finish_frame`).
+priv fn is_streamable_xyb(file: FileHeader, fh: FrameHeader) -> bool {
+    let metadata: ImageMetadata = file.image_metadata
+    fh.is_last && fh.is_visible() && fh.lf_level == 0 && !fh.needs_blending() && !fh.do_ycbcr
+        && !(fh.can_be_referenced && !fh.save_before_ct)
+        && metadata.xyb_encoded
+        && metadata.extra_channel_info.len() == 0
+        && metadata.orientation is .Identity
+        && !(metadata.color_encoding.color_space is .Gray)
+}
+
+/// Returns `(ok, width, height)` for the streamable single-frame XYB case.
+pub fn stream_xyb_info(data: [u8]) -> (bool, u64, u64) fails { Error } {
+    let br: BitReader = BitReader.new(data)
+    let file: FileHeader = read_file_header(mut br)?
+    if file.image_metadata.color_encoding.want_icc {
+        let _ = decode_icc_profile(mut br, true)?
+        br.jump_to_byte_boundary()?
+    }
+    if file.image_metadata.have_preview {
+        let pctx: FrameHeaderContext = frame_header_context(file, true)
+        let pfh: FrameHeader = read_frame_header(mut br, pctx)?
+        postprocess_frame_header(mut pfh, pctx)
+        let pspans: Vec<SectionSpan> = read_frame_sections(data, mut br, pfh)?
+        br.skip_bits(total_section_bytes(pspans) * 8)?
+    }
+    let ctx: FrameHeaderContext = frame_header_context(file, false)
+    let fh: FrameHeader = read_frame_header(mut br, ctx)?
+    postprocess_frame_header(mut fh, ctx)
+    if !is_streamable_xyb(file, fh) { return (false, 0, 0) }
+    let (w, h) = fh.size_upsampled()
+    (true, w, h)
+}
+
+/// Decodes a streamable single-frame XYB codestream and feeds interleaved RGB rows to `sink`
+/// as `sink(row0, rows)`, matching `decode_codestream_f32` bit for bit.
+pub fn decode_codestream_f32_xyb_rows(data: [u8], sink: |u64, [f32]| -> ()) -> () needs { std.tasks.Tasks } fails { Error } {
+    let br: BitReader = BitReader.new(data)
+    let file: FileHeader = read_file_header(mut br)?
+    if file.image_metadata.color_encoding.want_icc {
+        let _ = decode_icc_profile(mut br, true)?
+        br.jump_to_byte_boundary()?
+    }
+    if file.image_metadata.have_preview {
+        let pctx: FrameHeaderContext = frame_header_context(file, true)
+        let pfh: FrameHeader = read_frame_header(mut br, pctx)?
+        postprocess_frame_header(mut pfh, pctx)
+        let pspans: Vec<SectionSpan> = read_frame_sections(data, mut br, pfh)?
+        br.skip_bits(total_section_bytes(pspans) * 8)?
+    }
+    let ctx: FrameHeaderContext = frame_header_context(file, false)
+    let fh: FrameHeader = read_frame_header(mut br, ctx)?
+    postprocess_frame_header(mut fh, ctx)
+    if !is_streamable_xyb(file, fh) { fail Error.Unsupported }
+    let spans: Vec<SectionSpan> = read_frame_sections(data, mut br, fh)?
+    let refs: Vec<ReferenceFrame> = Vec.with_capacity(4)
+    for _ in 0..4 { refs.push(ReferenceFrame.none()) }
+    let lf_frames: Vec<Vec<ImageF32>> = Vec.with_capacity(4)
+    for _ in 0..4 { lf_frames.push(Vec.new()) }
+    let pf_refs: Vec<ReferenceFrameInfo> = patch_reference_infos(refs)
+    let planes: FramePlanes = decode_frame_planes(data, file, fh, spans, pf_refs, lf_frames, (1, 0))?
+    let info: OutputColorInfo = output_color_info_from_header(file)?
+    let w: u64 = planes.color[0].width
+    let h: u64 = planes.color[0].height
+    if w == 0 || h == 0 { return }
+    let max_rows: u64 = 262144 / (w * 3)
+    let chunk_rows: u64 = if max_rows < 1 { 1 } else if max_rows > 64 { 64 } else { max_rows }
+    let chunk: Vec<f32> = Vec.filled(chunk_rows * w * 3, 0.0)
+    let y: u64 = 0
+    while y < h {
+        let rows: u64 = if h - y < chunk_rows { h - y } else { chunk_rows }
+        let n: u64 = rows * w * 3
+        let dst: [f32] = chunk.view_of_mut()
+        xyb_interleave_rows(mut dst[0..n], planes.color, info, y, rows)
+        sink(y, chunk.view_of()[0..n])
+        y += rows
+    }
+}
+
 /// Decodes one frame's planes (after filters, before the colour transform) and dispatches on
 /// the frame encoding and the number of sections.
 pub fn decode_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32)) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
@@ -445,6 +526,7 @@ priv fn blend_frame_onto_canvas(current_color: Vec<ImageF32>, current_extra: Vec
         }
     }
 
+    let full_frame: bool = x0 == 0 && y0 == 0 && fw == image_w && fh_px == image_h
     for y in 0..fh_px {
         let iy: i64 = y0 + y.to_i64()
         if iy < 0 || iy.to_u64() >= image_h { continue }
@@ -452,31 +534,38 @@ priv fn blend_frame_onto_canvas(current_color: Vec<ImageF32>, current_extra: Vec
         let bg_row: Vec<Vec<f32>> = Vec.with_capacity(total)
         let fg_row: Vec<Vec<f32>> = Vec.with_capacity(total)
         for c in 0..total {
-            let b: Vec<f32> = Vec.with_capacity(width)
-            let f: Vec<f32> = Vec.with_capacity(width)
-            for k in 0..width {
-                let ix: u64 = ix0 + k
-                let fx: i64 = ix.to_i64() - x0
-                // Current frame sample.
+            let b: Vec<f32> = Vec.filled(width, 0.0)
+            let f: Vec<f32> = Vec.filled(width, 0.0)
+            if full_frame {
                 if c < 3 {
-                    b.push(sample_plane(cur_color[c], fx, y))
+                    let _ = std.slice.copy_from(mut b.view_of_mut(), cur_color[c].data[y * width..(y + 1) * width])
                 } else if c - 3 < current_extra.len() {
-                    b.push(sample_plane(current_extra[c - 3], fx, y))
-                } else {
-                    b.push(0.0)
+                    let _ = std.slice.copy_from(mut b.view_of_mut(), current_extra[c - 3].data[y * width..(y + 1) * width])
                 }
-                // Reference ("fg") sample.
-                f.push(sample_plane(ref_planes[c], ix.to_i64(), iyu))
+                if ref_planes[c].width == image_w && ref_planes[c].height == image_h {
+                    let _ = std.slice.copy_from(mut f.view_of_mut(), ref_planes[c].data[iyu * image_w..iyu * image_w + width])
+                }
+            } else {
+                for k in 0..width {
+                    let ix: u64 = ix0 + k
+                    let fx: i64 = ix.to_i64() - x0
+                    // Current frame sample.
+                    if c < 3 {
+                        b[k] = sample_plane(cur_color[c], fx, y)
+                    } else if c - 3 < current_extra.len() {
+                        b[k] = sample_plane(current_extra[c - 3], fx, y)
+                    }
+                    // Reference ("fg") sample.
+                    f[k] = sample_plane(ref_planes[c], ix.to_i64(), iyu)
+                }
             }
             bg_row.push(b)
             fg_row.push(f)
         }
         perform_blending_row(mut bg_row, fg_row, color_blending, ec_blending, metadata.extra_channel_info)?
         for c in 0..total {
-            for k in 0..width {
-                let ix: u64 = ix0 + k
-                canvas[c].data[iyu * image_w + ix] = bg_row[c][k]
-            }
+            let src: [f32] = bg_row[c].view_of()
+            let _ = std.slice.copy_from(mut canvas[c].data[iyu * image_w + ix0..iyu * image_w + ix1], src)
         }
     }
     let out_color: Vec<ImageF32> = Vec.with_capacity(3)
@@ -518,10 +607,30 @@ priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes,
         save_pre_ct_reference(mut st, slot, planes.color, planes.extra)?
     }
 
-    apply_frame_color_transform(mut planes.color, file, fh)?
-
     let visible: bool = fh.is_visible()
     let save_after_ct: bool = fh.can_be_referenced && !fh.save_before_ct
+    // Fused XYB conversion + interleave: identity orientation, 3 colour channels, no extra
+    // channels, no blending and no after-CT reference to keep.
+    if visible && !save_after_ct && !fh.needs_blending() && !fh.do_ycbcr && file.image_metadata.xyb_encoded
+        && planes.color.len() == 3 && planes.extra.len() == 0
+        && metadata.orientation is .Identity
+        && !(metadata.color_encoding.color_space is .Gray) {
+        let info: OutputColorInfo = output_color_info_from_header(file)?
+        let frame_img: DecodedImageF32 = xyb_to_interleaved_rgb(planes.color, info, metadata.bit_depth.bits_per_sample)?
+        if st.data.len() == 0 {
+            st.data = std.mem.replace(mut frame_img.data, Vec.new())
+        } else {
+            st.data.append_copy(frame_img.data)
+        }
+        st.num_frames += 1
+        st.width = frame_img.width
+        st.height = frame_img.height
+        st.channels = frame_img.channels
+        return
+    }
+
+    apply_frame_color_transform(mut planes.color, file, fh)?
+
     if visible || save_after_ct {
         let (canvas_color, canvas_extra) = if fh.needs_blending() {
             blend_frame_onto_canvas(planes.color, planes.extra, fh, metadata, file.size.xsize.to_u64(), file.size.ysize.to_u64(), st.refs)?
@@ -582,7 +691,7 @@ priv fn decode_modular_groups(mut img: ModularImage, channel_ids: Vec<u64>, data
         let n: u64 = if count - start < batch { count - start } else { batch }
         let ids: Vec<u64> = Vec.with_capacity(n)
         for i in 0..n { ids.push(start + i) }
-        let results: Vec<ModularGroupStaging> = std.tasks.par_map<u64, ModularGroupStaging>(ids.view_of(), |g: u64| -> ModularGroupStaging {
+        let results: Vec<ModularGroupStaging> = std.tasks.par_map_dynamic<u64, ModularGroupStaging>(ids.view_of(), 1u64, |g: u64| -> ModularGroupStaging {
             let gx: u64 = g % gx_count
             let gy: u64 = g / gx_count
             let gbr: BitReader = modular_group_reader(data, spans, span_base, g)
@@ -860,7 +969,7 @@ pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, 
     hf_meta.quant_lf = quant_lf
 
     // ── HfGlobal ──────────────────────────────────────────────────────────────────────────────
-    let dequant_matrices: DequantMatrices = DequantMatrices.decode(fh, quant_params, lf_quant, global_tree, mut br)?
+    let dequant_matrices: DequantMatrices = DequantMatrices.decode(fh, quant_params, lf_quant, global_tree, mut br, quant_table_mask_for_transform_map(hf_meta.transform_map))?
     let num_histo_bits: u32 = ceil_log2_u64(fh.num_groups()).to_u32()
     let num_histograms: u64 = br.read(num_histo_bits)? + 1
     let pass_data: Vec<PassDecodeData> = Vec.new()
@@ -907,23 +1016,29 @@ pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, 
     FramePlanes { color: pixels, extra }
 }
 
-/// Copies every group's staging channel `c` into the full-frame plane, one row per chunk.
+/// Copies every group's staging channel `c` into the full-frame plane, 8 rows per chunk.
 priv fn blit_vardct_plane(mut plane: [f32], results: Vec<VardctGroupStaging>, c: u64, pw: u64, ph: u64, sgx: u64, group_px_h: u64) -> () needs { std.tasks.Tasks } {
     if pw == 0 || ph == 0 || group_px_h == 0 { return }
-    std.tasks.par_for_chunks_mut<f32>(mut plane, pw, |y: u64, mut dst: [f32]| {
-        let gy: u64 = y / group_px_h
-        let ly: u64 = y - gy * group_px_h
-        for gx in 0..sgx {
-            let g: u64 = gy * sgx + gx
-            if g >= results.len() { continue }
-            let lw: u64 = results[g].planes[c].width
-            let lh: u64 = results[g].planes[c].height
-            if lw == 0 || ly >= lh { continue }
-            let lx: u64 = results[g].ox[c]
-            if lx >= pw { continue }
-            let row_len: u64 = if lx + lw <= pw { lw } else { pw - lx }
-            let src: [f32] = results[g].planes[c].data
-            let _ = std.slice.copy_from(mut dst[lx..lx + row_len], src[ly * lw..ly * lw + row_len])
+    let chunk_rows: u64 = 8
+    std.tasks.par_for_chunks_mut<f32>(mut plane, pw * chunk_rows, |b: u64, mut dst: [f32]| {
+        let y0: u64 = b * chunk_rows
+        let rows: u64 = dst.len() / pw
+        for r in 0..rows {
+            let y: u64 = y0 + r
+            let gy: u64 = y / group_px_h
+            let ly: u64 = y - gy * group_px_h
+            for gx in 0..sgx {
+                let g: u64 = gy * sgx + gx
+                if g >= results.len() { continue }
+                let lw: u64 = results[g].planes[c].width
+                let lh: u64 = results[g].planes[c].height
+                if lw == 0 || ly >= lh { continue }
+                let lx: u64 = results[g].ox[c]
+                if lx >= pw { continue }
+                let row_len: u64 = if lx + lw <= pw { lw } else { pw - lx }
+                let src: [f32] = results[g].planes[c].data
+                let _ = std.slice.copy_from(mut dst[r * pw + lx..r * pw + lx + row_len], src[ly * lw..ly * lw + row_len])
+            }
         }
     })
 }
@@ -938,6 +1053,31 @@ priv fn decode_vardct_modular_tiles(mut modular_img: ModularImage, modular_hf_id
         let stream_id: u64 = 1 + num_lf_groups * 3 + 17 + num_groups * p + g
         decode_modular_group_tiles(mut modular_img, hf_ids, gx, gy, fh.group_dim(), stream_id, global_tree, mut pass_bits[p])?
     }
+}
+
+/// Staged modular HF tiles of one VarDCT group, for parallel decoding.
+pub struct VardctModularStaging {
+    pub stages: Vec<ModularGroupStaging>,
+    pub err: Option<Error>,
+}
+
+/// Decodes the modular HF tiles of one VarDCT group into staging buffers (does not touch
+/// `modular_img`), mirroring `decode_vardct_modular_tiles`.
+priv fn decode_vardct_modular_tiles_staged(modular_img: ModularImage, modular_hf_ids: Vec<Vec<u64>>, g: u64, sgx: u64, fh: FrameHeader, num_lf_groups: u64, num_groups: u64, global_tree: Option<Tree>, mut pass_bits: Vec<BitReader>) -> VardctModularStaging {
+    let gx: u64 = g % sgx
+    let gy: u64 = g / sgx
+    let stages: Vec<ModularGroupStaging> = Vec.new()
+    for p in 0..fh.passes.num_passes.to_u64() {
+        let hf_ids: Vec<u64> = modular_hf_ids[p]
+        if hf_ids.len() == 0 { continue }
+        let stream_id: u64 = 1 + num_lf_groups * 3 + 17 + num_groups * p + g
+        let res: Result<ModularGroupStaging, Error> = try decode_modular_group_to_staging(modular_img, hf_ids, gx, gy, fh.group_dim(), stream_id, global_tree, mut pass_bits[p])
+        match res {
+            .Ok(st) => stages.push(st),
+            .Err(e) => return VardctModularStaging { stages, err: .Some(e) },
+        }
+    }
+    VardctModularStaging { stages, err: .None }
 }
 
 /// Decodes a multi-section VarDCT frame (single pass) to frame planes.
@@ -1004,7 +1144,7 @@ pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader,
     let hg: SectionSpan = spans[1 + num_lf_groups]
     let hsec: [u8] = data[hg.start..hg.start + hg.len]
     let hbr: BitReader = BitReader.new(hsec)
-    let dequant_matrices: DequantMatrices = DequantMatrices.decode(fh, quant_params, lf_quant, global_tree, mut hbr)?
+    let dequant_matrices: DequantMatrices = DequantMatrices.decode(fh, quant_params, lf_quant, global_tree, mut hbr, quant_table_mask_for_transform_map(hf_meta.transform_map))?
     let num_histo_bits: u32 = ceil_log2_u64(num_groups).to_u32()
     let num_histograms: u64 = hbr.read(num_histo_bits)? + 1
     let pass_data: Vec<PassDecodeData> = Vec.new()
@@ -1044,7 +1184,11 @@ pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader,
     if num_groups >= 2 && cw * ch_ >= PARALLEL_MIN_SAMPLES && std.tasks.Tasks.width() > 1 {
         let group_ids: Vec<u64> = Vec.with_capacity(num_groups)
         for g in 0..num_groups { group_ids.push(g) }
-        let results: Vec<VardctGroupStaging> = std.tasks.par_map<u64, VardctGroupStaging>(group_ids.view_of(), |g: u64| -> VardctGroupStaging {
+        // More than 16 workers for a few HF groups adds scheduling and cache contention on
+        // hybrid CPUs; measured faster on the 24-thread host than using every worker.
+        let workers: u64 = std.tasks.Tasks.width()
+        let group_workers: u64 = if workers > 16 { 16 } else { workers }
+        let results: Vec<VardctGroupStaging> = std.tasks.for_n_bounded<VardctGroupStaging>(num_groups, group_workers, |g: u64| -> VardctGroupStaging {
             decode_vardct_group_staged(g, data, spans, num_lf_groups, num_groups, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, pass_data, num_histograms, quant_biases)
         })
         for g in 0..num_groups {
@@ -1054,14 +1198,28 @@ pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader,
         for c in 0..3u64 {
             blit_vardct_plane(mut pixels[c].data.view_of_mut(), results, c, pixels[c].width, pixels[c].height, sgx, gd >> fh.vshift(c))
         }
-        for g in 0..num_groups {
-            let pass_bits: Vec<BitReader> = Vec.with_capacity(fh.passes.num_passes.to_u64())
-            for p in 0..fh.passes.num_passes.to_u64() {
-                let span: SectionSpan = spans[2 + num_lf_groups + num_groups * p + g]
-                let sec: [u8] = data[span.start..span.start + span.len]
-                pass_bits.push(BitReader.from_state(sec, results[g].pass_states[p]))
+        // The modular HF tiles share their bitstreams with the VarDCT groups; decode them in
+        // parallel into staging buffers, then splice in group order.
+        let has_modular_hf: bool = false
+        for p in 0..modular_hf_ids.len() {
+            if modular_hf_ids[p].len() > 0 { has_modular_hf = true }
+        }
+        if has_modular_hf {
+            let modular_results: Vec<VardctModularStaging> = std.tasks.par_map_dynamic<u64, VardctModularStaging>(group_ids.view_of(), 1u64, |g: u64| -> VardctModularStaging {
+                let pass_bits: Vec<BitReader> = Vec.with_capacity(fh.passes.num_passes.to_u64())
+                for p in 0..fh.passes.num_passes.to_u64() {
+                    let span: SectionSpan = spans[2 + num_lf_groups + num_groups * p + g]
+                    let sec: [u8] = data[span.start..span.start + span.len]
+                    pass_bits.push(BitReader.from_state(sec, results[g].pass_states[p]))
+                }
+                decode_vardct_modular_tiles_staged(modular_img, modular_hf_ids, g, sgx, fh, num_lf_groups, num_groups, global_tree, mut pass_bits)
+            })
+            for g in 0..num_groups {
+                if modular_results[g].err is .Some(e) { fail e }
+                for st in modular_results[g].stages {
+                    apply_modular_group_staging(mut modular_img, st.plan, st.tiles)
+                }
             }
-            decode_vardct_modular_tiles(mut modular_img, modular_hf_ids, g, sgx, fh, num_lf_groups, num_groups, global_tree, mut pass_bits)?
         }
     } else {
         for g in 0..num_groups {

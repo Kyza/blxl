@@ -183,8 +183,9 @@ than `jxl_cli`'s.
 ## Performance (SIMD / parallelism)
 
 - [x] SIMD / threading diagnosis recorded (below)
-- [ ] Parallelize independent groups/LF groups with `std.tasks.par_for_chunks_mut` /
-      `par_map_dynamic`
+- [x] Parallelize independent groups with `std.tasks.par_for_chunks_mut` /
+      `par_map_dynamic` (VarDCT HF groups, modular HF tiles, modular groups; LF group/HF metadata
+      stays serial)
 - [ ] SIMD hot loops with `std.simd.*`: `float_to_u8`/dither, EPF, gaborish, XYB conversion,
       upsampling, IDCT
 - [ ] Remove `LoopTrap` bounds/overflow checks from hot loops (25 findings, e.g.
@@ -221,6 +222,29 @@ from the same hyperfine JSON's `summary.memory_peak_resident`, `runs: 10, warmup
 | `green_queen_vardct_e3.jxl` (438×589) | 12.73 ms · 20.258 MP/s (1.00x) | 8.89 ms · 29.007 MP/s (1.43x) | 7.24 ms · 35.649 MP/s (1.76x) | 15.53 (max 16.12) | 20.64 (max 20.85) | 12.44 (max 12.69) |
 | `gradient_lossy.jxl` (64×48) | 5.30 ms · 0.579 MP/s (1.00x) | 3.85 ms · 0.798 MP/s (1.38x) | 1.86 ms · 1.649 MP/s (2.85x) | 4.93 (max 5.07) | 9.53 (max 9.73) | 6.84 (max 6.97) |
 | `gradient_lossless.jxl` (64×48) | 1.86 ms · 1.651 MP/s (1.00x) | 3.59 ms · 0.856 MP/s (0.52x) | 1.84 ms · 1.673 MP/s (1.01x) | 3.91 (max 4.08) | 9.51 (max 9.65) | 6.12 (max 6.22) |
+
+Optimized decoder (`runs: 20, warmup: 3`, after the decode optimization pass; mean ms · MP/s):
+
+`threads: 1 (matched)`:
+
+| File | blxl (Blood) | libjxl `djxl` | jxl-rs `jxl_cli` |
+|---|---:|---:|---:|
+| `zoltan_tasi_unsplash.jxl` (896×1080) | 33.51 ms · 28.875 MP/s | 44.25 ms · 21.866 MP/s (0.76x) | 34.33 ms · 28.184 MP/s (0.98x) |
+| `green_queen_vardct_e3.jxl` (438×589) | 8.95 ms · 28.824 MP/s | 13.04 ms · 19.791 MP/s (0.69x) | 9.92 ms · 26.015 MP/s (0.90x) |
+| `gradient_lossy.jxl` (64×48) | 0.79 ms · 3.879 MP/s | 2.62 ms · 1.174 MP/s (0.30x) | 1.55 ms · 1.988 MP/s (0.51x) |
+| `gradient_lossless.jxl` (64×48) | 0.98 ms · 3.133 MP/s | 2.72 ms · 1.128 MP/s (0.36x) | 1.39 ms · 2.212 MP/s (0.71x) |
+
+`threads: max (machine default)`:
+
+| File | blxl (Blood) | libjxl `djxl` | jxl-rs `jxl_cli` |
+|---|---:|---:|---:|
+| `zoltan_tasi_unsplash.jxl` (896×1080) | 16.32 ms · 59.285 MP/s | 24.54 ms · 39.435 MP/s (0.67x) | 16.69 ms · 57.981 MP/s (0.98x) |
+| `green_queen_vardct_e3.jxl` (438×589) | 5.89 ms · 43.818 MP/s | 9.03 ms · 28.582 MP/s (0.65x) | 7.35 ms · 35.110 MP/s (0.80x) |
+| `gradient_lossy.jxl` (64×48) | 1.01 ms · 3.043 MP/s | 3.21 ms · 0.957 MP/s (0.31x) | 1.82 ms · 1.692 MP/s (0.56x) |
+| `gradient_lossless.jxl` (64×48) | 1.11 ms · 2.779 MP/s | 3.44 ms · 0.894 MP/s (0.32x) | 1.91 ms · 1.605 MP/s (0.58x) |
+
+Corpus sweep (`./bin/bench --corpus testdata/corpus/jxl --reps 1`, 184 files, 353.63 MP):
+serial 17251.43 ms · 20.499 MP/s; parallel 5591.20 ms · 63.248 MP/s (3.09x from threads).
 
 Profile (`blood profile blxl.main --release -- decode zoltan_tasi_unsplash.jxl out.ppm`, SIGPROF
 fallback; `perf` is not installed):

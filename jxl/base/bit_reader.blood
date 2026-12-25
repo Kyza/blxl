@@ -58,11 +58,24 @@ pub fn BitReader.peek(mut br: BitReader, num: u32) -> u64 {
 /// Advances by `num` bits.
 @inline(always)
 pub fn BitReader.consume(mut br: BitReader, num: u32) -> () fails { Error } {
+    if br.overread_bytes == 0 && br.bits_in_buf >= num {
+        br.bit_buf >>= num
+        br.bits_in_buf -= num
+        return
+    }
     let overread_bits: u64 = br.overread_bytes * 8
     if br.bits_in_buf.to_u64() < num.to_u64() + overread_bits {
         let real_bits: u64 = br.bits_in_buf.to_u64().saturating_sub(overread_bits)
         fail Error.OutOfBounds { bytes: (num.to_u64() - real_bits + 7) / 8 }
     }
+    br.bit_buf >>= num
+    br.bits_in_buf -= num
+}
+
+/// Advances by `num` bits that were just peeked (`peek(16)` guarantees they are in the buffer).
+@overflow(wrap)
+@inline(always)
+pub fn BitReader.consume_optimistic(mut br: BitReader, num: u32) {
     br.bit_buf >>= num
     br.bits_in_buf -= num
 }
@@ -73,6 +86,15 @@ pub fn BitReader.read(mut br: BitReader, num: u32) -> u64 fails { Error } {
     let ret: u64 = br.peek(num)
     br.consume(num)?
     ret
+}
+
+/// Fails with `OutOfBounds` if the reader was consumed past the end of its data.
+pub fn BitReader.check_for_error(br: BitReader) -> () fails { Error } {
+    let total_read: u64 = br.total_bits_read()
+    let initial_bits: u64 = br.initial_bytes * 8
+    if total_read > initial_bits {
+        fail Error.OutOfBounds { bytes: (total_read - initial_bits + 7) / 8 }
+    }
 }
 
 /// Returns the total number of bits read or skipped.

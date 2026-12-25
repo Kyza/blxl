@@ -25,6 +25,75 @@ pub struct Tree {
     pub nodes: Vec<TreeNode>,
     pub histograms: Histograms,
     pub num_properties: u64,
+    /// Flattened BFS form of `nodes` for `Tree.walk`: each entry stores up to three split
+    /// conditions (itself and both children) so one loop iteration resolves two tree levels.
+    pub flat_properties: Vec<[u8; 3]>,
+    pub flat_splitvals: Vec<[i32; 3]>,
+    /// For a split: index of the first of its four child entries; high bit set means a leaf
+    /// and the low bits are the index into `nodes`.
+    pub flat_targets: Vec<u32>,
+}
+
+/// A tree pruned for one (channel, stream) pair with leaf ids remapped to cluster ids, plus
+/// matcher data for the remaining dynamic properties.
+pub struct PrunedTree {
+    pub nodes: Vec<TreeNode>,
+    pub flat_properties: Vec<[u8; 3]>,
+    pub flat_splitvals: Vec<[i32; 3]>,
+    pub flat_targets: Vec<u32>,
+    /// Distinct dynamic split properties (0 and 1 resolved); empty for a single leaf.
+    pub fast_props: Vec<u8>,
+    /// For a single-property tree: leaf node index for values clamped to [-1024, 1023].
+    pub fast_lut: Vec<u32>,
+}
+
+/// Builds the flattened BFS traversal arrays for `Tree.walk` (jxl-rs `flat_tree.rs`).
+/// A split node stores its own condition plus its children's conditions; leaf children are
+/// queued twice so both child slots resolve to the leaf.
+pub fn build_flat_tree(tree: [TreeNode]) -> (Vec<[u8; 3]>, Vec<[i32; 3]>, Vec<u32>) {
+    let properties: Vec<[u8; 3]> = Vec.with_capacity(tree.len())
+    let splitvals: Vec<[i32; 3]> = Vec.with_capacity(tree.len())
+    let targets: Vec<u32> = Vec.with_capacity(tree.len())
+    let queue: Vec<u32> = Vec.with_capacity(tree.len())
+    if tree.len() == 0 { return (properties, splitvals, targets) }
+    queue.push(0)
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur: u64 = queue[head].to_u64()
+        head += 1
+        match tree[cur] {
+            .Leaf { .. } => {
+                properties.push([0u8, 0u8, 0u8])
+                splitvals.push([0, 0, 0])
+                targets.push(0x8000_0000u32 | cur.to_u32())
+            },
+            .Split { property, val, left, right } => {
+                let child_id: u32 = (properties.len() + (queue.len() - head) + 1).to_u32()
+                let props: [u8; 3] = [property, 0u8, 0u8]
+                let vals: [i32; 3] = [val, 0, 0]
+                let children: [u32; 2] = [left, right]
+                for ci in 0..2u64 {
+                    let child: u64 = children[ci].to_u64()
+                    match tree[child] {
+                        .Leaf { .. } => {
+                            queue.push(children[ci])
+                            queue.push(children[ci])
+                        },
+                        .Split { property: cp, val: cv, left: cl, right: cr } => {
+                            props[ci + 1] = cp
+                            vals[ci + 1] = cv
+                            queue.push(cl)
+                            queue.push(cr)
+                        },
+                    }
+                }
+                properties.push(props)
+                splitvals.push(vals)
+                targets.push(child_id)
+            },
+        }
+    }
+    (properties, splitvals, targets)
 }
 
 /// A leaf or split plus the weighted predictor's prediction.
@@ -39,19 +108,26 @@ pub fn TreeNode.default() -> TreeNode {
     TreeNode.Leaf { predictor: Predictor.Zero, offset: 0, multiplier: 1, id: 0 }
 }
 
+@inline(always)
 pub fn Tree.walk(t: Tree, properties: [i32]) -> TreeNode {
+    let props: [[u8; 3]] = t.flat_properties.view_of()
+    let vals: [[i32; 3]] = t.flat_splitvals.view_of()
+    let targets: [u32] = t.flat_targets.view_of()
     let idx: u64 = 0
     loop {
-        let node: TreeNode = t.nodes[idx]
-        match node {
-            .Split { property, val, left, right } => {
-                if properties[property.to_u64()] > val {
-                    idx = left.to_u64()
-                } else {
-                    idx = right.to_u64()
-                }
-            },
-            .Leaf { .. } => return node,
+        let target: u32 = targets[idx]
+        if (target & 0x8000_0000u32) != 0 {
+            return t.nodes[(target & 0x7fff_ffffu32).to_u64()]
+        }
+        let p: [u8; 3] = props[idx]
+        let sv: [i32; 3] = vals[idx]
+        let p0: bool = properties[p[0].to_u64()] > sv[0]
+        let p1: bool = properties[p[1].to_u64()] > sv[1]
+        let p2: bool = properties[p[2].to_u64()] > sv[2]
+        if p0 {
+            idx = (target + (if p1 { 0u32 } else { 1u32 })).to_u64()
+        } else {
+            idx = (target + 2u32 + (if p2 { 0u32 } else { 1u32 })).to_u64()
         }
     }
 }
@@ -201,13 +277,29 @@ pub fn read_tree(mut br: BitReader, size_limit: u64, level5_limits: bool, mut lz
     let num_properties: u64 = max_property + 1
     validate_tree(tree.view_of(), num_properties, level5_limits)?
     let histograms: Histograms = Histograms.decode((tree.len() + 1) / 2, mut br, true, mut lz77_scratch)?
-    Tree { nodes: tree, histograms, num_properties }
+    let (flat_properties, flat_splitvals, flat_targets) = build_flat_tree(tree.view_of())
+    Tree { nodes: tree, histograms, num_properties, flat_properties, flat_splitvals, flat_targets }
+}
+
+pub fn tree_needs_weighted_predictor(t: Tree) -> bool {
+    for node in t.nodes {
+        match node {
+            .Split { property, .. } => {
+                if property == 15u8 { return true }
+            },
+            .Leaf { predictor, .. } => {
+                if predictor is .Weighted { return true }
+            },
+        }
+    }
+    false
 }
 
 /// Computes the tree properties for a pixel.
 ///
 /// `property_buffer` has 256 entries: [0] channel, [1] stream, [2] y, [3] x, [4..16] neighbours and
 /// gradients, [16..] reference properties.
+@inline(always)
 pub fn compute_properties(data: PredictionData, mut wp_state: WeightedPredictorState, has_wp: bool, x: u64, y: u64, references: [i32], num_ref_props: u64, mut property_buffer: [i32; 256]) -> i64 {
     property_buffer[2] = y.to_i32()
     property_buffer[3] = x.to_i32()
@@ -237,6 +329,7 @@ pub fn compute_properties(data: PredictionData, mut wp_state: WeightedPredictorS
 }
 
 /// Predicts one pixel via the tree; returns guess/multiplier/context.
+@inline(always)
 pub fn tree_predict(tree: Tree, data: PredictionData, mut wp_state: WeightedPredictorState, has_wp: bool, x: u64, y: u64, references: [i32], num_ref_props: u64, mut property_buffer: [i32; 256]) -> PredictionResult {
     let wp_pred: i64 = compute_properties(data, mut wp_state, has_wp, x, y, references, num_ref_props, mut property_buffer)
     let leaf: TreeNode = tree.walk(property_buffer[0..256])
@@ -247,4 +340,313 @@ pub fn tree_predict(tree: Tree, data: PredictionData, mut wp_state: WeightedPred
         },
         .Split { .. } => PredictionResult { guess: 0, multiplier: 1, context: 0 },
     }
+}
+
+/// Follows splits on the static properties (0 = channel, 1 = stream).
+priv fn resolve_static(tree: [TreeNode], idx_in: u64, channel: i32, stream: i32) -> u64 {
+    let idx: u64 = idx_in
+    loop {
+        match tree[idx] {
+            .Leaf { .. } => return idx,
+            .Split { property, val, left, right } => {
+                if property == 0u8 {
+                    idx = if channel > val { left.to_u64() } else { right.to_u64() }
+                } else if property == 1u8 {
+                    idx = if stream > val { left.to_u64() } else { right.to_u64() }
+                } else {
+                    return idx
+                }
+            },
+        }
+    }
+}
+
+/// Prunes splits on the channel and stream properties for this channel and remaps leaf ids to
+/// histogram cluster ids. Fills `fast_props`/`fast_lut` for the remaining dynamic properties.
+pub fn prune_tree(tree: Tree, channel: u64, stream: u64) -> PrunedTree {
+    let chan: i32 = channel.to_i32()
+    let strm: i32 = stream.to_i32()
+    let order: Vec<u64> = Vec.new()
+    let remap: Vec<i32> = Vec.filled(tree.nodes.len(), -1)
+    let queue: Vec<u64> = Vec.new()
+    let root: u64 = 0
+    queue.push(resolve_static(tree.nodes.view_of(), root, chan, strm))
+    let head: u64 = 0
+    while head < queue.len() {
+        let old: u64 = queue[head]
+        head += 1
+        remap[old] = order.len().to_i32()
+        order.push(old)
+        match tree.nodes[old] {
+            .Split { left, right, .. } => {
+                queue.push(resolve_static(tree.nodes.view_of(), left.to_u64(), chan, strm))
+                queue.push(resolve_static(tree.nodes.view_of(), right.to_u64(), chan, strm))
+            },
+            .Leaf { .. } => {},
+        }
+    }
+    let nodes: Vec<TreeNode> = Vec.with_capacity(order.len())
+    for old in order {
+        match tree.nodes[old] {
+            .Leaf { predictor, offset, multiplier, id } => {
+                let cluster: u32 = tree.histograms.map_context_to_cluster(id.to_u64()).to_u32()
+                nodes.push(TreeNode.Leaf { predictor, offset, multiplier, id: cluster })
+            },
+            .Split { property, val, left, right } => {
+                let nl: u64 = resolve_static(tree.nodes.view_of(), left.to_u64(), chan, strm)
+                let nr: u64 = resolve_static(tree.nodes.view_of(), right.to_u64(), chan, strm)
+                nodes.push(TreeNode.Split { property, val, left: remap[nl].to_u32(), right: remap[nr].to_u32() })
+            },
+        }
+    }
+    let fast_props: Vec<u8> = Vec.new()
+    for node in nodes {
+        match node {
+            .Split { property, .. } => {
+                let seen: bool = false
+                for p in fast_props { if p == property { seen = true } }
+                if !seen { fast_props.push(property) }
+            },
+            .Leaf { .. } => {},
+        }
+    }
+    let fast_lut: Vec<u32> = Vec.new()
+    if fast_props.len() == 1 {
+        let prop: u8 = fast_props[0]
+        let in_range: bool = true
+        for node in nodes {
+            match node {
+                .Split { property, val, .. } => {
+                    if property != prop || val < -1024 || val > 1022 { in_range = false }
+                },
+                .Leaf { .. } => {},
+            }
+        }
+        if in_range {
+            for i in 0..2048u64 {
+                let x: i32 = i.to_i32() - 1024
+                let idx: u64 = 0
+                loop {
+                    match nodes[idx] {
+                        .Leaf { .. } => break,
+                        .Split { val, left, right, .. } => {
+                            idx = if x > val { left.to_u64() } else { right.to_u64() }
+                        },
+                    }
+                }
+                fast_lut.push(idx.to_u32())
+            }
+        }
+    }
+    let (flat_properties, flat_splitvals, flat_targets) = build_flat_tree(nodes.view_of())
+    PrunedTree { nodes, flat_properties, flat_splitvals, flat_targets, fast_props, fast_lut }
+}
+
+pub fn pruned_tree_needs_weighted_predictor(t: PrunedTree) -> bool {
+    for node in t.nodes {
+        match node {
+            .Split { property, .. } => {
+                if property == 15u8 { return true }
+            },
+            .Leaf { predictor, .. } => {
+                if predictor is .Weighted { return true }
+            },
+        }
+    }
+    false
+}
+
+pub fn PrunedTree.uses_reference_properties(t: PrunedTree) -> bool {
+    for node in t.nodes {
+        match node {
+            .Split { property, .. } => if property >= 16u8 { return true },
+            .Leaf { .. } => {},
+        }
+    }
+    false
+}
+
+/// Walks a flattened tree (BFS arrays) for `properties`.
+@inline(always)
+pub fn walk_flat(nodes: [TreeNode], props: [[u8; 3]], vals: [[i32; 3]], targets: [u32], properties: [i32]) -> TreeNode {
+    let idx: u64 = 0
+    loop {
+        let target: u32 = targets[idx]
+        if (target & 0x8000_0000u32) != 0 {
+            return nodes[(target & 0x7fff_ffffu32).to_u64()]
+        }
+        let p: [u8; 3] = props[idx]
+        let sv: [i32; 3] = vals[idx]
+        let p0: bool = properties[p[0].to_u64()] > sv[0]
+        let p1: bool = properties[p[1].to_u64()] > sv[1]
+        let p2: bool = properties[p[2].to_u64()] > sv[2]
+        if p0 {
+            idx = (target + (if p1 { 0u32 } else { 1u32 })).to_u64()
+        } else {
+            idx = (target + 2u32 + (if p2 { 0u32 } else { 1u32 })).to_u64()
+        }
+    }
+}
+
+/// Predicts one pixel with a pruned tree; `mode` 0 = single leaf, 1 = single-property LUT,
+/// 2 = flat walk.
+@inline(always)
+pub fn predict_pruned(t: PrunedTree, data: PredictionData, mut wp_state: WeightedPredictorState, needs_wp: bool, x: u64, y: u64, references: [i32], num_ref_props: u64, mut property_buffer: [i32; 256], mode: u64) -> PredictionResult {
+    let wp_pred: i64 = 0
+    let leaf_idx: u64 = 0
+    if mode == 2u64 {
+        wp_pred = compute_properties(data, mut wp_state, needs_wp, x, y, references, num_ref_props, mut property_buffer)
+        let leaf: TreeNode = walk_flat(t.nodes.view_of(), t.flat_properties.view_of(), t.flat_splitvals.view_of(), t.flat_targets.view_of(), property_buffer[0..256])
+        match leaf {
+            .Leaf { predictor, offset, multiplier, id } => {
+                let pred: i64 = predictor.predict_one(data, wp_pred)
+                return PredictionResult { guess: pred + offset.to_i64(), multiplier, context: id }
+            },
+            .Split { .. } => return PredictionResult { guess: 0, multiplier: 1, context: 0 },
+        }
+    }
+    if mode == 0u64 {
+        if needs_wp {
+            let (pred, _prop) = wp_state.predict_and_property(x, y, data)
+            wp_pred = pred
+        }
+    } else {
+        let prop: u8 = t.fast_props[0]
+        let prop_val: i32 = 0
+        if prop == 15u8 {
+            let (pred, pv) = wp_state.predict_and_property(x, y, data)
+            wp_pred = pred
+            prop_val = pv
+        } else if prop == 9u8 {
+            if needs_wp {
+                let (pred, _pv) = wp_state.predict_and_property(x, y, data)
+                wp_pred = pred
+            }
+            prop_val = data.left.wrapping_add(data.top).wrapping_sub(data.topleft)
+        } else {
+            wp_pred = compute_properties(data, mut wp_state, needs_wp, x, y, references, num_ref_props, mut property_buffer)
+            prop_val = property_buffer[prop.to_u64()]
+        }
+        let idx_raw: i64 = prop_val.to_i64() + 1024
+        let clamped: i64 = if idx_raw < 0 { 0 } else if idx_raw > 2047 { 2047 } else { idx_raw }
+        leaf_idx = t.fast_lut[clamped.to_u64()].to_u64()
+    }
+    let leaf: TreeNode = t.nodes[leaf_idx]
+    match leaf {
+        .Leaf { predictor, offset, multiplier, id } => {
+            let pred: i64 = predictor.predict_one(data, wp_pred)
+            PredictionResult { guess: pred + offset.to_i64(), multiplier, context: id }
+        },
+        .Split { .. } => PredictionResult { guess: 0, multiplier: 1, context: 0 },
+    }
+}
+
+test "pruned tree fast matcher matches tree semantics" {
+    let cm: Vec<u8> = [0u8, 1u8, 1u8, 2u8]
+    let hist: Histograms = Histograms {
+        lz77_params: Lz77Params { enabled: false, min_symbol: 0u32, min_length: 0u32 },
+        lz77_length_uint: .None,
+        context_map: cm,
+        lz_dist_cluster: 0u8,
+        lz_dist_cluster_only: false,
+        log_alpha_size: 5u32,
+        uint_configs: [HybridUint { split_token: 1u32, split_exponent: 0u32, msb_in_token: 0u32, lsb_in_token: 0u32 }],
+        codes: Codes.Huffman(HuffmanCodes { tables: Vec.new(), alphabet_sizes: Vec.new() }),
+    }
+    let nodes: Vec<TreeNode> = [
+        TreeNode.Split { property: 1u8, val: 3, left: 1u32, right: 2u32 },
+        TreeNode.Leaf { predictor: Predictor.West, offset: 10, multiplier: 1u32, id: 1u32 },
+        TreeNode.Split { property: 2u8, val: 5, left: 3u32, right: 4u32 },
+        TreeNode.Leaf { predictor: Predictor.West, offset: 20, multiplier: 1u32, id: 2u32 },
+        TreeNode.Leaf { predictor: Predictor.West, offset: 30, multiplier: 3u32, id: 3u32 },
+    ]
+    let (fp, fv, ft) = build_flat_tree(nodes.view_of())
+    let tree: Tree = Tree { nodes, histograms: hist, num_properties: 3u64, flat_properties: fp, flat_splitvals: fv, flat_targets: ft }
+
+    // stream 2 resolves root to the dynamic subtree
+    let pt: PrunedTree = prune_tree(tree, 0u64, 2u64)
+    assert pt.fast_props.len() == 1
+    assert pt.fast_props[0] == 2u8
+    assert pt.fast_lut.len() == 2048
+    assert pt.fast_lut[1024 + 5] == 2u64
+    assert pt.fast_lut[1024 + 6] == 1u64
+    assert pt.nodes.len() == 3u64
+    // leaf ids are remapped to histogram clusters
+    match pt.nodes[1] {
+        .Leaf { id, .. } => assert id == 1u32,
+        .Split { .. } => assert false,
+    }
+    match pt.nodes[2] {
+        .Leaf { id, .. } => assert id == 2u32,
+        .Split { .. } => assert false,
+    }
+
+    let data: PredictionData = PredictionData { left: 7, top: 9, toptop: 0, topleft: 0, topright: 0, leftleft: 0, toprightright: 0 }
+    let wp_state: WeightedPredictorState = WeightedPredictorState.new(WeightedHeader.default(), 4u64)
+    let property_buffer: [i32; 256] = [0; 256]
+    let res5: PredictionResult = predict_pruned(pt, data, mut wp_state, false, 1u64, 5u64, [], 0u64, mut property_buffer, 1u64)
+    assert res5.guess == 37
+    assert res5.multiplier == 3u32
+    assert res5.context == 2u32
+    let res6: PredictionResult = predict_pruned(pt, data, mut wp_state, false, 1u64, 6u64, [], 0u64, mut property_buffer, 1u64)
+    assert res6.guess == 27
+    assert res6.multiplier == 1u32
+    assert res6.context == 1u32
+
+    // stream 4 resolves root to a single leaf
+    let pt1: PrunedTree = prune_tree(tree, 0u64, 4u64)
+    assert pt1.fast_props.len() == 0
+    assert pt1.nodes.len() == 1
+    match pt1.nodes[0] {
+        .Leaf { id, offset, .. } => {
+            assert id == 1u32
+            assert offset == 10
+        },
+        .Split { .. } => assert false,
+    }
+    let res_leaf: PredictionResult = predict_pruned(pt1, data, mut wp_state, false, 1u64, 1u64, [], 0u64, mut property_buffer, 0u64)
+    assert res_leaf.guess == 17
+    assert res_leaf.context == 1u32
+}
+
+test "pruned tree multi-property walk matches expected bounds" {
+    let hist: Histograms = Histograms {
+        lz77_params: Lz77Params { enabled: false, min_symbol: 0u32, min_length: 0u32 },
+        lz77_length_uint: .None,
+        context_map: [0u8, 1u8],
+        lz_dist_cluster: 0u8,
+        lz_dist_cluster_only: false,
+        log_alpha_size: 5u32,
+        uint_configs: [HybridUint { split_token: 1u32, split_exponent: 0u32, msb_in_token: 0u32, lsb_in_token: 0u32 }],
+        codes: Codes.Huffman(HuffmanCodes { tables: Vec.new(), alphabet_sizes: Vec.new() }),
+    }
+    let nodes: Vec<TreeNode> = [
+        TreeNode.Split { property: 0u8, val: 0, left: 1u32, right: 2u32 },
+        TreeNode.Leaf { predictor: Predictor.West, offset: 100, multiplier: 1u32, id: 0u32 },
+        TreeNode.Split { property: 2u8, val: 5, left: 3u32, right: 4u32 },
+        TreeNode.Split { property: 6u8, val: 0, left: 5u32, right: 6u32 },
+        TreeNode.Leaf { predictor: Predictor.West, offset: 40, multiplier: 1u32, id: 1u32 },
+        TreeNode.Leaf { predictor: Predictor.West, offset: 20, multiplier: 1u32, id: 1u32 },
+        TreeNode.Leaf { predictor: Predictor.West, offset: 30, multiplier: 1u32, id: 1u32 },
+    ]
+    let (fp, fv, ft) = build_flat_tree(nodes.view_of())
+    let tree: Tree = Tree { nodes, histograms: hist, num_properties: 7u64, flat_properties: fp, flat_splitvals: fv, flat_targets: ft }
+    let pt: PrunedTree = prune_tree(tree, 0u64, 0u64)
+    assert pt.fast_props.len() == 2
+    assert pt.fast_lut.len() == 0
+    let data: PredictionData = PredictionData { left: 3, top: 0, toptop: 0, topleft: 0, topright: 0, leftleft: 0, toprightright: 0 }
+    let wp_state: WeightedPredictorState = WeightedPredictorState.new(WeightedHeader.default(), 4u64)
+    let property_buffer: [i32; 256] = [0; 256]
+    // property 2 is y, property 6 is top
+    let r0: PredictionResult = predict_pruned(pt, data, mut wp_state, false, 1u64, 6u64, [], 0u64, mut property_buffer, 2u64)
+    assert r0.guess == 33
+    let data_top1: PredictionData = PredictionData { left: 3, top: 1, toptop: 0, topleft: 0, topright: 0, leftleft: 0, toprightright: 0 }
+    let r1: PredictionResult = predict_pruned(pt, data_top1, mut wp_state, false, 1u64, 6u64, [], 0u64, mut property_buffer, 2u64)
+    assert r1.guess == 23
+    let r2: PredictionResult = predict_pruned(pt, data_top1, mut wp_state, false, 1u64, 5u64, [], 0u64, mut property_buffer, 2u64)
+    assert r2.guess == 43
+    // channel 1 resolves to the left leaf
+    let pt1: PrunedTree = prune_tree(tree, 1u64, 0u64)
+    let r3: PredictionResult = predict_pruned(pt1, data, mut wp_state, false, 1u64, 1u64, [], 0u64, mut property_buffer, 0u64)
+    assert r3.guess == 103
 }
