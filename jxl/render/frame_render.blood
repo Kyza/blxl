@@ -186,15 +186,15 @@ pub fn apply_spot_colors(mut color: Vec<ImageF32>, extra: Vec<ImageF32>, metadat
 }
 
 /// Interleaves f32 planes into a DecodedImageF32: color channels followed by all extra channels,
-/// applying the image orientation.
-pub fn interleave_frame(color: Vec<ImageF32>, extra: Vec<ImageF32>, metadata: ImageMetadata) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
-    interleave_frame_in_space(color, extra, metadata, metadata.color_encoding.color_space)?
+/// applying the image orientation unless `keep_orientation` is true.
+pub fn interleave_frame(color: Vec<ImageF32>, extra: Vec<ImageF32>, metadata: ImageMetadata, keep_orientation: bool) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+    interleave_frame_in_space(color, extra, metadata, metadata.color_encoding.color_space, keep_orientation)?
 }
 
 /// Like `interleave_frame`, choosing how many colour channels to emit (gray = 1, otherwise 3)
 /// independently of the file's original colour encoding.
 @overflow(wrap)
-pub fn interleave_frame_in_space(color: Vec<ImageF32>, extra: Vec<ImageF32>, metadata: ImageMetadata, color_space: ColorSpace) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+pub fn interleave_frame_in_space(color: Vec<ImageF32>, extra: Vec<ImageF32>, metadata: ImageMetadata, color_space: ColorSpace, keep_orientation: bool) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
     let w: u64 = color[0].width
     let h: u64 = color[0].height
     let is_gray: bool = color_space is .Gray
@@ -209,11 +209,12 @@ pub fn interleave_frame_in_space(color: Vec<ImageF32>, extra: Vec<ImageF32>, met
         if channel.width != w || channel.height != h { fail Error.ChannelSizeMismatch }
     }
 
-    let transposing: bool = metadata.orientation.is_transposing()
+    let orientation: Orientation = if keep_orientation { Orientation.Identity } else { metadata.orientation }
+    let transposing: bool = orientation.is_transposing()
     let out_w: u64 = if transposing { h } else { w }
     let out_h: u64 = if transposing { w } else { h }
     let data: Vec<f32> = Vec.filled(out_w * out_h * out_channels, 0.0)
-    if metadata.orientation is .Identity && color_channels == 3 && ec_count == 0 {
+    if orientation is .Identity && color_channels == 3 && ec_count == 0 {
         let c0: [f32] = color[0].data
         let c1: [f32] = color[1].data
         let c2: [f32] = color[2].data
@@ -244,10 +245,10 @@ pub fn interleave_frame_in_space(color: Vec<ImageF32>, extra: Vec<ImageF32>, met
         for y in 0..h {
             for x in 0..w {
                 let src_idx: u64 = y * w + x
-                let dst: u64 = if metadata.orientation is .Identity {
+                let dst: u64 = if orientation is .Identity {
                     src_idx * out_channels
                 } else {
-                    let (dx, dy) = display_pixel(metadata.orientation, x, y, w, h)
+                    let (dx, dy) = display_pixel(orientation, x, y, w, h)
                     (dy * out_w + dx) * out_channels
                 }
                 for c in 0..color_channels {
