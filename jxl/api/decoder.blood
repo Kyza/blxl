@@ -208,9 +208,10 @@ pub layer LimitedTasks(limit: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
 priv const PARALLEL_MIN_SAMPLES: u64 = 65536;
 
 /// Converts one row of float samples to 8-bit samples using the JPEG XL blue-noise dither.
-/// `row` is the destination row (width * channels bytes); `src` is the full-frame f32 buffer.
+/// `row` is the destination row (width * channels bytes); `src` holds the source samples and
+/// `src_row` is the element offset of this row inside `src`.
 @overflow(wrap)
-priv fn decoded_row_to_u8(mut row: [u8], src: [f32], width: u64, y: u64, channels: u64) {
+priv fn decoded_row_to_u8(mut row: [u8], src: [f32], src_row: u64, width: u64, y: u64, channels: u64) {
     if channels == 3 {
         let c255 = std.simd.f32x8.splat(255.0f32)
         let magic = std.simd.f32x8.splat(8388608.0f32)
@@ -227,7 +228,7 @@ priv fn decoded_row_to_u8(mut row: [u8], src: [f32], width: u64, y: u64, channel
             dg[i] = DITHER_TABLE[gbase + (i & 31)]
             db[i] = DITHER_TABLE[bbase + (i & 31)]
         }
-        let row_base: u64 = y * width * 3
+        let row_base: u64 = src_row
         let x: u64 = 0
         while x + 8 <= width {
             let rr: [f32; 8] = [0.0; 8]
@@ -248,9 +249,9 @@ priv fn decoded_row_to_u8(mut row: [u8], src: [f32], width: u64, y: u64, channel
             let tr = std.simd.f32x8.min(std.simd.f32x8.max((vr * c255) + dvr, zero), c255)
             let tg = std.simd.f32x8.min(std.simd.f32x8.max((vg * c255) + dvg, zero), c255)
             let tb = std.simd.f32x8.min(std.simd.f32x8.max((vb * c255) + dvb, zero), c255)
-            let ir: [i32; 8] = std.simd.f32x8.to_i32((tr + magic) - magic).to_array()
-            let ig: [i32; 8] = std.simd.f32x8.to_i32((tg + magic) - magic).to_array()
-            let ib: [i32; 8] = std.simd.f32x8.to_i32((tb + magic) - magic).to_array()
+            let ir: [f32; 8] = ((tr + magic) - magic).to_array()
+            let ig: [f32; 8] = ((tg + magic) - magic).to_array()
+            let ib: [f32; 8] = ((tb + magic) - magic).to_array()
             for i in 0..8 {
                 let p: u64 = (x + i) * 3
                 row[p] = ir[i].to_u8()
@@ -266,7 +267,7 @@ priv fn decoded_row_to_u8(mut row: [u8], src: [f32], width: u64, y: u64, channel
             row[xs * 3 + 2] = float_to_u8(src[p + 2], xs, y, 2)
         }
     } else {
-        let row_base: u64 = y * width * channels
+        let row_base: u64 = src_row
         for x in 0..width {
             let pix: u64 = row_base + x * channels
             for c in 0..channels {
@@ -290,11 +291,11 @@ pub fn decoded_f32_to_u8(img: DecodedImageF32) -> DecodedImage needs { std.tasks
         let row_bytes: u64 = width * channels
         if row_bytes > 0 && height > 1 && total >= PARALLEL_MIN_SAMPLES {
             std.tasks.par_for_chunks_mut<u8>(mut dst, row_bytes, |y: u64, mut row: [u8]| {
-                decoded_row_to_u8(mut row, src, width, y, channels)
+                decoded_row_to_u8(mut row, src, y * row_bytes, width, y, channels)
             })
         } else {
             for y in 0..height {
-                decoded_row_to_u8(mut dst[y * row_bytes..(y + 1) * row_bytes], src, width, y, channels)
+                decoded_row_to_u8(mut dst[y * row_bytes..(y + 1) * row_bytes], src, y * row_bytes, width, y, channels)
             }
         }
     }
@@ -531,7 +532,13 @@ pub struct DecodeState {
 
 /// Decodes a bare JPEG XL codestream into 8-bit samples (first visible frame).
 pub fn decode_codestream(data: [u8]) -> DecodedImage needs { std.tasks.Tasks } fails { Error } {
-    let f32img: DecodedImageF32 = decode_codestream_f32(data)?
+    let br: BitReader = BitReader.new(data)
+    let file: FileHeader = read_file_header(mut br)?
+    let embedded_icc: Vec<u8> = read_embedded_icc(mut br, file)?
+    let br_start: BitReader = br
+    let streamed: Option<DecodedImage> = decode_codestream_u8_streamed(data, file, embedded_icc, mut br)?
+    if streamed is .Some(img) { return img }
+    let f32img: DecodedImageF32 = decode_codestream_f32_from_start(data, file, embedded_icc, mut br_start, 0, true, true, false, DecodeColorSettings.default(), false, 0)?
     decoded_f32_to_u8(f32img)
 }
 
@@ -552,31 +559,22 @@ pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Ta
     decode_codestream_f32_shifted_ex(data, 0, true, true, false, DecodeColorSettings.default(), false, 0)?
 }
 
-/// Decodes every visible frame at 1/2^downsampling_shift resolution.
-/// Optionally decodes the complete sections of a truncated input instead of failing with
-/// `Error.SectionTooShort`. `progressive_downsampling` limits the decoded VarDCT passes like
-/// libjxl's `djxl --downsampling=N`.
-priv fn decode_codestream_f32_shifted_ex(data: [u8], downsampling_shift: u64, render_spotcolors: bool, coalescing: bool, keep_orientation: bool, color_settings: DecodeColorSettings, allow_partial: bool, progressive_downsampling: u32) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
-    let br: BitReader = BitReader.new(data)
-    let file: FileHeader = read_file_header(mut br)?
-    let embedded_icc: Vec<u8> = if file.image_metadata.color_encoding.want_icc {
-        let p: Vec<u8> = decode_icc_profile(mut br, true)?
-        br.jump_to_byte_boundary()?
-        p
-    } else {
-        Vec.new()
-    }
+/// Reads the embedded ICC profile (when the file carries one), advancing `br` past it.
+priv fn read_embedded_icc(mut br: BitReader, file: FileHeader) -> Vec<u8> fails { Error } {
+    if !file.image_metadata.color_encoding.want_icc { return Vec.new() }
+    let p: Vec<u8> = decode_icc_profile(mut br, true)?
+    br.jump_to_byte_boundary()?
+    p
+}
+
+/// Derives the output `icc` and original `orig_icc` byte profiles from the file header and its
+/// embedded ICC profile.
+priv fn output_icc_profiles(file: FileHeader, embedded_icc: Vec<u8>) -> (Vec<u8>, Vec<u8>) fails { Error } {
     let original_ce: ColorEncoding = file.image_metadata.color_encoding
     let output_ce: ColorEncoding = output_color_encoding(file)
-    let settings: DecodeColorSettings = DecodeColorSettings {
-        use_output_color: color_settings.use_output_color,
-        output_color: color_settings.output_color,
-        desired_intensity_target: color_settings.desired_intensity_target,
-        embedded_icc: embedded_icc.clone(),
-    }
     let replaced_output: bool = !can_output_to_color_encoding(original_ce) && file.image_metadata.xyb_encoded
     let orig_icc: Vec<u8> = if original_ce.want_icc {
-        embedded_icc.clone()
+        embedded_icc
     } else {
         match maybe_create_profile(original_ce, 255.0f32)? {
             .Some(p) => p,
@@ -591,22 +589,109 @@ priv fn decode_codestream_f32_shifted_ex(data: [u8], downsampling_shift: u64, re
     } else {
         orig_icc.clone()
     }
+    (orig_icc, icc)
+}
+
+/// Skips the preview frame (header + section bytes) when the file has one. Returns whether
+/// the preview frame was visible.
+priv fn skip_preview_frame(data: [u8], file: FileHeader, mut br: BitReader, allow_partial: bool) -> bool fails { Error } {
+    if !file.image_metadata.have_preview { return false }
+    let pctx: FrameHeaderContext = frame_header_context(file, true)
+    let pfh: FrameHeader = read_frame_header(mut br, pctx)?
+    postprocess_frame_header(mut pfh, pctx)
+    let pspans: Vec<SectionSpan> = if allow_partial {
+        read_frame_sections_partial(data, mut br, pfh)?
+    } else {
+        read_frame_sections(data, mut br, pfh)?
+    }
+    if !all_sections_present(pspans) { fail Error.SectionTooShort }
+    br.skip_bits(total_section_bytes(pspans) * 8)?
+    pfh.is_visible()
+}
+
+/// Decodes a streamable single-frame XYB codestream directly to 8-bit output, converting each
+/// interleaved row chunk in place instead of materializing the full float image.
+priv fn decode_codestream_u8_streamed(data: [u8], file: FileHeader, embedded_icc: Vec<u8>, mut br: BitReader) -> Option<DecodedImage> needs { std.tasks.Tasks } fails { Error } {
+    let _ = skip_preview_frame(data, file, mut br, false)?
+    let ctx: FrameHeaderContext = frame_header_context(file, false)
+    let fh: FrameHeader = read_frame_header(mut br, ctx)?
+    postprocess_frame_header(mut fh, ctx)
+    if !is_streamable_xyb(file, fh) { return .None }
+    let (orig_icc, icc) = output_icc_profiles(file, embedded_icc)?
+    let spans: Vec<SectionSpan> = read_frame_sections(data, mut br, fh)?
+    let total: u64 = total_section_bytes(spans)
+    br.skip_bits(total * 8)?
+    let bytes_read: u64 = (br.total_bits_read() + 7) / 8
+    let (w, h) = fh.size_upsampled()
+    if w == 0 || h == 0 { fail Error.Unsupported }
+    let row_bytes: u64 = w * 3
+    let out_data: Vec<u8> = Vec.filled(row_bytes * h, 0u8)
+    {
+        let dst: [u8] = out_data.view_of_mut()
+        decode_codestream_f32_xyb_rows(data, |y: u64, chunk: [f32]| {
+            let rows: u64 = chunk.len() / row_bytes
+            let dst_off: u64 = y * row_bytes
+            let total_bytes: u64 = rows * row_bytes
+            if rows > 1 && chunk.len() >= PARALLEL_MIN_SAMPLES {
+                std.tasks.par_for_chunks_mut<u8>(mut dst[dst_off..dst_off + total_bytes], row_bytes, |r: u64, mut row: [u8]| {
+                    decoded_row_to_u8(mut row, chunk, r * row_bytes, w, y + r, 3)
+                })
+            } else {
+                for r in 0..rows {
+                    let o: u64 = dst_off + r * row_bytes
+                    decoded_row_to_u8(mut dst[o..o + row_bytes], chunk, r * row_bytes, w, y + r, 3)
+                }
+            }
+        })?
+    }
+    let frames: Vec<FrameMetadata> = Vec.with_capacity(1)
+    frames.push(FrameMetadata {
+        name: fh.name.clone(),
+        duration: fh.duration,
+        timecode: fh.timecode,
+        width: w,
+        height: h,
+        x0: fh.x0.to_i64(),
+        y0: fh.y0.to_i64(),
+    })
+    return .Some(DecodedImage {
+        width: w,
+        height: h,
+        channels: 3,
+        bit_depth: file.image_metadata.bit_depth.bits_per_sample,
+        data: out_data,
+        icc,
+        orig_icc,
+        frames,
+        alpha_premultiplied: alpha_premultiplied_in(file.image_metadata),
+        bytes_read,
+    })
+}
+
+priv fn decode_codestream_f32_shifted_ex(data: [u8], downsampling_shift: u64, render_spotcolors: bool, coalescing: bool, keep_orientation: bool, color_settings: DecodeColorSettings, allow_partial: bool, progressive_downsampling: u32) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+    let br: BitReader = BitReader.new(data)
+    let file: FileHeader = read_file_header(mut br)?
+    let embedded_icc: Vec<u8> = read_embedded_icc(mut br, file)?
+    decode_codestream_f32_from_start(data, file, embedded_icc, mut br, downsampling_shift, render_spotcolors, coalescing, keep_orientation, color_settings, allow_partial, progressive_downsampling)?
+}
+
+/// Decodes every visible frame at 1/2^downsampling_shift resolution.
+/// Optionally decodes the complete sections of a truncated input instead of failing with
+/// `Error.SectionTooShort`. `progressive_downsampling` limits the decoded VarDCT passes like
+/// libjxl's `djxl --downsampling=N`.
+priv fn decode_codestream_f32_from_start(data: [u8], file: FileHeader, embedded_icc: Vec<u8>, mut br: BitReader, downsampling_shift: u64, render_spotcolors: bool, coalescing: bool, keep_orientation: bool, color_settings: DecodeColorSettings, allow_partial: bool, progressive_downsampling: u32) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+    let settings: DecodeColorSettings = DecodeColorSettings {
+        use_output_color: color_settings.use_output_color,
+        output_color: color_settings.output_color,
+        desired_intensity_target: color_settings.desired_intensity_target,
+        embedded_icc: embedded_icc.clone(),
+    }
+    let (orig_icc, icc) = output_icc_profiles(file, embedded_icc)?
 
     // Preview frame (not part of the main image; skip it entirely).
     let frame_counters: (u32, u32) = (0, 0)
     if file.image_metadata.have_preview {
-        let pctx: FrameHeaderContext = frame_header_context(file, true)
-        let pfh: FrameHeader = read_frame_header(mut br, pctx)?
-        postprocess_frame_header(mut pfh, pctx)
-        let pspans: Vec<SectionSpan> = if allow_partial {
-            read_frame_sections_partial(data, mut br, pfh)?
-        } else {
-            read_frame_sections(data, mut br, pfh)?
-        }
-        if !all_sections_present(pspans) { fail Error.SectionTooShort }
-        let ptotal: u64 = total_section_bytes(pspans)
-        br.skip_bits(ptotal * 8)?
-        if pfh.is_visible() { frame_counters = (frame_counters.0 + 1, 0) } else { frame_counters = (frame_counters.0, frame_counters.1 + 1) }
+        if skip_preview_frame(data, file, mut br, allow_partial)? { frame_counters = (frame_counters.0 + 1, 0) } else { frame_counters = (frame_counters.0, frame_counters.1 + 1) }
     }
 
     let refs: Vec<ReferenceFrame> = Vec.with_capacity(4)
@@ -882,13 +967,7 @@ priv fn read_first_frame_header(data: [u8], mut br: BitReader) -> (FileHeader, F
         let _ = decode_icc_profile(mut br, true)?
         br.jump_to_byte_boundary()?
     }
-    if file.image_metadata.have_preview {
-        let pctx: FrameHeaderContext = frame_header_context(file, true)
-        let pfh: FrameHeader = read_frame_header(mut br, pctx)?
-        postprocess_frame_header(mut pfh, pctx)
-        let pspans: Vec<SectionSpan> = read_frame_sections(data, mut br, pfh)?
-        br.skip_bits(total_section_bytes(pspans) * 8)?
-    }
+    let _ = skip_preview_frame(data, file, mut br, false)?
     let ctx: FrameHeaderContext = frame_header_context(file, false)
     let fh: FrameHeader = read_frame_header(mut br, ctx)?
     postprocess_frame_header(mut fh, ctx)
@@ -921,8 +1000,8 @@ pub fn decode_codestream_f32_xyb_rows(data: [u8], sink: |u64, [f32]| -> ()) -> (
     let w: u64 = planes.color[0].width
     let h: u64 = planes.color[0].height
     if w == 0 || h == 0 { return }
-    let max_rows: u64 = 262144 / (w * 3)
-    let chunk_rows: u64 = if max_rows < 1 { 1 } else if max_rows > 64 { 64 } else { max_rows }
+    let max_rows: u64 = 1048576 / (w * 3)
+    let chunk_rows: u64 = if max_rows < 1 { 1 } else if max_rows > h { h } else { max_rows }
     let chunk: Vec<f32> = Vec.filled(chunk_rows * w * 3, 0.0)
     let y: u64 = 0
     while y < h {
