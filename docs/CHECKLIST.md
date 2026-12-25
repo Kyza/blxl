@@ -4,7 +4,28 @@ Definition of done for the Blood JPEG XL implementation. The deliverable is comp
 when every box below is checked, backed by `blood check`, `blood test`, `bandage`, and the
 measured decoder corpus results.
 
-Last measured state (2026-12-25, trunk `c5b3e3c`; bench extras merge):
+## Current priority order (kyza, 2026-12-25)
+
+> After that's complete, I want you to focus primarily on feature parity across the whole codebase. Then work on getting as many performance and memory wins as possible.
+
+1. **Finish in-flight work:** `tirr_photo.jxl` parity fix + closed-form reciprocal formula; site integration (new benchmark implementations, Linguist colours) + bench/site separation.
+2. **Primary focus — feature parity across the whole codebase:** audit every decoder, encoder, CLI and library API feature against the references (libjxl 0.13.0 `djxl` / `cjxl` / `jxltran` / `cjxl_tiny`, libjxl library API, jxltran, libjxl-tiny) and close every gap. Start from the known gaps:
+   - General CMS / ICC colour transforms for non-sRGB primaries, white points and arbitrary ICC profiles
+   - JPEG reconstruction / lossless JPEG transcode (`jbrd` / `--output_format=jpg`)
+   - Native `djxl --downsampling` wiring (decoder API `downsampling_shift` and wasm argument parser already support it, but `./bin/djxl --downsampling=2 has_permutation.jxl` still outputs 2143×1050)
+   - Incremental / progressive decoder API
+   - Full VarDCT lossy encoder and `cjxl` option semantics (`-e`, `--progressive_*`, `--resampling`, `--lossless_jpeg`, …)
+   - Container metadata boxes (ICC / Exif / XMP)
+   - Remaining `djxl` flags parsed but ignored (`--downsampling`, etc.)
+   - `jxltran --brob=compress` (blocked on the Blood brotli package exposing an encoder)
+   - Library API: decoder options (downsampling, colour profile), streaming/incremental decode, encoder options and VarDCT encode
+   - `blxl debug` multi-group modular-header parse
+   - Cross-decoder compatibility edge cases in our encoder output (jxl-oxide/jxlatte/jxl_cli)
+   - Remaining corpus parity: `tirr_photo.jxl`
+3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-screenshot compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
+4. Keep benchmarks, site, docs and gates updated with every change.
+
+Last measured state (2026-12-25, trunk `752e472`; site bench export with jxl-oxide/jxlatte/j40/fast_lossless):
 
 - `blood check` → `ok: check`
 - `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=514 executed=514 passed=514 failed=0 skipped=0 refused=0`
