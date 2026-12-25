@@ -1395,3 +1395,52 @@ test "cjxl_run --premultiply sets alpha_associated and validates alpha inputs" {
         assert cjxl_run(["/in.ppm", "/rgb.jxl", "-d", "0", "--premultiply=2", "--quiet"]) == 0
     }
 }
+
+test "djxl_run --allow_partial_files decodes progressive input and keeps truncation errors" {
+    let grad: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient_lossless.jxl")? }
+    let prog_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } {
+        let path: str = "/home/kyza/Projects/.reference/conformance/testcases/progressive/input.jxl"
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists { .None } else { try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None } }
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        // Non-progressive truncated input has no DC/LF: exact existing messages with and without the flag.
+        let grad_half: Vec<u8> = grad.slice(0, grad.len() / 2)
+        std.sys.Fs.write("/grad_half.jxl", grad_half) ?? ()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--quiet", "/grad_half.jxl", "/grad_half.npy"]) == 1
+        let no_flag_grad: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert no_flag_grad == "Input file is truncated (total bytes: 79, processed bytes: 79) and --allow_partial_files is not present.\nDecompressJxlToPackedPixelFile failed\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--quiet", "--allow_partial_files", "/grad_half.jxl", "/grad_half2.npy"]) == 1
+        let with_flag_grad: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert with_flag_grad == "Input file is truncated and there is no preview available yet.\nDecompressJxlToPackedPixelFile failed\n"
+
+        // A complete file with --allow_partial_files is byte-identical to the default decode.
+        std.sys.Fs.write("/grad.jxl", grad) ?? ()
+        assert djxl_run(["--quiet", "/grad.jxl", "/grad_def.npy"]) == 0
+        assert djxl_run(["--quiet", "--allow_partial_files", "/grad.jxl", "/grad_partial.npy"]) == 0
+        let grad_def: Vec<u8> = std.sys.Fs.read("/grad_def.npy") ?? Vec.new()
+        let grad_partial: Vec<u8> = std.sys.Fs.read("/grad_partial.npy") ?? Vec.new()
+        assert grad_def.len() == grad_partial.len() && grad_def.len() > 0
+        for i in 0..grad_def.len() { assert grad_def[i] == grad_partial[i] }
+
+        if prog_opt is .Some(prog) {
+            if prog.len() >= 187042 {
+                let trunc: Vec<u8> = prog.slice(0, 187042)
+                std.sys.Fs.write("/t40.jxl", trunc) ?? ()
+                std.sys.Stdio.Capture.clear_stderr()
+                assert djxl_run(["--quiet", "/t40.jxl", "/t40_noflag.npy"]) == 1
+                let no_flag: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+                assert no_flag.contains("Input file is truncated (total bytes: 187042, processed bytes: 187042) and --allow_partial_files is not present.")
+                std.sys.Stdio.Capture.clear_stderr()
+                assert djxl_run(["--quiet", "--allow_partial_files", "/t40.jxl", "/t40.npy"]) == 0
+                let out: Vec<u8> = std.sys.Fs.read("/t40.npy") ?? Vec.new()
+                assert out.len() > 0
+                assert std.text.from_utf8_lossy(out.view_of()).contains("'shape': (1, 2704, 4064, 3)")
+            }
+        } else {
+            let _ = dbg("skipping progressive CLI partial decode test: reference conformance fixture not found")
+        }
+    }
+}
