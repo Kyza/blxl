@@ -166,12 +166,20 @@ priv fn apply_meta_rct(mut img: ModularImage, begin: u64, rct_type: u32) -> () f
     let out2: u64 = img.slots[begin + 2].buffer_id
     let s0: ChannelSlot = img.slots[begin]
     let new_ids: [u64; 3] = [0, 0, 0]
-    for k in 0..3 {
-        let id: u64 = img.buffers.len()
-        img.buffers.push(ModularChannel.new_shifted(s0.width, s0.height, s0.hshift, s0.vshift, s0.is_meta, s0.bit_depth))
-        img.slots[begin + k].buffer_id = id
-        img.slots[begin + k].output_channel_idx = .None
-        new_ids[k] = id
+    if img.steps.len() == 0 {
+        // First transform: reuse the channel buffers and apply the RCT in place, so no
+        // separate full-frame coded copy is allocated.
+        new_ids[0] = out0
+        new_ids[1] = out1
+        new_ids[2] = out2
+    } else {
+        for k in 0..3 {
+            let id: u64 = img.buffers.len()
+            img.buffers.push(ModularChannel.new_shifted(s0.width, s0.height, s0.hshift, s0.vshift, s0.is_meta, s0.bit_depth))
+            img.slots[begin + k].buffer_id = id
+            img.slots[begin + k].output_channel_idx = .None
+            new_ids[k] = id
+        }
     }
     img.steps.push(TransformStep.Rct { out0, out1, out2, in0: new_ids[0], in1: new_ids[1], in2: new_ids[2], op, perm })
 }
@@ -443,10 +451,11 @@ pub fn apply_modular_group_staging(mut img: ModularImage, plan: ModularTilePlan,
         let tw: u64 = plan.tws[i]
         let th: u64 = plan.ths[i]
         let full_w: u64 = img.buffers[bid].width
+        let dst: [i32] = img.buffers[bid].data.view_of_mut()
+        let src: [i32] = tiles[i].data.view_of()
         for y in 0..th {
-            for x in 0..tw {
-                img.buffers[bid].data[(oy + y) * full_w + (ox + x)] = tiles[i].data[y * tw + x]
-            }
+            let off: u64 = (oy + y) * full_w + ox
+            let _ = std.slice.copy_from(mut dst[off..off + tw], src[y * tw..(y + 1) * tw])
         }
     }
 }

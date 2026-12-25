@@ -60,39 +60,46 @@ pub fn num_ref_properties(max_property_count: u64, chan: u64) -> u64 {
 @overflow(wrap)
 pub fn precompute_channel_refs(ref_channel: ModularChannel, w: u64, y: u64, offset: u64, num_extra_props: u64, mut references: Vec<i32>) {
     if w == 0 { return }
+    let row_start: u64 = y * w
+    let src: [i32] = ref_channel.data.view_of()
+    let refs: [i32] = references.view_of_mut()
     if y == 0 {
+        let cur: [i32] = src[0..w]
         let vleft: i64 = 0
-        for x in 0..w {
-            let v: i32 = ref_channel.data[x]
+        let base: u64 = offset
+        for v in cur {
             let diff: i32 = (v.to_i64() - vleft).to_i32()
-// bandage-ignore-next-line code-duplication -- modular decoding mirrors jxl-rs 1:1
-            let base: u64 = x * num_extra_props + offset
-            references[base] = abs_i32(v)
-            references[base + 1] = v
-            references[base + 2] = abs_i32(diff)
-            references[base + 3] = diff
+            refs[base] = abs_i32(v)
+            refs[base + 1] = v
+            refs[base + 2] = abs_i32(diff)
+            refs[base + 3] = diff
+            base += num_extra_props
             vleft = v.to_i64()
         }
     } else {
-        let v0: i32 = ref_channel.data[y * w]
-        let vtop0: i32 = ref_channel.data[(y - 1) * w]
+        let cur: [i32] = src[row_start..row_start + w]
+        let top: [i32] = src[row_start - w..row_start]
+        let v0: i32 = cur[0]
+        let vtop0: i32 = top[0]
         let diff0: i32 = (v0.to_i64() - vtop0.to_i64()).to_i32()
-        references[offset] = abs_i32(v0)
-        references[offset + 1] = v0
-        references[offset + 2] = abs_i32(diff0)
-        references[offset + 3] = diff0
+        refs[offset] = abs_i32(v0)
+        refs[offset + 1] = v0
+        refs[offset + 2] = abs_i32(diff0)
+        refs[offset + 3] = diff0
         let vleft: i64 = v0.to_i64()
         let vtopleft: i64 = vtop0.to_i64()
+        let base: u64 = num_extra_props + offset
         for x in 1..w {
-            let v: i32 = ref_channel.data[y * w + x]
-            let vtop: i32 = ref_channel.data[(y - 1) * w + x]
+            let v: i32 = cur[x]
+            let vtop: i32 = top[x]
             let vpredicted: i64 = clamped_gradient(vleft, vtop.to_i64(), vtopleft)
             let diff: i32 = (v.to_i64() - vpredicted).to_i32()
-            let base: u64 = x * num_extra_props + offset
-            references[base] = abs_i32(v)
-            references[base + 1] = v
-            references[base + 2] = abs_i32(diff)
-            references[base + 3] = diff
+            let b: u64 = base
+            refs[b] = abs_i32(v)
+            refs[b + 1] = v
+            refs[b + 2] = abs_i32(diff)
+            refs[b + 3] = diff
+            base += num_extra_props
             vleft = v.to_i64()
             vtopleft = vtop.to_i64()
         }
@@ -100,14 +107,15 @@ pub fn precompute_channel_refs(ref_channel: ModularChannel, w: u64, y: u64, offs
 }
 
 /// Computes the reference properties row for `chan_idx` (channel `channel_ids[chan_idx]` of
-/// `buffers`), clearing `references` first.
+/// `buffers`) into `references`, which must hold `num_ref_props * width` entries.
 @overflow(wrap)
 pub fn precompute_references(buffers: [ModularChannel], channel_ids: [u64], chan_idx: u64, y: u64, num_ref_props: u64, mut references: Vec<i32>) {
-    references.clear()
     if num_ref_props == 0 { return }
     let bid: u64 = channel_ids[chan_idx]
     let w: u64 = buffers[bid].width
-    references = Vec.filled(num_ref_props * w, 0)
+    if references.len() < num_ref_props * w {
+        references = Vec.filled(num_ref_props * w, 0)
+    }
     let chan_hshift: u32 = buffers[bid].hshift
     let chan_vshift: u32 = buffers[bid].vshift
     let chan_meta: bool = buffers[bid].is_meta
@@ -125,6 +133,14 @@ pub fn precompute_references(buffers: [ModularChannel], channel_ids: [u64], chan
             offset += 4
         }
         i += 1
+    }
+    // Slots past the last written channel keep stale row data; clear them.
+    if offset < num_ref_props {
+        let refs: [i32] = references.view_of_mut()
+        for x in 0..w {
+            let base: u64 = x * num_ref_props
+            std.slice.fill(mut refs[base + offset..base + num_ref_props], 0)
+        }
     }
 }
 
@@ -206,7 +222,7 @@ priv fn decode_modular_channel_fixed_leaf(mut buffers: [ModularChannel], bid: u6
             .None => {},
         }
     }
-    let wp_state: WeightedPredictorState = WeightedPredictorState.new(wp_header, w)
+    let wp_state: WeightedPredictorState = WeightedPredictorState.new(wp_header, if has_wp { w } else { 0 })
     for y in 0..h {
         let row: u64 = y * w
         let data: [i32] = buffers[bid].data.view_of_mut()
@@ -250,7 +266,7 @@ pub fn decode_modular_channel(mut buffers: [ModularChannel], channel_ids: [u64],
     let num_ref_props: u64 = if ptree.uses_reference_properties() { num_ref_properties(tree.num_properties, chan_idx) } else { 0 }
     let has_wp: bool = pruned_tree_needs_weighted_predictor(ptree)
     let fast420: bool = tree.histograms.can_use_config_420_fast_path()
-    let mode: u64 = if ptree.fast_props.len() == 0 { 0u64 } else if ptree.fast_kind == 1u64 { 3u64 } else if ptree.fast_kind == 2u64 { 4u64 } else if ptree.fast_lut.len() == 2048 { 1u64 } else { 2u64 }
+    let mode: u64 = if ptree.fast_props.len() == 0 { 0u64 } else if ptree.fast_kind == 1u64 { 3u64 } else if ptree.fast_kind == 2u64 { 4u64 } else if ptree.fast_lut.len() == 2048 { 1u64 } else if ptree.bs_buckets > 0 { 5u64 } else { 2u64 }
     if mode == 0u64 {
         match ptree.nodes[0] {
             .Leaf { predictor, offset, multiplier, id } => {
@@ -260,11 +276,11 @@ pub fn decode_modular_channel(mut buffers: [ModularChannel], channel_ids: [u64],
             .Split { .. } => fail Error.InvalidProperty { value: 0u32 },
         }
     }
-    let wp_state: WeightedPredictorState = WeightedPredictorState.new(wp_header, w)
+    let wp_state: WeightedPredictorState = WeightedPredictorState.new(wp_header, if has_wp { w } else { 0 })
     let property_buffer: [i32; 256] = [0; 256]
     property_buffer[0] = chan_idx.to_i32()
     property_buffer[1] = stream_id.to_i32()
-    let references: Vec<i32> = Vec.new()
+    let references: Vec<i32> = if num_ref_props > 0 { Vec.filled(num_ref_props * w, 0) } else { Vec.new() }
 
     for y in 0..h {
         precompute_references(buffers, channel_ids, chan_idx, y, num_ref_props, mut references)

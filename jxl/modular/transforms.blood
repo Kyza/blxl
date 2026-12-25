@@ -58,11 +58,101 @@ pub fn rct_pixel(op: u32, perm: u32, v0: i32, v1: i32, v2: i32) -> (i32, i32, i3
 @overflow(wrap)
 pub fn apply_rct(mut buffers: [ModularChannel], out0: u64, out1: u64, out2: u64, in0: u64, in1: u64, in2: u64, op: u32, perm: u32) {
     let n: u64 = buffers[in0].data.len()
-    for i in 0..n {
-        let (a, b, c) = rct_pixel(op, perm, buffers[in0].data[i], buffers[in1].data[i], buffers[in2].data[i])
-        buffers[out0].data[i] = a
-        buffers[out1].data[i] = b
-        buffers[out2].data[i] = c
+    // Destination of (a, b, c) for each permutation (see `rct_pixel`).
+    let oa: u64 = out0
+    let ob: u64 = out1
+    let oc: u64 = out2
+    if perm == 1 {
+        oa = out1
+        ob = out2
+        oc = out0
+    } else if perm == 2 {
+        oa = out2
+        ob = out0
+        oc = out1
+    } else if perm == 3 {
+        oa = out0
+        ob = out2
+        oc = out1
+    } else if perm == 4 {
+        oa = out1
+        ob = out0
+        oc = out2
+    } else if perm == 5 {
+        oa = out2
+        ob = out1
+        oc = out0
+    }
+    // Read all three inputs before writing so out == in (in-place RCT) is safe.
+    if op == 0 {
+        for i in 0..n {
+            let v0: i32 = buffers[in0].data[i]
+            let v1: i32 = buffers[in1].data[i]
+            let v2: i32 = buffers[in2].data[i]
+            buffers[oa].data[i] = v0
+            buffers[ob].data[i] = v1
+            buffers[oc].data[i] = v2
+        }
+    } else if op == 1 {
+        for i in 0..n {
+            let v0: i32 = buffers[in0].data[i]
+            let v1: i32 = buffers[in1].data[i]
+            let v2: i32 = buffers[in2].data[i] + v0
+            buffers[oa].data[i] = v0
+            buffers[ob].data[i] = v1
+            buffers[oc].data[i] = v2
+        }
+    } else if op == 2 {
+        for i in 0..n {
+            let v0: i32 = buffers[in0].data[i]
+            let v1: i32 = buffers[in1].data[i] + v0
+            let v2: i32 = buffers[in2].data[i]
+            buffers[oa].data[i] = v0
+            buffers[ob].data[i] = v1
+            buffers[oc].data[i] = v2
+        }
+    } else if op == 3 {
+        for i in 0..n {
+            let v0: i32 = buffers[in0].data[i]
+            let v1: i32 = buffers[in1].data[i] + v0
+            let v2: i32 = buffers[in2].data[i] + v0
+            buffers[oa].data[i] = v0
+            buffers[ob].data[i] = v1
+            buffers[oc].data[i] = v2
+        }
+    } else if op == 4 {
+        for i in 0..n {
+            let v0: i32 = buffers[in0].data[i]
+            let avg: i32 = (v0 + buffers[in2].data[i]) >> 1
+            let v1: i32 = buffers[in1].data[i] + avg
+            let v2: i32 = buffers[in2].data[i]
+            buffers[oa].data[i] = v0
+            buffers[ob].data[i] = v1
+            buffers[oc].data[i] = v2
+        }
+    } else if op == 5 {
+        for i in 0..n {
+            let v0: i32 = buffers[in0].data[i]
+            let c: i32 = v0 + buffers[in2].data[i]
+            let avg: i32 = (v0 + c) >> 1
+            let v1: i32 = buffers[in1].data[i] + avg
+            buffers[oa].data[i] = v0
+            buffers[ob].data[i] = v1
+            buffers[oc].data[i] = c
+        }
+    } else {
+        for i in 0..n {
+            let v0: i32 = buffers[in0].data[i]
+            let v1: i32 = buffers[in1].data[i]
+            let v2: i32 = buffers[in2].data[i]
+            let y0: i32 = v0 - (v2 >> 1)
+            let g: i32 = v2 + y0
+            let y1: i32 = y0 - (v1 >> 1)
+            let r: i32 = y1 + v1
+            buffers[oa].data[i] = r
+            buffers[ob].data[i] = g
+            buffers[oc].data[i] = y1
+        }
     }
 }
 
