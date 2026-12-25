@@ -648,6 +648,65 @@ pub fn strip_exif_offset(exif: Vec<u8>) -> Vec<u8> needs { std.sys.Stdio } {
     out
 }
 
+priv fn read_u16_at(data: [u8], at: u64, big_endian: bool) -> u16 {
+    if big_endian {
+        ((data[at].to_u32() << 8) | data[at + 1].to_u32()).to_u16()
+    } else {
+        (data[at].to_u32() | (data[at + 1].to_u32() << 8)).to_u16()
+    }
+}
+
+priv fn read_u32_at(data: [u8], at: u64, big_endian: bool) -> u32 {
+    if big_endian {
+        (data[at].to_u32() << 24) | (data[at + 1].to_u32() << 16) | (data[at + 2].to_u32() << 8) | data[at + 3].to_u32()
+    } else {
+        data[at].to_u32() | (data[at + 1].to_u32() << 8) | (data[at + 2].to_u32() << 16) | (data[at + 3].to_u32() << 24)
+    }
+}
+
+/// Resets the TIFF Orientation tag (0x0112, SHORT, count 1) to 1, matching libjxl
+/// `ResetExifOrientation` (lib/extras/exif.cc). Returns the input unchanged when it is not a
+/// valid TIFF/IFD or has no matching Orientation tag.
+pub fn reset_exif_orientation(exif: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = exif.clone()
+    if out.len() < 12 { return out }
+    let magic: u32 = read_u32_at(out.view_of(), 0, false)
+    let big_endian: bool = if magic == 0x2A004D4D {
+        true
+    } else if magic == 0x002A4949 {
+        false
+    } else {
+        return out
+    }
+    let offset: u64 = read_u32_at(out.view_of(), 4, big_endian).to_u64()
+    if offset < 8 || out.len() < 12 + offset + 2 { return out }
+    let t: u64 = offset
+    let tags_left: u16 = read_u16_at(out.view_of(), t, big_endian)
+    t += 2
+    while tags_left > 0 {
+        // libjxl requires more than 12 bytes remaining (`t + 12 >= end` returns).
+        if t + 12 >= out.len() { return out }
+        let tag: u16 = read_u16_at(out.view_of(), t, big_endian)
+        if tag == 0x0112 {
+            let entry_type: u16 = read_u16_at(out.view_of(), t + 2, big_endian)
+            let count: u32 = read_u32_at(out.view_of(), t + 4, big_endian)
+            if entry_type == 3 && count == 1 {
+                if big_endian {
+                    out[t + 8] = 0
+                    out[t + 9] = 1
+                } else {
+                    out[t + 8] = 1
+                    out[t + 9] = 0
+                }
+            }
+            return out
+        }
+        t += 12
+        tags_left -= 1
+    }
+    out
+}
+
 /// Copies over an image's metadata with new pixel data and channel count.
 priv fn with_pixels(move img: jxl.DecodedImageF32, channels: u64, move data: Vec<f32>) -> jxl.DecodedImageF32 {
     jxl.DecodedImageF32 { channels, data, ..img }
@@ -927,6 +986,7 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         return 1
     } }
     jf.exif = strip_exif_offset(jf.exif)
+    jf.exif = reset_exif_orientation(jf.exif)
     let use_output_color: bool = options.color_space.len() > 0
     let output_color: jxl.ColorEncoding = if use_output_color {
         match jxl.parse_color_space_description(options.color_space) {
