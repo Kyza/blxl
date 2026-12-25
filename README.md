@@ -7,7 +7,7 @@ A Blood implementation of JPEG XL (ISO/IEC 18181): the codec library, drop-in co
 [![showcase](https://img.shields.io/badge/showcase-kyza.github.io%2Fblxl-dc1f3a?style=for-the-badge&labelColor=1e1e2e)](https://kyza.github.io/blxl/)
 [![Blood](https://img.shields.io/badge/Blood-0.0.22-dc1f3a?style=for-the-badge&labelColor=1e1e2e)](https://github.com/anomalyco/blood)
 [![JPEG XL](https://img.shields.io/badge/JPEG_XL-ISO%2FIEC_18181-89b4fa?style=for-the-badge&labelColor=1e1e2e)](https://www.iso.org/standard/85066.html)
-[![decoder](https://img.shields.io/badge/decoder-full_feature_set-94e2d5?style=for-the-badge&labelColor=1e1e2e)](#what-it-does)
+[![decoder](https://img.shields.io/badge/decoder-modular_%2B_VarDCT-94e2d5?style=for-the-badge&labelColor=1e1e2e)](#what-it-does)
 [![encoder](https://img.shields.io/badge/encoder-lossless_modular-cba6f7?style=for-the-badge&labelColor=1e1e2e)](#what-it-does) [![wasm](https://img.shields.io/badge/wasm-converter-f9e2af?style=for-the-badge&labelColor=1e1e2e)](#tools) [![license](https://img.shields.io/badge/license-BSD--3--Clause-a6e3a1?style=for-the-badge&labelColor=1e1e2e)](#license-and-provenance) [![status](https://img.shields.io/badge/status-pre--alpha-fab387?style=for-the-badge&labelColor=1e1e2e)](#known-gaps-and-roadmap)
 
 ## Quick start
@@ -67,7 +67,7 @@ The drop-in binaries take the same arguments as their libjxl 0.13.0 counterparts
 | Tool | What it does |
 |---|---|
 | `blxl` | Combined CLI: `info`, `decode`, `debug`, `version`, `help`, and the `djxl`, `cjxl`, `jxltran`, `cjxl_tiny` subcommands |
-| `djxl` | Drop-in libjxl 0.13.0 decoder: PNG, APNG, PPM, PGM, PNM, PAM, PFM, PGX and npy output, metadata extraction, preview and ICC output |
+| `djxl` | Drop-in libjxl 0.13.0 decoder: PNG, PPM, PGM, PNM, PAM, PFM and npy output, metadata extraction, preview and ICC output |
 | `cjxl` | Drop-in libjxl 0.13.0 encoder for lossless modular output (`-d 0`) |
 | `jxltran` | Drop-in transcoder and rewriter: container and box remux, `jxlp` sort and merge, metadata extract/set/strip, orientation and crop, frame selection and order, blends, durations, names and regions, Gaborish/EPF, splines, photon noise, opsin and LF-global adjustments, `--check_reversible`, full bit-level `-v` trace |
 | `cjxl_tiny` | Drop-in libjxl-tiny VarDCT tiny encoder, linear sRGB PFM input |
@@ -112,9 +112,9 @@ flowchart LR
 
 ## What it does
 
-- **Decode JPEG XL** (bare codestreams and ISOBMFF containers): Modular and VarDCT frames, multi-frame images and animation blending, reference frames, preview frames, orientation, alpha and extra channels, spot colours, premultiplied alpha, prefix/Huffman and ANS entropy, LZ77, RCT, palette, squeeze, MA trees, IDCT 2-256 (DCT, AFV, Hornuss), dequantization matrices, block context maps, adaptive LF smoothing, gaborish, EPF, noise synthesis, splines, patches, upsampling, chroma upsampling (4:2:0, 4:2:2, 4:4:0), YCbCr, XYB colour conversion, multi-group modular, multi-pass frames and float bit depths.
-- **Encode lossless modular**: 1 to 16 bit integer samples, 1 to 4 channels, multi-group tiling, ANS entropy coding with the `(4, 2, 0)` hybrid uint prefix code, per-leaf histograms, MA-tree context modelling over local-gradient properties, predictor selection from 14 predictors, per-image RCT operation selection, palette transform, opt-in squeeze transform, optional ISOBMFF container wrapping and metadata boxes. Output is deterministic and round-trips pixel-exactly through `blxl`, `jxl_cli` and `djxl`.
-- **Tiny VarDCT encoder** (`cjxl_tiny`, from libjxl-tiny): linear sRGB PFM input, XYB VarDCT at a Butteraugli distance, DCT8, a fixed DC context tree, default block contexts, ANS and multi-group tiling.
+- **Decode JPEG XL** (bare codestreams and ISOBMFF containers): modular and VarDCT frames, multi-frame images and animation blending, reference frames, previews, orientation, alpha and extra channels, spot colours, premultiplied alpha, plus decoding filters, upsampling and colour conversion.
+- **Encode lossless modular**: grayscale, RGB and RGBA input at the supported integer bit depths, multi-group tiling, ANS entropy coding, context-modelled MA trees, predictor selection, RCT and palette transforms, optional squeeze, optional ISOBMFF container wrapping and metadata boxes. Output is deterministic and round-trips pixel-exactly through `blxl`, `jxl_cli` and `djxl`.
+- **Tiny VarDCT encoder** (`cjxl_tiny`, from libjxl-tiny): linear sRGB PFM input, XYB VarDCT at a Butteraugli distance, ANS entropy coding and multi-group tiling.
 - **jxltran transcoding**: container and box remuxing, `jxlp` sorting and merging, metadata extraction, setting and stripping, orientation and crop, frame selection and TOC ordering, frame blends, durations, names and regions, Gaborish/EPF, splines, photon noise, opsin adjustments, LF-global adjustments, frame types, `--check_reversible` and the full bit-level `-v` trace. Only `--brob=compress` is unsupported (the Blood brotli package has no encoder); it prints the reference-compatible error and exits non-zero.
 - **WebAssembly converter**: `jxl_wasm` exports `blxl_decode`, `blxl_decode_args`, `blxl_encode` and `blxl_encode_args` with a fixed little-endian output header, so a browser can decode `.jxl` and encode PNG/JPEG/WebP input without a server.
 - **Drop-in CLIs**: `blxl`, `djxl`, `cjxl`, `jxltran` and `cjxl_tiny` reproduce libjxl 0.13.0's help text, option parsing, output formats and messages for the supported feature set. `--num_threads` is honoured by `djxl` and `cjxl`.
@@ -140,7 +140,7 @@ flowchart LR
     end
 ```
 
-`blxl decode` writes PNG, PPM, PGM or npy by output extension. The drop-in `djxl` adds PNM, PAM, PFM, PGX, APNG, EXIF/XMP/JUMBF extraction, preview and ICC output, and the rest of the parsed `djxl` flags.
+`blxl decode` writes PNG, PPM, PGM or npy by output extension. The drop-in `djxl` adds PNM, PAM, PFM, EXIF/XMP/JUMBF extraction, preview and ICC output, and the rest of the parsed `djxl` flags.
 
 ## Benchmarks
 
@@ -231,7 +231,7 @@ pub fn encode_tiny(width: u64, height: u64, rgb: [f32], distance: f32) -> Vec<u8
 ## Accuracy and status
 
 - `blood check`, `blood test`, `bandage` and `blood lint` pass.
-- All of the jxl-rs test corpus decodes with matching shapes, and almost all files match libjxl `djxl` within the reference tolerance. The remaining file is a tiny difference and a fix is in progress.
+- All of the jxl-rs test corpus decodes with matching shapes and matches libjxl `djxl` within the reference tolerance.
 - All of the official libjxl/conformance inputs and all of the `conformance_test_images` files decode.
 - The official conformance report has passes, failures and skips. The failures come from its 8-bit `ref.png` references, and libjxl `djxl` gets the same failures.
 - Modular lossless roundtrip is exact: our encoder output decodes pixel-for-pixel with `blxl`, `jxl_cli` and `djxl`.
