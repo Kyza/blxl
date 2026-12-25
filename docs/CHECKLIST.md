@@ -334,7 +334,12 @@ than `jxl_cli`'s.
       `encode_modular_lossless`, `encode_modular_lossless_samples`, `wrap_jxl_container`
 - [x] `djxl --preview_out` (writes the preview frame for npy output; `--preview_out` on png is a no-op like libjxl)
 - [x] `djxl --orig_icc_out` (writes the original embedded ICC profile)
-- [ ] `djxl --downsampling` (parsed, ignored today)
+- [ ] `djxl --downsampling` (parsed, ignored today) — libjxl 0.13.0 treats it as a
+      progressive-pass hint: `/usr/sbin/djxl --downsampling=2 has_permutation.jxl` writes the
+      same 2143×1050 PNG bytes as default, while on `progressive/input.jxl` it writes
+      4064×2704 PNG at 13,920,268 B vs 14,936,621 B default (different progressive detail,
+      same dimensions). Correct parity depends on progressive-pass decoding (G4/G19), not just
+      wiring `DecodeOptions.downsampling_shift`.
 - [x] Parallel decode (`std.tasks.PoolTasks`; `BLOOD_THREADS=1` forces one thread; `blxl`/`djxl`
       parallelize VarDCT HF groups, modular HF tiles/groups and render stages)
 - [x] `djxl --num_threads`: parsed, validated and honored — merged at `7c87cd0` (commit
