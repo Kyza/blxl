@@ -1,0 +1,688 @@
+namespace jxl
+
+// JPEG bitstream writer: serializes a `JPEGData` back into a JPEG file.
+// Port of libjxl lib/jxl/jpeg/dec_jpeg_data_writer.cc and
+// lib/jxl/jpeg/dec_jpeg_serialization_state.h
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+const JPEG_PRECISION: u32 = 8
+
+/// MSB-first JPEG bit writer with 0xFF byte stuffing, as in `dec_jpeg_data_writer.cc`.
+pub struct JpegBitWriter {
+    pub out: Vec<u8> = Vec.new(),
+    pub bit_buf: u64 = 0,
+    pub bit_count: u32 = 0,
+    pub healthy: bool = true,
+}
+
+pub fn JpegBitWriter.new() -> JpegBitWriter {
+    JpegBitWriter {}
+}
+
+/// Emits one byte of entropy-coded data, inserting the JPEG 0x00 after every 0xFF.
+priv fn jbw_emit_byte(mut w: JpegBitWriter, byte: u8) {
+    w.out.push(byte)
+    if byte == 0xFF { w.out.push(0) }
+}
+
+/// Writes the low `nbits` bits of `bits`, most significant bit first.
+pub fn JpegBitWriter.write_bits(mut w: JpegBitWriter, bits: u64, nbits: u32) {
+    if nbits == 0 { return }
+    if nbits > 56 {
+        w.healthy = false
+        return
+    }
+    let mask: u64 = (1u64 << nbits) - 1
+    let v: u64 = bits & mask
+    w.bit_buf = (w.bit_buf << nbits) | v
+    w.bit_count += nbits
+    while w.bit_count >= 8 {
+        let shift: u32 = w.bit_count - 8
+        let byte: u8 = ((w.bit_buf >> shift) & 0xFF).to_u8()
+        jbw_emit_byte(mut w, byte)
+        w.bit_count -= 8
+        if w.bit_count == 0 {
+            w.bit_buf = 0
+        } else {
+            w.bit_buf &= (1u64 << w.bit_count) - 1
+        }
+    }
+}
+
+/// Pads the current byte with `padding_bits` (or 1-bits when no padding bits are stored),
+/// consuming `pos` of the stored padding bits. Returns the new padding position, or -1 on
+/// malformed padding.
+priv fn jbw_jump_to_byte_boundary(mut w: JpegBitWriter, pad_bits: [u8], pos0: u64) -> i64 {
+    let n_bits: u32 = (8 - (w.bit_count & 7)) & 7
+    if n_bits == 0 { return pos0.to_i64() }
+    let pos: u64 = pos0
+    let pad_pattern: u64 = 0
+    if pad_bits.len() == 0 {
+        pad_pattern = (1u64 << n_bits) - 1
+    } else {
+        let dangling: u8 = 0
+        for _ in 0..n_bits.to_u64() {
+            pad_pattern = pad_pattern << 1
+            if pos >= pad_bits.len() { return -1 }
+            let bit: u8 = pad_bits[pos]
+            pos += 1
+            dangling = dangling | bit
+            pad_pattern = pad_pattern | bit.to_u64()
+        }
+        if (dangling & ~1u8) != 0 { return -1 }
+    }
+    let byte: u8 = (((w.bit_buf << n_bits) | pad_pattern) & 0xFF).to_u8()
+    jbw_emit_byte(mut w, byte)
+    w.bit_buf = 0
+    w.bit_count = 0
+    pos.to_i64()
+}
+
+/// Huffman code table used to write entropy-coded symbols (`HuffmanCodeTable`).
+pub struct JpegHuffmanTable {
+    pub depth: [i8; 256] = [127; 256],
+    pub code: [u16; 256] = [0; 256],
+    pub initialized: bool = false,
+}
+
+pub fn JpegHuffmanTable.new() -> JpegHuffmanTable {
+    JpegHuffmanTable {}
+}
+
+/// `BuildHuffmanCodeTable` in `dec_jpeg_data_writer.cc`.
+priv fn build_huffman_code_table(huff: JPEGHuffmanCode, mut table: JpegHuffmanTable) -> bool {
+    let huff_code: [i32; 256] = [0; 256]
+    let huff_size: [u32; 257] = [0; 257]
+    let p: u64 = 0
+    for l in 1..17u64 {
+        let count: u64 = huff.counts[l].to_u64()
+        if p + count > 257 { return false }
+        for _ in 0..count {
+            huff_size[p] = l.to_u32()
+            p += 1
+        }
+    }
+    if p == 0 { return true }
+    let last_p: u64 = p - 1
+    huff_size[last_p] = 0
+    let code: i32 = 0
+    let si: u32 = huff_size[0]
+    p = 0
+    while huff_size[p] != 0 {
+        while huff_size[p] == si {
+            huff_code[p] = code
+            p += 1
+            code += 1
+        }
+        code = code << 1
+        si += 1
+    }
+    for i in 0..last_p {
+        let sym: u64 = huff.values[i].to_u64()
+        if sym >= 256 { return false }
+        table.depth[sym] = huff_size[i].to_i8()
+        table.code[sym] = huff_code[i].to_u16()
+    }
+    table.initialized = true
+    true
+}
+
+/// State of the progressive-scan end-of-band / refinement-bit buffering (`DCTCodingState`).
+pub struct DctCodingState {
+    pub eob_run: u32 = 0,
+    pub cur_ac_idx: u64 = 0,
+    pub refinement_bits: Vec<u8> = Vec.new(),
+}
+
+pub fn DctCodingState.new() -> DctCodingState {
+    DctCodingState {}
+}
+
+/// Flushes buffered EOB run and refinement bits (`Flush` in `dec_jpeg_data_writer.cc`).
+priv fn flush_coding_state(mut s: DctCodingState, mut bw: JpegBitWriter, ac_tables: Vec<JpegHuffmanTable>) {
+    if s.eob_run > 0 {
+        let nbits: u32 = floor_log2_u32(s.eob_run)
+        let symbol: u64 = (nbits << 4).to_u64()
+        let table: JpegHuffmanTable = ac_tables[s.cur_ac_idx]
+        let depth: u32 = table.depth[symbol].to_u32()
+        bw.write_bits(table.code[symbol].to_u64(), depth)
+        if nbits > 0 {
+            bw.write_bits((s.eob_run & ((1u32 << nbits) - 1)).to_u64(), nbits)
+        }
+        s.eob_run = 0
+    }
+    for bit in s.refinement_bits {
+        bw.write_bits(bit.to_u64(), 1)
+    }
+    s.refinement_bits.clear()
+}
+
+/// Buffers an end-of-band event and optional refinement bits (`BufferEndOfBand`).
+priv fn buffer_end_of_band(mut s: DctCodingState, ac_idx: u64, new_bits: [u8], mut bw: JpegBitWriter, ac_tables: Vec<JpegHuffmanTable>) {
+    if s.eob_run == 0 {
+        s.cur_ac_idx = ac_idx
+    }
+    s.eob_run += 1
+    for bit in new_bits {
+        s.refinement_bits.push(bit)
+    }
+    if s.eob_run == 0x7FFF {
+        flush_coding_state(mut s, mut bw, ac_tables)
+    }
+}
+
+/// Sequential (baseline) 8x8 block encoder (`EncodeDCTBlockSequential`).
+/// Returns the updated DC predictor.
+priv fn encode_dct_block_sequential(coeffs: [i16], dc_huff: JpegHuffmanTable, ac_huff: JpegHuffmanTable, num_zero_runs: u32, last_dc_in: i32, mut bw: JpegBitWriter) -> i32 {
+    let temp2_dc: i32 = coeffs[0].to_i32()
+    let mut_temp: i32 = temp2_dc - last_dc_in
+    let last_dc: i32 = temp2_dc
+    let sign: i32 = mut_temp >> 31
+    mut_temp += sign
+    let abs_dc: i32 = sign ^ mut_temp
+    let dc_nbits: u32 = if abs_dc == 0 { 0 } else { floor_log2_u32(abs_dc.to_u32()) + 1 }
+    if dc_nbits > 0 {
+        let depth: u32 = dc_huff.depth[dc_nbits.to_u64()].to_u32()
+        bw.write_bits(dc_huff.code[dc_nbits.to_u64()].to_u64(), depth)
+        let mask: i32 = (1i32 << dc_nbits.to_i32()) - 1
+        bw.write_bits((mut_temp & mask).to_u64(), dc_nbits)
+    } else {
+        let depth: u32 = dc_huff.depth[0].to_u32()
+        bw.write_bits(dc_huff.code[0].to_u64(), depth)
+    }
+    let r: i32 = 0
+    for i in 1..64u64 {
+        let coeff: i32 = coeffs[JPEG_NATURAL_ORDER[i].to_u64()].to_i32()
+        if coeff == 0 {
+            r += 1
+            continue
+        }
+        let sign2: i32 = coeff >> 31
+        let tmp: i32 = coeff + sign2
+        let abs_ac: i32 = tmp ^ sign2
+        if r > 15 {
+            let d0: u32 = ac_huff.depth[0xf0].to_u32()
+            bw.write_bits(ac_huff.code[0xf0].to_u64(), d0)
+            r -= 16
+            if r > 15 {
+                bw.write_bits(ac_huff.code[0xf0].to_u64(), d0)
+                r -= 16
+            }
+            if r > 15 {
+                bw.write_bits(ac_huff.code[0xf0].to_u64(), d0)
+                r -= 16
+            }
+        }
+        let ac_nbits: u32 = floor_log2_u32(abs_ac.to_u32()) + 1
+        let symbol: u64 = ((r.to_u64() << 4) + ac_nbits.to_u64()) & 0xFF
+        let depth: u32 = ac_huff.depth[symbol].to_u32()
+        let mask: i32 = (1i32 << ac_nbits.to_i32()) - 1
+        let bits: u64 = (tmp & mask).to_u64()
+        bw.write_bits((ac_huff.code[symbol].to_u64() << ac_nbits) | bits, depth + ac_nbits)
+        r = 0
+    }
+    for _ in 0..num_zero_runs.to_u64() {
+        let d0: u32 = ac_huff.depth[0xf0].to_u32()
+        bw.write_bits(ac_huff.code[0xf0].to_u64(), d0)
+        r -= 16
+    }
+    if r > 0 {
+        let d0: u32 = ac_huff.depth[0].to_u32()
+        bw.write_bits(ac_huff.code[0].to_u64(), d0)
+    }
+    last_dc
+}
+
+/// First-pass progressive block encoder (`EncodeDCTBlockProgressive`).
+/// Returns `(ok, updated DC predictor)`.
+priv fn encode_dct_block_progressive(coeffs: [i16], dc_huff: JpegHuffmanTable, ac_huff: JpegHuffmanTable, Ss_in: u32, Se: u32, Al: u32, num_zero_runs: u32, mut coding: DctCodingState, last_dc_in: i32, mut bw: JpegBitWriter, ac_tables: Vec<JpegHuffmanTable>, ac_idx: u64) -> (bool, i32) {
+    let Ss: u32 = Ss_in
+    let eob_run_allowed: bool = Ss > 0
+    let last_dc: i32 = last_dc_in
+    if Ss == 0 {
+        let temp2_dc: i32 = coeffs[0].to_i32() >> Al.to_i32()
+        let mut_temp: i32 = temp2_dc - last_dc_in
+        last_dc = temp2_dc
+        let mut_temp2: i32 = mut_temp
+        if mut_temp < 0 {
+            mut_temp = -mut_temp
+            if mut_temp < 0 { return (false, last_dc) }
+            mut_temp2 -= 1
+        }
+        let nbits: u32 = if mut_temp == 0 { 0 } else { floor_log2_u32(mut_temp.to_u32()) + 1 }
+        let depth: u32 = dc_huff.depth[nbits.to_u64()].to_u32()
+        bw.write_bits(dc_huff.code[nbits.to_u64()].to_u64(), depth)
+        if nbits > 0 {
+            let mask: i32 = (1i32 << nbits.to_i32()) - 1
+            bw.write_bits((mut_temp2 & mask).to_u64(), nbits)
+        }
+        Ss += 1
+    }
+    if Ss > Se { return (true, last_dc) }
+    let r: i32 = 0
+    for k in Ss.to_u64()..(Se.to_u64() + 1) {
+        let mut_temp: i32 = coeffs[JPEG_NATURAL_ORDER[k].to_u64()].to_i32()
+        if mut_temp == 0 {
+            r += 1
+            continue
+        }
+        let mut_temp2: i32 = 0
+        if mut_temp < 0 {
+            mut_temp = -mut_temp
+            if mut_temp < 0 { return (false, last_dc) }
+            mut_temp >>= Al.to_i32()
+            mut_temp2 = ~mut_temp
+        } else {
+            mut_temp >>= Al.to_i32()
+            mut_temp2 = mut_temp
+        }
+        if mut_temp == 0 {
+            r += 1
+            continue
+        }
+        flush_coding_state(mut coding, mut bw, ac_tables)
+        while r > 15 {
+            let d0: u32 = ac_huff.depth[0xf0].to_u32()
+            bw.write_bits(ac_huff.code[0xf0].to_u64(), d0)
+            r -= 16
+        }
+        let nbits: u32 = floor_log2_u32(mut_temp.to_u32()) + 1
+        let symbol: u64 = ((r.to_u64() << 4) + nbits.to_u64()) & 0xFF
+        let depth: u32 = ac_huff.depth[symbol].to_u32()
+        bw.write_bits(ac_huff.code[symbol].to_u64(), depth)
+        let mask: i32 = (1i32 << nbits.to_i32()) - 1
+        bw.write_bits((mut_temp2 & mask).to_u64(), nbits)
+        r = 0
+    }
+    if num_zero_runs > 0 {
+        flush_coding_state(mut coding, mut bw, ac_tables)
+        for _ in 0..num_zero_runs.to_u64() {
+            let d0: u32 = ac_huff.depth[0xf0].to_u32()
+            bw.write_bits(ac_huff.code[0xf0].to_u64(), d0)
+            r -= 16
+        }
+    }
+    if r > 0 {
+        let none: [u8] = []
+        buffer_end_of_band(mut coding, ac_idx, none, mut bw, ac_tables)
+        if !eob_run_allowed {
+            flush_coding_state(mut coding, mut bw, ac_tables)
+        }
+    }
+    (true, last_dc)
+}
+
+/// Successive-approximation refinement block encoder (`EncodeRefinementBits`).
+priv fn encode_refinement_bits(coeffs: [i16], ac_huff: JpegHuffmanTable, Ss_in: u32, Se: u32, Al: u32, mut coding: DctCodingState, mut bw: JpegBitWriter, ac_tables: Vec<JpegHuffmanTable>, ac_idx: u64) {
+    let Ss: u32 = Ss_in
+    let eob_run_allowed: bool = Ss > 0
+    if Ss == 0 {
+        let bit: i32 = coeffs[0].to_i32() >> Al.to_i32()
+        bw.write_bits((bit & 1).to_u64(), 1)
+        Ss += 1
+    }
+    if Ss > Se { return }
+    let abs_values: [i32; 64] = [0; 64]
+    let eob: i64 = 0
+    for k in Ss.to_u64()..(Se.to_u64() + 1) {
+        let v: i32 = abs_i32(coeffs[JPEG_NATURAL_ORDER[k].to_u64()].to_i32())
+        abs_values[k] = v >> Al.to_i32()
+        if abs_values[k] == 1 { eob = k.to_i64() }
+    }
+    let r: i32 = 0
+    let refinement_bits: Vec<u8> = Vec.new()
+    for k in Ss.to_u64()..(Se.to_u64() + 1) {
+        if abs_values[k] == 0 {
+            r += 1
+            continue
+        }
+        while r > 15 && k.to_i64() <= eob {
+            flush_coding_state(mut coding, mut bw, ac_tables)
+            let d0: u32 = ac_huff.depth[0xf0].to_u32()
+            bw.write_bits(ac_huff.code[0xf0].to_u64(), d0)
+            r -= 16
+            for b in refinement_bits {
+                bw.write_bits(b.to_u64(), 1)
+            }
+            refinement_bits.clear()
+        }
+        if abs_values[k] > 1 {
+            refinement_bits.push((abs_values[k] & 1).to_u8())
+            continue
+        }
+        flush_coding_state(mut coding, mut bw, ac_tables)
+        let symbol: u64 = ((r.to_u64() << 4) + 1) & 0xFF
+        let depth: u32 = ac_huff.depth[symbol].to_u32()
+        bw.write_bits(ac_huff.code[symbol].to_u64(), depth)
+        let new_non_zero_bit: u64 = if coeffs[JPEG_NATURAL_ORDER[k].to_u64()] < 0 { 0 } else { 1 }
+        bw.write_bits(new_non_zero_bit, 1)
+        for b in refinement_bits {
+            bw.write_bits(b.to_u64(), 1)
+        }
+        refinement_bits.clear()
+        r = 0
+    }
+    if r > 0 || refinement_bits.len() > 0 {
+        buffer_end_of_band(mut coding, ac_idx, refinement_bits.view_of(), mut bw, ac_tables)
+        if !eob_run_allowed {
+            flush_coding_state(mut coding, mut bw, ac_tables)
+        }
+    }
+}
+
+/// Mutable state of the JPEG serialization (`SerializationState`).
+pub struct JpegSerializationState {
+    pub out: Vec<u8> = Vec.new(),
+    pub section_index: u64 = 0,
+    pub dht_index: u64 = 0,
+    pub dqt_index: u64 = 0,
+    pub app_index: u64 = 0,
+    pub com_index: u64 = 0,
+    pub data_index: u64 = 0,
+    pub scan_index: u64 = 0,
+    pub dc_huff_tables: Vec<JpegHuffmanTable> = Vec.new(),
+    pub ac_huff_tables: Vec<JpegHuffmanTable> = Vec.new(),
+    pub padding_pos: u64 = 0,
+    pub seen_dri_marker: bool = false,
+    pub is_progressive: bool = false,
+}
+
+pub fn JpegSerializationState.new() -> JpegSerializationState {
+    JpegSerializationState {}
+}
+
+priv fn encode_sof(jpg: JPEGData, marker: u8, mut st: JpegSerializationState) -> bool {
+    if marker <= 0xC2 { st.is_progressive = marker == 0xC2 }
+    let n_comps: u64 = jpg.components.len()
+    let marker_len: u64 = 8 + 3 * n_comps
+    st.out.push(0xFF)
+    st.out.push(marker)
+    st.out.push(((marker_len >> 8) & 0xFF).to_u8())
+    st.out.push((marker_len & 0xFF).to_u8())
+    st.out.push(JPEG_PRECISION.to_u8())
+    st.out.push(((jpg.height >> 8) & 0xFF).to_u8())
+    st.out.push((jpg.height & 0xFF).to_u8())
+    st.out.push(((jpg.width >> 8) & 0xFF).to_u8())
+    st.out.push((jpg.width & 0xFF).to_u8())
+    st.out.push(n_comps.to_u8())
+    for i in 0..n_comps {
+        let comp: JPEGComponent = jpg.components[i]
+        st.out.push(comp.id.to_u8())
+        st.out.push((((comp.h_samp_factor << 4) | comp.v_samp_factor) & 0xFF).to_u8())
+        let qidx: u64 = comp.quant_idx.to_u64()
+        if qidx >= jpg.quant.len() { return false }
+        st.out.push(jpg.quant[qidx].index.to_u8())
+    }
+    true
+}
+
+priv fn encode_sos(jpg: JPEGData, scan: JPEGScanInfo, mut st: JpegSerializationState) -> bool {
+    let n_scans: u64 = scan.num_components.to_u64()
+    let marker_len: u64 = 6 + 2 * n_scans
+    st.out.push(0xFF)
+    st.out.push(0xDA)
+    st.out.push(((marker_len >> 8) & 0xFF).to_u8())
+    st.out.push((marker_len & 0xFF).to_u8())
+    st.out.push(n_scans.to_u8())
+    for i in 0..n_scans {
+        let si: JPEGComponentScanInfo = scan.components[i]
+        let comp_idx: u64 = si.comp_idx.to_u64()
+        if comp_idx >= jpg.components.len() { return false }
+        st.out.push(jpg.components[comp_idx].id.to_u8())
+        st.out.push((((si.dc_tbl_idx << 4) + si.ac_tbl_idx) & 0xFF).to_u8())
+    }
+    st.out.push(scan.Ss.to_u8())
+    st.out.push(scan.Se.to_u8())
+    st.out.push(((scan.Ah << 4) | scan.Al).to_u8())
+    true
+}
+
+priv fn encode_dht(jpg: JPEGData, mut st: JpegSerializationState) -> bool {
+    let marker_len: u64 = 2
+    for i in st.dht_index..jpg.huffman_code.len() {
+        let huff: JPEGHuffmanCode = jpg.huffman_code[i]
+        for count in huff.counts {
+            marker_len += count.to_u64()
+        }
+        // special case: empty DHT marker
+        if marker_len == 2 { break }
+        marker_len += JPEG_HUFFMAN_MAX_BIT_LENGTH
+        if huff.is_last { break }
+    }
+    st.out.push(0xFF)
+    st.out.push(0xC4)
+    st.out.push(((marker_len >> 8) & 0xFF).to_u8())
+    st.out.push((marker_len & 0xFF).to_u8())
+    while true {
+        let huffman_code_index: u64 = st.dht_index
+        st.dht_index += 1
+        if huffman_code_index >= jpg.huffman_code.len() { return false }
+        let huff: JPEGHuffmanCode = jpg.huffman_code[huffman_code_index]
+        let index: u64 = huff.slot_id.to_u64()
+        let total_count: u64 = 0
+        let max_length: u64 = 0
+        for i in 0..huff.counts.len() {
+            if huff.counts[i] != 0 { max_length = i }
+            total_count += huff.counts[i].to_u64()
+        }
+        if total_count == 0 { break }
+        let dc_idx: u64 = index & 0x0F
+        let is_ac_slot: bool = (index & 0x10) != 0
+        if is_ac_slot {
+            st.ac_huff_tables[dc_idx].depth = [127; 256]
+            if !build_huffman_code_table(huff, mut st.ac_huff_tables[dc_idx]) { return false }
+        } else {
+            st.dc_huff_tables[dc_idx].depth = [127; 256]
+            if !build_huffman_code_table(huff, mut st.dc_huff_tables[dc_idx]) { return false }
+        }
+        let total_syms: u64 = total_count - 1
+        st.out.push(huff.slot_id.to_u8())
+        for i in 1..17u64 {
+            let val: u32 = if i == max_length { huff.counts[i] - 1 } else { huff.counts[i] }
+            st.out.push(val.to_u8())
+        }
+        for i in 0..total_syms {
+            st.out.push(huff.values[i].to_u8())
+        }
+        if huff.is_last { break }
+    }
+    true
+}
+
+priv fn encode_dqt(jpg: JPEGData, mut st: JpegSerializationState) -> bool {
+    let marker_len: u64 = 2
+    for i in st.dqt_index..jpg.quant.len() {
+        let table: JPEGQuantTable = jpg.quant[i]
+        marker_len += 1 + if table.precision != 0 { 2 } else { 1 } * 64
+        if table.is_last { break }
+    }
+    st.out.push(0xFF)
+    st.out.push(0xDB)
+    st.out.push(((marker_len >> 8) & 0xFF).to_u8())
+    st.out.push((marker_len & 0xFF).to_u8())
+    while true {
+        let idx: u64 = st.dqt_index
+        st.dqt_index += 1
+        if idx >= jpg.quant.len() { return false }
+        let table: JPEGQuantTable = jpg.quant[idx]
+        st.out.push(((table.precision << 4) + table.index).to_u8())
+        for i in 0..64u64 {
+            let val_idx: u64 = JPEG_NATURAL_ORDER[i].to_u64()
+            let val: i32 = table.values[val_idx]
+            if table.precision != 0 {
+                st.out.push(((val >> 8) & 0xFF).to_u8())
+            }
+            st.out.push((val & 0xFF).to_u8())
+        }
+        if table.is_last { break }
+    }
+    true
+}
+
+priv fn encode_dri(jpg: JPEGData, mut st: JpegSerializationState) {
+    st.seen_dri_marker = true
+    st.out.push(0xFF)
+    st.out.push(0xDD)
+    st.out.push(0)
+    st.out.push(4)
+    st.out.push(((jpg.restart_interval >> 8) & 0xFF).to_u8())
+    st.out.push((jpg.restart_interval & 0xFF).to_u8())
+}
+
+/// Encodes one scan (SOS header + entropy-coded MCUs + any restart markers).
+priv fn encode_scan(jpg: JPEGData, scan_idx: u64, mut st: JpegSerializationState) -> bool {
+    let scan: JPEGScanInfo = jpg.scan_info[scan_idx]
+    if !encode_sos(jpg, scan, mut st) { return false }
+    let is_interleaved: bool = scan.num_components > 1
+    let (mcus_per_row, mcu_rows) = jpg.calculate_mcu_size(scan)
+    let is_progressive: bool = st.is_progressive
+    let Al: u32 = if is_progressive { scan.Al } else { 0 }
+    let Ah: u32 = if is_progressive { scan.Ah } else { 0 }
+    let Ss: u32 = if is_progressive { scan.Ss } else { 0 }
+    let Se: u32 = if is_progressive { scan.Se } else { 63 }
+    let need_sequential: bool = !is_progressive || (Ah == 0 && Al == 0 && Ss == 0 && Se == 63)
+    let mode: u64 = if need_sequential {
+        0
+    } else if Ah == 0 {
+        1
+    } else {
+        2
+    }
+    let want_ac: bool = Ss != 0 || Se != 0
+    let want_dc: bool = Ss == 0
+    let restart_interval: u64 = if st.seen_dri_marker { jpg.restart_interval.to_u64() } else { 0 }
+    let bw: JpegBitWriter = JpegBitWriter.new()
+    let coding: DctCodingState = DctCodingState.new()
+    let restarts_to_go: u64 = restart_interval
+    let next_restart_marker: u64 = 0
+    let block_scan_index: u64 = 0
+    let ez_pos: u64 = 0
+    let next_ez_idx: i64 = if scan.extra_zero_runs.len() > 0 { scan.extra_zero_runs[0].block_idx.to_i64() } else { -1 }
+    let rp_pos: u64 = 0
+    let next_rp: i64 = if scan.reset_points.len() > 0 { scan.reset_points[0].to_i64() } else { -1 }
+    let last_dc: [i32; 4] = [0, 0, 0, 0]
+
+    for mcu_y in 0..mcu_rows {
+        for mcu_x in 0..mcus_per_row {
+            if restart_interval > 0 && restarts_to_go == 0 {
+                flush_coding_state(mut coding, mut bw, st.ac_huff_tables)
+                let pad_pos: i64 = jbw_jump_to_byte_boundary(mut bw, jpg.padding_bits.view_of(), st.padding_pos)
+                if pad_pos < 0 { return false }
+                st.padding_pos = pad_pos.to_u64()
+                // The restart marker is written raw (not bit-stuffed).
+                bw.out.push(0xFF)
+                bw.out.push((0xD0 + next_restart_marker).to_u8())
+                next_restart_marker = (next_restart_marker + 1) & 7
+                restarts_to_go = restart_interval
+                last_dc = [0, 0, 0, 0]
+            }
+            for ci in 0..scan.num_components.to_u64() {
+                let si: JPEGComponentScanInfo = scan.components[ci]
+                let comp: JPEGComponent = jpg.components[si.comp_idx.to_u64()]
+                let dc_idx: u64 = si.dc_tbl_idx.to_u64()
+                let ac_idx: u64 = si.ac_tbl_idx.to_u64()
+                let dc_huff: JpegHuffmanTable = st.dc_huff_tables[dc_idx]
+                let ac_huff: JpegHuffmanTable = st.ac_huff_tables[ac_idx]
+                if want_dc && !dc_huff.initialized { return false }
+                if want_ac && !ac_huff.initialized { return false }
+                let n_blocks_y: u64 = if is_interleaved { comp.v_samp_factor.to_u64() } else { 1 }
+                let n_blocks_x: u64 = if is_interleaved { comp.h_samp_factor.to_u64() } else { 1 }
+                for iy in 0..n_blocks_y {
+                    for ix in 0..n_blocks_x {
+                        let block_y: u64 = mcu_y * n_blocks_y + iy
+                        let block_x: u64 = mcu_x * n_blocks_x + ix
+                        let block_idx: u64 = block_y * comp.width_in_blocks.to_u64() + block_x
+                        if block_scan_index.to_i64() == next_rp {
+                            flush_coding_state(mut coding, mut bw, st.ac_huff_tables)
+                            rp_pos += 1
+                            next_rp = if rp_pos < scan.reset_points.len() { scan.reset_points[rp_pos].to_i64() } else { -1 }
+                        }
+                        let num_zero_runs: u32 = 0
+                        if block_scan_index.to_i64() == next_ez_idx {
+                            num_zero_runs = scan.extra_zero_runs[ez_pos].num_extra_zero_runs
+                            ez_pos += 1
+                            next_ez_idx = if ez_pos < scan.extra_zero_runs.len() { scan.extra_zero_runs[ez_pos].block_idx.to_i64() } else { -1 }
+                        }
+                        let coeff_off: u64 = block_idx << 6
+                        if coeff_off + 64 > comp.coeffs.len() { return false }
+                        let coeffs: [i16] = comp.coeffs[coeff_off..coeff_off + 64]
+                        if mode == 0 {
+                            last_dc[si.comp_idx.to_u64()] = encode_dct_block_sequential(coeffs, dc_huff, ac_huff, num_zero_runs, last_dc[si.comp_idx.to_u64()], mut bw)
+                        } else if mode == 1 {
+                            let res: (bool, i32) = encode_dct_block_progressive(coeffs, dc_huff, ac_huff, Ss, Se, Al, num_zero_runs, mut coding, last_dc[si.comp_idx.to_u64()], mut bw, st.ac_huff_tables, ac_idx)
+                            if !res.0 { return false }
+                            last_dc[si.comp_idx.to_u64()] = res.1
+                        } else {
+                            encode_refinement_bits(coeffs, ac_huff, Ss, Se, Al, mut coding, mut bw, st.ac_huff_tables, ac_idx)
+                        }
+                        block_scan_index += 1
+                    }
+                }
+            }
+            if restarts_to_go > 0 { restarts_to_go -= 1 }
+        }
+    }
+    flush_coding_state(mut coding, mut bw, st.ac_huff_tables)
+    let pad_pos_end: i64 = jbw_jump_to_byte_boundary(mut bw, jpg.padding_bits.view_of(), st.padding_pos)
+    if pad_pos_end < 0 { return false }
+    st.padding_pos = pad_pos_end.to_u64()
+    if !bw.healthy { return false }
+    st.out.push_bytes(bw.out.view_of())
+    st.scan_index += 1
+    true
+}
+
+/// Serializes a `JPEGData` into a complete JPEG bytestream.
+/// Port of libjxl `jpeg::WriteJpeg` (lib/jxl/jpeg/dec_jpeg_data_writer.cc).
+pub fn write_jpeg(jpg: JPEGData) -> Vec<u8> fails { Error } {
+    if jpg.marker_order.len() == 0 { fail Error.InvalidBox }
+    let st: JpegSerializationState = JpegSerializationState.new()
+    for _ in 0..4u64 {
+        st.dc_huff_tables.push(JpegHuffmanTable.new())
+        st.ac_huff_tables.push(JpegHuffmanTable.new())
+    }
+    // SOI
+    st.out.push(0xFF)
+    st.out.push(0xD8)
+
+    for i in 0..jpg.marker_order.len() {
+        let marker: u8 = jpg.marker_order[i]
+        if marker == 0xC0 || marker == 0xC1 || marker == 0xC2 || marker == 0xC9 || marker == 0xCA {
+            if !encode_sof(jpg, marker, mut st) { fail Error.InvalidBox }
+        } else if marker == 0xC4 {
+            if !encode_dht(jpg, mut st) { fail Error.InvalidBox }
+        } else if marker >= 0xD0 && marker <= 0xD7 {
+            st.out.push(0xFF)
+            st.out.push(marker)
+        } else if marker == 0xD9 {
+            st.out.push(0xFF)
+            st.out.push(0xD9)
+            st.out.push_bytes(jpg.tail_data.view_of())
+        } else if marker == 0xDA {
+            if !encode_scan(jpg, st.scan_index, mut st) { fail Error.InvalidBox }
+        } else if marker == 0xDB {
+            if !encode_dqt(jpg, mut st) { fail Error.InvalidBox }
+        } else if marker == 0xDD {
+            encode_dri(jpg, mut st)
+        } else if marker >= 0xE0 && marker <= 0xEF {
+            if st.app_index >= jpg.app_data.len() { fail Error.InvalidBox }
+            st.out.push(0xFF)
+            st.out.push_bytes(jpg.app_data[st.app_index].view_of())
+            st.app_index += 1
+        } else if marker == 0xFE {
+            if st.com_index >= jpg.com_data.len() { fail Error.InvalidBox }
+            st.out.push(0xFF)
+            st.out.push_bytes(jpg.com_data[st.com_index].view_of())
+            st.com_index += 1
+        } else if marker == 0xFF {
+            if st.data_index >= jpg.inter_marker_data.len() { fail Error.InvalidBox }
+            st.out.push_bytes(jpg.inter_marker_data[st.data_index].view_of())
+            st.data_index += 1
+        } else {
+            fail Error.InvalidBox
+        }
+    }
+
+    if jpg.has_zero_padding_bit && st.padding_pos != jpg.padding_bits.len() { fail Error.InvalidBox }
+    st.out
+}

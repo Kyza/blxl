@@ -1,0 +1,497 @@
+namespace jxl
+
+// JPEG reconstruction metadata (`jbrd` box): JPEGData structure and its bundle
+// serialization. Port of libjxl lib/jxl/jpeg/jpeg_data.h and jpeg_data.cc
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+pub const JPEG_HUFFMAN_MAX_BIT_LENGTH: u64 = 16
+pub const JPEG_HUFFMAN_ALPHABET_SIZE: u64 = 256
+pub const JPEG_DC_ALPHABET_SIZE: u64 = 12
+
+pub const JPEG_ICC_PROFILE_TAG: [u8; 12] = ['I', 'C', 'C', '_', 'P', 'R', 'O', 'F', 'I', 'L', 'E', '\0']
+pub const JPEG_EXIF_TAG: [u8; 6] = ['E', 'x', 'i', 'f', '\0', '\0']
+pub const JPEG_XMP_TAG: [u8; 29] = ['h', 't', 't', 'p', ':', '/', '/', 'n', 's', '.', 'a', 'd', 'o', 'b', 'e', '.', 'c', 'o', 'm', '/', 'x', 'a', 'p', '/', '1', '.', '0', '/', '\0']
+
+/// `kJPEGNaturalOrder`: natural (row-major) index of each zig-zag coefficient.
+pub const JPEG_NATURAL_ORDER: [u32; 80] = [
+    0,   1,  8, 16,  9,  2,  3, 10,
+    17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63,
+    63, 63, 63, 63, 63, 63, 63, 63,
+    63, 63, 63, 63, 63, 63, 63, 63,
+]
+
+@derive(Eq)
+pub struct JPEGQuantTable {
+    pub values: [i32; 64] = [0; 64],
+    pub precision: u32 = 0,
+    pub index: u32 = 0,
+    pub is_last: bool = true,
+}
+
+pub struct JPEGHuffmanCode {
+    pub counts: [u32; 17] = [0; 17],
+    pub values: [u32; 257] = [0; 257],
+    pub slot_id: i32 = 0,
+    pub is_last: bool = true,
+}
+
+@derive(Copy, Eq)
+pub struct JPEGComponentScanInfo {
+    pub comp_idx: u32 = 0,
+    pub dc_tbl_idx: u32 = 0,
+    pub ac_tbl_idx: u32 = 0,
+}
+
+/// `JPEGScanInfo::ExtraZeroRunInfo`.
+@derive(Copy, Eq)
+pub struct ExtraZeroRunInfo {
+    pub block_idx: u32 = 0,
+    pub num_extra_zero_runs: u32 = 0,
+}
+
+pub struct JPEGScanInfo {
+    pub Ss: u32 = 0,
+    pub Se: u32 = 63,
+    pub Ah: u32 = 0,
+    pub Al: u32 = 0,
+    pub num_components: u32 = 0,
+    pub components: [JPEGComponentScanInfo; 4] = [
+        JPEGComponentScanInfo {}, JPEGComponentScanInfo {}, JPEGComponentScanInfo {}, JPEGComponentScanInfo {},
+    ],
+    pub last_needed_pass: u32 = 0,
+    pub reset_points: Vec<u32> = Vec.new(),
+    pub extra_zero_runs: Vec<ExtraZeroRunInfo> = Vec.new(),
+}
+
+/// One component of a JPEG file, with quantized DCT coefficients in JPEG (non-transposed)
+/// block order, divided through the quantization matrix values.
+pub struct JPEGComponent {
+    pub id: u32 = 0,
+    pub h_samp_factor: i32 = 1,
+    pub v_samp_factor: i32 = 1,
+    pub quant_idx: u32 = 0,
+    pub width_in_blocks: u32 = 0,
+    pub height_in_blocks: u32 = 0,
+    pub coeffs: Vec<i16> = Vec.new(),
+}
+
+@derive(Copy, Eq)
+pub enum AppMarkerType {
+    Unknown,
+    Icc,
+    Exif,
+    Xmp,
+}
+
+fn app_marker_type_from_u32(v: u32) -> AppMarkerType fails { Error } {
+    if v == 0 { return AppMarkerType.Unknown }
+    if v == 1 { return AppMarkerType.Icc }
+    if v == 2 { return AppMarkerType.Exif }
+    if v == 3 { return AppMarkerType.Xmp }
+    fail Error.InvalidBox
+}
+
+/// Parsed contents of a `jbrd` box (libjxl `jxl::jpeg::JPEGData`).
+pub struct JPEGData {
+    pub width: i32 = 0,
+    pub height: i32 = 0,
+    pub restart_interval: u32 = 0,
+    pub app_data: Vec<Vec<u8>> = Vec.new(),
+    pub app_marker_type: Vec<AppMarkerType> = Vec.new(),
+    pub com_data: Vec<Vec<u8>> = Vec.new(),
+    pub quant: Vec<JPEGQuantTable> = Vec.new(),
+    pub huffman_code: Vec<JPEGHuffmanCode> = Vec.new(),
+    pub components: Vec<JPEGComponent> = Vec.new(),
+    pub scan_info: Vec<JPEGScanInfo> = Vec.new(),
+    pub marker_order: Vec<u8> = Vec.new(),
+    pub inter_marker_data: Vec<Vec<u8>> = Vec.new(),
+    pub tail_data: Vec<u8> = Vec.new(),
+    pub has_zero_padding_bit: bool = false,
+    pub padding_bits: Vec<u8> = Vec.new(),
+}
+
+pub fn JPEGData.new() -> JPEGData {
+    JPEGData {}
+}
+
+/// `JPEGData::CalculateMcuSize`: `(MCUs_per_row, MCU_rows)` for one scan.
+pub fn JPEGData.calculate_mcu_size(j: JPEGData, scan: JPEGScanInfo) -> (u64, u64) {
+    let is_interleaved: bool = scan.num_components > 1
+    let base_comp: JPEGComponent = j.components[scan.components[0].comp_idx.to_u64()]
+    let h_group: u64 = if is_interleaved { 1 } else { base_comp.h_samp_factor.to_u64() }
+    let v_group: u64 = if is_interleaved { 1 } else { base_comp.v_samp_factor.to_u64() }
+    let max_h: u64 = 1
+    let max_v: u64 = 1
+    for c in j.components {
+        if c.h_samp_factor.to_u64() > max_h { max_h = c.h_samp_factor.to_u64() }
+        if c.v_samp_factor.to_u64() > max_v { max_v = c.v_samp_factor.to_u64() }
+    }
+    let w: u64 = j.width.to_u64()
+    let h: u64 = j.height.to_u64()
+    let mcus_per_row: u64 = (w * h_group + 8 * max_h - 1) / (8 * max_h)
+    let mcu_rows: u64 = (h * v_group + 8 * max_v - 1) / (8 * max_v)
+    (mcus_per_row, mcu_rows)
+}
+
+// ── Bundle decoding ──────────────────────────────────────────────────────────────────────────
+
+/// Internal marker counts collected while reading `marker_order`.
+@derive(Copy)
+priv struct JPEGInfo {
+    num_app_markers: u64,
+    num_com_markers: u64,
+    num_scans: u64,
+    num_intermarker: u64,
+    has_dri: bool,
+}
+
+/// Reads the 6-bit marker code (`marker - 0xc0`) and updates the marker counts.
+priv fn visit_marker(mut br: BitReader, mut info: JPEGInfo) -> u8 fails { Error } {
+    let m: u8 = (br.read(6)? + 0xc0).to_u8()
+    if (m & 0xf0) == 0xe0 { info.num_app_markers += 1 }
+    if m == 0xfe { info.num_com_markers += 1 }
+    if m == 0xda { info.num_scans += 1 }
+    if m == 0xff { info.num_intermarker += 1 }
+    if m == 0xdd { info.has_dri = true }
+    m
+}
+
+/// Reads a `U32` field from `br` with up to four distribution entries from the fixed table.
+priv fn read_dist(mut br: BitReader, c0: U32Coder, c1: U32Coder, c2: U32Coder, c3: U32Coder) -> u32 fails { Error } {
+    read_u32_select(mut br, c0, c1, c2, c3)?
+}
+
+/// Parses the uncompressed bundle part of `jbrd`, returning the JPEGData with the compressed
+/// payload blobs still empty.
+priv fn read_jpeg_data_bundle(encoded: [u8]) -> (JPEGData, u64) fails { Error } {
+    let br: BitReader = BitReader.new(encoded)
+    let is_gray: bool = br.read(1)? != 0
+    let jpg: JPEGData = JPEGData.new()
+    if is_gray { jpg.components = Vec.filled(1, JPEGComponent {}) } else { jpg.components = Vec.filled(3, JPEGComponent {}) }
+
+    let info: JPEGInfo = JPEGInfo { num_app_markers: 0, num_com_markers: 0, num_scans: 0, num_intermarker: 0, has_dri: false }
+    let marker: u8 = 0xc0
+    let first: bool = true
+    while first || marker != 0xd9 {
+        first = false
+        marker = visit_marker(mut br, mut info)?
+        jpg.marker_order.push(marker)
+        if jpg.marker_order.len() > 16384 { fail Error.InvalidBox }
+    }
+    if info.num_scans == 0 { fail Error.InvalidBox }
+
+    for _ in 0..info.num_app_markers {
+        let t: u32 = read_dist(mut br, U32Coder.constant(0), U32Coder.constant(1), U32Coder.bits_offset(1, 2), U32Coder.bits_offset(2, 4))?
+        let mt: AppMarkerType = app_marker_type_from_u32(t)?
+        let len: u32 = br.read(16)?.to_u32()
+        if len.to_u64() < 2 { fail Error.InvalidBox }
+        jpg.app_marker_type.push(mt)
+        jpg.app_data.push(Vec.filled(len.to_u64() + 1, 0))
+    }
+    for _ in 0..info.num_com_markers {
+        let len: u32 = br.read(16)?.to_u32()
+        if len.to_u64() < 2 { fail Error.InvalidBox }
+        jpg.com_data.push(Vec.filled(len.to_u64() + 1, 0))
+    }
+
+    let num_quant_tables: u32 = read_dist(mut br, U32Coder.constant(1), U32Coder.constant(2), U32Coder.constant(3), U32Coder.constant(4))?
+    if num_quant_tables == 4 { fail Error.InvalidBox }
+    for i in 0..num_quant_tables.to_u64() {
+        let precision: u32 = br.read(1)?.to_u32()
+        let index: u32 = br.read(2)?.to_u32()
+        let is_last: bool = br.read(1)? != 0
+        jpg.quant.push(JPEGQuantTable { values: [0; 64], precision, index, is_last })
+    }
+    // The component_type field is computed from the current components when writing, but on
+    // reading it is simply two bits describing the layout.
+    let component_type: u32 = br.read(2)?.to_u32()
+    let num_components: u32 = if component_type == 0 {
+        1
+    } else if component_type == 1 || component_type == 2 {
+        3
+    } else {
+        let n: u32 = read_dist(mut br, U32Coder.constant(1), U32Coder.constant(2), U32Coder.constant(3), U32Coder.constant(4))?
+        if n != 1 && n != 3 { fail Error.InvalidBox }
+        n
+    }
+    jpg.components = Vec.filled(num_components.to_u64(), JPEGComponent {})
+    if component_type == 3 {
+        for c in mut jpg.components {
+            c.id = br.read(8)?.to_u32()
+        }
+    } else if component_type == 0 {
+        jpg.components[0].id = 1
+    } else if component_type == 2 {
+        let cr: u8 = 'R'
+        let cg: u8 = 'G'
+        let cb: u8 = 'B'
+        jpg.components[0].id = cr.to_u32()
+        jpg.components[1].id = cg.to_u32()
+        jpg.components[2].id = cb.to_u32()
+    } else {
+        jpg.components[0].id = 1
+        jpg.components[1].id = 2
+        jpg.components[2].id = 3
+    }
+    let used_tables: u32 = 0
+    for i in 0..jpg.components.len() {
+        let qidx: u32 = br.read(2)?.to_u32()
+        if qidx >= jpg.quant.len().to_u32() { fail Error.InvalidBox }
+        jpg.components[i].quant_idx = qidx
+        used_tables = used_tables | (1u32 << qidx)
+    }
+    for i in 0..jpg.quant.len() {
+        if (used_tables & (1u32 << i.to_u32())) != 0 { continue }
+        if i == 0 { fail Error.InvalidBox }
+        for k in 0..64u64 {
+            if jpg.quant[i].values[k] != jpg.quant[i - 1].values[k] { fail Error.InvalidBox }
+        }
+    }
+
+    let num_huff: u32 = read_dist(mut br, U32Coder.constant(4), U32Coder.bits_offset(3, 2), U32Coder.bits_offset(4, 10), U32Coder.bits_offset(6, 26))?
+    for _ in 0..num_huff.to_u64() {
+        let is_ac: bool = br.read(1)? != 0
+        let id: u32 = br.read(2)?.to_u32()
+        let is_last: bool = br.read(1)? != 0
+        let ac_flag: u32 = if is_ac { 1 } else { 0 }
+        let hc: JPEGHuffmanCode = JPEGHuffmanCode { counts: [0; 17], values: [0; 257], slot_id: ((ac_flag << 4) | id).to_i32(), is_last }
+        let num_symbols: u64 = 0
+        for i in 0..17u64 {
+            hc.counts[i] = read_dist(mut br, U32Coder.constant(0), U32Coder.constant(1), U32Coder.bits_offset(3, 2), U32Coder.bits(8))?
+            num_symbols += hc.counts[i].to_u64()
+        }
+        if num_symbols > 0 {
+            if num_symbols > JPEG_HUFFMAN_ALPHABET_SIZE + 1 { fail Error.InvalidBox }
+            let value_slots: [u64; 5] = [0, 0, 0, 0, 0]
+            for i in 0..num_symbols {
+                let v: u32 = read_dist(mut br, U32Coder.bits(2), U32Coder.bits_offset(2, 4), U32Coder.bits_offset(4, 8), U32Coder.bits_offset(8, 1))?
+                hc.values[i] = v
+                value_slots[v >> 6] |= 1u64 << (v & 63)
+            }
+            if hc.values[num_symbols - 1] != 256 { fail Error.InvalidBox }
+            if value_slots[4] != 1 { fail Error.InvalidBox }
+            let num_values: u64 = 1 + popcount64(value_slots[0]) + popcount64(value_slots[1]) + popcount64(value_slots[2]) + popcount64(value_slots[3])
+            if num_values != num_symbols { fail Error.InvalidBox }
+            if !is_ac {
+                let only_dc: bool = ((value_slots[0] >> JPEG_DC_ALPHABET_SIZE.to_u32()) | value_slots[1] | value_slots[2] | value_slots[3]) == 0
+                if !only_dc { fail Error.InvalidBox }
+            }
+        }
+        jpg.huffman_code.push(hc)
+    }
+
+    for _ in 0..info.num_scans {
+        let nc: u32 = read_dist(mut br, U32Coder.constant(1), U32Coder.constant(2), U32Coder.constant(3), U32Coder.constant(4))?
+        if nc >= 4 { fail Error.InvalidBox }
+        let scan: JPEGScanInfo = JPEGScanInfo { num_components: nc }
+        scan.Ss = br.read(6)?.to_u32()
+        scan.Se = br.read(6)?.to_u32()
+        scan.Al = br.read(4)?.to_u32()
+        scan.Ah = br.read(4)?.to_u32()
+        for i in 0..nc.to_u64() {
+            let comp_idx: u32 = br.read(2)?.to_u32()
+            if comp_idx >= jpg.components.len().to_u32() { fail Error.InvalidBox }
+            let ac: u32 = br.read(2)?.to_u32()
+            let dc: u32 = br.read(2)?.to_u32()
+            scan.components[i] = JPEGComponentScanInfo { comp_idx, dc_tbl_idx: dc, ac_tbl_idx: ac }
+        }
+        scan.last_needed_pass = read_dist(mut br, U32Coder.constant(0), U32Coder.constant(1), U32Coder.constant(2), U32Coder.bits_offset(3, 3))?
+        jpg.scan_info.push(scan)
+    }
+
+    if info.has_dri {
+        jpg.restart_interval = br.read(16)?.to_u32()
+    }
+
+    for s in 0..jpg.scan_info.len() {
+        let num_reset_points: u32 = read_dist(mut br, U32Coder.constant(0), U32Coder.bits_offset(2, 1), U32Coder.bits_offset(4, 4), U32Coder.bits_offset(16, 20))?
+        let last_block_idx: i64 = -1
+        for _ in 0..num_reset_points.to_u64() {
+            let delta: u32 = read_dist(mut br, U32Coder.constant(0), U32Coder.bits_offset(3, 1), U32Coder.bits_offset(5, 9), U32Coder.bits_offset(28, 41))?
+            let block_idx: i64 = delta.to_i64() + last_block_idx + 1
+            if block_idx >= (3 << 26) { fail Error.InvalidBox }
+            jpg.scan_info[s].reset_points.push(block_idx.to_u32())
+            last_block_idx = block_idx
+        }
+        let num_extra_zero_runs: u32 = read_dist(mut br, U32Coder.constant(0), U32Coder.bits_offset(2, 1), U32Coder.bits_offset(4, 4), U32Coder.bits_offset(16, 20))?
+        let last_ez: i64 = -1
+        for _ in 0..num_extra_zero_runs.to_u64() {
+            let ez: u32 = read_dist(mut br, U32Coder.constant(1), U32Coder.bits_offset(2, 2), U32Coder.bits_offset(4, 5), U32Coder.bits_offset(8, 20))?
+            let delta: u32 = read_dist(mut br, U32Coder.constant(0), U32Coder.bits_offset(3, 1), U32Coder.bits_offset(5, 9), U32Coder.bits_offset(28, 41))?
+            let block_idx: i64 = delta.to_i64() + last_ez + 1
+            if ez > 4 { fail Error.InvalidBox }
+            if block_idx > (3 << 26) { fail Error.InvalidBox }
+            jpg.scan_info[s].extra_zero_runs.push(ExtraZeroRunInfo { block_idx: block_idx.to_u32(), num_extra_zero_runs: ez })
+            last_ez = block_idx
+        }
+    }
+
+    let inter_sizes: Vec<u32> = Vec.with_capacity(info.num_intermarker)
+    for _ in 0..info.num_intermarker {
+        inter_sizes.push(br.read(16)?.to_u32())
+    }
+    let tail_data_len: u32 = read_dist(mut br, U32Coder.constant(0), U32Coder.bits_offset(8, 1), U32Coder.bits_offset(16, 257), U32Coder.bits_offset(22, 65793))?
+    jpg.has_zero_padding_bit = br.read(1)? != 0
+    if jpg.has_zero_padding_bit {
+        let nbit: u32 = br.read(24)?.to_u32()
+        for _ in 0..nbit.to_u64() {
+            jpg.padding_bits.push(br.read(1)?.to_u8())
+        }
+    }
+    br.jump_to_byte_boundary()?
+    let consumed: u64 = br.total_bits_read() / 8
+    for sz in inter_sizes {
+        jpg.inter_marker_data.push(Vec.filled(sz.to_u64(), 0))
+    }
+    jpg.tail_data = Vec.filled(tail_data_len.to_u64(), 0)
+    (jpg, consumed)
+}
+
+/// Decodes a `jbrd` box: the bundle fields, then the Brotli-compressed APP/COM/inter-marker/tail
+/// data. Port of libjxl `jpeg::DecodeJPEGData` in lib/jxl/jpeg/dec_jpeg_data.cc.
+pub fn decode_jpeg_data(encoded: [u8]) -> JPEGData fails { Error } {
+    let (jpg, consumed) = read_jpeg_data_bundle(encoded)?
+    if consumed > encoded.len() { fail Error.InvalidBox }
+    let stream: [u8] = encoded[consumed..encoded.len()]
+    let total_data: u64 = jpeg_compressed_size(jpg)
+    let decompressed: Vec<u8> = try {
+        brotli.decompress(stream, total_data)?
+    } catch {
+        e => fail Error.InvalidBox
+    }
+    if decompressed.len() != total_data { fail Error.InvalidBox }
+
+    let pos: u64 = 0
+    // APP markers: only unknown ones store their payload in the brotli stream; known ones
+    // (ICC / Exif / XMP) are reconstructed from their tag and the image metadata.
+    for i in 0..jpg.app_data.len() {
+        if jpg.app_marker_type[i] is .Unknown {
+            let len: u64 = jpg.app_data[i].len()
+            if pos + len > decompressed.len() { fail Error.InvalidBox }
+            std.slice.copy_from(mut jpg.app_data[i].view_of_mut(), decompressed[pos..pos + len])
+            pos += len
+            if jpg.app_data[i][1].to_u64() * 256 + jpg.app_data[i][2].to_u64() + 1 != len {
+                fail Error.InvalidBox
+            }
+        }
+    }
+    for i in 0..jpg.com_data.len() {
+        let len: u64 = jpg.com_data[i].len()
+        if pos + len > decompressed.len() { fail Error.InvalidBox }
+        std.slice.copy_from(mut jpg.com_data[i].view_of_mut(), decompressed[pos..pos + len])
+        pos += len
+        if jpg.com_data[i][1].to_u64() * 256 + jpg.com_data[i][2].to_u64() + 1 != len {
+            fail Error.InvalidBox
+        }
+    }
+    for i in 0..jpg.inter_marker_data.len() {
+        let len: u64 = jpg.inter_marker_data[i].len()
+        if pos + len > decompressed.len() { fail Error.InvalidBox }
+        std.slice.copy_from(mut jpg.inter_marker_data[i].view_of_mut(), decompressed[pos..pos + len])
+        pos += len
+    }
+    let tail_len: u64 = jpg.tail_data.len()
+    if pos + tail_len != decompressed.len() { fail Error.InvalidBox }
+    std.slice.copy_from(mut jpg.tail_data.view_of_mut(), decompressed[pos..pos + tail_len])
+    pos += tail_len
+
+    // Fill the fixed parts of the known APP markers.
+    let num_icc: u64 = 0
+    for i in 0..jpg.app_data.len() {
+        if !(jpg.app_marker_type[i] is .Unknown) {
+            let size: u64 = jpg.app_data[i].len()
+            if size < 3 { fail Error.InvalidBox }
+            jpg.app_data[i][1] = ((size - 1) >> 8).to_u8()
+            jpg.app_data[i][2] = ((size - 1) & 0xFF).to_u8()
+            if jpg.app_marker_type[i] is .Icc {
+                if size < 17 { fail Error.InvalidBox }
+                jpg.app_data[i][0] = 0xE2
+                for k in 0..12u64 { jpg.app_data[i][3 + k] = JPEG_ICC_PROFILE_TAG[k] }
+                num_icc += 1
+                jpg.app_data[i][15] = num_icc.to_u8()
+            }
+        }
+    }
+    for i in 0..jpg.app_data.len() {
+        if jpg.app_marker_type[i] is .Icc {
+            jpg.app_data[i][16] = num_icc.to_u8()
+        }
+        if jpg.app_marker_type[i] is .Exif {
+            if jpg.app_data[i].len() < 3 + 6 { fail Error.InvalidBox }
+            jpg.app_data[i][0] = 0xE1
+            for k in 0..6u64 { jpg.app_data[i][3 + k] = JPEG_EXIF_TAG[k] }
+        }
+        if jpg.app_marker_type[i] is .Xmp {
+            if jpg.app_data[i].len() < 3 + 29 { fail Error.InvalidBox }
+            jpg.app_data[i][0] = 0xE1
+            for k in 0..29u64 { jpg.app_data[i][3 + k] = JPEG_XMP_TAG[k] }
+        }
+    }
+
+    // Validate that the DHT markers define tables before they are used by scans.
+    let dht_index: u64 = 0
+    let scan_index: u64 = 0
+    let is_progressive: bool = false
+    let ac_ok: [bool; 4] = [false, false, false, false]
+    let dc_ok: [bool; 4] = [false, false, false, false]
+    for marker in jpg.marker_order {
+        if marker == 0xC2 {
+            is_progressive = true
+        } else if marker == 0xC4 {
+            while dht_index < jpg.huffman_code.len() {
+                let huff: JPEGHuffmanCode = jpg.huffman_code[dht_index]
+                dht_index += 1
+                let index: u64 = huff.slot_id.to_u64()
+                if (index & 0x10) != 0 {
+                    ac_ok[index - 0x10] = true
+                } else {
+                    dc_ok[index] = true
+                }
+                if huff.is_last { break }
+            }
+        } else if marker == 0xDA {
+            let si: JPEGScanInfo = jpg.scan_info[scan_index]
+            scan_index += 1
+            for i in 0..si.num_components.to_u64() {
+                let csi: JPEGComponentScanInfo = si.components[i]
+                let dc_tbl_idx: u64 = csi.dc_tbl_idx.to_u64()
+                let ac_tbl_idx: u64 = csi.ac_tbl_idx.to_u64()
+                let want_dc: bool = !is_progressive || (si.Ss == 0)
+                if want_dc && !dc_ok[dc_tbl_idx] { fail Error.InvalidBox }
+                let want_ac: bool = !is_progressive || (si.Ss != 0) || (si.Se != 0)
+                if want_ac && !ac_ok[ac_tbl_idx] { fail Error.InvalidBox }
+            }
+        }
+    }
+    jpg
+}
+
+priv fn popcount64(v: u64) -> u64 {
+    let x: u64 = v
+    let count: u64 = 0
+    while x != 0 {
+        x = x & (x - 1)
+        count += 1
+    }
+    count
+}
+
+/// Total number of uncompressed bytes the Brotli stream of `jbrd` must produce.
+priv fn jpeg_compressed_size(jpg: JPEGData) -> u64 {
+    let total: u64 = 0
+    for i in 0..jpg.app_data.len() {
+        if jpg.app_marker_type[i] is .Unknown {
+            total += jpg.app_data[i].len()
+        }
+    }
+    for c in jpg.com_data { total += c.len() }
+    for d in jpg.inter_marker_data { total += d.len() }
+    total += jpg.tail_data.len()
+    total
+}

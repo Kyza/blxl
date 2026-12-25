@@ -33,6 +33,17 @@ pub fn HfMetadata.new(fh: FrameHeader) -> HfMetadata {
 /// Decodes the VarDCT LF stream of one LF group and writes the LF coefficients (f32) and the
 /// quant_lf map.
 pub fn decode_vardct_lf_group(group: u64, fh: FrameHeader, metadata: ImageMetadata, global_tree: Option<Tree>, color_correlation: ColorCorrelationParams, quant_params: QuantizerParams, lf_quant: LfQuantFactors, bctx: BlockContextMap, mut lf: Vec<ImageF32>, mut quant_lf: ImageI32, mut br: BitReader) -> () fails { Error } {
+    decode_vardct_lf_group_impl(group, fh, metadata, global_tree, color_correlation, quant_params, lf_quant, bctx, mut lf, mut quant_lf, mut br, false)?
+}
+
+/// Like `decode_vardct_lf_group`, but for JPEG reconstruction: stores raw quantized LF values
+/// (scaled by the LF extra precision only, libjxl `ClearDCMul` + `DequantDC` in JPEG mode)
+/// instead of dequantized DC coefficients.
+pub fn decode_vardct_lf_group_jpeg(group: u64, fh: FrameHeader, metadata: ImageMetadata, global_tree: Option<Tree>, color_correlation: ColorCorrelationParams, quant_params: QuantizerParams, lf_quant: LfQuantFactors, bctx: BlockContextMap, mut lf: Vec<ImageF32>, mut quant_lf: ImageI32, mut br: BitReader) -> () fails { Error } {
+    decode_vardct_lf_group_impl(group, fh, metadata, global_tree, color_correlation, quant_params, lf_quant, bctx, mut lf, mut quant_lf, mut br, true)?
+}
+
+priv fn decode_vardct_lf_group_impl(group: u64, fh: FrameHeader, metadata: ImageMetadata, global_tree: Option<Tree>, color_correlation: ColorCorrelationParams, quant_params: QuantizerParams, lf_quant: LfQuantFactors, bctx: BlockContextMap, mut lf: Vec<ImageF32>, mut quant_lf: ImageI32, mut br: BitReader, jpeg_dc: bool) -> () fails { Error } {
     let extra_precision: u64 = br.read(2)?
     let mul: f32 = 1.0 / (1u32 << extra_precision.to_u32()).to_f32()
     let stream_id: u64 = 1 + group
@@ -63,7 +74,32 @@ pub fn decode_vardct_lf_group(group: u64, fh: FrameHeader, metadata: ImageMetada
     ]
 
     let (bw, _bh) = fh.size_blocks()
-    if fh.is444() {
+    if jpeg_dc {
+        if fh.is444() {
+            for y in 0..r.height {
+                for x in 0..r.width {
+                    let dst: u64 = (r.origin_y + y) * bw + (r.origin_x + x)
+                    lf[1].data[dst] = buffers[0].data[y * buffers[0].width + x].to_f32() * mul
+                    lf[0].data[dst] = buffers[1].data[y * buffers[1].width + x].to_f32() * mul
+                    lf[2].data[dst] = buffers[2].data[y * buffers[2].width + x].to_f32() * mul
+                }
+            }
+        } else {
+            let hs: [u64; 3] = [hs0, hs1, hs2]
+            let vs: [u64; 3] = [vs0, vs1, vs2]
+            for c in 0..3 {
+                let cw: u64 = r.width >> hs[c]
+                let chh: u64 = r.height >> vs[c]
+                let src_idx: u64 = if c < 2 { c ^ 1 } else { c }
+                for y in 0..chh {
+                    for x in 0..cw {
+                        let dst: u64 = (r.origin_y + y) * bw + (r.origin_x + x)
+                        lf[c].data[dst] = buffers[src_idx].data[y * buffers[src_idx].width + x].to_f32() * mul
+                    }
+                }
+            }
+        }
+    } else if fh.is444() {
         let fac_x: f32 = lf_factors[0] * mul
         let fac_y: f32 = lf_factors[1] * mul
         let fac_b: f32 = lf_factors[2] * mul

@@ -1,0 +1,209 @@
+namespace jxl
+
+// Lossless JPEG reconstruction tests against the corpus `jbrd` files.
+// Reference bytes are produced by /usr/sbin/djxl <in.jxl> <out.jpg> (libjxl v0.13.0).
+
+priv fn jpeg_recon_testdata_path(rel: str) -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = Vec.new()
+    candidates.push("testdata")
+    candidates.push("../testdata")
+    candidates.push("../../testdata")
+    for i in 0..candidates.len() {
+        let candidate: str = candidates[i].clone()
+        let path: str = std.path.join(candidate, rel)
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if exists { return path }
+    }
+    rel.clone()
+}
+
+priv fn read_jpeg_recon_corpus(rel: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let path: str = jpeg_recon_testdata_path(rel)
+    try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn same_jpeg_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv const CORPUS_JBRD_FILES: [str; 8] = [
+    "corpus/jxl/features/3x3_jpeg_recompression.jxl",
+    "corpus/jxl/edge-cases/multiple_lf_420.jxl",
+    "corpus/jxl/conformance/cafe.jxl",
+    "corpus/jxl/conformance/cafe_5.jxl",
+    "corpus/jxl/conformance/bench_oriented_brg.jxl",
+    "corpus/jxl/conformance/bench_oriented_brg_5.jxl",
+    "corpus/jxl/conformance/grayscale_jpeg.jxl",
+    "corpus/jxl/conformance/grayscale_jpeg_5.jxl",
+]
+
+priv const CORPUS_JBRD_LENGTHS: [u64; 8] = [332, 33148, 436641, 436641, 218481, 218481, 9218, 9218]
+
+priv const CORPUS_JBRD_SHA256: [str; 8] = [
+    "cc539ed96e81e890cf7e582cdac11ea3580bc15eba2f1ab4ab31a809e9c1381b",
+    "43281d66b7038bfd7777353aedea3ce1f363452e8257df6ef8ec91406f472caa",
+    "b6f6e4f820ac69234184434e5b77156401fb782bb46b96e26255ff51be1ec290",
+    "b6f6e4f820ac69234184434e5b77156401fb782bb46b96e26255ff51be1ec290",
+    "cad665c67d74e3e5cf775ef618c73b0e70dfece33db7dbe0130bc889f2214e1b",
+    "cad665c67d74e3e5cf775ef618c73b0e70dfece33db7dbe0130bc889f2214e1b",
+    "a170600cc02b2b029dc79c5ee72dbf9107e8de5a64f1d8b1732c759e09a3d41d",
+    "a170600cc02b2b029dc79c5ee72dbf9107e8de5a64f1d8b1732c759e09a3d41d",
+]
+
+test "jbrd reconstruction matches reference djxl byte for byte on corpus files" {
+    provide { std.sys.SystemFs } {
+        for i in 0..CORPUS_JBRD_FILES.len() {
+            let path: str = jpeg_recon_testdata_path(CORPUS_JBRD_FILES[i])
+            let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+            if !exists {
+                let _ = dbg("skipping jbrd corpus test: corpus file not fetched: ${path}")
+                continue
+            }
+            let data: Vec<u8> = std.sys.Fs.read(path)?
+            let file: File = parse_jxl_file(data.view_of())?
+            assert file.jbrd.len() > 0
+            let out: Vec<u8> = reconstruct_jpeg_file(file)?
+            assert out.len() == CORPUS_JBRD_LENGTHS[i]
+            assert out[0] == 0xFF && out[1] == 0xD8
+            let digest: str = std.enc.hex_str(std.crypto.sha256(out.view_of()))
+            assert digest == CORPUS_JBRD_SHA256[i]
+        }
+    }
+}
+
+test "jbrd reconstruction writes progressive JPEG scans" {
+    // 32x32 progressive JPEG (PIL, optimize=True, restart_marker_blocks=2) compressed by
+    // reference `/usr/sbin/cjxl`; `/usr/sbin/djxl -J` produces the expected bytes below.
+    let data: Vec<u8> = std.text.from_hex(PROG_RST_JXL_HEX) ?? Vec.new()
+    assert data.len() == 780
+    let file: File = parse_jxl_file(data.view_of())?
+    let out: Vec<u8> = reconstruct_jpeg_file(file)?
+    assert out.len() == 911
+    assert std.enc.hex_str(std.crypto.sha256(out.view_of())) == "5d9f0b4382639c02649626d6c21fb7ed7fad42b8cfbdef45e80a0549d89954c0"
+    let saw_sof2: bool = false
+    for i in 0..out.len() - 1 {
+        if out[i] == 0xFF && out[i + 1] == 0xC2 { saw_sof2 = true }
+    }
+    assert saw_sof2
+}
+
+priv const PROG_RST_JXL_HEX: str = "0000000c4a584c200d0a870a00000014667479706a786c20000000006a786c20000000116a786c7000000000ff0a474024000000ec6a627264c06d1308a2d3088dd0088dd0084d23344223b40c088050a304240100000091ff2b180100000046f2ff092601000000c834c8ff4b0200000002fe5f102601000000210f620ef37f821100000080380cfd9f2052420100009039c830030d260e35e4a0c3febf6012000000408398c3fcbf04d22400002030071966a0c1861b72e8417fff3f898c4a29000032619061861a6cc0417f1f68d881071f6ee8e1ff170002804882a0100020f8030c08fe80028c5f0080e00f01100020804080e0873020f8210a087e080001000000000000000b0880e000104a4649460001010000010001000003000001ef6a786c7080000001e05b02100070070e6e0c6c0e6efeff0e80800150686cec060000500000003f0000000000000000014b12a788bb793da06ccee10728144a490a0a0af39103f6181b2fc6c8c8ebc518691633ff2633b165595c460b78d0629c84762d45773921e02b11702759fb810ab727770288610e9325f415559c5ba5dde0ba2a7aaca5817c7a020dc21da09960561bc0f48f0a392bae6fb1f40243138327dc913dbc039193227556b3e45740ed4746b680e28ee0c0090000000000402105920048ba8b176f6e463aea063458d600fc2537061361f03a403c617b7af16beb85f187c33de7860def328a3ac3722d15956985aca1c15f16b000df4bd520fad4614a1b6879be9936f0f7fd188c1614aa2118829bb217c396549059b8a844341d320cf067be2d6722ef4c8896b290245bc9139afddd4d7d236422b388224cabbc461b1ef4044ea06dd97e72078bfcf3a4fc9ddcb05cbf24aa1b139835bb26c3cd67b7f3f5832756a92290e53149624f5b6370660cb90625dea628c77dce26ddb2c3d18c189604d340218182e643ff2b76add85ab6931546c291870041486bed1a93a35e0e33f07715553ebdf9114b41ddcb6d186818441ca6fb9f05a4fb72381cb7d5469af479ffbaffce31609c1b93a66906e1e7b4da66ce05493d750deee024d6bc1e79ce3ac1f81600"
+
+test "jbrd reconstruction restores ICC and XMP metadata" {
+    // 16x16 JPEG with a standard sRGB ICC profile and XMP packet, compressed by reference
+    // `/usr/sbin/cjxl`; `/usr/sbin/djxl -J` produces the expected bytes below.
+    let data: Vec<u8> = std.text.from_hex(META_JXL_HEX) ?? Vec.new()
+    assert data.len() == 1126
+    let file: File = parse_jxl_file(data.view_of())?
+    assert file.codestream.len() > 0 && file.xmp.len() > 0
+    let out: Vec<u8> = reconstruct_jpeg_file(file)?
+    assert out.len() == 1545
+    assert std.enc.hex_str(std.crypto.sha256(out.view_of())) == "412eddf8effba36241e80fb5d67c060e715f8acfd3aa2b22788bc17e07c488b8"
+    let saw_icc: bool = false
+    let saw_xmp: bool = false
+    for i in 0..out.len() - 12 {
+        if out[i] == 'I' && out[i + 1] == 'C' && out[i + 2] == 'C' && out[i + 3] == '_' { saw_icc = true }
+    }
+    let xmp_tag: str = "http://ns.adobe.com/xap/1.0/"
+    for i in 0..out.len() - xmp_tag.len() {
+        if std.text.from_utf8_lossy(out.view_of()[i..i + xmp_tag.len()]) == xmp_tag { saw_xmp = true }
+    }
+    assert saw_icc
+    assert saw_xmp
+}
+
+priv const META_JXL_HEX: str = "0000000c4a584c200d0a870a00000014667479706a786c20000000006a786c20000000ff6a786c7000000000ff0a4340086f0d669030162c284c1ca4403cb60407e70d805fab303f6b9a810651d686186039e697c7b27fa711c18244969829eb5e992947b4c6de9256ab35f496c3b1375e7bb30300807fd49a260d596d2f5c0000000000000000000000802b530100f03475998c32ec8ccc897850584d32e9b74907b83215000000789aba4c163ac6f91e1c3ea15969f288a4cf0f56a7e541a3b4586466c43ecb834cbfbd66047ef3f6efdffcc5bf13d22f94fffeed0df3dfbfbe22751c02d4e1de82589c3ab51096f4a35f02b16de0c45ec8ad0783cb54281a0d22ef493719338368653b444a1b504146bb38ca8d63d620996aacd1a01f0e000001e66a627264c050dc3680200842cb8000b040405c02a1468190ab4a000040c851d982a138ff27888c11ca38a714b41f214398a50e32cc40e90e35581f329c7ccc80430e2a2c72d0b003db470dfdfb23cb1c76dc8186a2fb5f8c71c624976cf2c928a73c33cd35db7c33ce390b3d34d1451b7d34d2494b3d35d5555b7d35d6598b3d36d9659b7d36da69cb3d37dd75db7d37de790b3e38e1851b7e38e289472ef9e494576ef9e598671ebae8a3935ebae9a7a39e7aecb2cf4e7bedb6df8e7beec10b3f3cf1c51b7f3cf2c9472ffdf4d4576ffdf5d8670f7ef8e28f4f7ef9e69f8f7efaf0c72ffffcf4d76ffffdf8e7ffaf60aaaa040040c851d982a138ff2f8884524659a71489f18090cda841864975a0a17ab0e1dc438e1950900f1a72d06107361659e6a8dfedc38e1b5ad11f7966f04986f7bf18e38c4b36f9649453a6b9669b6fc63967a18726ba68a38f463a69a9a7a6ba6aabafc63a6bb1c726bb6cb3cf463b6db9e7a6bb6ebbefc63befc0051f9cf0c20d3f1cf1c423977c72ca2bb7fc72cc330f5df4d1492fddf4d3514f3d76d967a7bd76db6fc73df7e0851f9ef8e28d3f1ef9e4a3977e7aeaabb7fe7aecb30f5ffcf1c92fdffcf3d14f3f7ef9e7a7bf7efbefc73fff7f811f00a82c000b0880e000104a46494600010100000100010000030000009262726f62786d6c201be2000064dc5cea3ca35113639dd03ce1f7a7871c80b6050512d482e2d3216d3bd8d1d3cd15b1182c2ac3a1bc9cc32ff9f1afcd171af3afa8f629b0afcc0d531b065aee54b833b6eaec541438c57168af8b044018660c6ef0fcfbe53fd8cf03641224304d516adebb6aa4883924a68876e0297246edcae72571e82731347973c66a89b98906000000cf6a786c7080000001e05b021000f0020c640c640c64feff0e80c8040085c6c66e000000050000f0030000000000000010b02451641c3b21cd1d0620a4c006146cf439322a2a46c5e0e1eee23124d433000464bf0e3e0bc907269a6cca092066d19d00e07b9df6d2c39155ace5722f54fff6942203924d06fc7c87f91ddae0bc1bddbb62511d9448206a0917d2d9aaf88c356f0ed4fbd8c5135a1a000000000040492235c12ebce65b206c807cb97b0e4d81383fdf788873cd2d78c9dc3d87a640e4ee3934052277cfa12910"
+
+test "jbrd reconstruction matches live reference djxl when available" {
+    provide { std.sys.Host } {
+        let ref_path: str = "/usr/sbin/djxl"
+        let has_ref: bool = try { std.sys.Fs.exists(ref_path)? } catch { std.sys.IoError { .. } => false }
+        if !has_ref {
+            let _ = dbg("skipping live reference djxl comparison: ${ref_path} not found")
+            return
+        }
+        for i in 0..CORPUS_JBRD_FILES.len() {
+            let path: str = jpeg_recon_testdata_path(CORPUS_JBRD_FILES[i])
+            let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+            if !exists { continue }
+            let data: Vec<u8> = std.sys.Fs.read(path)?
+            let file: File = parse_jxl_file(data.view_of())?
+            let ours: Vec<u8> = reconstruct_jpeg_file(file)?
+            let tmp_dir: str = match std.sys.Env.var("TMPDIR") {
+                .Some(v) => v,
+                .None => ".",
+            }
+            let tmp: str = std.path.join(tmp_dir, "blxl_jbrd_ref_${i}.jpg")
+            let cmd: std.sys.Command = std.sys.command(ref_path)
+            std.sys.arg(mut cmd, "-J")
+            std.sys.arg(mut cmd, path)
+            std.sys.arg(mut cmd, tmp)
+            let out: std.sys.Output = std.sys.Process.run(cmd)?
+            assert out.status is .Code { code: 0 }
+            let ref_bytes: Vec<u8> = std.sys.Fs.read(tmp)?
+            std.sys.Fs.remove(tmp)?
+            assert same_jpeg_bytes(ref_bytes.view_of(), ours.view_of())
+        }
+    }
+}
+
+test "jbrd reconstruction errors when the file has no jbrd box" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read(jpeg_recon_testdata_path("gradient_lossless.jxl"))?
+        let file: File = parse_jxl_file(data.view_of())?
+        assert file.jbrd.len() == 0
+        let res: Result<Vec<u8>, Error> = try reconstruct_jpeg_file(file)
+        assert res is .Err
+    }
+}
+
+test "streaming decoder emits JpegReconstruction and reconstructs from jbrd" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let data_opt: Option<Vec<u8>> = read_jpeg_recon_corpus("corpus/jxl/features/3x3_jpeg_recompression.jxl")
+        if data_opt is .None { return }
+        let data: Vec<u8> = data_opt ?? Vec.new()
+        let file: File = parse_jxl_file(data.view_of())?
+        let direct: Vec<u8> = reconstruct_jpeg_file(file)?
+
+        let dec: Decoder = Decoder.new()
+        dec.subscribe_events(EVENT_BASIC_INFO | EVENT_COLOR_ENCODING | EVENT_JPEG_RECONSTRUCTION | EVENT_FRAME | EVENT_FULL_IMAGE)
+        let statuses: Vec<DecoderStatus> = Vec.new()
+        let pos: u64 = 0
+        while pos < data.len() {
+            let end: u64 = if pos + 7 < data.len() { pos + 7 } else { data.len() }
+            dec.set_input(data.view_of()[pos..end])
+            pos = end
+            let st: DecoderStatus = dec.process_input()
+            statuses.push(st)
+            if st is .Success || st is .Error { break }
+        }
+        if !statuses.contains(DecoderStatus.Success) {
+            dec.close_input()
+            statuses.push(dec.process_input())
+        }
+        let saw_jpeg: bool = statuses.contains(DecoderStatus.JpegReconstruction)
+        assert saw_jpeg
+        assert statuses.contains(DecoderStatus.BasicInfo)
+        let recon_opt: Option<Vec<u8>> = dec.get_jpeg_reconstruction()
+        assert recon_opt is .Some
+        let recon: Vec<u8> = recon_opt ?? Vec.new()
+        assert same_jpeg_bytes(recon.view_of(), direct.view_of())
+
+        let plain_opt: Option<Vec<u8>> = read_jpeg_recon_corpus("gradient_lossless.jxl")
+        if plain_opt is .Some {
+            let plain: Vec<u8> = plain_opt ?? Vec.new()
+            let dec2: Decoder = Decoder.new()
+            dec2.subscribe_events(EVENT_JPEG_RECONSTRUCTION)
+            dec2.set_input(plain.view_of())
+            dec2.close_input()
+            let st2: DecoderStatus = dec2.process_input()
+            let saw_plain_jpeg: bool = st2 is .JpegReconstruction
+            assert !saw_plain_jpeg
+            assert dec2.get_jpeg_reconstruction() is .None
+        }
+    }
+}

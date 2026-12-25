@@ -18,6 +18,7 @@ namespace jxl
 //     JXL_DEC_BASIC_INFO         -> DecoderStatus.BasicInfo      (EVENT_BASIC_INFO)
 //     JXL_DEC_COLOR_ENCODING     -> DecoderStatus.ColorEncoding  (EVENT_COLOR_ENCODING)
 //     JXL_DEC_PREVIEW_IMAGE      -> DecoderStatus.PreviewImage   (EVENT_PREVIEW_IMAGE)
+//     JXL_DEC_JPEG_RECONSTRUCTION -> DecoderStatus.JpegReconstruction (EVENT_JPEG_RECONSTRUCTION)
 //     JXL_DEC_FRAME              -> DecoderStatus.Frame          (EVENT_FRAME, one per visible frame)
 //     JXL_DEC_FULL_IMAGE         -> DecoderStatus.FullImage      (EVENT_FULL_IMAGE)
 //     JXL_DEC_BOX                -> DecoderStatus.Box            (EVENT_BOX, one per container box)
@@ -27,7 +28,7 @@ namespace jxl
 //     JXL_DEC_NEED_PREVIEW_OUT_BUFFER, JXL_DEC_NEED_IMAGE_OUT_BUFFER,
 //     JXL_DEC_BOX_NEED_MORE_OUTPUT (buffers are decoder-owned; getters and
 //     `decode_codestream_f32_with_callback` replace caller output buffers),
-//     JXL_DEC_JPEG_NEED_MORE_OUTPUT, JXL_DEC_JPEG_RECONSTRUCTION (no JPEG reconstruction).
+//     JXL_DEC_JPEG_NEED_MORE_OUTPUT.
 //
 // Box events: boxes are parsed up front by `parse_jxl_file_partial`, so after the container is
 // parsed every parsed container box is announced in file order before BasicInfo as a BOX event
@@ -61,6 +62,7 @@ pub enum DecoderStatus {
     BasicInfo,
     ColorEncoding,
     PreviewImage,
+    JpegReconstruction,
     Frame,
     FullImage,
     /// The header of the next container box is available (`get_box_*`).
@@ -79,7 +81,7 @@ pub const EVENT_COLOR_ENCODING: u64 = 0x100
 pub const EVENT_PREVIEW_IMAGE: u64 = 0x200
 pub const EVENT_FRAME: u64 = 0x400
 pub const EVENT_FULL_IMAGE: u64 = 0x1000
-/// Accepted in masks but never emitted (no JPEG reconstruction).
+/// Emitted when the input's `jbrd` box is present (libjxl `JXL_DEC_JPEG_RECONSTRUCTION`).
 pub const EVENT_JPEG_RECONSTRUCTION: u64 = 0x2000
 pub const EVENT_BOX: u64 = 0x4000
 pub const EVENT_FRAME_PROGRESSION: u64 = 0x8000
@@ -98,6 +100,7 @@ pub struct Decoder {
     announced_basic: bool,
     announced_color: bool,
     announced_preview: bool,
+    announced_jpeg_reconstruction: bool,
     announced_frame: bool,
     announced_full: bool,
     /// Parsed container boxes (empty for a bare codestream).
@@ -110,6 +113,9 @@ pub struct Decoder {
     current_box: Option<BoxInfo>,
     preview: Option<DecodedImageF32>,
     image: Option<DecodedImageF32>,
+    jbrd: Vec<u8>,
+    exif: Vec<u8>,
+    xmp: Vec<u8>,
     /// Stack of pending informative events (popped from the end, pushed in reverse order).
     pending: Vec<DecoderStatus>,
     error: Option<Error>,
@@ -132,6 +138,7 @@ pub fn Decoder.new() -> Decoder {
         announced_basic: false,
         announced_color: false,
         announced_preview: false,
+        announced_jpeg_reconstruction: false,
         announced_frame: false,
         announced_full: false,
         boxes: Vec.new(),
@@ -140,6 +147,9 @@ pub fn Decoder.new() -> Decoder {
         current_box: .None,
         preview: .None,
         image: .None,
+        jbrd: Vec.new(),
+        exif: Vec.new(),
+        xmp: Vec.new(),
         pending: Vec.new(),
         error: .None,
         allow_partial: false,
@@ -250,6 +260,17 @@ pub fn Decoder.get_box_content(d: Decoder) -> Option<Vec<u8>> {
     .Some(out)
 }
 
+/// Losslessly reconstructs the original JPEG when the input carries a `jbrd` box; None when
+/// unavailable.
+pub fn Decoder.get_jpeg_reconstruction(d: Decoder) -> Option<Vec<u8>> {
+    if d.jbrd.len() == 0 { return .None }
+    let res: Result<Vec<u8>, Error> = try reconstruct_jpeg_from_parts(d.codestream.view_of(), d.jbrd.view_of(), d.exif.view_of(), d.xmp.view_of())
+    match res {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
 /// The last terminal decode error, if any.
 pub fn Decoder.last_error(d: Decoder) -> Option<Error> {
     d.error
@@ -310,6 +331,14 @@ priv fn Decoder.announce_header(mut d: Decoder) {
     if !d.announced_basic && (d.events & EVENT_BASIC_INFO) != 0 {
         d.announced_basic = true
         d.queue_event(DecoderStatus.BasicInfo)
+    }
+}
+
+/// Queues JpegReconstruction once a `jbrd` box was seen and the event was subscribed to.
+priv fn Decoder.announce_jpeg_reconstruction(mut d: Decoder) {
+    if !d.announced_jpeg_reconstruction && d.jbrd.len() > 0 && (d.events & EVENT_JPEG_RECONSTRUCTION) != 0 {
+        d.announced_jpeg_reconstruction = true
+        d.queue_event(DecoderStatus.JpegReconstruction)
     }
 }
 
@@ -405,6 +434,11 @@ priv fn Decoder.sync_codestream(mut d: Decoder) -> bool {
                 d.codestream = f.codestream
             }
             d.boxes = f.boxes
+            if f.jbrd.len() != d.jbrd.len() {
+                d.jbrd = f.jbrd
+            }
+            d.exif = f.exif
+            d.xmp = f.xmp
             d.synced_len = d.raw_input.len()
             true
         },
@@ -477,6 +511,7 @@ pub fn Decoder.process_input(mut d: Decoder) -> DecoderStatus needs { std.tasks.
     if d.header is .None {
         let _ = d.ensure_header()
     }
+    d.announce_jpeg_reconstruction()
     d.announce_header()
     d.announce_boxes()
     let next: Option<DecoderStatus> = d.pop_pending()
