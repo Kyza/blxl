@@ -405,3 +405,60 @@ test "decode can disable spot colour rendering" {
         for c in 0..6u64 { assert (default_img.data[c] - rendered.data[c]).abs() < 1e-6 }
     }
 }
+
+test "decode coalescing=false returns every layer at its own size and origin" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let path: str = decoder_testdata_path("corpus/jxl/features/multiple_layers_noise_spline.jxl")
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            let _ = dbg("skipping no-coalescing test: testdata/corpus not fetched")
+            return
+        }
+        let data: Vec<u8> = std.sys.Fs.read(path)?
+        let jf: File = parse_jxl_file(data.view_of())?
+        // Default: layers are composed onto one full-canvas frame.
+        let coalesced: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions.default())?
+        assert coalesced.num_frames == 1
+        assert coalesced.width == 2048 && coalesced.height == 1152 && coalesced.channels == 4
+        // No coalescing: each layer is returned separately.
+        assert DecodeOptions.default().coalescing
+        let layers: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions { coalescing: false })?
+        assert layers.num_frames == 5
+        assert layers.frames.len() == 5
+        assert layers.width == 2048 && layers.height == 1152
+        assert layers.frames[0].width == 2048 && layers.frames[0].height == 1152
+        assert layers.frames[0].x0 == 0 && layers.frames[0].y0 == 0
+        let xs: [i64; 4] = [512, 512, 512, 1860]
+        let ys: [i64; 4] = [164, 640, 164, 950]
+        for i in 0..4u64 {
+            assert layers.frames[i + 1].width == 1024 && layers.frames[i + 1].height == 576
+            assert layers.frames[i + 1].x0 == xs[i] && layers.frames[i + 1].y0 == ys[i]
+        }
+        assert frame_pixel_count(layers, 0) == 2048 * 1152
+        assert frame_pixel_count(layers, 1) == 1024 * 576
+        assert frame_data_offset(layers, 1) == 2048 * 1152 * 4
+        assert layers.data.len() == (2048 * 1152 + 4 * 1024 * 576) * 4
+    }
+}
+
+test "decode exposes synthesized output ICC and original ICC" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let grad: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("gradient_lossless.jxl"))?
+        let jf: File = parse_jxl_file(grad.view_of())?
+        let img: DecodedImageF32 = decode_codestream_f32(jf.codestream.view_of())?
+        assert img.icc.len() == 504 && img.orig_icc.len() == 504
+        assert hex_encode(std.crypto.sha256(img.icc.view_of())) == "1406efc5429250febe778c182eb5e5168aa14b2caefcf772211a2ec2ecf31659"
+        assert hex_encode(std.crypto.sha256(img.orig_icc.view_of())) == "1406efc5429250febe778c182eb5e5168aa14b2caefcf772211a2ec2ecf31659"
+        let gray_path: str = "/home/kyza/Projects/.reference/conformance/testcases/grayscale/input.jxl"
+        let exists: bool = try { std.sys.Fs.exists(gray_path)? } catch { std.sys.IoError { .. } => false }
+        if !exists { return }
+        let gray: Vec<u8> = std.sys.Fs.read(gray_path)?
+        let gfile: File = parse_jxl_file(gray.view_of())?
+        let gimg: DecodedImageF32 = decode_codestream_f32(gfile.codestream.view_of())?
+        // XYB + embedded ICC: output falls back to linear gray, original stays embedded.
+        assert gimg.icc.len() == 328
+        assert hex_encode(std.crypto.sha256(gimg.icc.view_of())) == "57363d9ec00043fe6e3f40b1c3e0cc4676773011fd0818710fb26545002ac27d"
+        assert gimg.orig_icc.len() == 912
+        assert hex_encode(std.crypto.sha256(gimg.orig_icc.view_of())) == "3f62598dfd40d6642ca5fd962559bb6615af15448a57a3972a4089c109e62fbd"
+    }
+}

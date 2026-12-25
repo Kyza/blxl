@@ -11,6 +11,12 @@ pub struct FrameMetadata {
     pub name: Vec<u8>,
     pub duration: u32,
     pub timecode: u32,
+    /// Output width and height of this frame (canvas size when coalesced, layer size otherwise).
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    /// Layer origin in the full image, at output resolution.
+    pub x0: i64 = 0,
+    pub y0: i64 = 0,
 }
 
 /// A decoded image: interleaved 8-bit samples (1 = grayscale, 3 = RGB, 4 = RGBA).
@@ -20,8 +26,12 @@ pub struct DecodedImage {
     pub channels: u64,
     pub bit_depth: u32,
     pub data: Vec<u8>,
-    /// Embedded ICC profile, if the codestream carried one.
+    /// ICC profile for the output colour encoding (embedded when the file's
+    /// colour encoding is preserved, otherwise synthesized like libjxl's `--icc_out`).
     pub icc: Vec<u8>,
+    /// ICC profile for the file's original colour encoding (embedded when present,
+    /// otherwise synthesized like libjxl's `--orig_icc_out`).
+    pub orig_icc: Vec<u8> = Vec.new(),
     /// Per visible frame metadata, in output order.
     pub frames: Vec<FrameMetadata>,
     /// True when the first alpha extra channel is marked premultiplied (alpha_associated).
@@ -39,14 +49,41 @@ pub struct DecodedImageF32 {
     pub num_frames: u64,
     pub bit_depth: u32,
     pub data: Vec<f32>,
-    /// Embedded ICC profile, if the codestream carried one.
+    /// ICC profile for the output colour encoding (see `DecodedImage.icc`).
     pub icc: Vec<u8>,
+    /// ICC profile for the file's original colour encoding (see `DecodedImage.orig_icc`).
+    pub orig_icc: Vec<u8> = Vec.new(),
     /// Per visible frame metadata, in output order.
     pub frames: Vec<FrameMetadata>,
     /// True when the first alpha extra channel is marked premultiplied (alpha_associated).
     pub alpha_premultiplied: bool,
     /// Bytes of the codestream consumed by decoding (through the end of the last frame).
     pub bytes_read: u64,
+}
+
+/// Output dimensions of frame `f` (falls back to the image dimensions when the
+/// frame metadata does not carry per-frame sizes).
+pub fn frame_dimensions(img: DecodedImageF32, f: u64) -> (u64, u64) {
+    if f < img.frames.len() && img.frames[f].width > 0 && img.frames[f].height > 0 {
+        (img.frames[f].width, img.frames[f].height)
+    } else {
+        (img.width, img.height)
+    }
+}
+
+/// Number of pixels in frame `f`.
+pub fn frame_pixel_count(img: DecodedImageF32, f: u64) -> u64 {
+    let (w, h) = frame_dimensions(img, f)
+    w * h
+}
+
+/// Element offset of frame `f` in `img.data` (frame-major layout).
+pub fn frame_data_offset(img: DecodedImageF32, f: u64) -> u64 {
+    let off: u64 = 0
+    for i in 0..f {
+        off += frame_pixel_count(img, i) * img.channels
+    }
+    off
 }
 
 /// Index of the first alpha extra channel, or -1 when there is none.
@@ -77,6 +114,9 @@ pub struct DecodeOptions {
     pub downsampling_shift: u64 = 0,
     /// Render spot colors onto the color channels (`JxlDecoderSetRenderSpotcolors`).
     pub render_spotcolors: bool = true,
+    /// Blend layers onto a canvas (`JxlDecoderSetCoalescing`, default true). When false,
+    /// each visible frame is returned separately at its own size and origin.
+    pub coalescing: bool = true,
 }
 
 pub fn DecodeOptions.default() -> DecodeOptions {
@@ -213,6 +253,7 @@ pub fn decoded_f32_to_u8(img: DecodedImageF32) -> DecodedImage needs { std.tasks
         bit_depth: img.bit_depth,
         data: out,
         icc: img.icc.clone(),
+        orig_icc: img.orig_icc.clone(),
         frames: img.frames.clone(),
         alpha_premultiplied: img.alpha_premultiplied,
         bytes_read: img.bytes_read,
@@ -372,6 +413,7 @@ pub struct DecodeState {
     pub frames: Vec<FrameMetadata>,
     pub downsampling_shift: u64,
     pub render_spotcolors: bool,
+    pub coalescing: bool,
 }
 
 /// Decodes a bare JPEG XL codestream into 8-bit samples (first visible frame).
@@ -382,19 +424,38 @@ pub fn decode_codestream(data: [u8]) -> DecodedImage needs { std.tasks.Tasks } f
 
 /// Decodes every visible frame of a bare JPEG XL codestream into coalesced float samples.
 pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
-    decode_codestream_f32_shifted(data, 0, true)?
+    decode_codestream_f32_shifted(data, 0, true, true)?
 }
 
 /// Decodes every visible frame at 1/2^downsampling_shift resolution.
-priv fn decode_codestream_f32_shifted(data: [u8], downsampling_shift: u64, render_spotcolors: bool) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+priv fn decode_codestream_f32_shifted(data: [u8], downsampling_shift: u64, render_spotcolors: bool, coalescing: bool) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
     let br: BitReader = BitReader.new(data)
     let file: FileHeader = read_file_header(mut br)?
-    let icc: Vec<u8> = if file.image_metadata.color_encoding.want_icc {
+    let embedded_icc: Vec<u8> = if file.image_metadata.color_encoding.want_icc {
         let p: Vec<u8> = decode_icc_profile(mut br, true)?
         br.jump_to_byte_boundary()?
         p
     } else {
         Vec.new()
+    }
+    let original_ce: ColorEncoding = file.image_metadata.color_encoding
+    let output_ce: ColorEncoding = output_color_encoding(file)
+    let replaced_output: bool = !can_output_to_color_encoding(original_ce) && file.image_metadata.xyb_encoded
+    let orig_icc: Vec<u8> = if original_ce.want_icc {
+        embedded_icc.clone()
+    } else {
+        match maybe_create_profile(original_ce, 255.0f32)? {
+            .Some(p) => p,
+            .None => Vec.new(),
+        }
+    }
+    let icc: Vec<u8> = if replaced_output {
+        match maybe_create_profile(output_ce, 255.0f32)? {
+            .Some(p) => p,
+            .None => Vec.new(),
+        }
+    } else {
+        orig_icc.clone()
     }
 
     // Preview frame (not part of the main image; skip it entirely).
@@ -424,6 +485,7 @@ priv fn decode_codestream_f32_shifted(data: [u8], downsampling_shift: u64, rende
         frames: Vec.with_capacity(1),
         downsampling_shift,
         render_spotcolors,
+        coalescing,
     }
 
     while true {
@@ -457,6 +519,7 @@ priv fn decode_codestream_f32_shifted(data: [u8], downsampling_shift: u64, rende
         bit_depth: file.image_metadata.bit_depth.bits_per_sample,
         data: st.data,
         icc,
+        orig_icc,
         frames: st.frames,
         alpha_premultiplied: alpha_premultiplied_in(file.image_metadata),
         bytes_read: (br.total_bits_read() + 7) / 8,
@@ -467,11 +530,12 @@ priv fn decode_codestream_f32_shifted(data: [u8], downsampling_shift: u64, rende
 /// channel is associated (libjxl `UnpremultiplyAlpha`, lib/jxl/alpha.cc).
 pub fn unpremultiply_alpha_image(move img: DecodedImageF32, color_channels: u64, alpha_ch: u64) -> DecodedImageF32 {
     if alpha_ch >= img.channels { return img }
-    let pixels: u64 = img.width * img.height
     let small_alpha: f32 = 1.0f32 / (1u64 << 26).to_f32()
     for f in 0..img.num_frames {
+        let pixels: u64 = frame_pixel_count(img, f)
+        let frame_off: u64 = frame_data_offset(img, f)
         for i in 0..pixels {
-            let base: u64 = (f * pixels + i) * img.channels
+            let base: u64 = frame_off + i * img.channels
             let a: f32 = img.data[base + alpha_ch]
             let mult: f32 = 1.0f32 / a.max(small_alpha)
             for c in 0..color_channels {
@@ -490,10 +554,10 @@ pub fn unpremultiply_alpha_image(move img: DecodedImageF32, color_channels: u64,
 pub fn decode_codestream_f32_with_options(data: [u8], options: DecodeOptions) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
     if options.downsampling_shift > 3 { fail Error.DownsampleTooHigh }
     let img: DecodedImageF32 = if options.num_threads < 0 {
-        decode_codestream_f32_shifted(data, options.downsampling_shift, options.render_spotcolors)?
+        decode_codestream_f32_shifted(data, options.downsampling_shift, options.render_spotcolors, options.coalescing)?
     } else {
         let limit: u64 = effective_worker_limit(options.num_threads, std.tasks.Tasks.width())
-        provide { LimitedTasks(limit) } { decode_codestream_f32_shifted(data, options.downsampling_shift, options.render_spotcolors)? }
+        provide { LimitedTasks(limit) } { decode_codestream_f32_shifted(data, options.downsampling_shift, options.render_spotcolors, options.coalescing)? }
     }
     if !options.unpremultiply_alpha || !img.alpha_premultiplied { return img }
     let br: BitReader = BitReader.new(data)
@@ -536,6 +600,7 @@ pub fn decode_preview_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks
         frames: Vec.with_capacity(1),
         downsampling_shift: 0,
         render_spotcolors: true,
+        coalescing: true,
     }
     for _ in 0..4 { st.lf_frames.push(Vec.new()) }
     finish_frame(file, pfh, mut planes, mut st)?
@@ -548,6 +613,7 @@ pub fn decode_preview_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks
         bit_depth: file.image_metadata.bit_depth.bits_per_sample,
         data: st.data,
         icc: Vec.new(),
+        orig_icc: Vec.new(),
         frames: st.frames,
         alpha_premultiplied: alpha_premultiplied_in(file.image_metadata),
         bytes_read: (br.total_bits_read() + total * 8 + 7) / 8,
@@ -801,10 +867,22 @@ priv fn append_frame_output(mut st: DecodeState, mut frame_img: DecodedImageF32,
         }
         st.data.append_copy(frame_img.data)
     }
-    st.frames.push(FrameMetadata { name: fh.name.clone(), duration: fh.duration, timecode: fh.timecode })
+    let x0: i64 = align_origin_i64(fh.x0.to_i64(), st.downsampling_shift)
+    let y0: i64 = align_origin_i64(fh.y0.to_i64(), st.downsampling_shift)
+    st.frames.push(FrameMetadata {
+        name: fh.name.clone(),
+        duration: fh.duration,
+        timecode: fh.timecode,
+        width: frame_img.width,
+        height: frame_img.height,
+        x0,
+        y0,
+    })
+    if st.num_frames == 0 {
+        st.width = frame_img.width
+        st.height = frame_img.height
+    }
     st.num_frames += 1
-    st.width = frame_img.width
-    st.height = frame_img.height
     st.channels = frame_img.channels
 }
 
@@ -839,10 +917,10 @@ priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes,
     }
 
     let visible: bool = fh.is_visible()
-    let save_after_ct: bool = fh.can_be_referenced && !fh.save_before_ct
+    let save_after_ct: bool = st.coalescing && fh.can_be_referenced && !fh.save_before_ct
     // Fused XYB conversion + interleave: identity orientation, 3 colour channels, no extra
     // channels, no blending and no after-CT reference to keep.
-    if visible && !save_after_ct && !fh.needs_blending() && !fh.do_ycbcr && file.image_metadata.xyb_encoded
+    if visible && !save_after_ct && (!fh.needs_blending() || !st.coalescing) && !fh.do_ycbcr && file.image_metadata.xyb_encoded
         && planes.color.len() == 3 && planes.extra.len() == 0
         && metadata.orientation is .Identity
         && !(metadata.color_encoding.color_space is .Gray) {
@@ -854,10 +932,10 @@ priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes,
 
     apply_frame_color_transform(mut planes.color, file, fh)?
 
-    if visible || save_after_ct {
+    if visible || save_after_ct || !st.coalescing {
         let planes_color: Vec<ImageF32> = std.mem.replace(mut planes.color, Vec.new())
         let planes_extra: Vec<ImageF32> = std.mem.replace(mut planes.extra, Vec.new())
-        let (canvas_color, canvas_extra) = if fh.needs_blending() {
+        let (canvas_color, canvas_extra) = if fh.needs_blending() && st.coalescing {
             let canvas_w: u64 = shrc(file.size.xsize.to_u64(), st.downsampling_shift)
             let canvas_h: u64 = shrc(file.size.ysize.to_u64(), st.downsampling_shift)
             blend_frame_onto_canvas(move planes_color, move planes_extra, fh, metadata, canvas_w, canvas_h, st.refs, st.downsampling_shift)?
@@ -873,7 +951,7 @@ priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes,
                 extra: canvas_extra.clone(),
             }
         }
-        if visible {
+        if visible || !st.coalescing {
             if st.render_spotcolors { apply_spot_colors(mut canvas_color, canvas_extra, metadata)? }
             let frame_img: DecodedImageF32 = interleave_frame(canvas_color, canvas_extra, metadata)?
             append_frame_output(mut st, mut frame_img, fh)

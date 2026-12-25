@@ -253,6 +253,68 @@ pub fn png_from_image(img: jxl.DecodedImageF32, bits: u32) -> Vec<u8> {
     png_bytes_rgba16(img.width, img.height, samples.view_of())
 }
 
+/// PNG/APNG encoder used by djxl: writes libjxl's colour chunks, iCCP, text metadata and
+/// APNG animation chunks (for animated multi-frame output). Extra channels get plain PNG.
+pub fn png_encode_output(img: jxl.DecodedImageF32, bits: u32, jf: jxl.File, file_header: jxl.FileHeader, is_extra: bool) -> Vec<u8> {
+    if is_extra { return png_from_image(img, bits) }
+    let encoding: Option<jxl.ColorEncoding> = if jxl.output_encoding_is_icc_primary(file_header) {
+        .None
+    } else {
+        .Some(jxl.output_color_encoding(file_header))
+    }
+    let icc: Vec<u8> = img.icc.clone()
+    let exif: Vec<u8> = jf.exif.clone()
+    let xmp: Vec<u8> = jf.xmp.clone()
+    let intensity_target: f32 = file_header.image_metadata.tone_mapping.intensity_target
+    let color_type: u8 = png_color_type(img.channels)
+    let bit_depth: u8 = if bits <= 8 { 8u8 } else { 16u8 }
+    if file_header.image_metadata.have_animation && img.num_frames > 1 {
+        let frames: Vec<PngFrame> = Vec.with_capacity(img.num_frames)
+        let tps_num: u64 = file_header.image_metadata.animation.tps_numerator.to_u64()
+        let tps_den: u64 = file_header.image_metadata.animation.tps_denominator.to_u64()
+        for f in 0..img.num_frames {
+            let (w, h) = jxl.frame_dimensions(img, f)
+            let pixels: Vec<u8> = if bit_depth == 8 {
+                to_u8_dithered_frame(img, f)
+            } else {
+                to_u16_be_frame(img, 65535, f)
+            }
+            let duration: u64 = if f < img.frames.len() { img.frames[f].duration.to_u64() } else { 0 }
+            let delay_num: u16 = ((duration * tps_den) & 65535u64).to_u16()
+            let delay_den: u16 = (tps_num & 65535u64).to_u16()
+            frames.push(PngFrame { width: w, height: h, pixels, delay_num, delay_den })
+        }
+        return png_encode_animated(
+            frames,
+            bit_depth,
+            color_type,
+            encoding,
+            icc.view_of(),
+            intensity_target,
+            exif.view_of(),
+            xmp.view_of(),
+            file_header.image_metadata.animation.num_loops,
+        )
+    }
+    let pixels: Vec<u8> = if bit_depth == 8 {
+        to_u8_dithered_frame(img, 0)
+    } else {
+        to_u16_be_frame(img, 65535, 0)
+    }
+    png_encode_single(
+        img.width,
+        img.height,
+        bit_depth,
+        color_type,
+        pixels.view_of(),
+        encoding,
+        icc.view_of(),
+        intensity_target,
+        exif.view_of(),
+        xmp.view_of(),
+    )
+}
+
 /// PNM (P5/P6) for the given bit depth and channel selection.
 pub fn pnm_from_image(img: jxl.DecodedImageF32, bits: u64, mode: PnmMode) -> Vec<u8> {
     let b: u64 = if bits < 1 { 8 } else if bits > 16 { 16 } else { bits }
@@ -487,17 +549,20 @@ pub fn format_has_alpha(extension: str) -> bool {
 
 /// Splits frame `f` out of a multi-frame decoded image.
 pub fn frame_at(img: jxl.DecodedImageF32, f: u64) -> jxl.DecodedImageF32 {
-    let n: u64 = img.width * img.height * img.channels
+    let (w, h) = jxl.frame_dimensions(img, f)
+    let off: u64 = jxl.frame_data_offset(img, f)
+    let n: u64 = w * h * img.channels
     let data: Vec<f32> = Vec.with_capacity(n)
-    for i in 0..n { data.push(img.data[f * n + i]) }
+    for i in 0..n { data.push(img.data[off + i]) }
     jxl.DecodedImageF32 {
-        width: img.width,
-        height: img.height,
+        width: w,
+        height: h,
         channels: img.channels,
         num_frames: 1,
         bit_depth: img.bit_depth,
         data,
         icc: img.icc.clone(),
+        orig_icc: img.orig_icc.clone(),
         frames: Vec.new(),
         alpha_premultiplied: img.alpha_premultiplied,
         bytes_read: img.bytes_read,
@@ -506,9 +571,14 @@ pub fn frame_at(img: jxl.DecodedImageF32, f: u64) -> jxl.DecodedImageF32 {
 
 /// Extracts one channel of every frame as a single-channel image.
 pub fn extract_channel(img: jxl.DecodedImageF32, channel: u64, bit_depth: u32) -> jxl.DecodedImageF32 {
-    let count: u64 = img.width * img.height * img.num_frames
+    let count: u64 = 0
+    for f in 0..img.num_frames { count += jxl.frame_pixel_count(img, f) }
     let data: Vec<f32> = Vec.with_capacity(count)
-    for i in 0..count { data.push(img.data[i * img.channels + channel]) }
+    for f in 0..img.num_frames {
+        let off: u64 = jxl.frame_data_offset(img, f)
+        let n: u64 = jxl.frame_pixel_count(img, f)
+        for i in 0..n { data.push(img.data[off + i * img.channels + channel]) }
+    }
     jxl.DecodedImageF32 {
         width: img.width,
         height: img.height,
@@ -517,7 +587,8 @@ pub fn extract_channel(img: jxl.DecodedImageF32, channel: u64, bit_depth: u32) -
         bit_depth,
         data,
         icc: Vec.new(),
-        frames: Vec.new(),
+        orig_icc: Vec.new(),
+        frames: img.frames.clone(),
         alpha_premultiplied: false,
         bytes_read: img.bytes_read,
     }
@@ -560,11 +631,13 @@ pub fn strip_exif_offset(exif: Vec<u8>) -> Vec<u8> needs { std.sys.Stdio } {
 /// libjxl's 16-bit PackedImage path; float outputs (`npy`, `pfm`) keep the unclamped values.
 pub fn alpha_blend_image(img: jxl.DecodedImageF32, color_channels: u64, alpha_ch: u64, background: [f32; 3], clamp_color: bool) -> jxl.DecodedImageF32 {
     let out_channels: u64 = img.channels - 1
-    let pixels: u64 = img.width * img.height
-    let out: Vec<f32> = Vec.filled(pixels * img.num_frames * out_channels, 0.0)
+    let total_out: u64 = 0
+    for f in 0..img.num_frames { total_out += jxl.frame_pixel_count(img, f) * out_channels }
+    let out: Vec<f32> = Vec.filled(total_out, 0.0)
+    let dst_frame: u64 = 0
     for f in 0..img.num_frames {
-        let src_frame: u64 = f * pixels * img.channels
-        let dst_frame: u64 = f * pixels * out_channels
+        let pixels: u64 = jxl.frame_pixel_count(img, f)
+        let src_frame: u64 = jxl.frame_data_offset(img, f)
         for i in 0..pixels {
             let s: u64 = src_frame + i * img.channels
             let d: u64 = dst_frame + i * out_channels
@@ -584,6 +657,7 @@ pub fn alpha_blend_image(img: jxl.DecodedImageF32, color_channels: u64, alpha_ch
                 oc += 1
             }
         }
+        dst_frame += pixels * out_channels
     }
     jxl.DecodedImageF32 {
         width: img.width,
@@ -593,6 +667,7 @@ pub fn alpha_blend_image(img: jxl.DecodedImageF32, color_channels: u64, alpha_ch
         bit_depth: img.bit_depth,
         data: out,
         icc: img.icc.clone(),
+        orig_icc: img.orig_icc.clone(),
         frames: img.frames.clone(),
         alpha_premultiplied: img.alpha_premultiplied,
         bytes_read: img.bytes_read,
@@ -619,11 +694,14 @@ pub fn select_channels(move img: jxl.DecodedImageF32, color_channels: u64, alpha
         }
         if identity { return img }
     }
-    let pixels: u64 = img.width * img.height
-    let out: Vec<f32> = Vec.with_capacity(pixels * img.num_frames * order.len())
+    let total_pixels: u64 = 0
+    for f in 0..img.num_frames { total_pixels += jxl.frame_pixel_count(img, f) }
+    let out: Vec<f32> = Vec.with_capacity(total_pixels * order.len())
     for f in 0..img.num_frames {
+        let off: u64 = jxl.frame_data_offset(img, f)
+        let pixels: u64 = jxl.frame_pixel_count(img, f)
         for i in 0..pixels {
-            let base: u64 = (f * pixels + i) * img.channels
+            let base: u64 = off + i * img.channels
             for c in order {
                 out.push(img.data[base + c])
             }
@@ -637,6 +715,7 @@ pub fn select_channels(move img: jxl.DecodedImageF32, color_channels: u64, alpha
         bit_depth: img.bit_depth,
         data: out,
         icc: img.icc.clone(),
+        orig_icc: img.orig_icc.clone(),
         frames: img.frames.clone(),
         alpha_premultiplied: img.alpha_premultiplied,
         bytes_read: img.bytes_read,
@@ -647,7 +726,7 @@ pub fn select_channels(move img: jxl.DecodedImageF32, color_channels: u64, alpha
 pub fn extra_channels_without(list: Vec<jxl.ExtraChannelInfo>, idx: u64) -> Vec<jxl.ExtraChannelInfo> {
     let out: Vec<jxl.ExtraChannelInfo> = Vec.with_capacity(list.len() - 1)
     for i in 0..list.len() {
-        if i != idx { out.push(list[i]) }
+        if i != idx { out.push(list[i].clone()) }
     }
     out
 }
@@ -814,7 +893,7 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     jf.exif = strip_exif_offset(jf.exif)
     let elapsed: Vec<f64> = Vec.with_capacity(options.num_reps)
     let t0: u64 = std.perf.now_ns()
-    let img: jxl.DecodedImageF32 = try { jxl.decode_codestream_f32_with_options(jf.codestream.view_of(), jxl.DecodeOptions { num_threads: options.num_threads, render_spotcolors: options.render_spotcolors })? } catch { e => {
+    let img: jxl.DecodedImageF32 = try { jxl.decode_codestream_f32_with_options(jf.codestream.view_of(), jxl.DecodeOptions { num_threads: options.num_threads, render_spotcolors: options.render_spotcolors, coalescing: options.coalescing })? } catch { e => {
         report_decode_failure(options.allow_partial_files, compressed.view_of(), e)
         return 1
     } }
@@ -822,7 +901,7 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     if t1 > t0 { elapsed.push((t1 - t0).to_f64() * 1e-9) }
     for _ in 1..options.num_reps {
         let tr0: u64 = std.perf.now_ns()
-        let _img_rep: jxl.DecodedImageF32 = try { jxl.decode_codestream_f32_with_options(jf.codestream.view_of(), jxl.DecodeOptions { num_threads: options.num_threads, render_spotcolors: options.render_spotcolors })? } catch { e => {
+        let _img_rep: jxl.DecodedImageF32 = try { jxl.decode_codestream_f32_with_options(jf.codestream.view_of(), jxl.DecodeOptions { num_threads: options.num_threads, render_spotcolors: options.render_spotcolors, coalescing: options.coalescing })? } catch { e => {
             report_decode_failure(options.allow_partial_files, compressed.view_of(), e)
             return 1
         } }
@@ -878,13 +957,22 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
             }
         }
         let num_layers: u64 = 1 + separate_ecs.len()
-        let split_frames: bool = if !options.output_frames || img.num_frames <= 1 {
+        let is_png_output: bool = extension == ".png" || extension == ".apng"
+        let split_frames: bool = if img.num_frames <= 1 {
+            false
+        } else if is_png_output && file_header.image_metadata.have_animation {
+            // libjxl's APNG encoder keeps an animation in a single APNG bitstream, even with
+            // --no_coalescing (djxl's bitstreams.size() is 1 for APNG).
+            false
+        } else if !options.coalescing {
+            // --no_coalescing emits one output per frame, like libjxl djxl.
+            true
+        } else if !options.output_frames {
             false
         } else if extension == ".npy" || is_exif || is_xmp || is_jumbf {
             false
-        } else if extension == ".png" || extension == ".apng" {
-            // libjxl's APNG encoder keeps an animation in a single APNG bitstream.
-            !file_header.image_metadata.have_animation
+        } else if is_png_output {
+            true
         } else {
             true
         }
@@ -915,7 +1003,7 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
                     } else {
                         ecs
                     }
-                    let b: Vec<u8> = encode_output(options, main_img, jf, file_header, main_ecs, extension)
+                    let b: Vec<u8> = encode_output_ex(options, main_img, jf, file_header, main_ecs, extension, false)
                     if b.len() == 0 && !(is_exif || is_xmp || is_jumbf) {
                         std.sys.Stdio.eprintln("Encode failed")
                         return 1
@@ -930,7 +1018,7 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
                         let plane_all: jxl.DecodedImageF32 = extract_channel(img, color_channels + ec_i, ecs[ec_i].bit_depth.bits_per_sample)
                         let plane: jxl.DecodedImageF32 = if num_frames > 1 { frame_at(plane_all, f) } else { plane_all }
                         let ec_ext: str = if extension == ".ppm" { ".pgm" } else { extension }
-                        let b: Vec<u8> = encode_output(options, plane, jf, file_header, Vec.new(), ec_ext)
+                        let b: Vec<u8> = encode_output_ex(options, plane, jf, file_header, Vec.new(), ec_ext, true)
                         if b.len() == 0 {
                             std.sys.Stdio.eprintln("Encode failed")
                             return 1
@@ -968,8 +1056,8 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
                 return 1
             }
         }
-        if options.orig_icc_out.len() > 0 && img.icc.len() > 0 {
-            if !write_output_bytes(options.orig_icc_out, img.icc) {
+        if options.orig_icc_out.len() > 0 && img.orig_icc.len() > 0 {
+            if !write_output_bytes(options.orig_icc_out, img.orig_icc) {
                 return 1
             }
         }
@@ -1055,6 +1143,10 @@ pub fn speed_stats_line(width: u64, height: u64, elapsed: Vec<f64>, threads: u64
 
 /// Encodes the decoded image in the output format named by `extension`.
 pub fn encode_output(options: blxl_cli.DjxlOptions, img: jxl.DecodedImageF32, jf: jxl.File, file_header: jxl.FileHeader, extra_channels: Vec<jxl.ExtraChannelInfo>, extension: str) -> Vec<u8> {
+    encode_output_ex(options, img, jf, file_header, extra_channels, extension, false)
+}
+
+pub fn encode_output_ex(options: blxl_cli.DjxlOptions, img: jxl.DecodedImageF32, jf: jxl.File, file_header: jxl.FileHeader, extra_channels: Vec<jxl.ExtraChannelInfo>, extension: str, is_extra: bool) -> Vec<u8> {
     if extension == ".png" || extension == ".apng" {
         let bits: u32 = if options.bits_per_sample >= 0 {
             options.bits_per_sample.to_u32()
@@ -1063,7 +1155,7 @@ pub fn encode_output(options: blxl_cli.DjxlOptions, img: jxl.DecodedImageF32, jf
         } else {
             16
         }
-        return png_from_image(img, bits)
+        return png_encode_output(img, bits, jf, file_header, is_extra)
     }
     if extension == ".ppm" {
         let bits: u64 = if options.bits_per_sample > 0 { options.bits_per_sample.to_u64() } else { img.bit_depth.to_u64() }

@@ -1,0 +1,134 @@
+namespace jxl
+
+// ICC profile synthesis tests against profiles produced by libjxl v0.13.0
+// (`/usr/sbin/djxl --icc_out` / `--orig_icc_out`).
+
+priv fn icc_sha256_hex(data: [u8]) -> str {
+    hex_encode(std.crypto.sha256(data))
+}
+
+priv fn hdr_encoding(tf: TransferFunction) -> ColorEncoding {
+    let c: ColorEncoding = ColorEncoding.default()
+    c.color_space = .RGB
+    c.white_point = .D65
+    c.primaries = .BT2100
+    c.tf = CustomTransferFunction { have_gamma: false, gamma: 3333333, transfer_function: tf }
+    c
+}
+
+test "create_icc_profile synthesizes the libjxl sRGB profile byte for byte" {
+    let c: ColorEncoding = ColorEncoding.default()
+    assert color_encoding_icc_description(c) == "sRGB"
+    let icc: Vec<u8> = create_icc_profile(c, 255.0f32)?
+    assert icc.len() == 504
+    assert icc_sha256_hex(icc.view_of()) == "87948cdb39dc5fe2044fa8a340b09b27ad06a3a0795f6eed5b8ef4cbcf6ea051"
+    // Same profile with perceptual rendering intent (libjxl /usr/sbin/djxl --icc_out on gradient_lossless.jxl).
+    c.rendering_intent = .Perceptual
+    assert icc_sha256_hex(create_icc_profile(c, 255.0f32)?.view_of()) == "1406efc5429250febe778c182eb5e5168aa14b2caefcf772211a2ec2ecf31659"
+    assert (std.text.from_utf8_lossy(icc.view_of()[4..8])) == "jxl "
+    assert (std.text.from_utf8_lossy(icc.view_of()[36..40])) == "acsp"
+}
+
+test "create_icc_profile synthesizes the libjxl linear grayscale profile byte for byte" {
+    let c: ColorEncoding = linear_srgb_encoding(true)
+    assert color_encoding_icc_description(c) == "Gra_D65_Rel_Lin"
+    let icc: Vec<u8> = create_icc_profile(c, 255.0f32)?
+    assert icc.len() == 328
+    assert icc_sha256_hex(icc.view_of()) == "57363d9ec00043fe6e3f40b1c3e0cc4676773011fd0818710fb26545002ac27d"
+}
+
+test "create_icc_profile synthesizes libjxl Rec2100PQ and Rec2100HLG tone-mapped profiles" {
+    let pq: ColorEncoding = hdr_encoding(.PQ)
+    assert color_encoding_icc_description(pq) == "Rec2100PQ"
+    assert icc_can_tone_map(pq)
+    let pq_icc: Vec<u8> = create_icc_profile(pq, 255.0f32)?
+    assert pq_icc.len() == 4324
+    assert icc_sha256_hex(pq_icc.view_of()) == "745265d126b3bbfdb6a0e481936d5e51752d4bfed11387b83536bcba9ce1884a"
+    // PCS is Lab for tone-mapped HDR profiles, and the tags are A2B0/B2A0.
+    assert (std.text.from_utf8_lossy(pq_icc.view_of()[20..24])) == "Lab "
+    assert (std.text.from_utf8_lossy(pq_icc.view_of()[132..136])) == "desc"
+    let tag_count: u32 = (pq_icc[128].to_u32() << 24) | (pq_icc[129].to_u32() << 16)
+        | (pq_icc[130].to_u32() << 8) | pq_icc[131].to_u32()
+    assert tag_count == 10
+
+    let hlg: ColorEncoding = hdr_encoding(.HLG)
+    assert color_encoding_icc_description(hlg) == "Rec2100HLG"
+    let hlg_icc: Vec<u8> = create_icc_profile(hlg, 255.0f32)?
+    assert hlg_icc.len() == 4324
+    assert icc_sha256_hex(hlg_icc.view_of()) == "8c50cf64e267fd7de589200757166a63cb8445e857fe7796da727d41bd8dcd41"
+}
+
+test "create_icc_profile writes a gamma parametric curve" {
+    let c: ColorEncoding = ColorEncoding.default()
+    c.tf = CustomTransferFunction { have_gamma: true, gamma: 5000000, transfer_function: .SRGB }
+    assert color_encoding_icc_description(c) == "RGB_D65_SRG_Rel_g0.5"
+    let icc: Vec<u8> = create_icc_profile(c, 255.0f32)?
+    // kTRC tag contains a 1-parameter para curve with gamma 1/0.5 = 2.0 (0x00020000).
+    let n: u64 = icc.len()
+    assert icc[n - 16] == 'p' && icc[n - 15] == 'a' && icc[n - 14] == 'r' && icc[n - 13] == 'a'
+    assert icc[n - 4] == 0x00 && icc[n - 3] == 0x02 && icc[n - 2] == 0x00 && icc[n - 1] == 0x00
+    // The profile is a valid size and its header size field matches.
+    let size: u32 = (icc[0].to_u32() << 24) | (icc[1].to_u32() << 16) | (icc[2].to_u32() << 8) | icc[3].to_u32()
+    assert size.to_u64() == icc.len()
+}
+
+test "maybe_create_profile returns None for unknown color space or transfer function" {
+    let c: ColorEncoding = ColorEncoding.default()
+    c.tf.transfer_function = .Unknown
+    assert maybe_create_profile(c, 255.0f32)? is .None
+    let d: ColorEncoding = ColorEncoding.default()
+    d.color_space = .Unknown
+    assert maybe_create_profile(d, 255.0f32)? is .None
+    // XYB requires perceptual rendering intent.
+    let x: ColorEncoding = ColorEncoding.default()
+    x.color_space = .XYB
+    x.rendering_intent = .Relative
+    let failed: bool = try {
+        let _ = create_icc_profile(x, 255.0f32)?
+        false
+    } catch { Error.InvalidRenderingIntent => true, e => fail e }
+    assert failed
+    x.rendering_intent = .Perceptual
+    let xyb_icc: Vec<u8> = create_icc_profile(x, 255.0f32)?
+    assert (std.text.from_utf8_lossy(xyb_icc.view_of()[12..16])) == "scnr"
+}
+
+priv fn header_with_color(gray: bool, want_icc: bool, xyb: bool) -> FileHeader {
+    let ce: ColorEncoding = ColorEncoding.default()
+    ce.color_space = if gray { ColorSpace.Gray } else { ColorSpace.RGB }
+    ce.want_icc = want_icc
+    let meta: ImageMetadata = ImageMetadata {
+        have_intrinsic_size: false,
+        intrinsic_size: SizeHeader { xsize: 0, ysize: 0 },
+        have_preview: false,
+        preview: SizeHeader { xsize: 0, ysize: 0 },
+        have_animation: false,
+        animation: AnimationHeader { tps_numerator: 100, tps_denominator: 1, num_loops: 0, have_timecodes: false },
+        bit_depth: BitDepth.default(),
+        modular_16bit_sufficient: true,
+        extra_channel_info: Vec.new(),
+        xyb_encoded: xyb,
+        color_encoding: ce,
+        orientation: Orientation.Identity,
+        tone_mapping: ToneMapping.default(),
+    }
+    let td: CustomTransformData = CustomTransformData {
+        opsin_inverse_matrix: OpsinInverseMatrix.default(),
+        weights2: [0.0; 15],
+        weights4: [0.0; 55],
+        weights8: [0.0; 210],
+    }
+    FileHeader { size: SizeHeader { xsize: 1, ysize: 1 }, image_metadata: meta, transform_data: td }
+}
+
+test "output_color_encoding mirrors libjxl's XYB fallback rules" {
+    let header: FileHeader = header_with_color(true, true, true)
+    let out: ColorEncoding = output_color_encoding(header)
+    assert out.color_space is .Gray && out.tf.transfer_function is .Linear
+    assert !output_encoding_is_icc_primary(header)
+    let non_xyb: FileHeader = header_with_color(true, true, false)
+    assert output_color_encoding(non_xyb).color_space is .Gray
+    assert output_encoding_is_icc_primary(non_xyb)
+    let plain: FileHeader = header_with_color(false, false, false)
+    assert output_encoding_is_icc_primary(plain) == false
+}

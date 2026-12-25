@@ -21,15 +21,260 @@ pub fn png_chunk(mut out: std.bytes.Bytes, ty: str, data: [u8]) {
     push_u32_be(mut out, crc)
 }
 
-priv fn png_bytes_typed(width: u64, height: u64, bit_depth: u8, color_type: u8, pixel_bytes: [u8], bytes_per_pixel: u64) -> Vec<u8> {
-    let raw: Vec<u8> = Vec.with_capacity((width * bytes_per_pixel + 1) * height)
-    for y in 0..height {
-        raw.push(0)
-        let row_start: u64 = y * width * bytes_per_pixel
-        raw.push_bytes(pixel_bytes[row_start..row_start + width * bytes_per_pixel])
+/// One frame to write into a PNG/APNG.
+pub struct PngFrame {
+    pub width: u64,
+    pub height: u64,
+    /// Tightly packed row-major samples (8-bit, or 16-bit big-endian), no filter bytes.
+    pub pixels: Vec<u8>,
+    pub delay_num: u16,
+    pub delay_den: u16,
+}
+
+/// Bytes per pixel for a PNG color type and bit depth.
+pub fn png_bpp(color_type: u8, bit_depth: u8) -> u64 {
+    let channels: u64 = if color_type == 0 {
+        1
+    } else if color_type == 2 {
+        3
+    } else if color_type == 4 {
+        2
+    } else {
+        4
     }
-    let compressed: Vec<u8> = std.compress.deflate.deflate_zlib_level(raw.view_of(), 6)
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(compressed.len() + 128)
+    channels * (bit_depth / 8).to_u64()
+}
+
+/// PNG colour type for 1..4 interleaved channels (gray, gray+alpha, RGB, RGBA).
+pub fn png_color_type(channels: u64) -> u8 {
+    if channels == 1 {
+        0
+    } else if channels == 2 {
+        4
+    } else if channels == 3 {
+        2
+    } else {
+        6
+    }
+}
+
+priv fn png_predict(filter: u8, left: i32, up: i32, ul: i32) -> i32 {
+    if filter == 0 {
+        0
+    } else if filter == 1 {
+        left
+    } else if filter == 2 {
+        up
+    } else if filter == 3 {
+        (left + up) / 2
+    } else {
+        let p: i32 = left + up - ul
+        let pa: i32 = (p - left).abs()
+        let pb: i32 = (p - up).abs()
+        let pc: i32 = (p - ul).abs()
+        if pa <= pb && pa <= pc {
+            left
+        } else if pb <= pc {
+            up
+        } else {
+            ul
+        }
+    }
+}
+
+/// Adaptive per-row PNG filtering: chooses the filter with the smallest sum of absolute
+/// signed residuals, like libpng's `png_write_find_filter` (filters 0..4, ties keep the
+/// lower filter number).
+priv fn png_filter_rows(width: u64, height: u64, bpp: u64, pixels: [u8]) -> Vec<u8> {
+    let row_len: u64 = width * bpp
+    let raw: Vec<u8> = Vec.with_capacity((row_len + 1) * height)
+    for y in 0..height {
+        let cur_start: u64 = y * row_len
+        let prev_start: u64 = if y > 0 { (y - 1) * row_len } else { 0 }
+        let best_filter: u8 = 0
+        let best_score: u64 = 0xffffffffffffffffu64
+        for f in 0..5u8 {
+            let score: u64 = 0
+            for x in 0..row_len {
+                let cur: i32 = pixels[cur_start + x].to_i32()
+                let left: i32 = if x >= bpp { pixels[cur_start + x - bpp].to_i32() } else { 0 }
+                let up: i32 = if y > 0 { pixels[prev_start + x].to_i32() } else { 0 }
+                let ul: i32 = if y > 0 && x >= bpp { pixels[prev_start + x - bpp].to_i32() } else { 0 }
+                let pred: i32 = png_predict(f, left, up, ul)
+                let res: i32 = (cur - pred) & 255
+                let signed: i32 = if res < 128 { res } else { res - 256 }
+                score += signed.abs().to_u64()
+            }
+            if score < best_score {
+                best_score = score
+                best_filter = f
+            }
+        }
+        raw.push(best_filter)
+        for x in 0..row_len {
+            let cur: i32 = pixels[cur_start + x].to_i32()
+            let left: i32 = if x >= bpp { pixels[cur_start + x - bpp].to_i32() } else { 0 }
+            let up: i32 = if y > 0 { pixels[prev_start + x].to_i32() } else { 0 }
+            let ul: i32 = if y > 0 && x >= bpp { pixels[prev_start + x - bpp].to_i32() } else { 0 }
+            let pred: i32 = png_predict(best_filter, left, up, ul)
+            raw.push(((cur - pred) & 255).to_u8())
+        }
+    }
+    raw
+}
+
+priv fn png_compress(width: u64, height: u64, bpp: u64, pixels: [u8]) -> Vec<u8> {
+    let raw: Vec<u8> = png_filter_rows(width, height, bpp, pixels)
+    std.compress.deflate.deflate_zlib_level(raw.view_of(), 6)
+}
+
+priv fn png_maybe_srgb(c: jxl.ColorEncoding) -> bool {
+    !c.tf.have_gamma && (c.tf.transfer_function is .SRGB)
+        && ((c.color_space is .Gray)
+            || (c.color_space is .RGB && c.primaries is .SRGB && c.white_point is .D65))
+}
+
+priv fn png_chrm_standard(mut out: std.bytes.Bytes) {
+    let data: [u32; 8] = [31270u32, 32900u32, 64000u32, 33000u32, 30000u32, 60000u32, 15000u32, 6000u32]
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    for v in data { push_u32_be(mut scratch, v) }
+    png_chunk(mut out, "cHRM", scratch.view_of())
+}
+
+priv fn png_chrm_for(c: jxl.ColorEncoding, mut out: std.bytes.Bytes) {
+    if !(c.color_space is .RGB) { return }
+    let wp: (f32, f32) = jxl.white_point_xy(c.white_point, c.white)
+    let pp: [(f32, f32); 3] = jxl.primaries_xy(c.primaries, c.custom_primaries)
+    let vals: [f32; 8] = [wp.0, wp.1, pp[0].0, pp[0].1, pp[1].0, pp[1].1, pp[2].0, pp[2].1]
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    for v in vals {
+        let fixed: u32 = ((v * 100000.0f32) + 0.5f32).floor().to_u32()
+        push_u32_be(mut scratch, fixed)
+    }
+    png_chunk(mut out, "cHRM", scratch.view_of())
+}
+
+priv fn png_gama_value(mut out: std.bytes.Bytes, v: u32) {
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
+    push_u32_be(mut scratch, v)
+    png_chunk(mut out, "gAMA", scratch.view_of())
+}
+
+priv fn png_icc_chunk(mut out: std.bytes.Bytes, icc: [u8]) {
+    if icc.len() == 0 { return }
+    let compressed: Vec<u8> = std.compress.deflate.deflate_zlib_level(icc, 6)
+    let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(compressed.len() + 3)
+    data.push_str("1")
+    data.push_byte(0)
+    data.push_byte(0)
+    data.push_bytes(compressed.view_of())
+    png_chunk(mut out, "iCCP", data.view_of())
+}
+
+priv fn png_cicp_for(c: jxl.ColorEncoding, mut out: std.bytes.Bytes) {
+    if !(c.color_space is .RGB) { return }
+    let primaries: u8 = 0
+    if c.primaries is .P3 {
+        if c.white_point is .D65 {
+            primaries = 12
+        } else if c.white_point is .DCI {
+            primaries = 11
+        } else {
+            return
+        }
+    } else if !(c.primaries is .Custom) && c.white_point is .D65 {
+        primaries = match c.primaries {
+            .SRGB => 1u8,
+            .BT2100 => 9u8,
+            _ => 0u8,
+        }
+    } else {
+        return
+    }
+    if c.tf.have_gamma || c.tf.transfer_function is .Unknown { return }
+    let tf: u8 = match c.tf.transfer_function {
+        .BT709 => 1u8,
+        .Linear => 8u8,
+        .SRGB => 13u8,
+        .PQ => 16u8,
+        .DCI => 17u8,
+        .HLG => 18u8,
+        _ => return,
+    }
+    let data: [u8; 4] = [primaries, tf, 0, 1]
+    png_chunk(mut out, "cICP", data)
+}
+
+priv fn png_clli_for(c: jxl.ColorEncoding, intensity_target: f32, mut out: std.bytes.Bytes) {
+    if !(c.tf.transfer_function is .PQ) { return }
+    if intensity_target == 10000.0f32 { return }
+    let max_cll: u32 = (10000.0f32 * intensity_target.clamp(0.0f32, 10000.0f32)).to_u32()
+    let data: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+    push_u32_be(mut data, max_cll)
+    push_u32_be(mut data, 0)
+    png_chunk(mut out, "cLLI", data.view_of())
+}
+
+priv fn png_pad8(v: u64) -> str {
+    let text: str = "${v}"
+    let pad: str = ""
+    for _ in 0..(8 - text.len()) { pad.push(" ") }
+    "${pad}${text}"
+}
+
+priv fn png_ztxt_raw_profile(mut out: std.bytes.Bytes, kind: str, data: [u8]) {
+    if data.len() == 0 { return }
+    let hex: str = "0123456789abcdef"
+    let text: str = "\n${kind}\n${png_pad8(data.len())}"
+    for i in 0..data.len() {
+        if i % 36 == 0 { text.push("\n") }
+        let byte: u32 = data[i].to_u32()
+        let hi: u64 = ((byte >> 4) & 15).to_u64()
+        let lo: u64 = (byte & 15).to_u64()
+        text.push(hex[hi..hi + 1])
+        text.push(hex[lo..lo + 1])
+    }
+    text.push("\n")
+    let compressed: Vec<u8> = std.compress.deflate.deflate_zlib_level(std.bytes.of_str(text).view_of(), 6)
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(kind.len() + 25 + compressed.len())
+    chunk.push_str("Raw profile type ")
+    chunk.push_str(kind)
+    chunk.push_byte(0)
+    chunk.push_byte(0)
+    chunk.push_bytes(compressed.view_of())
+    png_chunk(mut out, "zTXt", chunk.view_of())
+}
+
+priv fn png_exif_for_text(exif: [u8]) -> Vec<u8> {
+    if exif.len() == 0 { return Vec.new() }
+    let has_sig: bool = exif.len() >= 6
+        && exif[0] == 0x45 && exif[1] == 0x78 && exif[2] == 0x69 && exif[3] == 0x66
+        && exif[4] == 0 && exif[5] == 0
+    if has_sig {
+        let out: Vec<u8> = Vec.with_capacity(exif.len())
+        out.push_bytes(exif)
+        return out
+    }
+    let out: Vec<u8> = Vec.with_capacity(exif.len() + 6)
+    out.push_bytes([0x45, 0x78, 0x69, 0x66, 0, 0])
+    out.push_bytes(exif)
+    out
+}
+
+/// Writes the PNG signature, IHDR and ancillary chunks (colour profile, cLLI, text) up to
+/// the point where animation chunks / IDAT follow.
+priv fn png_write_headers(
+    mut out: std.bytes.Bytes,
+    width: u64,
+    height: u64,
+    bit_depth: u8,
+    color_type: u8,
+    color_encoding: Option<jxl.ColorEncoding>,
+    icc: [u8],
+    intensity_target: f32,
+    exif: [u8],
+    xmp: [u8],
+) {
     out.push_bytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
     let ihdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(13)
     push_u32_be(mut ihdr, width.to_u32())
@@ -40,7 +285,128 @@ priv fn png_bytes_typed(width: u64, height: u64, bit_depth: u8, color_type: u8, 
     ihdr.push_byte(0)
     ihdr.push_byte(0)
     png_chunk(mut out, "IHDR", ihdr.view_of())
+
+    let is_srgb: bool = if color_encoding is .Some(c) { png_maybe_srgb(c) } else { false }
+    if is_srgb {
+        let c: jxl.ColorEncoding = match color_encoding { .Some(v) => v, .None => jxl.ColorEncoding.default() }
+        let intent: u8 = match c.rendering_intent {
+            .Perceptual => 0u8,
+            .Relative => 1u8,
+            .Saturation => 2u8,
+            .Absolute => 3u8,
+        }
+        png_chunk(mut out, "sRGB", [intent])
+        png_gama_value(mut out, 45455u32)
+        png_chrm_standard(mut out)
+    } else {
+        if color_encoding is .Some(c) {
+            png_cicp_for(c, mut out)
+            png_icc_chunk(mut out, icc)
+            if c.tf.have_gamma {
+                let fixed: u32 = ((c.tf.gamma_value() * 100000.0f32) + 0.5f32).floor().to_u32()
+                png_gama_value(mut out, fixed)
+            } else if c.tf.transfer_function is .Linear {
+                png_gama_value(mut out, 100000u32)
+            } else if c.tf.transfer_function is .SRGB {
+                png_gama_value(mut out, 45455u32)
+            }
+            png_chrm_for(c, mut out)
+        } else {
+            png_icc_chunk(mut out, icc)
+        }
+    }
+    if color_encoding is .Some(c) {
+        png_clli_for(c, intensity_target, mut out)
+    }
+    let exif_text: Vec<u8> = png_exif_for_text(exif)
+    png_ztxt_raw_profile(mut out, "exif", exif_text.view_of())
+    png_ztxt_raw_profile(mut out, "xmp", xmp)
+}
+
+priv fn png_bytes_typed(width: u64, height: u64, bit_depth: u8, color_type: u8, pixel_bytes: [u8], bytes_per_pixel: u64) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pixel_bytes.len() + 128)
+    png_write_headers(mut out, width, height, bit_depth, color_type, .None, [], 255.0f32, [], [])
+    let compressed: Vec<u8> = png_compress(width, height, bytes_per_pixel, pixel_bytes)
     png_chunk(mut out, "IDAT", compressed.view_of())
+    png_chunk(mut out, "IEND", [])
+    out.into_vec()
+}
+
+/// Encodes a single PNG with libjxl-compatible ancillary chunks. `color_encoding` is None
+/// when the embedded ICC is the primary colour profile (only iCCP is written then).
+pub fn png_encode_single(
+    width: u64,
+    height: u64,
+    bit_depth: u8,
+    color_type: u8,
+    pixels: [u8],
+    color_encoding: Option<jxl.ColorEncoding>,
+    icc: [u8],
+    intensity_target: f32,
+    exif: [u8],
+    xmp: [u8],
+) -> Vec<u8> {
+    let bpp: u64 = png_bpp(color_type, bit_depth)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pixels.len() + 512)
+    png_write_headers(mut out, width, height, bit_depth, color_type, color_encoding, icc, intensity_target, exif, xmp)
+    let compressed: Vec<u8> = png_compress(width, height, bpp, pixels)
+    png_chunk(mut out, "IDAT", compressed.view_of())
+    png_chunk(mut out, "IEND", [])
+    out.into_vec()
+}
+
+/// Encodes an APNG (or a normal PNG when there is one frame).
+pub fn png_encode_animated(
+    frames: Vec<PngFrame>,
+    bit_depth: u8,
+    color_type: u8,
+    color_encoding: Option<jxl.ColorEncoding>,
+    icc: [u8],
+    intensity_target: f32,
+    exif: [u8],
+    xmp: [u8],
+    num_plays: u32,
+) -> Vec<u8> {
+    if frames.len() == 0 { return Vec.new() }
+    let first: PngFrame = frames[0].clone()
+    if frames.len() == 1 {
+        return png_encode_single(first.width, first.height, bit_depth, color_type, first.pixels.view_of(), color_encoding, icc, intensity_target, exif, xmp)
+    }
+    let bpp: u64 = png_bpp(color_type, bit_depth)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    png_write_headers(mut out, first.width, first.height, bit_depth, color_type, color_encoding, icc, intensity_target, exif, xmp)
+    let actl: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+    push_u32_be(mut actl, frames.len().to_u32())
+    push_u32_be(mut actl, num_plays)
+    png_chunk(mut out, "acTL", actl.view_of())
+    let seq: u32 = 0
+    for i in 0..frames.len() {
+        let frame: PngFrame = frames[i].clone()
+        let fctl: std.bytes.Bytes = std.bytes.Bytes.with_capacity(26)
+        push_u32_be(mut fctl, seq)
+        seq += 1
+        push_u32_be(mut fctl, frame.width.to_u32())
+        push_u32_be(mut fctl, frame.height.to_u32())
+        push_u32_be(mut fctl, 0)
+        push_u32_be(mut fctl, 0)
+        fctl.push_byte((frame.delay_num >> 8).to_u8())
+        fctl.push_byte(frame.delay_num.to_u8())
+        fctl.push_byte((frame.delay_den >> 8).to_u8())
+        fctl.push_byte(frame.delay_den.to_u8())
+        fctl.push_byte(1)
+        fctl.push_byte(0)
+        png_chunk(mut out, "fcTL", fctl.view_of())
+        let compressed: Vec<u8> = png_compress(frame.width, frame.height, bpp, frame.pixels.view_of())
+        if i == 0 {
+            png_chunk(mut out, "IDAT", compressed.view_of())
+        } else {
+            let fdat: std.bytes.Bytes = std.bytes.Bytes.with_capacity(compressed.len() + 4)
+            push_u32_be(mut fdat, seq)
+            seq += 1
+            fdat.push_bytes(compressed.view_of())
+            png_chunk(mut out, "fdAT", fdat.view_of())
+        }
+    }
     png_chunk(mut out, "IEND", [])
     out.into_vec()
 }
@@ -277,13 +643,15 @@ pub fn pam_bytes_extra(width: u64, height: u64, depth: u64, maxval: u64, tupltyp
     b.into_vec()
 }
 
-/// Converts float samples to 8-bit using the blue-noise dither (same as jxl.decoded_f32_to_u8).
-pub fn to_u8_dithered(img: jxl.DecodedImageF32) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(img.width * img.height * img.channels)
-    for y in 0..img.height {
-        for x in 0..img.width {
+/// Converts frame `f` of the image to 8-bit samples using the blue-noise dither.
+pub fn to_u8_dithered_frame(img: jxl.DecodedImageF32, f: u64) -> Vec<u8> {
+    let (w, h) = jxl.frame_dimensions(img, f)
+    let off: u64 = jxl.frame_data_offset(img, f)
+    let out: Vec<u8> = Vec.with_capacity(w * h * img.channels)
+    for y in 0..h {
+        for x in 0..w {
             for c in 0..img.channels {
-                let v: f32 = img.data[(y * img.width + x) * img.channels + c]
+                let v: f32 = img.data[off + (y * w + x) * img.channels + c]
                 out.push(jxl.float_to_u8(v, x, y, c))
             }
         }
@@ -291,18 +659,30 @@ pub fn to_u8_dithered(img: jxl.DecodedImageF32) -> Vec<u8> {
     out
 }
 
-/// Converts float samples to big-endian u16 samples at `maxval` (round ties even, clamped).
-pub fn to_u16_be(img: jxl.DecodedImageF32, maxval: u32) -> Vec<u8> {
-    let n: u64 = img.width * img.height * img.channels
+/// Converts float samples of the first frame to 8-bit using the blue-noise dither.
+pub fn to_u8_dithered(img: jxl.DecodedImageF32) -> Vec<u8> {
+    to_u8_dithered_frame(img, 0)
+}
+
+/// Converts frame `f` to big-endian u16 samples at `maxval` (round ties even, clamped).
+pub fn to_u16_be_frame(img: jxl.DecodedImageF32, maxval: u32, f: u64) -> Vec<u8> {
+    let (w, h) = jxl.frame_dimensions(img, f)
+    let off: u64 = jxl.frame_data_offset(img, f)
+    let n: u64 = w * h * img.channels
     let out: Vec<u8> = Vec.with_capacity(n * 2)
     let m: f32 = maxval.to_f32()
     for i in 0..n {
-        let v: f32 = img.data[i].clamp(0.0, 1.0)
+        let v: f32 = img.data[off + i].clamp(0.0, 1.0)
         let s: u32 = (v * m).round_ties_even().to_u32()
         out.push((s >> 8).to_u8())
         out.push(s.to_u8())
     }
     out
+}
+
+/// Converts float samples to big-endian u16 samples at `maxval` (round ties even, clamped).
+pub fn to_u16_be(img: jxl.DecodedImageF32, maxval: u32) -> Vec<u8> {
+    to_u16_be_frame(img, maxval, 0)
 }
 
 test "16-bit PNG has bit depth 16 in IHDR" {
@@ -316,4 +696,112 @@ test "pam header" {
     let out: Vec<u8> = pam_bytes_extra(1, 1, 2, 255, "GRAYSCALE_ALPHA", "", data)
     let text: str = std.bytes.to_str(out.view_of())?
     assert text.starts_with("P7\nWIDTH 1\nHEIGHT 1\nDEPTH 2\nMAXVAL 255\nTUPLTYPE GRAYSCALE_ALPHA\nENDHDR\n")
+}
+
+// bandage-ignore-next-line test-only-definition -- PNG chunk parser shared by output tests
+priv fn test_png_chunk_types(data: [u8]) -> str {
+    let out: str = ""
+    let pos: u64 = 8
+    while pos + 12 <= data.len() {
+        let len: u64 = (data[pos].to_u64() << 24) | (data[pos + 1].to_u64() << 16)
+            | (data[pos + 2].to_u64() << 8) | data[pos + 3].to_u64()
+        let kind: str = std.text.from_utf8_lossy(data[pos + 4..pos + 8])
+        if out.len() > 0 { out.push(",") }
+        out.push(kind)
+        pos += 12 + len
+    }
+    out
+}
+
+// bandage-ignore-next-line test-only-definition -- PNG chunk parser shared by output tests
+priv fn test_png_first_chunk(data: [u8], kind: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let pos: u64 = 8
+    while pos + 12 <= data.len() {
+        let len: u64 = (data[pos].to_u64() << 24) | (data[pos + 1].to_u64() << 16)
+            | (data[pos + 2].to_u64() << 8) | data[pos + 3].to_u64()
+        if std.text.from_utf8_lossy(data[pos + 4..pos + 8]) == kind {
+            out.push_bytes(data[pos + 8..pos + 8 + len])
+            return out
+        }
+        pos += 12 + len
+    }
+    out
+}
+
+test "adaptive PNG filtering round-trips 8-bit and 16-bit samples through read_png" {
+    let rgb: [u8] = [
+        0, 0, 0, 10, 20, 30, 40, 50, 60, 255, 255, 255,
+        255, 0, 0, 0, 255, 0, 0, 0, 255, 128, 128, 128,
+    ]
+    let png: Vec<u8> = png_encode_single(4, 2, 8, 2, rgb, .None, [], 255.0f32, [], [])
+    let img: InputImage = read_png(png.view_of())?
+    assert img.width == 4 && img.height == 2 && img.channels == 3 && img.bits == 8
+    assert img.samples.len() == rgb.len()
+    for i in 0..rgb.len() { assert img.samples[i] == rgb[i] }
+
+    let ga16: [u8] = [0, 1, 0, 2, 0x12, 0x34, 0xff, 0xff, 0x80, 0x00, 0x00, 0x10, 0xab, 0xcd, 0xfe, 0xdc]
+    let png16: Vec<u8> = png_encode_single(2, 2, 16, 4, ga16, .None, [], 255.0f32, [], [])
+    let img16: InputImage = read_png(png16.view_of())?
+    assert img16.width == 2 && img16.height == 2 && img16.channels == 2 && img16.bits == 16
+    let want16: [u32; 8] = [0x0001, 0x0002, 0x1234, 0xffff, 0x8000, 0x0010, 0xabcd, 0xfedc]
+    assert img16.samples16.len() == 8
+    for i in 0..8u64 { assert img16.samples16[i] == want16[i] }
+}
+
+test "PNG single image writes libjxl colour chunks" {
+    let px: [u8] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]
+    // sRGB colour encoding: sRGB, gAMA, cHRM (in that order), no iCCP.
+    let srgb: Vec<u8> = png_encode_single(2, 2, 8, 2, px, .Some(jxl.ColorEncoding.default()), [1, 2, 3], 255.0f32, [], [])
+    assert test_png_chunk_types(srgb.view_of()) == "IHDR,sRGB,gAMA,cHRM,IDAT,IEND"
+    assert test_png_first_chunk(srgb.view_of(), "sRGB")[0] == 1
+    let gama: Vec<u8> = test_png_first_chunk(srgb.view_of(), "gAMA")
+    assert gama[2] == 0xb1 && gama[3] == 0x8f
+    let chrm: Vec<u8> = test_png_first_chunk(srgb.view_of(), "cHRM")
+    assert chrm[0] == 0 && chrm[1] == 0 && chrm[2] == 0x7a && chrm[3] == 0x26
+
+    // Linear RGB with a profile: cICP, iCCP, gAMA, cHRM.
+    let lin: jxl.ColorEncoding = jxl.linear_srgb_encoding(false)
+    let linear_png: Vec<u8> = png_encode_single(2, 2, 8, 2, px, .Some(lin), [1, 2, 3], 255.0f32, [], [])
+    assert test_png_chunk_types(linear_png.view_of()) == "IHDR,cICP,iCCP,gAMA,cHRM,IDAT,IEND"
+    let cicp: Vec<u8> = test_png_first_chunk(linear_png.view_of(), "cICP")
+    assert cicp[0] == 1 && cicp[1] == 8 && cicp[2] == 0 && cicp[3] == 1
+    let gama_lin: Vec<u8> = test_png_first_chunk(linear_png.view_of(), "gAMA")
+    assert gama_lin[0] == 0 && gama_lin[1] == 1 && gama_lin[2] == 0x86 && gama_lin[3] == 0xa0
+    let iccp: Vec<u8> = test_png_first_chunk(linear_png.view_of(), "iCCP")
+    assert iccp[0] == '1' && iccp[1] == 0 && iccp[2] == 0
+
+    // Embedded-ICC primary: only iCCP, no cICP/cHRM/gAMA.
+    let primary: Vec<u8> = png_encode_single(2, 2, 8, 2, px, .None, [1, 2, 3], 255.0f32, [], [])
+    assert test_png_chunk_types(primary.view_of()) == "IHDR,iCCP,IDAT,IEND"
+}
+
+test "APNG writes acTL, per-frame fcTL and fdAT chunks" {
+    let p0: [u8] = [255, 0, 0, 0, 255, 0]
+    let p1: [u8] = [0, 0, 255, 255, 255, 255]
+    let v0: Vec<u8> = Vec.with_capacity(6)
+    v0.push_bytes(p0)
+    let v1: Vec<u8> = Vec.with_capacity(6)
+    v1.push_bytes(p1)
+    let frames: Vec<PngFrame> = Vec.with_capacity(2)
+    frames.push(PngFrame { width: 2, height: 1, pixels: v0, delay_num: 2, delay_den: 100 })
+    frames.push(PngFrame { width: 2, height: 1, pixels: v1, delay_num: 5, delay_den: 100 })
+    let apng: Vec<u8> = png_encode_animated(frames, 8, 2, .Some(jxl.ColorEncoding.default()), [], 255.0f32, [], [], 3)
+    assert test_png_chunk_types(apng.view_of()) == "IHDR,sRGB,gAMA,cHRM,acTL,fcTL,IDAT,fcTL,fdAT,IEND"
+    let actl: Vec<u8> = test_png_first_chunk(apng.view_of(), "acTL")
+    assert actl[3] == 2 && actl[7] == 3
+    let fctl: Vec<u8> = test_png_first_chunk(apng.view_of(), "fcTL")
+    assert fctl[3] == 0 // sequence 0
+    assert fctl[7] == 2 && fctl[11] == 1 // width 2, height 1
+    assert fctl[20] == 0 && fctl[21] == 2 && fctl[22] == 0 && fctl[23] == 100 // delay_num 2, delay_den 100
+    assert fctl[24] == 1 && fctl[25] == 0 // dispose_op 1, blend_op 0
+    let fdat: Vec<u8> = test_png_first_chunk(apng.view_of(), "fdAT")
+    assert fdat[3] == 2 // sequence continues: fcTL 0, fcTL 1, fdAT 2
+    // One frame stays a normal PNG.
+    let single: Vec<PngFrame> = Vec.with_capacity(1)
+    let pv: Vec<u8> = Vec.with_capacity(6)
+    pv.push_bytes(p0)
+    single.push(PngFrame { width: 2, height: 1, pixels: pv, delay_num: 2, delay_den: 100 })
+    let plain: Vec<u8> = png_encode_animated(single, 8, 2, .Some(jxl.ColorEncoding.default()), [], 255.0f32, [], [], 0)
+    assert test_png_chunk_types(plain.view_of()) == "IHDR,sRGB,gAMA,cHRM,IDAT,IEND"
 }
