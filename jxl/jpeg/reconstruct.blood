@@ -1,0 +1,543 @@
+namespace jxl
+
+// bandage-ignore-file code-duplication -- JPEG reconstruction mirrors libjxl dec_frame/dec_group and decoder.blood VarDCT sequence
+
+// Lossless JPEG reconstruction from the `jbrd` box and the VarDCT codestream.
+// Port of libjxl lib/jxl/decode_to_jpeg.cc, lib/jxl/dec_frame.cc (ProcessACGroup /
+// ProcessSections) and lib/jxl/dec_group.cc (DecodeGroup (jpeg) branch)
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+const JPEG_RECON_CFL_PRECISION: u32 = 11
+const JPEG_RECON_DEFAULT_COLOR_FACTOR: i32 = 84
+const JPEG_RECON_DCT_MIN: i32 = -4095
+const JPEG_RECON_DCT_MAX: i32 = 4095
+
+priv struct JpegLfGlobal {
+    lf_quant: LfQuantFactors,
+    quant_params: QuantizerParams,
+    bctx: BlockContextMap,
+    color_correlation: ColorCorrelationParams,
+    global_tree: Option<Tree>,
+}
+
+/// Resolves the JPEG component order for JXL channels.
+/// libjxl `jpeg_c_map`: {1, 0, 2} for YCbCr, {0, 1, 2} for kNone, {0, 0, 0} for gray.
+priv fn jpeg_channel_map(color_transform_ycbcr: bool, is_gray: bool) -> [u64; 3] {
+    if is_gray { return [0, 0, 0] }
+    if color_transform_ycbcr { [1, 0, 2] } else { [0, 1, 2] }
+}
+
+/// libjxl `ColorCorrelation::RatioJPEG`.
+priv fn jpeg_ratio(factor: i32) -> i32 {
+    factor * (1i32 << JPEG_RECON_CFL_PRECISION.to_i32()) / JPEG_RECON_DEFAULT_COLOR_FACTOR
+}
+
+/// Reads the LfGlobal part of a VarDCT frame up to (and including) the modular section 0.
+priv fn read_jpeg_lf_global(mut br: BitReader, fh: FrameHeader, metadata: ImageMetadata) -> JpegLfGlobal fails { Error } {
+    let _feat: FrameFeatures = read_frame_features(mut br, fh, Vec.new(), 0)?
+    let lf_quant: LfQuantFactors = read_lf_quant_factors(mut br)?
+    let quant_params: QuantizerParams = read_quantizer_params(mut br)?
+    let lz77: Vec<u32> = Vec.new()
+    let bctx: BlockContextMap = read_block_context_map(mut br, mut lz77)?
+    let color_correlation: ColorCorrelationParams = read_color_correlation_params(mut br)?
+
+    // JPEG reconstruction only supports the "no color correlation" values libjxl's
+    // IsJPEGCompatible checks.
+    if color_correlation.base_correlation_x != 0.0f32 || color_correlation.base_correlation_b != 0.0f32
+        || color_correlation.ytox_lf != 0 || color_correlation.ytob_lf != 0
+        || color_correlation.color_factor != 84 {
+        fail Error.Unsupported
+    }
+
+    let global_tree: Option<Tree> = if br.read(1)? == 1 {
+        let area: u64 = fh.width.to_u64() * fh.height.to_u64()
+        let lim: u64 = 1024 + area * 3 / 16
+        let size_limit: u64 = if lim < (1u64 << 22) { lim } else { 1u64 << 22 }
+        .Some(read_tree(mut br, size_limit, true, mut lz77)?)
+    } else {
+        .None
+    }
+
+    let modular_img: ModularImage = read_modular_image(mut br, fh, metadata, 0)?
+    build_modular_image(mut modular_img)?
+    decode_modular_section0(mut modular_img, global_tree, mut br)?
+    if !modular_img.section0_only { fail Error.Unsupported }
+    JpegLfGlobal { lf_quant, quant_params, bctx, color_correlation, global_tree }
+}
+
+/// Copies the dequantized raw quantization table into the JPEGData quant tables, validates the
+/// JPEG quantization table, and computes the scaled table and DC offsets used for coefficient
+/// extraction. Port of the ProcessACGlobal / dec_group JPEG setup in libjxl.
+priv fn jpeg_setup_quant(mut jpg: JPEGData, dequant_matrices: DequantMatrices, jpeg_c_map: [u64; 3], is_gray: bool, do_ycbcr: bool) -> ([i32; 192], [i32; 3]) fails { Error } {
+    let qtable: [i32] = dequant_matrices.raw_qtable.view_of()
+    if qtable.len() != 192 { fail Error.InvalidQuantEncoding }
+    let expected_den: f32 = 1.0f32 / (8.0f32 * 255.0f32)
+    if (dequant_matrices.raw_qtable_den - expected_den).abs() > 1e-8f32 { fail Error.InvalidQuantEncoding }
+
+    let num_components: u64 = jpg.components.len()
+    let qt_set: u32 = 0
+    for c in 0..num_components {
+        let quant_c: u64 = if is_gray { 1 } else { c }
+        let qpos: u64 = jpg.components[jpeg_c_map[c]].quant_idx.to_u64()
+        if qpos >= jpg.quant.len() { fail Error.InvalidBox }
+        qt_set |= 1u32 << qpos.to_u32()
+        for x in 0..8u64 {
+            for y in 0..8u64 {
+                jpg.quant[qpos].values[x * 8 + y] = qtable[quant_c * 64 + y * 8 + x]
+            }
+        }
+    }
+    for i in 0..jpg.quant.len() {
+        if (qt_set & (1u32 << i.to_u32())) != 0 { continue }
+        if i == 0 { fail Error.InvalidBox }
+        for k in 0..64u64 {
+            jpg.quant[i].values[k] = jpg.quant[i - 1].values[k]
+        }
+    }
+
+    let scaled_qtable: [i32; 192] = [0; 192]
+    let dcoff: [i32; 3] = [0, 0, 0]
+    for c in 0..3u64 {
+        let den0: i32 = qtable[64 * c]
+        if !do_ycbcr {
+            if den0 <= 0 { fail Error.InvalidQuantEncoding }
+            dcoff[c] = 1024 / den0
+        }
+        for i in 0..64u64 {
+            let num: i32 = qtable[64 + i]
+            let den: i32 = qtable[64 * c + i]
+            if num <= 0 || den <= 0 || num >= 65536 || den >= 65536 { fail Error.InvalidQuantEncoding }
+            scaled_qtable[64 * c + (i % 8) * 8 + (i / 8)] = (2048 * num) / den
+        }
+    }
+    (scaled_qtable, dcoff)
+}
+
+/// Decodes one VarDCT group's AC coefficients into the JPEGData component coefficient buffers.
+/// Port of the `encode_to_jpeg` branch of libjxl `DecodeGroup` (lib/jxl/dec_group.cc).
+// bandage-ignore-next-line high-complexity -- single pass loop for all jbrd coefficient extraction (mirrors libjxl DecodeGroup)
+@overflow(wrap)
+pub fn decode_vardct_group_to_jpeg(group: u64, mut pass_bits: Vec<BitReader>, fh: FrameHeader, bctx: BlockContextMap, hf_meta: HfMetadata, lf_image: Vec<ImageF32>, pass_data: Vec<PassDecodeData>, num_histograms: u64, mut jpg: JPEGData, jpeg_c_map: [u64; 3], scaled_qtable: [i32; 192], dcoff: [i32; 3], is_gray: bool) -> () fails { Error } {
+    let block_group_rect: Rect = fh.block_group_rect(group)
+    let num_passes: u64 = pass_data.len()
+    let num_histo_bits: u32 = ceil_log2_u64(num_histograms).to_u32()
+
+    let pass_info: Vec<PassInfo> = Vec.with_capacity(num_passes)
+    for p in 0..num_passes {
+        let histogram_index: u64 = pass_bits[p].read(num_histo_bits)?
+        if histogram_index >= num_histograms { fail Error.InvalidContextMap }
+        let lz77: Vec<u32> = Vec.new()
+        let reader: SymbolReader = SymbolReader.new(pass_data[p].histograms, mut pass_bits[p], .None, mut lz77)?
+        let shift: u32 = if p < fh.passes.shift.len() { fh.passes.shift[p] } else { 0 }
+        pass_info.push(PassInfo { histogram_index, reader, shift, pass: p })
+    }
+
+    let (blocks_w, _bh) = fh.size_blocks()
+    let hshift: [u64; 3] = [fh.hshift(0), fh.hshift(1), fh.hshift(2)]
+    let vshift: [u64; 3] = [fh.vshift(0), fh.vshift(1), fh.vshift(2)]
+    let log_group_dim: u64 = fh.log_group_dim()
+
+    let lf_origin_x: [u64; 3] = [0, 0, 0]
+    let lf_origin_y: [u64; 3] = [0, 0, 0]
+    let lfgx: u64 = block_group_rect.origin_x >> log_group_dim
+    let lfgy: u64 = block_group_rect.origin_y >> log_group_dim
+    let lfbx: u64 = lfgx << log_group_dim
+    let lfby: u64 = lfgy << log_group_dim
+    for c in 0..3u64 {
+        lf_origin_x[c] = lfbx + ((block_group_rect.origin_x - lfbx) >> hshift[c].to_u32())
+        lf_origin_y[c] = lfby + ((block_group_rect.origin_y - lfby) >> vshift[c].to_u32())
+    }
+
+    let num_nzeros: Vec<[u8; 32]> = Vec.filled(num_passes * 3, [0u8; 32])
+    let coeffs: Vec<Vec<i32>> = [Vec.filled(64, 0), Vec.filled(64, 0), Vec.filled(64, 0)]
+    let transposed_y: [i32; 64] = [0; 64]
+
+    let transform_map: [i32] = hf_meta.transform_map.data
+    let raw_quant_map: [i32] = hf_meta.raw_quant_map.data
+    let quant_lf_map: [i32] = hf_meta.quant_lf.data
+    let ytox_map: [i32] = hf_meta.ytox_map.data
+    let ytob_map: [i32] = hf_meta.ytob_map.data
+    let ytox_w: u64 = hf_meta.ytox_map.width
+    let is_444: bool = fh.is444()
+
+    for by in 0..block_group_rect.height {
+        let gy: u64 = block_group_rect.origin_y + by
+        let ty: u64 = gy / COLOR_TILE_DIM_IN_BLOCKS
+        for bx in 0..block_group_rect.width {
+            let gx: u64 = block_group_rect.origin_x + bx
+            let raw_transform_id: i32 = transform_map[gy * blocks_w + gx]
+            let transform_id: u32 = (raw_transform_id & 127).to_u32()
+            let is_first_block: bool = raw_transform_id >= 128
+            if !is_first_block { continue }
+            let tx: u64 = gx / COLOR_TILE_DIM_IN_BLOCKS
+            let transform_type: HfTransformType = hf_transform_from_u32(transform_id)?
+            if !(transform_type is .Dct) { fail Error.Unsupported }
+            let cx: u64 = covered_blocks_x(transform_type).to_u64()
+            let cy: u64 = covered_blocks_y(transform_type).to_u64()
+            let shape_id: u64 = block_shape_id(transform_type).to_u64()
+            let num_blocks: u64 = cx * cy
+            let num_coeffs: u64 = num_blocks * 64
+            let log_num_blocks: u64 = floor_log2_u64(num_blocks)
+
+            let raw_quant: u32 = raw_quant_map[gy * blocks_w + gx].to_u32()
+            let quant_lf: u64 = quant_lf_map[gy * blocks_w + gx].to_u64()
+
+            let sbx: [u64; 3] = [bx >> hshift[0].to_u32(), bx >> hshift[1].to_u32(), bx >> hshift[2].to_u32()]
+            let sby: [u64; 3] = [by >> vshift[0].to_u32(), by >> vshift[1].to_u32(), by >> vshift[2].to_u32()]
+            let active: [bool; 3] = [
+                (sbx[0] << hshift[0].to_u32()) == bx && (sby[0] << vshift[0].to_u32()) == by,
+                (sbx[1] << hshift[1].to_u32()) == bx && (sby[1] << vshift[1].to_u32()) == by,
+                (sbx[2] << hshift[2].to_u32()) == bx && (sby[2] << vshift[2].to_u32()) == by,
+            ]
+
+            for c in 0..3 {
+                if coeffs[c].len() < num_coeffs {
+                    for _ in coeffs[c].len()..num_coeffs { coeffs[c].push(0) }
+                }
+                let coeff_view: [i32] = coeffs[c].view_of_mut()
+                std.slice.fill(mut coeff_view[0..num_coeffs], 0)
+            }
+
+            for p in 0..num_passes {
+                let context_offset: u64 = pass_info[p].histogram_index * bctx.num_ac_contexts()
+                let order_c: [u64; 3] = [1, 0, 2]
+                for oi in 0..3 {
+                    let c: u64 = order_c[oi]
+                    if !active[c] { continue }
+                    let predicted_nzeros: u64 = predict_num_nonzeros(num_nzeros[p * 3 + c], sbx[c], sby[c])
+                    let block_context: u64 = bctx.block_context(quant_lf, raw_quant, shape_id, c)
+                    let nonzero_context: u64 = bctx.nonzero_context(predicted_nzeros, block_context) + context_offset
+                    let nonzeros: u64 = pass_info[p].reader.read_unsigned_inline(pass_data[p].histograms, mut pass_bits[p], nonzero_context)?.to_u64()
+                    if nonzeros + num_blocks > num_coeffs { fail Error.InvalidNumNonZeros }
+                    let val: u8 = shrc(nonzeros, log_num_blocks).to_u8()
+                    for k in 0..cx { num_nzeros[p * 3 + c][sbx[c] + k] = val }
+                    if nonzeros == 0 { continue }
+                    let histo_offset: u64 = bctx.zero_density_context_offset(block_context) + context_offset
+                    let order_idx: u64 = shape_id * 3 + c
+                    decode_channel_coeffs(mut coeffs[c].view_of_mut(), pass_data[p].coeff_orders[order_idx].entries.view_of(), num_blocks, num_coeffs, log_num_blocks, histo_offset, pass_info[p].shift, nonzeros, mut pass_info[p].reader, pass_data[p].histograms, mut pass_bits[p])?
+                }
+            }
+
+            // ── Copy the block's quantized coefficients into the JPEGData components ──
+            let ytox: i32 = ytox_map[ty * ytox_w + tx]
+            let ytob: i32 = ytob_map[ty * ytox_w + tx]
+            let order: [u64; 3] = [1, 0, 2]
+            for oi in 0..3 {
+                let c: u64 = order[oi]
+                if is_gray && c != 1 { continue }
+                if !active[c] { continue }
+                let jbx: u64 = gx >> hshift[c].to_u32()
+                let jby: u64 = gy >> vshift[c].to_u32()
+                let comp_idx: u64 = jpeg_c_map[c]
+                if comp_idx >= jpg.components.len() { fail Error.InvalidBox }
+                let comp_w: u64 = jpg.components[comp_idx].width_in_blocks.to_u64()
+                let comp_h: u64 = jpg.components[comp_idx].height_in_blocks.to_u64()
+                if jbx >= comp_w || jby >= comp_h { fail Error.InvalidBox }
+                let coeff_off: u64 = (jby * comp_w + jbx) * 64
+
+                let tr: [i32; 64] = [0; 64]
+                for iy in 0..8u64 {
+                    for ix in 0..8u64 {
+                        tr[iy * 8 + ix] = coeffs[c][ix * 8 + iy]
+                    }
+                }
+                if c == 1 {
+                    for i in 0..64u64 { transposed_y[i] = tr[i] }
+                }
+                if !is_444 || (ytox == 0 && ytob == 0) {
+                    for i in 0..64u64 {
+                        let v: i32 = tr[i]
+                        if v > JPEG_RECON_DCT_MAX || v < JPEG_RECON_DCT_MIN { fail Error.InvalidBox }
+                        jpg.components[comp_idx].coeffs[coeff_off + i] = v.to_i16()
+                    }
+                } else if c == 1 {
+                    for i in 0..64u64 {
+                        let v: i32 = tr[i]
+                        if v > JPEG_RECON_DCT_MAX || v < JPEG_RECON_DCT_MIN { fail Error.InvalidBox }
+                        jpg.components[comp_idx].coeffs[coeff_off + i] = v.to_i16()
+                    }
+                } else {
+                    let factor: i32 = if c == 0 { ytox } else { ytob }
+                    let scale: i32 = jpeg_ratio(factor)
+                    let round: i32 = 1i32 << (JPEG_RECON_CFL_PRECISION - 1).to_i32()
+                    for i in 0..64u64 {
+                        let in_v: i32 = tr[i]
+                        let in_y: i32 = transposed_y[i]
+                        let qt: i32 = scaled_qtable[64 * c + i]
+                        let coeff_scale: i32 = (qt * scale + round) >> JPEG_RECON_CFL_PRECISION.to_i32()
+                        let cfl_factor: i32 = (in_y * coeff_scale + round) >> JPEG_RECON_CFL_PRECISION.to_i32()
+                        let v: i32 = in_v + cfl_factor
+                        if v > JPEG_RECON_DCT_MAX || v < JPEG_RECON_DCT_MIN { fail Error.InvalidBox }
+                        jpg.components[comp_idx].coeffs[coeff_off + i] = v.to_i16()
+                    }
+                }
+
+                // DC comes from the raw LF value instead of the AC coefficient buffer.
+                let lx: u64 = lf_origin_x[c] + sbx[c]
+                let ly: u64 = lf_origin_y[c] + sby[c]
+                let lw: u64 = lf_image[c].width
+                let raw_dc: f32 = lf_image[c].data[ly * lw + lx]
+                let dc_value: i32 = (raw_dc - dcoff[c].to_f32()).clamp(-2047.0f32, 2047.0f32).to_i32()
+                jpg.components[comp_idx].coeffs[coeff_off] = dc_value.to_i16()
+            }
+
+            // Validate the resulting 64 coefficients of every written component block.
+            for oi in 0..3 {
+                let c: u64 = order[oi]
+                if is_gray && c != 1 { continue }
+                if !active[c] { continue }
+                let jbx: u64 = gx >> hshift[c].to_u32()
+                let jby: u64 = gy >> vshift[c].to_u32()
+                let comp_idx: u64 = jpeg_c_map[c]
+                let comp_w: u64 = jpg.components[comp_idx].width_in_blocks.to_u64()
+                let coeff_off: u64 = (jby * comp_w + jbx) * 64
+                for i in 0..64u64 {
+                    let v: i32 = jpg.components[comp_idx].coeffs[coeff_off + i].to_i32()
+                    if v > JPEG_RECON_DCT_MAX || v < JPEG_RECON_DCT_MIN {
+                        fail Error.InvalidBox
+                    }
+                }
+            }
+        }
+    }
+
+    for p in 0..num_passes {
+        let lz77: Vec<u32> = Vec.new()
+        pass_info[p].reader.reclaim_lz77_scratch(mut lz77)
+        pass_info[p].reader.check_final_state(pass_data[p].histograms, mut pass_bits[p])?
+    }
+}
+
+/// Decodes a single-pass/single-group frame where the whole frame is one section.
+priv fn decode_jpeg_frame_single(mut br: BitReader, file: FileHeader, fh: FrameHeader, mut jpg: JPEGData, jpeg_c_map: [u64; 3], is_gray: bool) -> () fails { Error } {
+    if fh.num_groups() != 1 { fail Error.Unsupported }
+    let metadata: ImageMetadata = file.image_metadata
+    let gl: JpegLfGlobal = read_jpeg_lf_global(mut br, fh, metadata)?
+
+    let (blocks_w, blocks_h) = fh.size_blocks()
+    let lf_image: Vec<ImageF32> = [ImageF32.new(blocks_w, blocks_h), ImageF32.new(blocks_w, blocks_h), ImageF32.new(blocks_w, blocks_h)]
+    let quant_lf: ImageI32 = ImageI32.new(blocks_w, blocks_h)
+    decode_vardct_lf_group_jpeg(0, fh, metadata, gl.global_tree, gl.color_correlation, gl.quant_params, gl.lf_quant, gl.bctx, mut lf_image, mut quant_lf, mut br)?
+
+    let hf_meta: HfMetadata = HfMetadata.new(fh)
+    decode_hf_metadata_group(0, fh, metadata, gl.global_tree, mut hf_meta, mut br)?
+    hf_meta.quant_lf = quant_lf
+
+    let dequant_matrices: DequantMatrices = DequantMatrices.decode(fh, gl.quant_params, gl.lf_quant, gl.global_tree, mut br, quant_table_mask_for_transform_map(hf_meta.transform_map))?
+    let num_histo_bits: u32 = ceil_log2_u64(fh.num_groups()).to_u32()
+    let num_histograms: u64 = br.read(num_histo_bits)? + 1
+    let pass_data: Vec<PassDecodeData> = Vec.new()
+    let lz77: Vec<u32> = Vec.new()
+    for _ in 0..fh.passes.num_passes.to_u64() {
+        let sel: u64 = br.read(2)?
+        let used_orders: u64 = if sel == 0 {
+            0x5f
+        } else if sel == 1 {
+            0x13
+        } else if sel == 2 {
+            0
+        } else {
+            br.read(NUM_ORDERS.to_u32())?
+        }
+        let coeff_orders: Vec<Permutation> = decode_coeff_orders(used_orders.to_u32(), mut br, mut lz77)?
+        let num_contexts: u64 = num_histograms * gl.bctx.num_ac_contexts()
+        let histograms: Histograms = Histograms.decode(num_contexts, mut br, true, mut lz77)?
+        histograms.resize(num_contexts + (ZERO_DENSITY_CONTEXT_LIMIT - ZERO_DENSITY_CONTEXT_COUNT))
+        pass_data.push(PassDecodeData { histograms, coeff_orders })
+    }
+
+    let (scaled_qtable, dcoff) = jpeg_setup_quant(mut jpg, dequant_matrices, jpeg_c_map, is_gray, fh.do_ycbcr)?
+    fill_used_coeff_orders(mut pass_data, hf_meta.transform_map)
+    let pass_bits: Vec<BitReader> = Vec.new()
+    pass_bits.push(move br)
+    decode_vardct_group_to_jpeg(0, mut pass_bits, fh, gl.bctx, hf_meta, lf_image, pass_data, num_histograms, mut jpg, jpeg_c_map, scaled_qtable, dcoff, is_gray)?
+}
+
+// placeholder replaced below
+
+/// Decodes a multi-section frame's groups into the JPEGData coefficients.
+priv fn decode_jpeg_frame_multi(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, mut jpg: JPEGData, jpeg_c_map: [u64; 3], is_gray: bool) -> () fails { Error } {
+    let metadata: ImageMetadata = file.image_metadata
+    let num_lf_groups: u64 = fh.num_lf_groups()
+    let num_groups: u64 = fh.num_groups()
+    if !section_is_present(spans, 0) { fail Error.SectionTooShort }
+    for g in 0..num_lf_groups {
+        if !section_is_present(spans, 1 + g) { fail Error.SectionTooShort }
+    }
+    let s0: [u8] = data[spans[0].start..spans[0].start + spans[0].len]
+    let br0: BitReader = BitReader.new(s0)
+    let gl: JpegLfGlobal = read_jpeg_lf_global(mut br0, fh, metadata)?
+
+    let (blocks_w, blocks_h) = fh.size_blocks()
+    let lf_image: Vec<ImageF32> = [ImageF32.new(blocks_w, blocks_h), ImageF32.new(blocks_w, blocks_h), ImageF32.new(blocks_w, blocks_h)]
+    let quant_lf: ImageI32 = ImageI32.new(blocks_w, blocks_h)
+    let hf_meta: HfMetadata = HfMetadata.new(fh)
+    for g in 0..num_lf_groups {
+        let span: SectionSpan = spans[1 + g]
+        let sec: [u8] = data[span.start..span.start + span.len]
+        let gbr: BitReader = BitReader.new(sec)
+        decode_vardct_lf_group_jpeg(g, fh, metadata, gl.global_tree, gl.color_correlation, gl.quant_params, gl.lf_quant, gl.bctx, mut lf_image, mut quant_lf, mut gbr)?
+        decode_hf_metadata_group(g, fh, metadata, gl.global_tree, mut hf_meta, mut gbr)?
+    }
+    hf_meta.quant_lf = quant_lf
+
+    if !section_is_present(spans, 1 + num_lf_groups) { fail Error.SectionTooShort }
+    let hg: SectionSpan = spans[1 + num_lf_groups]
+    let hsec: [u8] = data[hg.start..hg.start + hg.len]
+    let hbr: BitReader = BitReader.new(hsec)
+    let dequant_matrices: DequantMatrices = DequantMatrices.decode(fh, gl.quant_params, gl.lf_quant, gl.global_tree, mut hbr, quant_table_mask_for_transform_map(hf_meta.transform_map))?
+    let num_histo_bits: u32 = ceil_log2_u64(num_groups).to_u32()
+    let num_histograms: u64 = hbr.read(num_histo_bits)? + 1
+    let pass_data: Vec<PassDecodeData> = Vec.new()
+    let lz77: Vec<u32> = Vec.new()
+    for _ in 0..fh.passes.num_passes.to_u64() {
+        let sel: u64 = hbr.read(2)?
+        let used_orders: u64 = if sel == 0 {
+            0x5f
+        } else if sel == 1 {
+            0x13
+        } else if sel == 2 {
+            0
+        } else {
+            hbr.read(NUM_ORDERS.to_u32())?
+        }
+        let coeff_orders: Vec<Permutation> = decode_coeff_orders(used_orders.to_u32(), mut hbr, mut lz77)?
+        let num_contexts: u64 = num_histograms * gl.bctx.num_ac_contexts()
+        let histograms: Histograms = Histograms.decode(num_contexts, mut hbr, true, mut lz77)?
+        histograms.resize(num_contexts + (ZERO_DENSITY_CONTEXT_LIMIT - ZERO_DENSITY_CONTEXT_COUNT))
+        pass_data.push(PassDecodeData { histograms, coeff_orders })
+    }
+
+    let (scaled_qtable, dcoff) = jpeg_setup_quant(mut jpg, dequant_matrices, jpeg_c_map, is_gray, fh.do_ycbcr)?
+    fill_used_coeff_orders(mut pass_data, hf_meta.transform_map)
+    for g in 0..num_groups {
+        let pass_bits: Vec<BitReader> = vardct_group_pass_bits(data, spans, num_lf_groups, num_groups, fh, g)
+        if pass_bits.len() != fh.passes.num_passes.to_u64() { fail Error.SectionTooShort }
+        let used_data: Vec<PassDecodeData> = pass_data.slice(0, pass_bits.len())
+        decode_vardct_group_to_jpeg(g, mut pass_bits, fh, gl.bctx, hf_meta, lf_image, used_data, num_histograms, mut jpg, jpeg_c_map, scaled_qtable, dcoff, is_gray)?
+    }
+}
+
+/// Injects the ICC, Exif and XMP metadata into the JPEG APP markers.
+/// Port of libjxl `SetJPEGDataFromICC`, `SetExif` and `SetXmp` in decode_to_jpeg.h.
+pub fn inject_jpeg_metadata(mut jpg: JPEGData, icc: [u8], exif: [u8], xmp: [u8]) -> () fails { Error } {
+    // ICC profile: spread it over all APP2 "ICC_PROFILE" markers.
+    let icc_pos: u64 = 0
+    for i in 0..jpg.app_data.len() {
+        if !(jpg.app_marker_type[i] is .Icc) { continue }
+        if jpg.app_data[i].len() < 17 { fail Error.InvalidBox }
+        let len: u64 = jpg.app_data[i].len() - 17
+        if icc_pos + len > icc.len() { fail Error.InvalidBox }
+        for k in 0..len {
+            jpg.app_data[i][17 + k] = icc[icc_pos + k]
+        }
+        icc_pos += len
+    }
+    if icc_pos != icc.len() && icc_pos != 0 { fail Error.InvalidBox }
+
+    let has_exif: bool = has_app_marker(jpg, .Exif)
+    if has_exif {
+        let found: bool = for i in 0..jpg.app_data.len() {
+            if !(jpg.app_marker_type[i] is .Exif) { continue }
+            if jpg.app_data[i].len() != exif.len() + 5 { fail Error.InvalidBox }
+            if exif.len() < 4 { fail Error.InvalidBox }
+            jpg.app_data[i][0] = 0xE1
+            for k in 0..6u64 { jpg.app_data[i][3 + k] = JPEG_EXIF_TAG[k] }
+            let payload_len: u64 = exif.len() - 4
+            for k in 0..payload_len {
+                jpg.app_data[i][9 + k] = exif[4 + k]
+            }
+            break true
+        } else { false }
+        if !found { fail Error.InvalidBox }
+    }
+
+    let has_xmp: bool = has_app_marker(jpg, .Xmp)
+    if has_xmp {
+        let found: bool = for i in 0..jpg.app_data.len() {
+            if !(jpg.app_marker_type[i] is .Xmp) { continue }
+            if jpg.app_data[i].len() != xmp.len() + 3 + 29 { fail Error.InvalidBox }
+            jpg.app_data[i][0] = 0xE1
+            for k in 0..29u64 { jpg.app_data[i][3 + k] = JPEG_XMP_TAG[k] }
+            for k in 0..xmp.len() {
+                jpg.app_data[i][32 + k] = xmp[k]
+            }
+            break true
+        } else { false }
+        if !found { fail Error.InvalidBox }
+    }
+}
+
+priv fn has_app_marker(jpg: JPEGData, t: AppMarkerType) -> bool {
+    for m in jpg.app_marker_type {
+        if (m is .Exif) && (t is .Exif) { return true }
+        if (m is .Xmp) && (t is .Xmp) { return true }
+        if (m is .Icc) && (t is .Icc) { return true }
+        if (m is .Unknown) && (t is .Unknown) { return true }
+    }
+    false
+}
+
+/// Losslessly reconstructs the original JPEG from a `jbrd` box and the JPEG XL codestream.
+/// Port of libjxl `DecodeToJpeg` / `jxl::jpeg::WriteJpeg` usage in decode_to_jpeg.cc.
+pub fn reconstruct_jpeg_from_parts(codestream: [u8], jbrd: [u8], exif: [u8], xmp: [u8]) -> Vec<u8> fails { Error } {
+    if jbrd.len() == 0 { fail Error.InvalidBox }
+    let jpg: JPEGData = decode_jpeg_data(jbrd)?
+
+    let br: BitReader = BitReader.new(codestream)
+    let file: FileHeader = read_file_header(mut br)?
+    let embedded_icc: Vec<u8> = if file.image_metadata.color_encoding.want_icc {
+        let p: Vec<u8> = decode_icc_profile(mut br, true)?
+        br.jump_to_byte_boundary()?
+        p
+    } else {
+        Vec.new()
+    }
+    if file.image_metadata.have_preview {
+        let _ = skip_preview_frame(codestream, file, mut br, false)?
+    }
+    let ctx: FrameHeaderContext = frame_header_context(file, false)
+    let fh: FrameHeader = read_frame_header(mut br, ctx)?
+    postprocess_frame_header(mut fh, ctx)
+    if fh.encoding is .Modular { fail Error.Unsupported }
+    if file.image_metadata.xyb_encoded { fail Error.Unsupported }
+    if fh.has_lf_frame() { fail Error.Unsupported }
+    let num_components: u64 = jpg.components.len()
+    if num_components != 1 && num_components != 3 { fail Error.Unsupported }
+    if fh.width.to_u64() > 65535 || fh.height.to_u64() > 65535 { fail Error.Unsupported }
+
+    let is_gray: bool = num_components == 1
+    let jpeg_c_map: [u64; 3] = jpeg_channel_map(fh.do_ycbcr, is_gray)
+    let (blocks_w, blocks_h) = fh.size_blocks()
+    for c in 0..3u64 {
+        if is_gray && c != 1 { continue }
+        let ci: u64 = jpeg_c_map[c]
+        let comp_w: u64 = blocks_w >> fh.hshift(c).to_u32()
+        let comp_h: u64 = blocks_h >> fh.vshift(c).to_u32()
+        jpg.components[ci].width_in_blocks = comp_w.to_u32()
+        jpg.components[ci].height_in_blocks = comp_h.to_u32()
+        jpg.components[ci].h_samp_factor = (1u64 << fh.raw_hshift(c).to_u32()).to_i32()
+        jpg.components[ci].v_samp_factor = (1u64 << fh.raw_vshift(c).to_u32()).to_i32()
+        jpg.components[ci].coeffs = Vec.filled(comp_w * comp_h * 64, 0)
+    }
+    jpg.width = fh.width.to_i32()
+    jpg.height = fh.height.to_i32()
+
+    let spans: Vec<SectionSpan> = read_frame_sections(codestream, mut br, fh)?
+    if spans.len() == 0 || !all_sections_present(spans) { fail Error.SectionTooShort }
+    if spans.len() == 1 {
+        let section: [u8] = codestream[spans[0].start..spans[0].start + spans[0].len]
+        let sbr: BitReader = BitReader.new(section)
+        decode_jpeg_frame_single(mut sbr, file, fh, mut jpg, jpeg_c_map, is_gray)?
+    } else {
+        decode_jpeg_frame_multi(codestream, file, fh, spans, mut jpg, jpeg_c_map, is_gray)?
+    }
+
+    inject_jpeg_metadata(mut jpg, embedded_icc.view_of(), exif, xmp)?
+    write_jpeg(jpg)?
+}
+
+/// Losslessly reconstructs the original JPEG from a parsed container file.
+pub fn reconstruct_jpeg_file(file: File) -> Vec<u8> fails { Error } {
+    reconstruct_jpeg_from_parts(file.codestream.view_of(), file.jbrd.view_of(), file.exif.view_of(), file.xmp.view_of())?
+}

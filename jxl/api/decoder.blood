@@ -1014,6 +1014,32 @@ pub fn decode_codestream_f32_xyb_rows(data: [u8], sink: |u64, [f32]| -> ()) -> (
     }
 }
 
+/// Image-out callback decode entry point (Blood's form of libjxl's
+/// `JxlDecoderSetImageOutCallback`): decodes `data` with `options` and calls
+/// `sink(row_index, row)` for every output row, where `row` is that row's interleaved
+/// `channels` float samples. Rows are delivered frame-major across all visible frames
+/// (`row_index` = 0, 1, 2, ... in the same order as `DecodedImageF32.data`); for a single
+/// frame `row_index` is the y coordinate.
+///
+/// Blood closures are second-class (they cannot be stored in a struct field or local), so
+/// unlike libjxl this callback is a parameter of a decode entry point rather than a
+/// `Decoder` setting. The full decoded image is materialized before the rows are delivered.
+pub fn decode_codestream_f32_with_callback(data: [u8], options: DecodeOptions, sink: |u64, [f32]| -> ()) -> () needs { std.tasks.Tasks } fails { Error } {
+    let img: DecodedImageF32 = decode_codestream_f32_with_options(data, options)?
+    let row_index: u64 = 0
+    for f in 0..img.num_frames {
+        let (fw, fh) = frame_dimensions(img, f)
+        let row_len: u64 = fw * img.channels
+        if row_len == 0 { continue }
+        let frame_off: u64 = frame_data_offset(img, f)
+        for y in 0..fh {
+            let off: u64 = frame_off + y * row_len
+            sink(row_index, img.data[off..off + row_len])
+            row_index += 1
+        }
+    }
+}
+
 /// Marks the HF pass sections for passes `limit..num_passes` absent so the VarDCT decoders
 /// render only the leading passes (the same path as partial decode). Section spans keep their
 /// real start/len so the caller can still skip the full frame data.

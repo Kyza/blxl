@@ -15,18 +15,36 @@ namespace jxl
 //     JXL_DEC_ERROR              -> DecoderStatus.Error
 //     JXL_DEC_NEED_MORE_INPUT    -> DecoderStatus.NeedMoreInput
 //   events implemented:
-//     JXL_DEC_BASIC_INFO         -> DecoderStatus.BasicInfo     (EVENT_BASIC_INFO)
-//     JXL_DEC_COLOR_ENCODING     -> DecoderStatus.ColorEncoding (EVENT_COLOR_ENCODING)
-//     JXL_DEC_PREVIEW_IMAGE      -> DecoderStatus.PreviewImage  (EVENT_PREVIEW_IMAGE)
-//     JXL_DEC_FRAME              -> DecoderStatus.Frame         (EVENT_FRAME, one per visible frame)
-//     JXL_DEC_FULL_IMAGE         -> DecoderStatus.FullImage     (EVENT_FULL_IMAGE)
-//   events NOT implemented (never emitted; subscriptions are accepted and ignored):
+//     JXL_DEC_BASIC_INFO         -> DecoderStatus.BasicInfo      (EVENT_BASIC_INFO)
+//     JXL_DEC_COLOR_ENCODING     -> DecoderStatus.ColorEncoding  (EVENT_COLOR_ENCODING)
+//     JXL_DEC_PREVIEW_IMAGE      -> DecoderStatus.PreviewImage   (EVENT_PREVIEW_IMAGE)
+//     JXL_DEC_JPEG_RECONSTRUCTION -> DecoderStatus.JpegReconstruction (EVENT_JPEG_RECONSTRUCTION)
+//     JXL_DEC_FRAME              -> DecoderStatus.Frame          (EVENT_FRAME, one per visible frame)
+//     JXL_DEC_FULL_IMAGE         -> DecoderStatus.FullImage      (EVENT_FULL_IMAGE)
+//     JXL_DEC_BOX                -> DecoderStatus.Box            (EVENT_BOX, one per container box)
+//     JXL_DEC_BOX_COMPLETE       -> DecoderStatus.BoxComplete    (EVENT_BOX_COMPLETE)
+//     JXL_DEC_FRAME_PROGRESSION  -> DecoderStatus.FrameProgression (EVENT_FRAME_PROGRESSION)
+//   statuses/events NOT emitted:
 //     JXL_DEC_NEED_PREVIEW_OUT_BUFFER, JXL_DEC_NEED_IMAGE_OUT_BUFFER,
-//     JXL_DEC_JPEG_NEED_MORE_OUTPUT, JXL_DEC_BOX_NEED_MORE_OUTPUT,
-//     JXL_DEC_JPEG_RECONSTRUCTION (no JPEG reconstruction), JXL_DEC_BOX /
-//     JXL_DEC_BOX_COMPLETE (boxes are parsed up front by parse_jxl_file_partial),
-//     JXL_DEC_FRAME_PROGRESSION (no progression events; partial progressive output is
-//     obtained explicitly with `flush_image`).
+//     JXL_DEC_BOX_NEED_MORE_OUTPUT (buffers are decoder-owned; getters and
+//     `decode_codestream_f32_with_callback` replace caller output buffers),
+//     JXL_DEC_JPEG_NEED_MORE_OUTPUT.
+//
+// Box events: boxes are parsed up front by `parse_jxl_file_partial`, so after the container is
+// parsed every parsed container box is announced in file order before BasicInfo as a BOX event
+// followed by BOX_COMPLETE when both are subscribed. libjxl interleaves box events with the
+// codestream and only emits BOX_COMPLETE when a box output buffer was set; here the box
+// payload is always available from `get_box_content` during BOX / BOX_COMPLETE, and
+// `get_box_type` / `get_box_size_raw` / `get_box_size_contents` match the libjxl getters.
+// The 12-byte `JXL ` signature box is not included in `File.boxes`, so it gets no event.
+// `get_box_content` returns the raw payload bytes (a `brob` box stays Brotli-compressed).
+// Events are only returned when subscribed; DEFAULT_EVENTS does not include any box event.
+//
+// Frame progression: `flush_image` returns FrameProgression (instead of FullImage) when
+// EVENT_FRAME_PROGRESSION is subscribed and the partial decode succeeds; a partial decode
+// through `process_input` (allow_partial_files + close_input on truncated input) queues
+// FrameProgression before FullImage when subscribed. Without the subscription the behavior is
+// unchanged (flush_image returns FullImage and no progression event is queued).
 //
 // Multi-frame files: the decoder uses the library's coalescing decoder, so `get_image`
 // returns one coalesced frame-major image (frame * height * width * channels) containing every
@@ -44,8 +62,15 @@ pub enum DecoderStatus {
     BasicInfo,
     ColorEncoding,
     PreviewImage,
+    JpegReconstruction,
     Frame,
     FullImage,
+    /// The header of the next container box is available (`get_box_*`).
+    Box,
+    /// The current box is complete (`get_box_*` still refers to it).
+    BoxComplete,
+    /// A progressive step is available (`flush_image` exposes the partial image).
+    FrameProgression,
     Error,
     Success,
 }
@@ -56,7 +81,7 @@ pub const EVENT_COLOR_ENCODING: u64 = 0x100
 pub const EVENT_PREVIEW_IMAGE: u64 = 0x200
 pub const EVENT_FRAME: u64 = 0x400
 pub const EVENT_FULL_IMAGE: u64 = 0x1000
-/// Accepted in masks but never emitted (no JPEG reconstruction / box events / progression).
+/// Emitted when the input's `jbrd` box is present (libjxl `JXL_DEC_JPEG_RECONSTRUCTION`).
 pub const EVENT_JPEG_RECONSTRUCTION: u64 = 0x2000
 pub const EVENT_BOX: u64 = 0x4000
 pub const EVENT_FRAME_PROGRESSION: u64 = 0x8000
@@ -75,10 +100,22 @@ pub struct Decoder {
     announced_basic: bool,
     announced_color: bool,
     announced_preview: bool,
+    announced_jpeg_reconstruction: bool,
     announced_frame: bool,
     announced_full: bool,
+    /// Parsed container boxes (empty for a bare codestream).
+    boxes: Vec<BoxInfo>,
+    /// Number of boxes already queued as BOX/BOX_COMPLETE events.
+    boxes_announced: u64,
+    /// Number of boxes already delivered as BOX (or BOX_COMPLETE when BOX is not subscribed).
+    boxes_yielded: u64,
+    /// Box info the `get_box_*` getters refer to (the last announced box).
+    current_box: Option<BoxInfo>,
     preview: Option<DecodedImageF32>,
     image: Option<DecodedImageF32>,
+    jbrd: Vec<u8>,
+    exif: Vec<u8>,
+    xmp: Vec<u8>,
     /// Stack of pending informative events (popped from the end, pushed in reverse order).
     pending: Vec<DecoderStatus>,
     error: Option<Error>,
@@ -101,10 +138,18 @@ pub fn Decoder.new() -> Decoder {
         announced_basic: false,
         announced_color: false,
         announced_preview: false,
+        announced_jpeg_reconstruction: false,
         announced_frame: false,
         announced_full: false,
+        boxes: Vec.new(),
+        boxes_announced: 0,
+        boxes_yielded: 0,
+        current_box: .None,
         preview: .None,
         image: .None,
+        jbrd: Vec.new(),
+        exif: Vec.new(),
+        xmp: Vec.new(),
         pending: Vec.new(),
         error: .None,
         allow_partial: false,
@@ -153,6 +198,79 @@ pub fn Decoder.get_preview_image(d: Decoder) -> Option<DecodedImageF32> {
     d.preview.clone()
 }
 
+/// The 4-character type of the current box (`JxlDecoderGetBoxType` with the raw type).
+/// None before the first BOX / BOX_COMPLETE event.
+pub fn Decoder.get_box_type(d: Decoder) -> Option<[u8; 4]> {
+    match d.current_box {
+        .Some(b) => .Some(b.box_type),
+        .None => .None,
+    }
+}
+
+/// The current box type as text (lossy UTF-8, like `BoxInfo.type_name`).
+pub fn Decoder.get_box_type_name(d: Decoder) -> Option<str> {
+    match d.current_box {
+        .Some(b) => .Some(b.type_name()),
+        .None => .None,
+    }
+}
+
+/// Raw size of the current box as it appears in the container, including headers
+/// (`JxlDecoderGetBoxSizeRaw`). None before the first BOX / BOX_COMPLETE event.
+pub fn Decoder.get_box_size_raw(d: Decoder) -> Option<u64> {
+    match d.current_box {
+        .Some(b) => .Some(b.size),
+        .None => .None,
+    }
+}
+
+/// Payload size of the current box, excluding headers (`JxlDecoderGetBoxSizeContents`).
+/// None before the first BOX / BOX_COMPLETE event.
+pub fn Decoder.get_box_size_contents(d: Decoder) -> Option<u64> {
+    match d.current_box {
+        .Some(b) => .Some(b.contents_size),
+        .None => .None,
+    }
+}
+
+/// Offset of `b`'s payload inside the raw input (8-byte header, or 16 with a 64-bit size).
+priv fn box_payload_offset(raw: [u8], b: BoxInfo) -> u64 {
+    if b.offset + 4 <= raw.len()
+        && raw[b.offset] == 0 && raw[b.offset + 1] == 0
+        && raw[b.offset + 2] == 0 && raw[b.offset + 3] == 1 {
+        return b.offset + 16
+    }
+    b.offset + 8
+}
+
+/// Raw payload bytes of the current box (the data libjxl writes into the buffer set with
+/// `JxlDecoderSetBoxBuffer`). For a `brob` box the payload stays Brotli-compressed (use
+/// `parse_jxl_file` for decompressed metadata). None before the first BOX / BOX_COMPLETE.
+pub fn Decoder.get_box_content(d: Decoder) -> Option<Vec<u8>> {
+    let b: BoxInfo = match d.current_box {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let start: u64 = box_payload_offset(d.raw_input.view_of(), b)
+    if start >= d.raw_input.len() { return .Some(Vec.new()) }
+    let avail: u64 = d.raw_input.len() - start
+    let n: u64 = if b.contents_size < avail { b.contents_size } else { avail }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    if n > 0 { out.push_bytes(d.raw_input[start..start + n]) }
+    .Some(out)
+}
+
+/// Losslessly reconstructs the original JPEG when the input carries a `jbrd` box; None when
+/// unavailable.
+pub fn Decoder.get_jpeg_reconstruction(d: Decoder) -> Option<Vec<u8>> {
+    if d.jbrd.len() == 0 { return .None }
+    let res: Result<Vec<u8>, Error> = try reconstruct_jpeg_from_parts(d.codestream.view_of(), d.jbrd.view_of(), d.exif.view_of(), d.xmp.view_of())
+    match res {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
 /// The last terminal decode error, if any.
 pub fn Decoder.last_error(d: Decoder) -> Option<Error> {
     d.error
@@ -168,6 +286,41 @@ priv fn Decoder.queue_event(mut d: Decoder, s: DecoderStatus) {
     d.pending.push(s)
 }
 
+/// Pops the next pending event, updating the current box for the box getters.
+priv fn Decoder.pop_pending(mut d: Decoder) -> Option<DecoderStatus> {
+    if d.pending.len() == 0 { return .None }
+    let st: DecoderStatus = d.pending.pop() ?? DecoderStatus.Error
+    if st is .Box {
+        if d.boxes_yielded < d.boxes.len() {
+            d.current_box = .Some(d.boxes[d.boxes_yielded])
+        }
+        d.boxes_yielded += 1
+    } else if st is .BoxComplete && (d.events & EVENT_BOX) == 0 {
+        if d.boxes_yielded < d.boxes.len() {
+            d.current_box = .Some(d.boxes[d.boxes_yielded])
+        }
+        d.boxes_yielded += 1
+    }
+    .Some(st)
+}
+
+/// Queues BOX/BOX_COMPLETE for every newly parsed container box, in file order.
+/// Pushes in reverse so the first box is delivered first.
+priv fn Decoder.announce_boxes(mut d: Decoder) {
+    let want_box: bool = (d.events & EVENT_BOX) != 0
+    let want_complete: bool = (d.events & EVENT_BOX_COMPLETE) != 0
+    if !want_box && !want_complete { return }
+    let total: u64 = d.boxes.len()
+    if total <= d.boxes_announced { return }
+    let i: u64 = total
+    while i > d.boxes_announced {
+        i -= 1
+        if want_complete { d.queue_event(DecoderStatus.BoxComplete) }
+        if want_box { d.queue_event(DecoderStatus.Box) }
+    }
+    d.boxes_announced = total
+}
+
 /// Queues BasicInfo/ColorEncoding for a newly parsed header.
 /// Pushes ColorEncoding first so the stack pops BasicInfo first.
 priv fn Decoder.announce_header(mut d: Decoder) {
@@ -181,11 +334,24 @@ priv fn Decoder.announce_header(mut d: Decoder) {
     }
 }
 
+/// Queues JpegReconstruction once a `jbrd` box was seen and the event was subscribed to.
+priv fn Decoder.announce_jpeg_reconstruction(mut d: Decoder) {
+    if !d.announced_jpeg_reconstruction && d.jbrd.len() > 0 && (d.events & EVENT_JPEG_RECONSTRUCTION) != 0 {
+        d.announced_jpeg_reconstruction = true
+        d.queue_event(DecoderStatus.JpegReconstruction)
+    }
+}
+
 /// Queues the image events (preview, one Frame per visible frame, FullImage) in delivery order.
-priv fn Decoder.announce_image_events(mut d: Decoder) needs { std.tasks.Tasks } {
+/// When `progressive` is true and EVENT_FRAME_PROGRESSION is subscribed, queues a
+/// FrameProgression event between the Frame events and FullImage.
+priv fn Decoder.announce_image_events(mut d: Decoder, progressive: bool) needs { std.tasks.Tasks } {
     if !d.announced_full && (d.events & EVENT_FULL_IMAGE) != 0 {
         d.announced_full = true
         d.queue_event(DecoderStatus.FullImage)
+    }
+    if progressive && (d.events & EVENT_FRAME_PROGRESSION) != 0 {
+        d.queue_event(DecoderStatus.FrameProgression)
     }
     if !d.announced_frame && (d.events & EVENT_FRAME) != 0 {
         d.announced_frame = true
@@ -217,12 +383,13 @@ priv fn Decoder.announce_image_events(mut d: Decoder) needs { std.tasks.Tasks } 
 }
 
 /// Stores a decoded image, queues its events and returns the next status.
-priv fn Decoder.finish_image(mut d: Decoder, move img: DecodedImageF32) -> DecoderStatus needs { std.tasks.Tasks } {
+priv fn Decoder.finish_image(mut d: Decoder, move img: DecodedImageF32, progressive: bool) -> DecoderStatus needs { std.tasks.Tasks } {
     d.image = .Some(img)
-    d.announce_image_events()
+    d.announce_image_events(progressive)
     d.done = true
-    if d.pending.len() > 0 {
-        return d.pending.pop() ?? DecoderStatus.Error
+    let next: Option<DecoderStatus> = d.pop_pending()
+    if next is .Some(st) {
+        return st
     }
     DecoderStatus.Success
 }
@@ -266,6 +433,12 @@ priv fn Decoder.sync_codestream(mut d: Decoder) -> bool {
             if f.codestream.len() != d.codestream.len() {
                 d.codestream = f.codestream
             }
+            d.boxes = f.boxes
+            if f.jbrd.len() != d.jbrd.len() {
+                d.jbrd = f.jbrd
+            }
+            d.exif = f.exif
+            d.xmp = f.xmp
             d.synced_len = d.raw_input.len()
             true
         },
@@ -314,15 +487,16 @@ priv fn Decoder.try_decode(mut d: Decoder, allow_partial: bool, fatal: bool) -> 
 }
 
 /// Advances the decoder, returning the next status:
-/// - pending informative events in order (BasicInfo, ColorEncoding, PreviewImage, Frame(s),
-///   FullImage);
+/// - pending informative events in order (container Box/BoxComplete, BasicInfo,
+///   ColorEncoding, PreviewImage, Frame(s), FrameProgression, FullImage);
 /// - NeedMoreInput when the input so far is incomplete;
 /// - FullImage/events and then Success once the image was decoded;
 /// - Error after a fatal parse/decode failure.
 /// Call repeatedly until NeedMoreInput, Success or Error.
 pub fn Decoder.process_input(mut d: Decoder) -> DecoderStatus needs { std.tasks.Tasks } {
-    if d.pending.len() > 0 {
-        return d.pending.pop() ?? DecoderStatus.Error
+    let first: Option<DecoderStatus> = d.pop_pending()
+    if first is .Some(st) {
+        return st
     }
     if d.error is .Some {
         return DecoderStatus.Error
@@ -337,9 +511,12 @@ pub fn Decoder.process_input(mut d: Decoder) -> DecoderStatus needs { std.tasks.
     if d.header is .None {
         let _ = d.ensure_header()
     }
+    d.announce_jpeg_reconstruction()
     d.announce_header()
-    if d.pending.len() > 0 {
-        return d.pending.pop() ?? DecoderStatus.Error
+    d.announce_boxes()
+    let next: Option<DecoderStatus> = d.pop_pending()
+    if next is .Some(st) {
+        return st
     }
     if d.header is .None {
         if d.error is .Some { return DecoderStatus.Error }
@@ -350,7 +527,7 @@ pub fn Decoder.process_input(mut d: Decoder) -> DecoderStatus needs { std.tasks.
     }
     d.attempted_len = d.raw_input.len()
     match d.try_decode(false, false) {
-        .Some(img) => { return d.finish_image(img) },
+        .Some(img) => { return d.finish_image(img, false) },
         .None => {},
     }
     if !d.closed_input {
@@ -358,7 +535,7 @@ pub fn Decoder.process_input(mut d: Decoder) -> DecoderStatus needs { std.tasks.
     }
     if d.allow_partial {
         match d.try_decode(true, true) {
-            .Some(img) => { return d.finish_image(img) },
+            .Some(img) => { return d.finish_image(img, true) },
             .None => {},
         }
         return DecoderStatus.Error
@@ -370,14 +547,18 @@ pub fn Decoder.process_input(mut d: Decoder) -> DecoderStatus needs { std.tasks.
 
 /// Decodes whatever complete sections are available right now (libjxl `JxlDecoderFlushImage`),
 /// without closing the input. Requires `allow_partial_files(true)`. On success stores the
-/// partial image (`get_image`) and returns `.FullImage`; returns `.NeedMoreInput` when the
-/// input does not even hold a file signature, `.Error` when partial decoding is disabled or
-/// the available data is not enough to decode even DC/LF. Does not poison the decoder on
-/// failure, so more input can still be provided.
+/// partial image (`get_image`) and returns `.FrameProgression` when EVENT_FRAME_PROGRESSION is
+/// subscribed, otherwise `.FullImage`; returns `.NeedMoreInput` when the input does not even
+/// hold a file signature, `.Error` when partial decoding is disabled or the available data is
+/// not enough to decode even DC/LF. Does not poison the decoder on failure, so more input can
+/// still be provided.
 pub fn Decoder.flush_image(mut d: Decoder) -> DecoderStatus needs { std.tasks.Tasks } {
     if !d.allow_partial { return DecoderStatus.Error }
     if d.error is .Some { return DecoderStatus.Error }
-    if d.image is .Some { return DecoderStatus.FullImage }
+    if d.image is .Some {
+        if (d.events & EVENT_FRAME_PROGRESSION) != 0 { return DecoderStatus.FrameProgression }
+        return DecoderStatus.FullImage
+    }
     if !d.sync_codestream() {
         if d.error is .Some { return DecoderStatus.Error }
         return DecoderStatus.NeedMoreInput
@@ -393,6 +574,7 @@ pub fn Decoder.flush_image(mut d: Decoder) -> DecoderStatus needs { std.tasks.Ta
         .Some(img) => {
             d.image = .Some(img)
             d.done = true
+            if (d.events & EVENT_FRAME_PROGRESSION) != 0 { return DecoderStatus.FrameProgression }
             return DecoderStatus.FullImage
         },
         .None => {},

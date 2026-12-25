@@ -509,14 +509,14 @@ reusable two-way comparison built with plain DOM + CSS (no library):
 - Recorded outcomes (`statusPanel('recorded outcomes', GATES_OUTCOMES)` — exact strings
   kept, tokens wrapped in `.tok.tok-good` / `.tok.tok-bad` / `.tok.tok-warn`):
   - `blood check → ok: check` (`ok: check` good/green)
-  - `blood test → picked=638 executed=638 passed=638 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
-    (`picked=638`, `executed=638`, `passed=638`, `failed=0` good/green; a non-zero
-    `failed=` is bad/red). Full output: `ok listed=0 picked=638 executed=638 passed=638
+  - `blood test → picked=649 executed=649 passed=649 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
+    (`picked=649`, `executed=649`, `passed=649`, `failed=0` good/green; a non-zero
+    `failed=` is bad/red). Full output: `ok listed=0 picked=649 executed=649 passed=649
     failed=0 skipped=0 refused=0`.
-  - `bandage → no findings in 170 files · 1.5% duplicated, 37 suppressed` (good/green) —
-    current full output: `no findings in 170 files` / `1.5% duplicated, 37 suppressed`;
-  - `bandage complexity → no findings in 170 files · 7 suppressed` (good/green) — current
-    full output: `no findings in 170 files` / `7 suppressed`
+  - `bandage → no findings in 174 files · 2.0% duplicated, 54 suppressed` (good/green) —
+    current full output: `no findings in 174 files` / `2.0% duplicated, 54 suppressed`;
+  - `bandage complexity → no findings in 174 files · 8 suppressed` (good/green) — current
+    full output: `no findings in 174 files` / `8 suppressed`
   - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings`
     (good/green)
 - Code panel with the `jxl_wasm/main.blood (blxl_decode)` snippet (unchanged ABI).
@@ -760,9 +760,8 @@ credit and per-suite LICENSE links. If unavailable the page shows `corpus unavai
   - `features`: patches, splines, blending, noise synthesis
   - `frames`: multi-frame/animation, 4 reference slots, LF frames, preview frames, progressive VarDCT, partial decode
   - `channels`: alpha/spot channels, ICC parsing, float bit depths, frame name/duration, premultiplied alpha
-  - `api`: decode_codestream, decode_codestream_f32, decode_codestream16, decode_codestream_frames_f32, decode_codestream_f32_partial, streaming Decoder, parse_jxl_file, metadata_out, preview_out, icc_out, orig_icc_out, no_coalescing, APNG, File.has_box
-- Remaining gap callout (`not yet`): `lossless JPEG reconstruction from jbrd · image-out
-  callbacks.`
+  - `api`: decode_codestream, decode_codestream_f32, decode_codestream16, decode_codestream_frames_f32, decode_codestream_f32_partial, decode_codestream_f32_with_callback, streaming Decoder (JPEG reconstruction, box and progression events), parse_jxl_file, metadata_out, preview_out, icc_out, orig_icc_out, no_coalescing, APNG, File.has_box
+- Remaining gap callout (`not yet`): `image-out callbacks.`
 - Commands code panel: `./blxl info FILE.jxl`, `./blxl debug FILE.jxl`, `blood test`.
 - ABI output layout code panel (unchanged 16-byte header: status, width/codestream length,
   height/0, channels/0, payload).
@@ -895,23 +894,29 @@ Statuses are rendered as badges in every option row and in the suite header coun
   via `Passes.downsampling_target` / `passes_for_downsampling`; the wasm converter maps
   2/4/8 to `downsampling_shift` 1/2/3, 1 and other values = 0).
 - partial: `--output_format` (png/apng, jpg/jpeg, pnm family, pgx, npy, exif/xmp/jumbf;
-  exr rejected), `-J/--reconstruct_jpeg` (native djxl:
-  validates that the output is JPEG and that `--pixels_to_jpeg`/`--jpeg_quality` are
-  absent, then reports `Error: could not decode losslessly to JPEG.` and exits 1; lossless
-  `jbrd` reconstruction is not implemented; the wasm converter ignores it),
-  `--use_sjpeg` (accepted; `pkg/image` has no sjpeg path, so the normal JPEG encoder is
-  used; the wasm converter ignores it), `--preview_out` (writes preview only for `.npy`
-  output), `--metadata_out` (JSON for `.npy` output).
+  exr rejected), `--use_sjpeg` (accepted; `pkg/image` has no sjpeg path, so the normal JPEG
+  encoder is used; the wasm converter ignores it), `--preview_out` (writes preview only for
+  `.npy` output), `--metadata_out` (JSON for `.npy` output).
+- supported: `-J/--reconstruct_jpeg` (native djxl: lossless JPEG reconstruction from `jbrd`,
+  byte-identical to libjxl `djxl` on the corpus `jbrd` files; validates that the output is
+  JPEG and that `--pixels_to_jpeg`/`--jpeg_quality` are absent, and reports
+  `Error: could not decode losslessly to JPEG.` with exit 1 when reconstruction is
+  unavailable; the wasm converter ignores it).
 
 JPEG output behavior (native djxl, `.jpg`/`.jpeg`/`--output_format=jpg|jpeg`): without
-`-j`/`-q` it tries lossless reconstruction, prints
+`-j`/`-q` it tries lossless reconstruction from `jbrd`; on success it prints
+the normal `JPEG XL decoder ...` banner, `Reconstructed to JPEG.`, and the libjxl
+`Width x Height, N MP/s, N MB/s, N threads.` stats line (MB/s from the reconstructed
+JPEG size; `--quiet` suppresses all of this), then writes the original JPEG bytes.
+Files without `jbrd` print
 `Warning: could not decode losslessly to JPEG. Retrying with --pixels_to_jpeg...`
-(suppressed by `--quiet`) and falls back to pixel JPEG at quality 95. `-j`/`--pixels_to_jpeg`
-skips the warning. `-q N`/`--jpeg_quality=N` implies pixels and sets the quality. Output is a
-baseline 4:4:4 JPEG from `pkg/image.jpeg_encode`; alpha and grayscale inputs are written as
-valid 3-component RGB JPEGs (the libjxl reference writes 1-component L for grayscale because
-`pkg/image` has no grayscale mode). `-J`/`--reconstruct_jpeg` does not perform lossless
-reconstruction.
+(suppressed by `--quiet`) and fall back to pixel JPEG at quality 95. `-j`/`--pixels_to_jpeg`
+skips reconstruction and the warning. `-q N`/`--jpeg_quality=N` implies pixels and sets the
+quality. Pixel output is a baseline 4:4:4 JPEG from `pkg/image.jpeg_encode`; alpha and
+grayscale inputs are written as valid 3-component RGB JPEGs (the libjxl reference writes
+1-component L for grayscale because `pkg/image` has no grayscale mode).
+`-J`/`--reconstruct_jpeg` requires lossless reconstruction and fails with
+`Error: could not decode losslessly to JPEG.` (exit 1) when `jbrd` is absent or invalid.
 
 `--background` accepts `black`, `white` or `#RRGGBB` (requires `--alpha_blend`).
 
@@ -984,8 +989,9 @@ reconstruction.
 - `decoder`: `120/120 corpus within 6.1e-5 (max 5.9773e-05). CMS converts matrix/TRC ICC
   profiles and --display_nits applies the Rec.2408 tone map; CMYK/LUT ICC profiles are not
   converted. JPEG pixel output is implemented (-j/--pixels_to_jpeg, -q/--jpeg_quality,
-  .jpg/.jpeg, --output_format=jpg|jpeg; grayscale input writes 3-component RGB). Still
-  missing: lossless JPEG reconstruction from jbrd · image-out callbacks.`
+  .jpg/.jpeg, --output_format=jpg|jpeg; grayscale input writes 3-component RGB), and
+  lossless JPEG reconstruction from jbrd is implemented for -J/--reconstruct_jpeg and the
+  default JPEG path. Still missing: image-out callbacks.`
 - `cli`: `--num_threads is honored by djxl and cjxl. --color_space, --display_nits and
   --allow_partial_files are wired in djxl (--allow_partial_files native only);
   --codestream_level and --premultiply are wired in cjxl (native only); --downsampling is
@@ -1003,8 +1009,7 @@ reconstruction.
   and blxl is not fastest on every image.`
 - `site`: `no size cap; bounded by browser memory.`
 - Roadmap: `jxltran --brob=compress (Blood brotli has no encoder).`;
-  `CMYK/LUT ICC profiles · lossless JPEG reconstruction from jbrd · image-out callbacks ·
-  remaining G20 encoder items.`
+  `CMYK/LUT ICC profiles · image-out callbacks · remaining G20 encoder items.`
 
 ### 6.4 Footer
 
@@ -1293,9 +1298,9 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 - `every cjxl and djxl help option is present in the site option data`: the option
   completeness contract in Section 5.1 (50 cjxl + 28 djxl captured lines; 89 records).
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
-  absence of the old benchmark numbers in `site.js`, current gates (`picked=638`, `no
-  findings in 170 files`, `1.5% duplicated, 37 suppressed`, `bandage complexity → no findings
-  in 170 files · 7 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
+  absence of the old benchmark numbers in `site.js`, current gates (`picked=649`, `no
+  findings in 174 files`, `2.0% duplicated, 54 suppressed`, `bandage complexity → no findings
+  in 174 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
   cjxl_tiny`), `--num_threads is honored by djxl and cjxl`, and sa-4 features. It also
   asserts the upfront `blockedBand()` (`blocked`/`BLOCKED ON BLOOD`, mounted between
   `hero()` and `converterBand()`, title `Blocked on Blood (0.0.23)`, the brotli, target-arch
@@ -1375,11 +1380,11 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 ### Build/artifacts
 
 - A1. `blood check` → `ok: check`.
-- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=638
-  executed=638 passed=638 failed=0 skipped=0 refused=0` (includes the
-  site/bench tests and the merged VarDCT/parity/CMS/G18/G4/G19/G20/JPEG-output tests).
-- A3. `bandage` → `no findings in 170 files` / `1.5% duplicated, 37 suppressed`;
-  `bandage complexity` → `no findings in 170 files` / `7 suppressed`;
+- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=649
+  executed=649 passed=649 failed=0 skipped=0 refused=0` (includes the
+  site/bench tests and the merged VarDCT/parity/CMS/G18/G4/G19/G20/JPEG-output/JPEG-reconstruction tests).
+- A3. `bandage` → `no findings in 174 files` / `2.0% duplicated, 54 suppressed`;
+  `bandage complexity` → `no findings in 174 files` / `8 suppressed`;
   `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` →
   `ok: 0 lint findings`.
 - A4. `blood run site.main -- --codec ./bin/codec.wasm --out site/dist` creates the files
@@ -1458,8 +1463,8 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   dragenter puts `dragging` on the whole card with the accent border and dragleave removes
   it.
 - B15. Colour coding in the DOM: recorded-outcomes tokens `.tok-good` for `ok: check`,
-  `picked=638`, `executed=638`, `passed=638`, `failed=0`, `no findings in 170 files`,
-  `1.5% duplicated, 37 suppressed`, `bandage complexity → no findings in 170 files · 7
+  `picked=649`, `executed=649`, `passed=649`, `failed=0`, `no findings in 174 files`,
+  `2.0% duplicated, 54 suppressed`, `bandage complexity → no findings in 174 files · 8
   suppressed`, `ok: 0 lint findings`;
   `.tok-bad` for `conformance=fail` and `10 failed`; `.tok-warn`
   for `4 skipped`; conformance pills 10 PASS / 10 FAIL / 4 SKIP with 17 `.conf-over` and

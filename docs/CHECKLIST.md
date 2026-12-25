@@ -11,7 +11,6 @@ measured decoder corpus results.
 1. **Finish in-flight work (done):** `tirr_photo.jxl` parity fix + closed-form reciprocal formula (`15a775a`); site integration (new benchmark implementations, Linguist colours) + bench/site separation (`ea259d1`).
 2. **Primary focus — feature parity across the whole codebase:** audit every decoder, encoder, CLI and library API feature against the references (libjxl 0.13.0 `djxl` / `cjxl` / `jxltran` / `cjxl_tiny`, libjxl library API, jxltran, libjxl-tiny) and close every gap. Start from the known gaps:
    - General CMS / ICC colour transforms for non-sRGB primaries, white points and arbitrary ICC profiles
-   - JPEG reconstruction / lossless JPEG transcode (`jbrd` / `--output_format=jpg`)
    - Native `djxl --downsampling` wiring (decoder API `downsampling_shift` and wasm argument parser already support it, but `./bin/djxl --downsampling=2 has_permutation.jxl` still outputs 2143×1050)
    - Incremental / progressive decoder API
    - Full VarDCT lossy encoder and `cjxl` option semantics (`-e`, `--progressive_*`, `--resampling`, `--lossless_jpeg`, …)
@@ -24,11 +23,11 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-image compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-25, trunk `9f76bb6`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel output + two decode performance passes + G12 downsampling + Exif orientation reset + fresh bench export + final site copy merged, all gates green):
+Last measured state (2026-12-25, trunk `1879fbd`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events + two decode performance passes + G12 downsampling + Exif orientation reset + fresh bench export + final site copy merged, all gates green):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=638 executed=638 passed=638 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 170 files` (`1.5% duplicated, 37 suppressed`); `bandage complexity` → `no findings in 170 files` (`7 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=649 executed=649 passed=649 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 174 files` (`2.0% duplicated, 54 suppressed`); `bandage complexity` → `no findings in 174 files` (`8 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - Blood toolchain: `workspace.blood` pins `toolchain: "0.0.23"`, CI (`.github/workflows/site.yml`)
   installs Blood 0.0.23, and `package.lock` pins `brotli`, `image` and `verify` at `v0.0.23`.
@@ -141,8 +140,16 @@ than `jxl_cli`'s.
       `total=120 decoded=120 ref_failed=0 compared=120 shape_mismatch=0 within_6.1e-5=120
       differ=0`. Residual: CMYK/LUT ICC profiles are not converted; synthetic modular PQ → sRGB
       extreme values peak at `0.0014839` from skcms approximate transfer evaluation.
-- [ ] JPEG reconstruction / lossless JPEG transcode (`jbrd` / `--output_format=jpg`) — pixel JPEG output
-      implemented in `7d70f24` (see below); lossless JPEG reconstruction from `jbrd` remains open
+- [x] JPEG reconstruction / lossless JPEG transcode (`jbrd` / `--output_format=jpg`) — lossless
+      reconstruction implemented in `jxl/jpeg/{jpeg_data,jpeg_writer,reconstruct}.blood` and
+      wired into `djxl` (`-J`/`--reconstruct_jpeg`, default `.jpg`/`.jpeg`, `--output_format=jpg|jpeg`).
+      `jbrd` bundle decoding, raw LF DC extraction, raw quantization table copy, CfL translation,
+      ICC/Exif/XMP injection, baseline and progressive scan writing are ported from libjxl; output
+      is byte-identical to `/usr/sbin/djxl -J` on all 8 corpus `jbrd` files (332, 33148, 436641,
+      436641, 218481, 218481, 9218, 9218 bytes) plus progressive/restart (911 B) and ICC+XMP
+      (1545 B) fixtures. Without `jbrd`, default JPEG still prints the fallback warning and
+      `-J` still prints `Error: could not decode losslessly to JPEG.`; pixel JPEG output remains
+      from `7d70f24` (see below)
 - [x] Output downsampling (`djxl --downsampling`, decoder `downsampling_shift`) — native
       `--downsampling` now follows libjxl progressive-pass semantics (merged `3a208c1`); wasm
       showcase still maps `--downsampling=1|2|4|8` to resolution `downsampling_shift`
@@ -400,14 +407,20 @@ than `jxl_cli`'s.
       (branch `60721c3` / `sa-1-e14328fc`). `blxl/djxl.blood` now accepts `.jpg`/`.jpeg`/`--output_format=jpg|jpeg`,
       encodes 8-bit RGB pixels with `pkg/image.jpeg_encode` (baseline 4:4:4, matching the
       reference SOF0 sampling `[(1,1,1),(2,1,1),(3,1,1)]`), and implements the reference option rules:
-      default JPEG tries reconstruction, prints `Warning: could not decode losslessly to JPEG. Retrying with --pixels_to_jpeg...`
+      default JPEG tries lossless reconstruction from `jbrd` and, when that succeeds, prints
+      the normal `JPEG XL decoder ...` banner, `Reconstructed to JPEG.`, and the libjxl
+      `Width x Height, N MP/s, N MB/s, N threads.` stats line (the MB/s uses the
+      reconstructed JPEG size), then writes the exact JPEG bytes; `--quiet` suppresses all of
+      this. Without `jbrd` it prints
+      `Warning: could not decode losslessly to JPEG. Retrying with --pixels_to_jpeg...`
       unless quiet, then falls back to pixel encoding at quality 95; `-j`/`--pixels_to_jpeg` skips the
-      warning; `-q N`/`--jpeg_quality=N` implies pixels and uses quality N (1..100); `--use_sjpeg` is
-      accepted (no sjpeg encoder in `pkg/image`); `-J`/`--reconstruct_jpeg` errors exactly with
+      reconstruction attempt and warning; `-q N`/`--jpeg_quality=N` implies pixels and uses quality N
+      (1..100); `--use_sjpeg` is accepted (no sjpeg encoder in `pkg/image`); `-J`/`--reconstruct_jpeg`
+      reconstructs losslessly and errors exactly with
       `Error: --reconstruct_jpeg requires output format to be JPEG.`,
       `Error: --pixels_to_jpeg and --jpeg_quality cannot be used with --reconstruct_jpeg.`, and
-      `Error: could not decode losslessly to JPEG.` (rc 1) because `jbrd` reconstruction is not
-      implemented. Parent-verified against `/usr/sbin/djxl` on `testdata/gradient_lossless.jxl`:
+      `Error: could not decode losslessly to JPEG.` (rc 1) when reconstruction is unavailable.
+      Parent-verified against `/usr/sbin/djxl` on `testdata/gradient_lossless.jxl` (no `jbrd`):
       default `.jpg` stderr `Warning: could not decode losslessly to JPEG. Retrying with --pixels_to_jpeg...` /
       `Decoded to pixels.`; Pillow decodes both as 64×48 RGB; ours 1,845 B vs ref 1,889 B;
       ours vs ref maxdiff 12, meandiff 1.2165798611111112, PSNR 43.34798267759409; ours vs source
@@ -441,17 +454,23 @@ than `jxl_cli`'s.
       `decode_codestream_f32_partial(data, options)` forces partial; `blxl/djxl.blood`
       `--allow_partial_files` calls the partial path. Missing sections/passes stay zero; if DC
       is not available it still fails with `Error.SectionTooShort` / the existing truncation
-      message. New `jxl/api/streaming.blood`: `DecoderStatus { NeedMoreInput, BasicInfo,
-      ColorEncoding, PreviewImage, Frame, FullImage, Error, Success }`, event constants
-      (`EVENT_BASIC_INFO`, `EVENT_COLOR_ENCODING`, `EVENT_PREVIEW_IMAGE`, `EVENT_FRAME`,
-      `EVENT_FULL_IMAGE`, accepted-but-unemitted `EVENT_JPEG_RECONSTRUCTION`, `EVENT_BOX`,
-      `EVENT_FRAME_PROGRESSION`, `EVENT_BOX_COMPLETE`), `DEFAULT_EVENTS`, and `Decoder.new()`,
-      `subscribe_events(mask)`, `allow_partial_files(bool)`, `set_input(data)`, `close_input()`,
-      `get_file_header()`, `get_image()`, `get_preview_image()`, `last_error()`, `is_done()`,
-      `process_input()`, `flush_image()`. Documented limits: no JPEG reconstruction, box events
-      or progression events; `set_input` copies chunks (libjxl is zero-copy); multi-frame
-      process_input queues one Frame event per visible frame then one FullImage event and
-      `get_image` returns the coalesced image. Parent-verified on `progressive/input.jxl`
+      message. `jxl/api/streaming.blood` now has `DecoderStatus { NeedMoreInput, BasicInfo,
+      ColorEncoding, PreviewImage, JpegReconstruction, Frame, FullImage, Box, BoxComplete,
+      FrameProgression, Error, Success }`, event constants (`EVENT_BASIC_INFO`,
+      `EVENT_COLOR_ENCODING`, `EVENT_PREVIEW_IMAGE`, `EVENT_JPEG_RECONSTRUCTION`, `EVENT_FRAME`,
+      `EVENT_FULL_IMAGE`, `EVENT_BOX`, `EVENT_FRAME_PROGRESSION`, `EVENT_BOX_COMPLETE`),
+      `DEFAULT_EVENTS`, and `Decoder.new()`, `subscribe_events(mask)`,
+      `allow_partial_files(bool)`, `set_input(data)`, `close_input()`, `get_file_header()`,
+      `get_image()`, `get_preview_image()`, `get_jpeg_reconstruction()`, box getters
+      (`get_box_type`, `get_box_type_name`, `get_box_size_raw`, `get_box_size_contents`,
+      `get_box_content`), `last_error()`, `is_done()`, `process_input()`, `flush_image()`.
+      Box/box-complete events and `decode_codestream_f32_with_callback` were added in trunk merge
+      `1879fbd`; `EVENT_JPEG_RECONSTRUCTION` is emitted when a `jbrd` box is parsed and
+      `get_jpeg_reconstruction()` returns the reconstructed JPEG. Remaining limits: output-buffer
+      callbacks (`JXL_DEC_NEED_*_OUT_BUFFER`, `JXL_DEC_BOX_NEED_MORE_OUTPUT`,
+      `JXL_DEC_JPEG_NEED_MORE_OUTPUT`) are not emitted; `set_input` copies chunks (libjxl is
+      zero-copy); multi-frame process_input queues one Frame event per visible frame then one
+      FullImage event and `get_image` returns the coalesced image. Parent-verified on `progressive/input.jxl`
       truncated to 40% / 60% / 80%: `./bin/blxl djxl --allow_partial_files` exits 0 and writes
       4064×2704 RGB PNGs; versus `/usr/sbin/djxl --allow_partial_files` PNGs:
       maxdiff 1, differing pixels 547 / 493 / 512 of 32,967,168, mean diff
@@ -489,8 +508,9 @@ than `jxl_cli`'s.
 - [ ] Library API parity — implemented: decoder options (downsampling, colour profile,
       keep orientation, 16-bit output, per-frame output), incremental/streaming decoder API,
       encoder options (frame name, extra-channel name, alpha association, codestream level) and
-      VarDCT encode. Remaining: image-out callbacks, full JXL_DEC event parity, remaining G20
-      encoder options, lossless JPEG reconstruction
+      VarDCT encode, lossless JPEG reconstruction from `jbrd`, streaming box/progression/JPEG
+      reconstruction events. Remaining: image-out callbacks, full JXL_DEC event parity, remaining
+      G20 encoder options
 
 ## Showcase site + wasm converter
 

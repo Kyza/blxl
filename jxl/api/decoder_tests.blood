@@ -1132,3 +1132,242 @@ test "progressive_downsampling pauses multi-section VarDCT and leaves single-sec
         assert !samples_differ(lfull.data.view_of(), lds8.data.view_of())
     }
 }
+
+/// Builds a container with ftyp, Exif("Hello") and jxlc boxes around `cs`.
+priv fn streaming_container(cs: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64 + cs.len())
+    b.push_bytes(CONTAINER_SIGNATURE)
+    b.push_u32_be(20)
+    b.push_str("ftyp")
+    b.push_bytes([0x6a, 0x78, 0x6c, 0x20, 0, 0, 0, 0, 0x6a, 0x78, 0x6c, 0x20])
+    b.push_u32_be(13)
+    b.push_str("Exif")
+    b.push_bytes([72, 101, 108, 108, 111])
+    b.push_u32_be((8 + cs.len()).to_u32())
+    b.push_str("jxlc")
+    b.push_bytes(cs)
+    b.into_vec()
+}
+
+test "streaming decoder emits BOX/BOX_COMPLETE events and box getters" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cs: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("jxl-rs/3x3_srgb_lossless.jxl"))?
+        let data: Vec<u8> = streaming_container(cs.view_of())
+        let dec: Decoder = Decoder.new()
+        assert dec.get_box_type() is .None
+        assert dec.get_box_type_name() is .None
+        assert dec.get_box_size_raw() is .None
+        assert dec.get_box_size_contents() is .None
+        assert dec.get_box_content() is .None
+        dec.subscribe_events(DEFAULT_EVENTS | EVENT_BOX | EVENT_BOX_COMPLETE)
+        dec.set_input(data.view_of())
+        dec.close_input()
+        let statuses: Vec<DecoderStatus> = Vec.new()
+        let box_count: u64 = 0
+        let complete_count: u64 = 0
+        let box_names: Vec<str> = Vec.new()
+        let first_six: Vec<DecoderStatus> = Vec.new()
+        let st: DecoderStatus = dec.process_input()
+        while true {
+            statuses.push(st)
+            if first_six.len() < 6 { first_six.push(st) }
+            // Getters describe the box of the current event, so query them as it arrives.
+            if st is .Box {
+                box_count += 1
+                let name: str = dec.get_box_type_name() ?? ""
+                box_names.push(name.clone())
+                let raw: u64 = dec.get_box_size_raw() ?? 0
+                let contents: u64 = dec.get_box_size_contents() ?? 0
+                let content: Vec<u8> = dec.get_box_content() ?? Vec.new()
+                if box_count == 1 {
+                    assert name == "ftyp"
+                    assert raw == 20 && contents == 12 && content.len() == 12
+                    assert content[0] == 0x6a && content[3] == 0x20
+                } else if box_count == 2 {
+                    assert name == "Exif"
+                    assert raw == 13 && contents == 5
+                    assert std.text.from_utf8_lossy(content.view_of()) == "Hello"
+                } else {
+                    assert name == "jxlc"
+                    assert raw == 8 + cs.len() && contents == cs.len()
+                    assert content.len() == cs.len()
+                    for i in 0..cs.len() { assert content[i] == cs[i] }
+                }
+            }
+            if st is .BoxComplete { complete_count += 1 }
+            if st is .Success || st is .Error { break }
+            st = dec.process_input()
+        }
+        assert box_count == 3 && complete_count == 3
+        assert box_names.len() == 3
+        assert box_names[0] == "ftyp" && box_names[1] == "Exif" && box_names[2] == "jxlc"
+        // Box events come before BasicInfo and alternate BOX/BOX_COMPLETE.
+        assert first_six.len() == 6
+        assert first_six[0] is .Box && first_six[1] is .BoxComplete
+        assert first_six[2] is .Box && first_six[3] is .BoxComplete
+        assert first_six[4] is .Box && first_six[5] is .BoxComplete
+        // The default mask emits no box events and still decodes the image.
+        let plain: Decoder = Decoder.new()
+        let defaults: Vec<DecoderStatus> = streaming_feed_all(mut plain, data.view_of(), 37)
+        let default_box_events: u64 = 0
+        for s in defaults {
+            if s is .Box { default_box_events += 1 }
+            if s is .BoxComplete { default_box_events += 1 }
+        }
+        assert default_box_events == 0
+        assert plain.get_image() is .Some
+    }
+}
+
+test "streaming decoder box events follow the subscription mask" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cs: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("jxl-rs/3x3_srgb_lossless.jxl"))?
+        let data: Vec<u8> = streaming_container(cs.view_of())
+
+        let only_box: Decoder = Decoder.new()
+        only_box.subscribe_events(EVENT_BOX)
+        only_box.set_input(data.view_of())
+        only_box.close_input()
+        let b1: u64 = 0
+        let c1: u64 = 0
+        let st1: DecoderStatus = only_box.process_input()
+        while true {
+            if st1 is .Box {
+                b1 += 1
+                assert only_box.get_box_type() is .Some
+            }
+            if st1 is .BoxComplete { c1 += 1 }
+            if st1 is .Success || st1 is .Error { break }
+            st1 = only_box.process_input()
+        }
+        assert b1 == 3 && c1 == 0
+
+        let only_complete: Decoder = Decoder.new()
+        only_complete.subscribe_events(EVENT_BOX_COMPLETE)
+        only_complete.set_input(data.view_of())
+        only_complete.close_input()
+        let b2: u64 = 0
+        let c2: u64 = 0
+        let seen: Vec<str> = Vec.new()
+        let st2: DecoderStatus = only_complete.process_input()
+        while true {
+            if st2 is .Box { b2 += 1 }
+            if st2 is .BoxComplete {
+                c2 += 1
+                seen.push(only_complete.get_box_type_name() ?? "")
+            }
+            if st2 is .Success || st2 is .Error { break }
+            st2 = only_complete.process_input()
+        }
+        assert b2 == 0 && c2 == 3
+        assert seen[0] == "ftyp" && seen[1] == "Exif" && seen[2] == "jxlc"
+    }
+}
+
+test "streaming flush emits FRAME_PROGRESSION when subscribed" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let prog_opt: Option<Vec<u8>> = progressive_fixture_opt()
+        if prog_opt is .None {
+            let _ = dbg("skipping streaming frame progression test: reference conformance fixture not found")
+            return
+        }
+        let prog: Vec<u8> = prog_opt ?? Vec.new()
+        if prog.len() < 187042 {
+            let _ = dbg("skipping streaming frame progression test: fixture is shorter than the 40% cut")
+            return
+        }
+        let trunc: Vec<u8> = prog.slice(0, 187042)
+        let dec: Decoder = Decoder.new()
+        dec.allow_partial_files(true)
+        dec.subscribe_events(DEFAULT_EVENTS | EVENT_FRAME_PROGRESSION)
+        let half: u64 = trunc.len() / 2
+        dec.set_input(trunc.view_of()[0..half])
+        assert streaming_drain(mut dec) is .NeedMoreInput
+        dec.set_input(trunc.view_of()[half..trunc.len()])
+        assert streaming_drain(mut dec) is .NeedMoreInput
+        assert dec.flush_image() is .FrameProgression
+        assert dec.get_image() is .Some
+        assert dec.flush_image() is .FrameProgression
+    }
+}
+
+test "streaming partial decode emits FRAME_PROGRESSION before FULL_IMAGE" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let prog_opt: Option<Vec<u8>> = progressive_fixture_opt()
+        if prog_opt is .None {
+            let _ = dbg("skipping streaming partial progression test: reference conformance fixture not found")
+            return
+        }
+        let prog: Vec<u8> = prog_opt ?? Vec.new()
+        if prog.len() < 187042 {
+            let _ = dbg("skipping streaming partial progression test: fixture is shorter than the 40% cut")
+            return
+        }
+        let trunc: Vec<u8> = prog.slice(0, 187042)
+        let dec: Decoder = Decoder.new()
+        dec.allow_partial_files(true)
+        dec.subscribe_events(DEFAULT_EVENTS | EVENT_FRAME_PROGRESSION)
+        dec.set_input(trunc.view_of())
+        dec.close_input()
+        let statuses: Vec<DecoderStatus> = Vec.new()
+        let st: DecoderStatus = dec.process_input()
+        statuses.push(st)
+        while !(st is .Success) && !(st is .Error) {
+            st = dec.process_input()
+            statuses.push(st)
+        }
+        let prog_index: i64 = -1
+        let full_index: i64 = -1
+        for i in 0..statuses.len() {
+            if statuses[i] is .FrameProgression && prog_index < 0 { prog_index = i.to_i64() }
+            if statuses[i] is .FullImage && full_index < 0 { full_index = i.to_i64() }
+        }
+        assert prog_index >= 0 && full_index > prog_index
+        assert dec.get_image() is .Some
+    }
+}
+
+test "decode callback delivers every row matching decode_codestream_f32" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let data: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("gradient_lossless.jxl"))?
+        let expected: DecodedImageF32 = decode_codestream_f32(data.view_of())?
+        let collected: Vec<f32> = Vec.with_capacity(expected.data.len())
+        let row_ys: Vec<u64> = Vec.new()
+        let row_lengths: Vec<u64> = Vec.new()
+        decode_codestream_f32_with_callback(data.view_of(), DecodeOptions.default(), |y: u64, row: [f32]| {
+            row_ys.push(y)
+            row_lengths.push(row.len())
+            for v in row { collected.push(v) }
+        })?
+        assert row_ys.len() == expected.height
+        for i in 0..row_ys.len() {
+            assert row_ys[i] == i
+            assert row_lengths[i] == expected.width * expected.channels
+        }
+        assert collected.len() == expected.data.len()
+        for i in 0..expected.data.len() { assert collected[i] == expected.data[i] }
+    }
+}
+
+test "decode callback applies decode options" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let data: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("gradient_lossless.jxl"))?
+        let opts: DecodeOptions = DecodeOptions { downsampling_shift: 1 }
+        let expected: DecodedImageF32 = decode_codestream_f32_with_options(data.view_of(), opts.clone())?
+        let collected: Vec<f32> = Vec.new()
+        let row_ys: Vec<u64> = Vec.new()
+        let row_lengths: Vec<u64> = Vec.new()
+        decode_codestream_f32_with_callback(data.view_of(), opts, |y: u64, row: [f32]| {
+            row_ys.push(y)
+            row_lengths.push(row.len())
+            for v in row { collected.push(v) }
+        })?
+        assert row_ys.len() == 24
+        for i in 0..row_ys.len() {
+            assert row_ys[i] == i
+            assert row_lengths[i] == 32 * 3
+        }
+        assert collected.len() == expected.data.len()
+        for i in 0..expected.data.len() { assert collected[i] == expected.data[i] }
+    }
+}

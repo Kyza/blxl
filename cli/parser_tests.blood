@@ -281,10 +281,12 @@ test "cjxl validation helpers match the CLI messages" {
     assert (validate_cjxl_effort(11, false) ?? "") == "Invalid flag value for --effort: Valid range is {1, 2, ..., 10}."
     assert (validate_cjxl_effort(12, true) ?? "") == "Invalid flag value for --effort: Valid range is {1, 2, ..., 11}."
     let conflict: CjxlOptions = CjxlOptions.default()
+    conflict.lossless_jpeg = 0 // non-JPEG input: cjxl clears the JPEG-transcode default
     conflict.distance_matched = true
     conflict.quality_matched = true
     assert (resolve_cjxl_distance(mut conflict, false) ?? "") == "Must not set both --distance and --quality."
     let by_quality: CjxlOptions = CjxlOptions.default()
+    by_quality.lossless_jpeg = 0
     by_quality.quality = 90.0
     by_quality.quality_matched = true
     assert (resolve_cjxl_distance(mut by_quality, false) is .None)
@@ -295,6 +297,20 @@ test "cjxl validation helpers match the CLI messages" {
     let default_lossy: CjxlOptions = CjxlOptions.default()
     assert (resolve_cjxl_distance(mut default_lossy, false) is .None)
     assert default_lossy.distance == 1.0
+    // JPEG lossless-transcoding conflicts with an explicit lossy distance or quality.
+    let jpg_lossy: CjxlOptions = CjxlOptions.default()
+    jpg_lossy.distance = 1.0
+    jpg_lossy.distance_matched = true
+    assert (resolve_cjxl_distance(mut jpg_lossy, true) ?? "") == "Must not set non-zero distance in combination with --lossless_jpeg=1, which is set by default."
+    let jpg_quality: CjxlOptions = CjxlOptions.default()
+    jpg_quality.quality = 90.0
+    jpg_quality.quality_matched = true
+    assert (resolve_cjxl_distance(mut jpg_quality, true) ?? "") == "Must not set quality below 100 in combination with --lossless_jpeg=1, which is set by default."
+    let jpg_pixels: CjxlOptions = CjxlOptions.default()
+    jpg_pixels.lossless_jpeg = 0
+    jpg_pixels.distance = 1.0
+    jpg_pixels.distance_matched = true
+    assert (resolve_cjxl_distance(mut jpg_pixels, true) is .None)
 }
 
 test "cjxl option validation functions match libjxl messages" {
@@ -333,6 +349,36 @@ test "cjxl option validation functions match libjxl messages" {
     assert (validate_cjxl_distance(25.0) is .None)
     assert (validate_cjxl_distance(30.0) ?? "") == "Setting frame distance failed."
     assert (validate_cjxl_distance(-0.1) ?? "") == "Setting frame distance failed."
+}
+
+test "cjxl --progressive resolves the implied flags like libjxl ProcessFlags" {
+    let p: CjxlOptions = CjxlOptions.default()
+    p.progressive = true
+    resolve_cjxl_progressive(mut p)
+    assert p.progressive_ac && p.progressive_dc == 1 && p.group_order == 1
+    assert p.patches == 0 && p.responsive == 1 && p.responsive_matched
+    // Explicit values are kept, except progressive_ac which --progressive forces on.
+    let q: CjxlOptions = CjxlOptions.default()
+    q.progressive = true
+    q.progressive_dc = 2
+    q.group_order = 0
+    q.patches = 1
+    q.responsive = 0
+    q.responsive_matched = true
+    resolve_cjxl_progressive(mut q)
+    assert q.progressive_ac && q.progressive_dc == 2 && q.group_order == 0
+    assert q.patches == 1 && q.responsive == 0
+    // With --progressive the center_x requirement is satisfied by the implied group_order=1.
+    let c: CjxlOptions = CjxlOptions.default()
+    c.progressive = true
+    c.center_x = 1
+    resolve_cjxl_progressive(mut c)
+    assert (validate_cjxl_options_early(c) is .None)
+    // Without --progressive nothing changes.
+    let d: CjxlOptions = CjxlOptions.default()
+    resolve_cjxl_progressive(mut d)
+    assert !d.progressive_ac && d.progressive_dc == -1 && d.group_order == -1
+    assert d.patches == -1 && d.responsive == -1 && !d.responsive_matched
 }
 
 test "cjxl command line string parses program tokens, positionals and flags" {
