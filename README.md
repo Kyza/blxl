@@ -58,9 +58,8 @@ In progress / next (see `docs/CHECKLIST.md` for the full deliverable list):
   benchmarks without any manual dependency downloads.
 - **Conformance report** over the official libjxl/conformance testcases, in the spirit of
   [libjxl/bench](https://github.com/libjxl/bench).
-- Full VarDCT lossy `cjxl` encoder and `cjxl` option semantics, multi-threaded encoding,
-  container metadata boxes, remaining `djxl` flags, remaining corpus decode differences and
-  decoder performance gaps.
+- Full VarDCT lossy `cjxl` encoder and `cjxl` option semantics, container metadata boxes,
+  remaining `djxl` flags, remaining corpus decode differences and decoder performance gaps.
 
 ## Repository layout
 
@@ -248,8 +247,9 @@ blood build bench.main -o ./bin/bench
 
 - `--runs N` defaults to `10`; `--warmup N` defaults to `3`; `--reps N` is an alias for `--runs`.
 - `--threads both` (default) benchmarks both modes; `--threads 1` or `--threads max` runs one.
-- `--threads 1` (matched single thread): blxl `./bin/cjxl IN OUT.jxl -d 0` (the encoder is
-  single-threaded) vs libjxl `cjxl --num_threads=0 IN OUT.jxl -d 0`.
+- `--threads 1` (matched single thread): blxl `BLOOD_THREADS=1 ./bin/cjxl IN OUT.jxl -d 0`
+  (the modular encoder is multi-threaded since `9082081`; `BLOOD_THREADS=1` forces one
+  worker) vs libjxl `cjxl --num_threads=0 IN OUT.jxl -d 0`.
 - `--threads max` (machine default): blxl `./bin/cjxl IN OUT.jxl -d 0` vs libjxl
   `cjxl IN OUT.jxl -d 0` (no thread override).
 - Defaults for the binaries are `--blxl ./bin/cjxl`, `--cjxl cjxl`,
@@ -278,6 +278,12 @@ libjxl (cjxl)             ...
 
 Measured with hyperfine 2.0.0 on 2026-12-24 on this 24-thread machine (`runs: 10,
 warmup: 3`, default `--threads both`, `--cjxl cjxl` at libjxl v0.13.0):
+
+Note: the modular encoder became multi-threaded in `9082081`; the `threads: max` blxl
+rows below were measured before that change. Outputs are byte-identical between
+`BLOOD_THREADS=1` and the parallel encoder (verified on all 35 gb82/gb82-sc PNGs), and
+`imac_dark.png` (2940×1912) encodes in 0.744 s ± 0.010 s parallel vs 3.577 s ± 0.110 s
+single (`hyperfine -w 1 -r 5`), with peak RSS 478.2 MiB vs 276.8 MiB.
 
 ```
 $ ./bin/bench --encode testdata/corpus/gb82/flowers-lossless.png --cjxl cjxl
@@ -308,7 +314,7 @@ libjxl (cjxl)           130.20        6.49      121.60      141.20      128.86  
 ```
 
 The 35-file gb82 (25 photos) + gb82-sc (10 screen images) corpus at `-d 0`, one run per
-file (encoder single-threaded, libjxl `cjxl --num_threads=0`):
+file (blxl `BLOOD_THREADS=1` encoder, libjxl `cjxl --num_threads=0`):
 
 | Set | blxl (Blood) | libjxl (cjxl `--num_threads=0`) | Size ratio | Previous encoder |
 |---|---:|---:|---:|---:|

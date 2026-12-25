@@ -164,7 +164,19 @@ than `jxl_cli`'s.
 - [x] Modular encoder: container metadata boxes (ICC/Exif/XMP) — `jxl.MetadataBox` +
       `wrap_jxl_container_with_boxes` + `encode_modular_lossless_with_boxes` (library API;
       `cjxl` CLI does not expose metadata-box options yet); tests in `jxl/encode/encode_tests.blood`
-- [ ] Modular encoder: multi-threaded encoding (currently single-threaded)
+- [x] Modular encoder: multi-threaded encoding — merged at `9082081` (commit `ffee6b5`):
+      `jxl/encode/modular.blood` parallelizes predictor selection, layout/cost search, class
+      residual and tree building, band token collection (`par_map_dynamic`) and per-group
+      section encoding, gated by `ENCODE_PARALLEL_MIN_SAMPLES = 65536` and
+      `std.tasks.Tasks.width() > 1`; output is byte-identical to the single-threaded path
+      (group/tree/section order preserved). `encode_modular_lossless*` now has
+      `needs { std.tasks.Tasks }`; callers updated (`blxl/cjxl.blood`, `jxl_wasm/main.blood`,
+      `tools/main.blood`, tests). Tests: 2 new byte-identical single-vs-parallel tests in
+      `jxl/encode/encode_tests.blood`; full suite 455 pass. Parent verification on merged trunk:
+      all 35 gb82/gb82-sc PNGs encode byte-identically single-threaded vs parallel
+      (`same: 35 diff: 0 fail: 0`, total 10,731,144 B); `imac_dark.png` (2940×1912) hyperfine
+      `-w 1 -r 5`: single 3.577 s ± 0.110 s / 276.8 MiB vs parallel 0.744 s ± 0.010 s /
+      478.2 MiB (4.8x faster, 1.7x more peak RSS), same output sha256 `4ac364c326398912...`
 - [ ] VarDCT lossy encoder (forward transforms, XYB forward, quantizer and quant tables, AC
       strategy, adaptive quantization, LF/HF metadata, block context map, colour correlation,
       entropy coding, distance→quality mapping, effort levels) — `cjxl -d > 0` currently warns and
@@ -339,11 +351,11 @@ than `jxl_cli`'s.
       max_abs/rmse to 6 decimals on every compared case; `mul_no_extra_channels` matches its
       `reference_image.npy` exactly); 4 animation/grayscale_jpeg cases have no `ref.png`
 - [x] Binary size benchmarks (`./bin/bench --sizes`, bytes/KiB/ratios/totals, `--json`) —
-      measured on merged trunk `974f204` after the jxltran speed merge: blxl 2,758,568 B,
-      djxl 1,519,656 B, cjxl 458,152 B, jxltran 1,117,032 B, cjxl_tiny 582,056 B,
-      codec.wasm 1,133,825 B vs ref djxl 362,768 B, ref cjxl 207,104 B, ref jxltran 986,664 B,
-      ref cjxl_tiny 309,792 B, jxl_cli 80,877,936 B. Totals: ours 6 binaries 7,569,289 B
-      (7,391.88 KiB) vs references 4 binaries 1,866,328 B (1,822.59 KiB) = 4.06x. Blood
+      measured on merged trunk `9082081` after the multi-threaded modular encoder merge: blxl
+      2,966,504 B, djxl 1,653,032 B, cjxl 826,984 B, jxltran 1,117,032 B, cjxl_tiny 582,056 B,
+      codec.wasm 1,200,689 B vs ref djxl 362,768 B, ref cjxl 207,104 B, ref jxltran 986,664 B,
+      ref cjxl_tiny 309,792 B, jxl_cli 80,877,936 B. Totals: ours 6 binaries 8,346,297 B
+      (8,150.68 KiB) vs references 4 binaries 1,866,328 B (1,822.59 KiB) = 4.47x. Blood
       binaries are currently larger than the C++ references, as measured
 - [x] `bench --help` / `-h` / `help` prints the full usage block and exits 0 without needing
       hyperfine/jxl_cli/djxl (verified from `/tmp` with `env -i HOME=... PATH=/nonexistent`);
@@ -521,12 +533,12 @@ because crip's `FsRival` calls `std.sys.Fs` internally).
       (`bench_crip_tests.blood` 10 crip tests), site (`site_crip_tests.blood` 2 crip tests),
       blxl (`blxl_crip_tests.blood` 4 crip tests)
 - [x] All crip tests pass under `BLOOD_NO_VERDICT_CACHE=1 blood test` (paste counts), with
-      `blood check`, `bandage` and `blood lint` green — at `7c87cd0` (after crip + site + tiny
-      + jxltran + djxl --num_threads merges): `ok listed=0 picked=453 executed=453 passed=453
-      failed=0 skipped=0 refused=0`; `blood check` → `ok: check`; `bandage` → `no findings in
-      140 files`, `1.3% duplicated, 29 suppressed`; `blood lint jxl blxl djxl cjxl jxltran
-      cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`. `jxl_wasm` needs no crip
-      tests: it has no `std.sys` service boundaries (`test_caps: []`)
+      `blood check`, `bandage` and `blood lint` green — at `9082081` (after crip + site + tiny
+      + jxltran + djxl --num_threads + modular threads merges): `ok listed=0 picked=455
+      executed=455 passed=455 failed=0 skipped=0 refused=0`; `blood check` → `ok: check`;
+      `bandage` → `no findings in 140 files`, `1.3% duplicated, 29 suppressed`; `blood lint
+      jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`.
+      `jxl_wasm` needs no crip tests: it has no `std.sys` service boundaries (`test_caps: []`)
 
 crip usage rules for this repo: `provide { crip.Plot.Live } { crip.assault("name", .{ ... }) {
 provide { <fakes>, <rivals> } { ...work...; crip.Plot.truce(); <check rules> } }

@@ -82,18 +82,18 @@ Measured on 2026-12-24 on merged trunk with `jxltran` and `cjxl_tiny` built:
 ```
 binary sizes (bytes, KiB = bytes / 1024, ratio = ours / reference)
 binary                 bytes           KiB       ratio  reference         path
-blxl                 2758568       2693.91       7.60x  ref djxl          ./bin/blxl
-djxl                 1519656       1484.04       4.19x  ref djxl          ./bin/djxl
-cjxl                  458152        447.41       2.21x  ref cjxl           ./bin/cjxl
+blxl                 2966504       2896.98       8.18x  ref djxl          ./bin/blxl
+djxl                 1653032       1614.29       4.56x  ref djxl          ./bin/djxl
+cjxl                  826984        807.60       3.99x  ref cjxl           ./bin/cjxl
 jxltran              1117032       1090.85       1.13x  ref jxltran       ./bin/jxltran
 cjxl_tiny             582056        568.41       1.88x  ref cjxl_tiny     ./bin/cjxl_tiny
-codec.wasm           1133825       1107.25           -  -                 ./bin/codec.wasm
+codec.wasm           1200689       1172.55           -  -                 ./bin/codec.wasm
 ref djxl              362768        354.27           -  -                 /usr/sbin/djxl
 ref cjxl              207104        202.25           -  -                 /usr/sbin/cjxl
 ref jxltran           986664        963.54           -  -                 /home/kyza/Projects/.reference/jxltran/build/jxltran
 ref cjxl_tiny         309792        302.53           -  -                 /home/kyza/Projects/.reference/libjxl-tiny/build/encoder/cjxl_tiny
 jxl_cli             80877936      78982.36           -  -                 /home/kyza/Projects/.reference/jxl-rs/target/release/jxl_cli
-totals: ours 6 binaries 7569289 bytes (7391.88 KiB) | references 4 binaries 1866328 bytes (1822.59 KiB) | ratio 4.06x | jxl_cli 80877936 bytes (78982.36 KiB)
+totals: ours 6 binaries 8346297 bytes (8150.68 KiB) | references 4 binaries 1866328 bytes (1822.59 KiB) | ratio 4.47x | jxl_cli 80877936 bytes (78982.36 KiB)
 ```
 
 The totals line counts every present `ours` row (including `codec.wasm`), every
