@@ -81,11 +81,6 @@ priv fn point_mul(a: Point, s: f32) -> Point {
     Point { x: a.x * s, y: a.y * s }
 }
 
-priv fn point_div(a: Point, s: f32) -> Point {
-    let inv: f32 = 1.0 / s
-    Point { x: a.x * inv, y: a.y * inv }
-}
-
 priv fn point_abs(p: Point) -> f32 {
     p.x.hypot(p.y)
 }
@@ -107,9 +102,9 @@ priv fn fast_cos(x: f32) -> f32 {
     let xs: f32 = x_pihalf * 0.25
     let x2: f32 = xs * xs
     let x4: f32 = x2 * x2
-    let cosx_prescaling: f32 = x4 * 0.06960438 + (x2 * -0.84087373 + 1.68179268)
-    let cosx_scale1: f32 = cosx_prescaling * cosx_prescaling - SQRT_2_F32
-    let cosx_scale2: f32 = cosx_scale1 * cosx_scale1 - 1.0
+    let cosx_prescaling: f32 = fma32(x4, 0.06960438,  fma32(x2, -0.84087373,  1.68179268))
+    let cosx_scale1: f32 = fma32(cosx_prescaling, cosx_prescaling,  -SQRT_2_F32)
+    let cosx_scale2: f32 = fma32(cosx_scale1, cosx_scale1,  -1.0)
     if above_pihalf {
         -cosx_scale2
     } else {
@@ -180,9 +175,9 @@ pub fn PrecomputedCosines.new(t: f32) -> PrecomputedCosines {
 pub fn Dct32.continuous_idct_precomputed(d: Dct32, precomputed: PrecomputedCosines) -> f32 {
     let sum: f32 = 0.0
     for i in 0..32u64 {
-        sum += d.coeffs[i] * precomputed.values[i]
+        sum = fma32(SQRT_2_F32, d.coeffs[i] * precomputed.values[i],  sum)
     }
-    sum * SQRT_2_F32
+    sum
 }
 
 /// Original continuous IDCT (used by the golden tests).
@@ -555,28 +550,31 @@ pub fn draw_centripetal_catmull_rom_spline(points: Vec<Point>) -> Vec<Point> {
 pub fn equally_spaced_points(points: Vec<Point>, desired_distance: f32) -> Vec<DrawPoint> {
     let out: Vec<DrawPoint> = Vec.new()
     if points.len() == 0 { return out }
-    let accumulated_distance: f32 = 0.0
-    out.push(DrawPoint { point: points[0], multiplier: desired_distance })
-    if points.len() == 1 { return out }
-    for index in 0..(points.len() - 1) {
-        let current: Point = points[index]
-        let next: Point = points[index + 1]
-        let segment: Point = point_sub(next, current)
-        let segment_length: f32 = point_abs(segment)
-        let unit_step: Point = point_div(segment, segment_length)
-        if accumulated_distance + segment_length >= desired_distance {
-            current = point_add(current, point_mul(unit_step, desired_distance - accumulated_distance))
-            out.push(DrawPoint { point: current, multiplier: desired_distance })
-            accumulated_distance -= desired_distance
-        }
-        accumulated_distance += segment_length
-        while accumulated_distance >= desired_distance {
-            current = point_add(current, point_mul(unit_step, desired_distance))
-            out.push(DrawPoint { point: current, multiplier: desired_distance })
-            accumulated_distance -= desired_distance
+    let current: Point = points[0]
+    out.push(DrawPoint { point: current, multiplier: desired_distance })
+    let next: u64 = 0
+    while next < points.len() {
+        let previous: Point = current
+        let arclength_from_previous: f32 = 0.0
+        while true {
+            if next == points.len() {
+                out.push(DrawPoint { point: previous, multiplier: arclength_from_previous })
+                return out
+            }
+            let delta: Point = point_sub(points[next], previous)
+            let arclength_to_next: f32 = (delta.x * delta.x + delta.y * delta.y).sqrt()
+            if arclength_from_previous + arclength_to_next >= desired_distance {
+                let ratio: f32 = (desired_distance - arclength_from_previous) / arclength_to_next
+                let np: Point = point_add(previous, point_mul(delta, ratio))
+                out.push(DrawPoint { point: np, multiplier: desired_distance })
+                current = np
+                break
+            }
+            arclength_from_previous += arclength_to_next
+            previous = points[next]
+            next += 1
         }
     }
-    out.push(DrawPoint { point: points[points.len() - 1], multiplier: accumulated_distance })
     out
 }
 
@@ -598,10 +596,9 @@ pub fn Splines.add_segment(
         return
     }
     let distance_exp: f32 = if high_precision { 5.0 } else { 3.0 }
-    let candidates: [f32; 4] = [0.01, color[0], color[1], color[2]]
-    let best: f32 = (candidates[0] * intensity).abs()
-    for i in 1..4u64 {
-        let v: f32 = (candidates[i] * intensity).abs()
+    let best: f32 = 0.01
+    for c in 0..3u64 {
+        let v: f32 = (color[c] * intensity).abs()
         if f32_total_order_bits(v) >= f32_total_order_bits(best) {
             best = v
         }

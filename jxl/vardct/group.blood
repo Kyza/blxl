@@ -44,8 +44,17 @@ pub fn adjust_quant_bias(quant_i: i32, bias_c: f32, bias_num: f32) -> f32 {
     if abs_i32(quant_i) < 2 {
         quant * bias_c
     } else {
-        quant - bias_num / quant
+        fma32(-bias_num, approx_reciprocal(quant), quant)
     }
+}
+
+priv fn approx_reciprocal_x8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let arr: [f32; 8] = std.simd.f32x8.to_array(v)
+    let out: [f32; 8] = [0.0; 8]
+    for i in 0..8 {
+        out[i] = approx_reciprocal(arr[i])
+    }
+    std.simd.f32x8.from_array(out)
 }
 
 // ── Coefficient decoding ──────────────────────────────────────────────────────────────────────
@@ -154,7 +163,7 @@ pub fn dequant_channel(scaled_dequant: f32, dequant_matrix: [f32], bias_c: f32, 
         let q: simd<i32, 8> = std.simd.i32x8.load_slice(qblock_c, k)
         let qf: simd<f32, 8> = std.simd.i32x8.to_f32(q)
         let small: simd<bool, 8> = (q > lo) & (q < hi)
-        let bias: simd<f32, 8> = std.simd.f32x8.select(small, qf * bcv, qf - bnv / qf)
+        let bias: simd<f32, 8> = std.simd.f32x8.select(small, qf * bcv, std.simd.f32x8.fma(-bnv, approx_reciprocal_x8(qf), qf))
         let mul: simd<f32, 8> = std.simd.f32x8.load_slice(dequant_matrix, k) * sdv
         let dq: simd<f32, 8> = bias * mul
         if has_cfl {

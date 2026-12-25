@@ -212,848 +212,25 @@ pub fn natural_coeff_order(transform: HfTransformType) -> Vec<u32> {
     out
 }
 
-// ===== 1D IDCTs (idct2.rs, idct4.rs, idct8.rs, idct16.rs, idct32.rs, idct_large.rs) =====
+priv const WC_WEIGHTS_4: [f32; 2] = [
+    0.541196100146197, 1.3065629648763764,
+]
 
-priv fn idct_2(mut data: [f32], off: u64, stride: u64) {
-    let v0: f32 = data[off]
-    let v1: f32 = data[off + stride]
-    data[off] = v0 + v1
-    data[off + stride] = v0 - v1
-}
+priv const WC_WEIGHTS_8: [f32; 4] = [
+    0.5097955791041592, 0.6013448869350453, 0.8999762231364156, 2.5629154477415055,
+]
 
-priv fn idct_4(mut data: [f32], off: u64, stride: u64) {
-    let v0: f32 = data[off]
-    let v1: f32 = data[off + 1 * stride]
-    let v2: f32 = data[off + 2 * stride]
-    let v3: f32 = data[off + 3 * stride]
-    let v4: f32 = v0 + v2
-    let v5: f32 = v0 - v2
-    let v6: f32 = v1 + v3
-    let v7: f32 = v1 * SQRT_2
-    let v8: f32 = v7 + v6
-    let v9: f32 = v7 - v6
-    let v10: f32 = (v8 * 0.5411961001461970) + v4
-    let v11: f32 = -(v8 * 0.5411961001461970) + v4
-    let v12: f32 = (v9 * 1.3065629648763764) + v5
-    let v13: f32 = -(v9 * 1.3065629648763764) + v5
-    data[off] = v10
-    data[off + 1 * stride] = v12
-    data[off + 2 * stride] = v13
-    data[off + 3 * stride] = v11
-}
-priv fn idct_8(mut data: [f32], off: u64, stride: u64) {
-// bandage-ignore-next-line code-duplication -- scalar port mirrors jxl_transforms SIMD layout
-    let v0: f32 = data[off]
-    let v1: f32 = data[off + 1 * stride]
-    let v2: f32 = data[off + 2 * stride]
-    let v3: f32 = data[off + 3 * stride]
-    let v4: f32 = data[off + 4 * stride]
-    let v5: f32 = data[off + 5 * stride]
-    let v6: f32 = data[off + 6 * stride]
-    let v7: f32 = data[off + 7 * stride]
-    let v8: f32 = v0 + v4
-    let v9: f32 = v0 - v4
-    let v10: f32 = v2 + v6
-    let v11: f32 = v2 * SQRT_2
-    let v12: f32 = v11 + v10
-    let v13: f32 = v11 - v10
-    let v14: f32 = (v12 * 0.5411961001461970) + v8
-    let v15: f32 = -(v12 * 0.5411961001461970) + v8
-    let v16: f32 = (v13 * 1.3065629648763764) + v9
-    let v17: f32 = -(v13 * 1.3065629648763764) + v9
-    let v18: f32 = v1 + v3
-    let v19: f32 = v3 + v5
-    let v20: f32 = v5 + v7
-    let v21: f32 = v1 * SQRT_2
-    let v22: f32 = v21 + v19
-    let v23: f32 = v21 - v19
-    let v24: f32 = v18 + v20
-    let v25: f32 = v18 * SQRT_2
-    let v26: f32 = v25 + v24
-    let v27: f32 = v25 - v24
-    let v28: f32 = (v26 * 0.5411961001461970) + v22
-    let v29: f32 = -(v26 * 0.5411961001461970) + v22
-    let v30: f32 = (v27 * 1.3065629648763764) + v23
-    let v31: f32 = -(v27 * 1.3065629648763764) + v23
-    let v32: f32 = (v28 * 0.5097955791041592) + v14
-    let v33: f32 = -(v28 * 0.5097955791041592) + v14
-    let v34: f32 = (v30 * 0.6013448869350453) + v16
-    let v35: f32 = -(v30 * 0.6013448869350453) + v16
-    let v36: f32 = (v31 * 0.8999762231364156) + v17
-    let v37: f32 = -(v31 * 0.8999762231364156) + v17
-    let v38: f32 = (v29 * 2.5629154477415055) + v15
-    let v39: f32 = -(v29 * 2.5629154477415055) + v15
-    data[off] = v32
-    data[off + 1 * stride] = v34
-    data[off + 2 * stride] = v36
-    data[off + 3 * stride] = v38
-    data[off + 4 * stride] = v39
-    data[off + 5 * stride] = v37
-    data[off + 6 * stride] = v35
-    data[off + 7 * stride] = v33
-}
-@overflow(wrap)
-@inline(always)
-priv fn idct_8_x8(mut data: [f32], off: u64, stride: u64) {
-    let v0 = std.simd.f32x8.load_slice(data, off)
-    let v1 = std.simd.f32x8.load_slice(data, off + 1 * stride)
-    let v2 = std.simd.f32x8.load_slice(data, off + 2 * stride)
-    let v3 = std.simd.f32x8.load_slice(data, off + 3 * stride)
-    let v4 = std.simd.f32x8.load_slice(data, off + 4 * stride)
-    let v5 = std.simd.f32x8.load_slice(data, off + 5 * stride)
-    let v6 = std.simd.f32x8.load_slice(data, off + 6 * stride)
-    let v7 = std.simd.f32x8.load_slice(data, off + 7 * stride)
-    let v8 = v0 + v4
-    let v9 = v0 - v4
-    let v10 = v2 + v6
-    let v11 = v2 * SQRT_2
-    let v12 = v11 + v10
-    let v13 = v11 - v10
-    let v14 = (v12 * 0.5411961001461970) + v8
-    let v15 = -(v12 * 0.5411961001461970) + v8
-    let v16 = (v13 * 1.3065629648763764) + v9
-    let v17 = -(v13 * 1.3065629648763764) + v9
-    let v18 = v1 + v3
-    let v19 = v3 + v5
-    let v20 = v5 + v7
-    let v21 = v1 * SQRT_2
-    let v22 = v21 + v19
-    let v23 = v21 - v19
-    let v24 = v18 + v20
-    let v25 = v18 * SQRT_2
-    let v26 = v25 + v24
-    let v27 = v25 - v24
-    let v28 = (v26 * 0.5411961001461970) + v22
-    let v29 = -(v26 * 0.5411961001461970) + v22
-    let v30 = (v27 * 1.3065629648763764) + v23
-    let v31 = -(v27 * 1.3065629648763764) + v23
-    let v32 = (v28 * 0.5097955791041592) + v14
-    let v33 = -(v28 * 0.5097955791041592) + v14
-    let v34 = (v30 * 0.6013448869350453) + v16
-    let v35 = -(v30 * 0.6013448869350453) + v16
-    let v36 = (v31 * 0.8999762231364156) + v17
-    let v37 = -(v31 * 0.8999762231364156) + v17
-    let v38 = (v29 * 2.5629154477415055) + v15
-    let v39 = -(v29 * 2.5629154477415055) + v15
-    std.simd.f32x8.store_slice(v32, mut data, off)
-    std.simd.f32x8.store_slice(v34, mut data, off + 1 * stride)
-    std.simd.f32x8.store_slice(v36, mut data, off + 2 * stride)
-    std.simd.f32x8.store_slice(v38, mut data, off + 3 * stride)
-    std.simd.f32x8.store_slice(v39, mut data, off + 4 * stride)
-    std.simd.f32x8.store_slice(v37, mut data, off + 5 * stride)
-    std.simd.f32x8.store_slice(v35, mut data, off + 6 * stride)
-    std.simd.f32x8.store_slice(v33, mut data, off + 7 * stride)
-}
+priv const WC_WEIGHTS_16: [f32; 8] = [
+    0.5024192861881557, 0.5224986149396889, 0.5669440348163577, 0.6468217833599901,
+    0.7881546234512502, 1.060677685990347, 1.7224470982383342, 5.101148618689155,
+]
 
-
-priv fn idct_16(mut data: [f32], off: u64, stride: u64) {
-// bandage-ignore-next-line code-duplication -- scalar port mirrors jxl_transforms SIMD layout
-    let v0: f32 = data[off]
-    let v1: f32 = data[off + 1 * stride]
-    let v2: f32 = data[off + 2 * stride]
-    let v3: f32 = data[off + 3 * stride]
-    let v4: f32 = data[off + 4 * stride]
-    let v5: f32 = data[off + 5 * stride]
-    let v6: f32 = data[off + 6 * stride]
-    let v7: f32 = data[off + 7 * stride]
-    let v8: f32 = data[off + 8 * stride]
-    let v9: f32 = data[off + 9 * stride]
-    let v10: f32 = data[off + 10 * stride]
-    let v11: f32 = data[off + 11 * stride]
-    let v12: f32 = data[off + 12 * stride]
-    let v13: f32 = data[off + 13 * stride]
-    let v14: f32 = data[off + 14 * stride]
-    let v15: f32 = data[off + 15 * stride]
-    let v16: f32 = v0 + v8
-    let v17: f32 = v0 - v8
-    let v18: f32 = v4 + v12
-    let v19: f32 = v4 * SQRT_2
-    let v20: f32 = v19 + v18
-    let v21: f32 = v19 - v18
-    let v22: f32 = (v20 * 0.5411961001461970) + v16
-    let v23: f32 = -(v20 * 0.5411961001461970) + v16
-    let v24: f32 = (v21 * 1.3065629648763764) + v17
-    let v25: f32 = -(v21 * 1.3065629648763764) + v17
-    let v26: f32 = v2 + v6
-    let v27: f32 = v6 + v10
-    let v28: f32 = v10 + v14
-    let v29: f32 = v2 * SQRT_2
-    let v30: f32 = v29 + v27
-    let v31: f32 = v29 - v27
-    let v32: f32 = v26 + v28
-    let v33: f32 = v26 * SQRT_2
-    let v34: f32 = v33 + v32
-    let v35: f32 = v33 - v32
-    let v36: f32 = (v34 * 0.5411961001461970) + v30
-    let v37: f32 = -(v34 * 0.5411961001461970) + v30
-    let v38: f32 = (v35 * 1.3065629648763764) + v31
-    let v39: f32 = -(v35 * 1.3065629648763764) + v31
-    let v40: f32 = (v36 * 0.5097955791041592) + v22
-    let v41: f32 = -(v36 * 0.5097955791041592) + v22
-    let v42: f32 = (v38 * 0.6013448869350453) + v24
-    let v43: f32 = -(v38 * 0.6013448869350453) + v24
-    let v44: f32 = (v39 * 0.8999762231364156) + v25
-    let v45: f32 = -(v39 * 0.8999762231364156) + v25
-    let v46: f32 = (v37 * 2.5629154477415055) + v23
-    let v47: f32 = -(v37 * 2.5629154477415055) + v23
-    let v48: f32 = v1 + v3
-    let v49: f32 = v3 + v5
-    let v50: f32 = v5 + v7
-    let v51: f32 = v7 + v9
-    let v52: f32 = v9 + v11
-    let v53: f32 = v11 + v13
-    let v54: f32 = v13 + v15
-    let v55: f32 = v1 * SQRT_2
-    let v56: f32 = v55 + v51
-    let v57: f32 = v55 - v51
-    let v58: f32 = v49 + v53
-    let v59: f32 = v49 * SQRT_2
-    let v60: f32 = v59 + v58
-    let v61: f32 = v59 - v58
-    let v62: f32 = (v60 * 0.5411961001461970) + v56
-    let v63: f32 = -(v60 * 0.5411961001461970) + v56
-    let v64: f32 = (v61 * 1.3065629648763764) + v57
-    let v65: f32 = -(v61 * 1.3065629648763764) + v57
-    let v66: f32 = v48 + v50
-    let v67: f32 = v50 + v52
-    let v68: f32 = v52 + v54
-    let v69: f32 = v48 * SQRT_2
-    let v70: f32 = v69 + v67
-    let v71: f32 = v69 - v67
-    let v72: f32 = v66 + v68
-    let v73: f32 = v66 * SQRT_2
-    let v74: f32 = v73 + v72
-    let v75: f32 = v73 - v72
-    let v76: f32 = (v74 * 0.5411961001461970) + v70
-    let v77: f32 = -(v74 * 0.5411961001461970) + v70
-    let v78: f32 = (v75 * 1.3065629648763764) + v71
-    let v79: f32 = -(v75 * 1.3065629648763764) + v71
-    let v80: f32 = (v76 * 0.5097955791041592) + v62
-    let v81: f32 = -(v76 * 0.5097955791041592) + v62
-    let v82: f32 = (v78 * 0.6013448869350453) + v64
-    let v83: f32 = -(v78 * 0.6013448869350453) + v64
-    let v84: f32 = (v79 * 0.8999762231364156) + v65
-    let v85: f32 = -(v79 * 0.8999762231364156) + v65
-    let v86: f32 = (v77 * 2.5629154477415055) + v63
-    let v87: f32 = -(v77 * 2.5629154477415055) + v63
-    let v88: f32 = (v80 * 0.5024192861881557) + v40
-    let v89: f32 = -(v80 * 0.5024192861881557) + v40
-    let v90: f32 = (v82 * 0.5224986149396889) + v42
-    let v91: f32 = -(v82 * 0.5224986149396889) + v42
-    let v92: f32 = (v84 * 0.5669440348163577) + v44
-    let v93: f32 = -(v84 * 0.5669440348163577) + v44
-    let v94: f32 = (v86 * 0.6468217833599901) + v46
-    let v95: f32 = -(v86 * 0.6468217833599901) + v46
-    let v96: f32 = (v87 * 0.7881546234512502) + v47
-    let v97: f32 = -(v87 * 0.7881546234512502) + v47
-    let v98: f32 = (v85 * 1.0606776859903471) + v45
-    let v99: f32 = -(v85 * 1.0606776859903471) + v45
-    let v100: f32 = (v83 * 1.7224470982383342) + v43
-    let v101: f32 = -(v83 * 1.7224470982383342) + v43
-    let v102: f32 = (v81 * 5.1011486186891553) + v41
-    let v103: f32 = -(v81 * 5.1011486186891553) + v41
-    data[off] = v88
-    data[off + 1 * stride] = v90
-    data[off + 2 * stride] = v92
-    data[off + 3 * stride] = v94
-    data[off + 4 * stride] = v96
-    data[off + 5 * stride] = v98
-    data[off + 6 * stride] = v100
-    data[off + 7 * stride] = v102
-    data[off + 8 * stride] = v103
-    data[off + 9 * stride] = v101
-    data[off + 10 * stride] = v99
-    data[off + 11 * stride] = v97
-    data[off + 12 * stride] = v95
-    data[off + 13 * stride] = v93
-    data[off + 14 * stride] = v91
-    data[off + 15 * stride] = v89
-}
-priv fn idct_32(mut data: [f32], off: u64, stride: u64) {
-// bandage-ignore-next-line code-duplication -- scalar port mirrors jxl_transforms SIMD layout
-    let v0: f32 = data[off]
-    let v1: f32 = data[off + 1 * stride]
-    let v2: f32 = data[off + 2 * stride]
-    let v3: f32 = data[off + 3 * stride]
-    let v4: f32 = data[off + 4 * stride]
-    let v5: f32 = data[off + 5 * stride]
-    let v6: f32 = data[off + 6 * stride]
-    let v7: f32 = data[off + 7 * stride]
-    let v8: f32 = data[off + 8 * stride]
-    let v9: f32 = data[off + 9 * stride]
-    let v10: f32 = data[off + 10 * stride]
-    let v11: f32 = data[off + 11 * stride]
-    let v12: f32 = data[off + 12 * stride]
-    let v13: f32 = data[off + 13 * stride]
-    let v14: f32 = data[off + 14 * stride]
-    let v15: f32 = data[off + 15 * stride]
-    let v16: f32 = data[off + 16 * stride]
-    let v17: f32 = data[off + 17 * stride]
-    let v18: f32 = data[off + 18 * stride]
-    let v19: f32 = data[off + 19 * stride]
-    let v20: f32 = data[off + 20 * stride]
-    let v21: f32 = data[off + 21 * stride]
-    let v22: f32 = data[off + 22 * stride]
-    let v23: f32 = data[off + 23 * stride]
-    let v24: f32 = data[off + 24 * stride]
-    let v25: f32 = data[off + 25 * stride]
-    let v26: f32 = data[off + 26 * stride]
-    let v27: f32 = data[off + 27 * stride]
-    let v28: f32 = data[off + 28 * stride]
-    let v29: f32 = data[off + 29 * stride]
-    let v30: f32 = data[off + 30 * stride]
-    let v31: f32 = data[off + 31 * stride]
-    let v32: f32 = v0 + v16
-    let v33: f32 = v0 - v16
-    let v34: f32 = v8 + v24
-    let v35: f32 = v8 * SQRT_2
-    let v36: f32 = v35 + v34
-    let v37: f32 = v35 - v34
-    let v38: f32 = (v36 * 0.5411961001461970) + v32
-    let v39: f32 = -(v36 * 0.5411961001461970) + v32
-    let v40: f32 = (v37 * 1.3065629648763764) + v33
-    let v41: f32 = -(v37 * 1.3065629648763764) + v33
-    let v42: f32 = v4 + v12
-    let v43: f32 = v12 + v20
-    let v44: f32 = v20 + v28
-    let v45: f32 = v4 * SQRT_2
-    let v46: f32 = v45 + v43
-    let v47: f32 = v45 - v43
-    let v48: f32 = v42 + v44
-    let v49: f32 = v42 * SQRT_2
-    let v50: f32 = v49 + v48
-    let v51: f32 = v49 - v48
-    let v52: f32 = (v50 * 0.5411961001461970) + v46
-    let v53: f32 = -(v50 * 0.5411961001461970) + v46
-    let v54: f32 = (v51 * 1.3065629648763764) + v47
-    let v55: f32 = -(v51 * 1.3065629648763764) + v47
-    let v56: f32 = (v52 * 0.5097955791041592) + v38
-    let v57: f32 = -(v52 * 0.5097955791041592) + v38
-    let v58: f32 = (v54 * 0.6013448869350453) + v40
-    let v59: f32 = -(v54 * 0.6013448869350453) + v40
-    let v60: f32 = (v55 * 0.8999762231364156) + v41
-    let v61: f32 = -(v55 * 0.8999762231364156) + v41
-    let v62: f32 = (v53 * 2.5629154477415055) + v39
-    let v63: f32 = -(v53 * 2.5629154477415055) + v39
-    let v64: f32 = v2 + v6
-    let v65: f32 = v6 + v10
-    let v66: f32 = v10 + v14
-    let v67: f32 = v14 + v18
-    let v68: f32 = v18 + v22
-    let v69: f32 = v22 + v26
-    let v70: f32 = v26 + v30
-    let v71: f32 = v2 * SQRT_2
-    let v72: f32 = v71 + v67
-    let v73: f32 = v71 - v67
-    let v74: f32 = v65 + v69
-    let v75: f32 = v65 * SQRT_2
-    let v76: f32 = v75 + v74
-    let v77: f32 = v75 - v74
-    let v78: f32 = (v76 * 0.5411961001461970) + v72
-    let v79: f32 = -(v76 * 0.5411961001461970) + v72
-    let v80: f32 = (v77 * 1.3065629648763764) + v73
-    let v81: f32 = -(v77 * 1.3065629648763764) + v73
-    let v82: f32 = v64 + v66
-    let v83: f32 = v66 + v68
-    let v84: f32 = v68 + v70
-    let v85: f32 = v64 * SQRT_2
-    let v86: f32 = v85 + v83
-    let v87: f32 = v85 - v83
-    let v88: f32 = v82 + v84
-    let v89: f32 = v82 * SQRT_2
-    let v90: f32 = v89 + v88
-    let v91: f32 = v89 - v88
-    let v92: f32 = (v90 * 0.5411961001461970) + v86
-    let v93: f32 = -(v90 * 0.5411961001461970) + v86
-    let v94: f32 = (v91 * 1.3065629648763764) + v87
-    let v95: f32 = -(v91 * 1.3065629648763764) + v87
-    let v96: f32 = (v92 * 0.5097955791041592) + v78
-    let v97: f32 = -(v92 * 0.5097955791041592) + v78
-    let v98: f32 = (v94 * 0.6013448869350453) + v80
-    let v99: f32 = -(v94 * 0.6013448869350453) + v80
-    let v100: f32 = (v95 * 0.8999762231364156) + v81
-    let v101: f32 = -(v95 * 0.8999762231364156) + v81
-    let v102: f32 = (v93 * 2.5629154477415055) + v79
-    let v103: f32 = -(v93 * 2.5629154477415055) + v79
-    let v104: f32 = (v96 * 0.5024192861881557) + v56
-    let v105: f32 = -(v96 * 0.5024192861881557) + v56
-    let v106: f32 = (v98 * 0.5224986149396889) + v58
-    let v107: f32 = -(v98 * 0.5224986149396889) + v58
-    let v108: f32 = (v100 * 0.5669440348163577) + v60
-    let v109: f32 = -(v100 * 0.5669440348163577) + v60
-    let v110: f32 = (v102 * 0.6468217833599901) + v62
-    let v111: f32 = -(v102 * 0.6468217833599901) + v62
-    let v112: f32 = (v103 * 0.7881546234512502) + v63
-    let v113: f32 = -(v103 * 0.7881546234512502) + v63
-    let v114: f32 = (v101 * 1.0606776859903471) + v61
-    let v115: f32 = -(v101 * 1.0606776859903471) + v61
-    let v116: f32 = (v99 * 1.7224470982383342) + v59
-    let v117: f32 = -(v99 * 1.7224470982383342) + v59
-    let v118: f32 = (v97 * 5.1011486186891553) + v57
-    let v119: f32 = -(v97 * 5.1011486186891553) + v57
-    let v120: f32 = v1 + v3
-    let v121: f32 = v3 + v5
-    let v122: f32 = v5 + v7
-    let v123: f32 = v7 + v9
-    let v124: f32 = v9 + v11
-    let v125: f32 = v11 + v13
-    let v126: f32 = v13 + v15
-    let v127: f32 = v15 + v17
-    let v128: f32 = v17 + v19
-    let v129: f32 = v19 + v21
-    let v130: f32 = v21 + v23
-    let v131: f32 = v23 + v25
-    let v132: f32 = v25 + v27
-    let v133: f32 = v27 + v29
-    let v134: f32 = v29 + v31
-    let v135: f32 = v1 * SQRT_2
-    let v136: f32 = v135 + v127
-    let v137: f32 = v135 - v127
-    let v138: f32 = v123 + v131
-    let v139: f32 = v123 * SQRT_2
-    let v140: f32 = v139 + v138
-    let v141: f32 = v139 - v138
-    let v142: f32 = (v140 * 0.5411961001461970) + v136
-    let v143: f32 = -(v140 * 0.5411961001461970) + v136
-    let v144: f32 = (v141 * 1.3065629648763764) + v137
-    let v145: f32 = -(v141 * 1.3065629648763764) + v137
-    let v146: f32 = v121 + v125
-    let v147: f32 = v125 + v129
-    let v148: f32 = v129 + v133
-    let v149: f32 = v121 * SQRT_2
-    let v150: f32 = v149 + v147
-    let v151: f32 = v149 - v147
-    let v152: f32 = v146 + v148
-    let v153: f32 = v146 * SQRT_2
-    let v154: f32 = v153 + v152
-    let v155: f32 = v153 - v152
-    let v156: f32 = (v154 * 0.5411961001461970) + v150
-    let v157: f32 = -(v154 * 0.5411961001461970) + v150
-    let v158: f32 = (v155 * 1.3065629648763764) + v151
-    let v159: f32 = -(v155 * 1.3065629648763764) + v151
-    let v160: f32 = (v156 * 0.5097955791041592) + v142
-    let v161: f32 = -(v156 * 0.5097955791041592) + v142
-    let v162: f32 = (v158 * 0.6013448869350453) + v144
-    let v163: f32 = -(v158 * 0.6013448869350453) + v144
-    let v164: f32 = (v159 * 0.8999762231364156) + v145
-    let v165: f32 = -(v159 * 0.8999762231364156) + v145
-    let v166: f32 = (v157 * 2.5629154477415055) + v143
-    let v167: f32 = -(v157 * 2.5629154477415055) + v143
-    let v168: f32 = v120 + v122
-    let v169: f32 = v122 + v124
-    let v170: f32 = v124 + v126
-    let v171: f32 = v126 + v128
-    let v172: f32 = v128 + v130
-    let v173: f32 = v130 + v132
-    let v174: f32 = v132 + v134
-    let v175: f32 = v120 * SQRT_2
-    let v176: f32 = v175 + v171
-    let v177: f32 = v175 - v171
-    let v178: f32 = v169 + v173
-    let v179: f32 = v169 * SQRT_2
-    let v180: f32 = v179 + v178
-    let v181: f32 = v179 - v178
-    let v182: f32 = (v180 * 0.5411961001461970) + v176
-    let v183: f32 = -(v180 * 0.5411961001461970) + v176
-    let v184: f32 = (v181 * 1.3065629648763764) + v177
-    let v185: f32 = -(v181 * 1.3065629648763764) + v177
-    let v186: f32 = v168 + v170
-    let v187: f32 = v170 + v172
-    let v188: f32 = v172 + v174
-    let v189: f32 = v168 * SQRT_2
-    let v190: f32 = v189 + v187
-    let v191: f32 = v189 - v187
-    let v192: f32 = v186 + v188
-    let v193: f32 = v186 * SQRT_2
-    let v194: f32 = v193 + v192
-    let v195: f32 = v193 - v192
-    let v196: f32 = (v194 * 0.5411961001461970) + v190
-    let v197: f32 = -(v194 * 0.5411961001461970) + v190
-    let v198: f32 = (v195 * 1.3065629648763764) + v191
-    let v199: f32 = -(v195 * 1.3065629648763764) + v191
-    let v200: f32 = (v196 * 0.5097955791041592) + v182
-    let v201: f32 = -(v196 * 0.5097955791041592) + v182
-    let v202: f32 = (v198 * 0.6013448869350453) + v184
-    let v203: f32 = -(v198 * 0.6013448869350453) + v184
-    let v204: f32 = (v199 * 0.8999762231364156) + v185
-    let v205: f32 = -(v199 * 0.8999762231364156) + v185
-    let v206: f32 = (v197 * 2.5629154477415055) + v183
-    let v207: f32 = -(v197 * 2.5629154477415055) + v183
-    let v208: f32 = (v200 * 0.5024192861881557) + v160
-    let v209: f32 = -(v200 * 0.5024192861881557) + v160
-    let v210: f32 = (v202 * 0.5224986149396889) + v162
-    let v211: f32 = -(v202 * 0.5224986149396889) + v162
-    let v212: f32 = (v204 * 0.5669440348163577) + v164
-    let v213: f32 = -(v204 * 0.5669440348163577) + v164
-    let v214: f32 = (v206 * 0.6468217833599901) + v166
-    let v215: f32 = -(v206 * 0.6468217833599901) + v166
-    let v216: f32 = (v207 * 0.7881546234512502) + v167
-    let v217: f32 = -(v207 * 0.7881546234512502) + v167
-    let v218: f32 = (v205 * 1.0606776859903471) + v165
-    let v219: f32 = -(v205 * 1.0606776859903471) + v165
-    let v220: f32 = (v203 * 1.7224470982383342) + v163
-    let v221: f32 = -(v203 * 1.7224470982383342) + v163
-    let v222: f32 = (v201 * 5.1011486186891553) + v161
-    let v223: f32 = -(v201 * 5.1011486186891553) + v161
-    let v224: f32 = (v208 * 0.5006029982351963) + v104
-    let v225: f32 = -(v208 * 0.5006029982351963) + v104
-    let v226: f32 = (v210 * 0.5054709598975436) + v106
-    let v227: f32 = -(v210 * 0.5054709598975436) + v106
-    let v228: f32 = (v212 * 0.5154473099226246) + v108
-    let v229: f32 = -(v212 * 0.5154473099226246) + v108
-    let v230: f32 = (v214 * 0.5310425910897841) + v110
-    let v231: f32 = -(v214 * 0.5310425910897841) + v110
-    let v232: f32 = (v216 * 0.5531038960344445) + v112
-    let v233: f32 = -(v216 * 0.5531038960344445) + v112
-    let v234: f32 = (v218 * 0.5829349682061339) + v114
-    let v235: f32 = -(v218 * 0.5829349682061339) + v114
-    let v236: f32 = (v220 * 0.6225041230356648) + v116
-    let v237: f32 = -(v220 * 0.6225041230356648) + v116
-    let v238: f32 = (v222 * 0.6748083414550057) + v118
-    let v239: f32 = -(v222 * 0.6748083414550057) + v118
-    let v240: f32 = (v223 * 0.7445362710022986) + v119
-    let v241: f32 = -(v223 * 0.7445362710022986) + v119
-    let v242: f32 = (v221 * 0.8393496454155268) + v117
-    let v243: f32 = -(v221 * 0.8393496454155268) + v117
-    let v244: f32 = (v219 * 0.9725682378619608) + v115
-    let v245: f32 = -(v219 * 0.9725682378619608) + v115
-    let v246: f32 = (v217 * 1.1694399334328847) + v113
-    let v247: f32 = -(v217 * 1.1694399334328847) + v113
-    let v248: f32 = (v215 * 1.4841646163141662) + v111
-    let v249: f32 = -(v215 * 1.4841646163141662) + v111
-    let v250: f32 = (v213 * 2.0577810099534108) + v109
-    let v251: f32 = -(v213 * 2.0577810099534108) + v109
-    let v252: f32 = (v211 * 3.4076084184687190) + v107
-    let v253: f32 = -(v211 * 3.4076084184687190) + v107
-    let v254: f32 = (v209 * 10.1900081235480329) + v105
-    let v255: f32 = -(v209 * 10.1900081235480329) + v105
-    data[off] = v224
-    data[off + 1 * stride] = v226
-    data[off + 2 * stride] = v228
-    data[off + 3 * stride] = v230
-    data[off + 4 * stride] = v232
-    data[off + 5 * stride] = v234
-    data[off + 6 * stride] = v236
-    data[off + 7 * stride] = v238
-    data[off + 8 * stride] = v240
-    data[off + 9 * stride] = v242
-    data[off + 10 * stride] = v244
-    data[off + 11 * stride] = v246
-    data[off + 12 * stride] = v248
-    data[off + 13 * stride] = v250
-    data[off + 14 * stride] = v252
-    data[off + 15 * stride] = v254
-    data[off + 16 * stride] = v255
-    data[off + 17 * stride] = v253
-    data[off + 18 * stride] = v251
-    data[off + 19 * stride] = v249
-    data[off + 20 * stride] = v247
-    data[off + 21 * stride] = v245
-    data[off + 22 * stride] = v243
-    data[off + 23 * stride] = v241
-    data[off + 24 * stride] = v239
-    data[off + 25 * stride] = v237
-    data[off + 26 * stride] = v235
-    data[off + 27 * stride] = v233
-    data[off + 28 * stride] = v231
-    data[off + 29 * stride] = v229
-    data[off + 30 * stride] = v227
-    data[off + 31 * stride] = v225
-}
-@overflow(wrap)
-@inline(always)
-priv fn idct_32_x8(mut data: [f32], off: u64, stride: u64) {
-    // bandage-ignore-next-line code-duplication -- SIMD IDCTs share the same load prologue
-    let v0 = std.simd.f32x8.load_slice(data, off)
-    let v1 = std.simd.f32x8.load_slice(data, off + 1 * stride)
-    let v2 = std.simd.f32x8.load_slice(data, off + 2 * stride)
-    let v3 = std.simd.f32x8.load_slice(data, off + 3 * stride)
-    let v4 = std.simd.f32x8.load_slice(data, off + 4 * stride)
-    let v5 = std.simd.f32x8.load_slice(data, off + 5 * stride)
-    let v6 = std.simd.f32x8.load_slice(data, off + 6 * stride)
-    let v7 = std.simd.f32x8.load_slice(data, off + 7 * stride)
-    let v8 = std.simd.f32x8.load_slice(data, off + 8 * stride)
-    let v9 = std.simd.f32x8.load_slice(data, off + 9 * stride)
-    let v10 = std.simd.f32x8.load_slice(data, off + 10 * stride)
-    let v11 = std.simd.f32x8.load_slice(data, off + 11 * stride)
-    let v12 = std.simd.f32x8.load_slice(data, off + 12 * stride)
-    let v13 = std.simd.f32x8.load_slice(data, off + 13 * stride)
-    let v14 = std.simd.f32x8.load_slice(data, off + 14 * stride)
-    let v15 = std.simd.f32x8.load_slice(data, off + 15 * stride)
-    let v16 = std.simd.f32x8.load_slice(data, off + 16 * stride)
-    let v17 = std.simd.f32x8.load_slice(data, off + 17 * stride)
-    let v18 = std.simd.f32x8.load_slice(data, off + 18 * stride)
-    let v19 = std.simd.f32x8.load_slice(data, off + 19 * stride)
-    let v20 = std.simd.f32x8.load_slice(data, off + 20 * stride)
-    let v21 = std.simd.f32x8.load_slice(data, off + 21 * stride)
-    let v22 = std.simd.f32x8.load_slice(data, off + 22 * stride)
-    let v23 = std.simd.f32x8.load_slice(data, off + 23 * stride)
-    let v24 = std.simd.f32x8.load_slice(data, off + 24 * stride)
-    let v25 = std.simd.f32x8.load_slice(data, off + 25 * stride)
-    let v26 = std.simd.f32x8.load_slice(data, off + 26 * stride)
-    let v27 = std.simd.f32x8.load_slice(data, off + 27 * stride)
-    let v28 = std.simd.f32x8.load_slice(data, off + 28 * stride)
-    let v29 = std.simd.f32x8.load_slice(data, off + 29 * stride)
-    let v30 = std.simd.f32x8.load_slice(data, off + 30 * stride)
-    let v31 = std.simd.f32x8.load_slice(data, off + 31 * stride)
-    let v32 = v0 + v16
-    let v33 = v0 - v16
-    let v34 = v8 + v24
-    let v35 = v8 * SQRT_2
-    let v36 = v35 + v34
-    let v37 = v35 - v34
-    let v38 = (v36 * 0.5411961001461970) + v32
-    let v39 = -(v36 * 0.5411961001461970) + v32
-    let v40 = (v37 * 1.3065629648763764) + v33
-    let v41 = -(v37 * 1.3065629648763764) + v33
-    let v42 = v4 + v12
-    let v43 = v12 + v20
-    let v44 = v20 + v28
-    let v45 = v4 * SQRT_2
-    let v46 = v45 + v43
-    let v47 = v45 - v43
-    let v48 = v42 + v44
-    let v49 = v42 * SQRT_2
-    let v50 = v49 + v48
-    let v51 = v49 - v48
-    let v52 = (v50 * 0.5411961001461970) + v46
-    let v53 = -(v50 * 0.5411961001461970) + v46
-    let v54 = (v51 * 1.3065629648763764) + v47
-    let v55 = -(v51 * 1.3065629648763764) + v47
-    let v56 = (v52 * 0.5097955791041592) + v38
-    let v57 = -(v52 * 0.5097955791041592) + v38
-    let v58 = (v54 * 0.6013448869350453) + v40
-    let v59 = -(v54 * 0.6013448869350453) + v40
-    let v60 = (v55 * 0.8999762231364156) + v41
-    let v61 = -(v55 * 0.8999762231364156) + v41
-    let v62 = (v53 * 2.5629154477415055) + v39
-    let v63 = -(v53 * 2.5629154477415055) + v39
-    let v64 = v2 + v6
-    let v65 = v6 + v10
-    let v66 = v10 + v14
-    let v67 = v14 + v18
-    let v68 = v18 + v22
-    let v69 = v22 + v26
-    let v70 = v26 + v30
-    let v71 = v2 * SQRT_2
-    let v72 = v71 + v67
-    let v73 = v71 - v67
-    let v74 = v65 + v69
-    let v75 = v65 * SQRT_2
-    let v76 = v75 + v74
-    let v77 = v75 - v74
-    let v78 = (v76 * 0.5411961001461970) + v72
-    let v79 = -(v76 * 0.5411961001461970) + v72
-    let v80 = (v77 * 1.3065629648763764) + v73
-    let v81 = -(v77 * 1.3065629648763764) + v73
-    let v82 = v64 + v66
-    let v83 = v66 + v68
-    let v84 = v68 + v70
-    let v85 = v64 * SQRT_2
-    let v86 = v85 + v83
-    let v87 = v85 - v83
-    let v88 = v82 + v84
-    let v89 = v82 * SQRT_2
-    let v90 = v89 + v88
-    let v91 = v89 - v88
-    let v92 = (v90 * 0.5411961001461970) + v86
-    let v93 = -(v90 * 0.5411961001461970) + v86
-    let v94 = (v91 * 1.3065629648763764) + v87
-    let v95 = -(v91 * 1.3065629648763764) + v87
-    let v96 = (v92 * 0.5097955791041592) + v78
-    let v97 = -(v92 * 0.5097955791041592) + v78
-    let v98 = (v94 * 0.6013448869350453) + v80
-    let v99 = -(v94 * 0.6013448869350453) + v80
-    let v100 = (v95 * 0.8999762231364156) + v81
-    let v101 = -(v95 * 0.8999762231364156) + v81
-    let v102 = (v93 * 2.5629154477415055) + v79
-    let v103 = -(v93 * 2.5629154477415055) + v79
-    let v104 = (v96 * 0.5024192861881557) + v56
-    let v105 = -(v96 * 0.5024192861881557) + v56
-    let v106 = (v98 * 0.5224986149396889) + v58
-    let v107 = -(v98 * 0.5224986149396889) + v58
-    let v108 = (v100 * 0.5669440348163577) + v60
-    let v109 = -(v100 * 0.5669440348163577) + v60
-    let v110 = (v102 * 0.6468217833599901) + v62
-    let v111 = -(v102 * 0.6468217833599901) + v62
-    let v112 = (v103 * 0.7881546234512502) + v63
-    let v113 = -(v103 * 0.7881546234512502) + v63
-    let v114 = (v101 * 1.0606776859903471) + v61
-    let v115 = -(v101 * 1.0606776859903471) + v61
-    let v116 = (v99 * 1.7224470982383342) + v59
-    let v117 = -(v99 * 1.7224470982383342) + v59
-    let v118 = (v97 * 5.1011486186891553) + v57
-    let v119 = -(v97 * 5.1011486186891553) + v57
-    let v120 = v1 + v3
-    let v121 = v3 + v5
-    let v122 = v5 + v7
-    let v123 = v7 + v9
-    let v124 = v9 + v11
-    let v125 = v11 + v13
-    let v126 = v13 + v15
-    let v127 = v15 + v17
-    let v128 = v17 + v19
-    let v129 = v19 + v21
-    let v130 = v21 + v23
-    let v131 = v23 + v25
-    let v132 = v25 + v27
-    let v133 = v27 + v29
-    let v134 = v29 + v31
-    let v135 = v1 * SQRT_2
-    let v136 = v135 + v127
-    let v137 = v135 - v127
-    let v138 = v123 + v131
-    let v139 = v123 * SQRT_2
-    let v140 = v139 + v138
-    let v141 = v139 - v138
-    let v142 = (v140 * 0.5411961001461970) + v136
-    let v143 = -(v140 * 0.5411961001461970) + v136
-    let v144 = (v141 * 1.3065629648763764) + v137
-    let v145 = -(v141 * 1.3065629648763764) + v137
-    let v146 = v121 + v125
-    let v147 = v125 + v129
-    let v148 = v129 + v133
-    let v149 = v121 * SQRT_2
-    let v150 = v149 + v147
-    let v151 = v149 - v147
-    let v152 = v146 + v148
-    let v153 = v146 * SQRT_2
-    let v154 = v153 + v152
-    let v155 = v153 - v152
-    let v156 = (v154 * 0.5411961001461970) + v150
-    let v157 = -(v154 * 0.5411961001461970) + v150
-    let v158 = (v155 * 1.3065629648763764) + v151
-    let v159 = -(v155 * 1.3065629648763764) + v151
-    let v160 = (v156 * 0.5097955791041592) + v142
-    let v161 = -(v156 * 0.5097955791041592) + v142
-    let v162 = (v158 * 0.6013448869350453) + v144
-    let v163 = -(v158 * 0.6013448869350453) + v144
-    let v164 = (v159 * 0.8999762231364156) + v145
-    let v165 = -(v159 * 0.8999762231364156) + v145
-    let v166 = (v157 * 2.5629154477415055) + v143
-    let v167 = -(v157 * 2.5629154477415055) + v143
-    let v168 = v120 + v122
-    let v169 = v122 + v124
-    let v170 = v124 + v126
-    let v171 = v126 + v128
-    let v172 = v128 + v130
-    let v173 = v130 + v132
-    let v174 = v132 + v134
-    let v175 = v120 * SQRT_2
-    let v176 = v175 + v171
-    let v177 = v175 - v171
-    let v178 = v169 + v173
-    let v179 = v169 * SQRT_2
-    let v180 = v179 + v178
-    let v181 = v179 - v178
-    let v182 = (v180 * 0.5411961001461970) + v176
-    let v183 = -(v180 * 0.5411961001461970) + v176
-    let v184 = (v181 * 1.3065629648763764) + v177
-    let v185 = -(v181 * 1.3065629648763764) + v177
-    let v186 = v168 + v170
-    let v187 = v170 + v172
-    let v188 = v172 + v174
-    let v189 = v168 * SQRT_2
-    let v190 = v189 + v187
-    let v191 = v189 - v187
-    let v192 = v186 + v188
-    let v193 = v186 * SQRT_2
-    let v194 = v193 + v192
-    let v195 = v193 - v192
-    let v196 = (v194 * 0.5411961001461970) + v190
-    let v197 = -(v194 * 0.5411961001461970) + v190
-    let v198 = (v195 * 1.3065629648763764) + v191
-    let v199 = -(v195 * 1.3065629648763764) + v191
-    let v200 = (v196 * 0.5097955791041592) + v182
-    let v201 = -(v196 * 0.5097955791041592) + v182
-    let v202 = (v198 * 0.6013448869350453) + v184
-    let v203 = -(v198 * 0.6013448869350453) + v184
-    let v204 = (v199 * 0.8999762231364156) + v185
-    let v205 = -(v199 * 0.8999762231364156) + v185
-    let v206 = (v197 * 2.5629154477415055) + v183
-    let v207 = -(v197 * 2.5629154477415055) + v183
-    let v208 = (v200 * 0.5024192861881557) + v160
-    let v209 = -(v200 * 0.5024192861881557) + v160
-    let v210 = (v202 * 0.5224986149396889) + v162
-    let v211 = -(v202 * 0.5224986149396889) + v162
-    let v212 = (v204 * 0.5669440348163577) + v164
-    let v213 = -(v204 * 0.5669440348163577) + v164
-    let v214 = (v206 * 0.6468217833599901) + v166
-    let v215 = -(v206 * 0.6468217833599901) + v166
-    let v216 = (v207 * 0.7881546234512502) + v167
-    let v217 = -(v207 * 0.7881546234512502) + v167
-    let v218 = (v205 * 1.0606776859903471) + v165
-    let v219 = -(v205 * 1.0606776859903471) + v165
-    let v220 = (v203 * 1.7224470982383342) + v163
-    let v221 = -(v203 * 1.7224470982383342) + v163
-    let v222 = (v201 * 5.1011486186891553) + v161
-    let v223 = -(v201 * 5.1011486186891553) + v161
-    let v224 = (v208 * 0.5006029982351963) + v104
-    let v225 = -(v208 * 0.5006029982351963) + v104
-    let v226 = (v210 * 0.5054709598975436) + v106
-    let v227 = -(v210 * 0.5054709598975436) + v106
-    let v228 = (v212 * 0.5154473099226246) + v108
-    let v229 = -(v212 * 0.5154473099226246) + v108
-    let v230 = (v214 * 0.5310425910897841) + v110
-    let v231 = -(v214 * 0.5310425910897841) + v110
-    let v232 = (v216 * 0.5531038960344445) + v112
-    let v233 = -(v216 * 0.5531038960344445) + v112
-    let v234 = (v218 * 0.5829349682061339) + v114
-    let v235 = -(v218 * 0.5829349682061339) + v114
-    let v236 = (v220 * 0.6225041230356648) + v116
-    let v237 = -(v220 * 0.6225041230356648) + v116
-    let v238 = (v222 * 0.6748083414550057) + v118
-    let v239 = -(v222 * 0.6748083414550057) + v118
-    let v240 = (v223 * 0.7445362710022986) + v119
-    let v241 = -(v223 * 0.7445362710022986) + v119
-    let v242 = (v221 * 0.8393496454155268) + v117
-    let v243 = -(v221 * 0.8393496454155268) + v117
-    let v244 = (v219 * 0.9725682378619608) + v115
-    let v245 = -(v219 * 0.9725682378619608) + v115
-    let v246 = (v217 * 1.1694399334328847) + v113
-    let v247 = -(v217 * 1.1694399334328847) + v113
-    let v248 = (v215 * 1.4841646163141662) + v111
-    let v249 = -(v215 * 1.4841646163141662) + v111
-    let v250 = (v213 * 2.0577810099534108) + v109
-    let v251 = -(v213 * 2.0577810099534108) + v109
-    let v252 = (v211 * 3.4076084184687190) + v107
-    let v253 = -(v211 * 3.4076084184687190) + v107
-    let v254 = (v209 * 10.1900081235480329) + v105
-    let v255 = -(v209 * 10.1900081235480329) + v105
-    std.simd.f32x8.store_slice(v224, mut data, off)
-    std.simd.f32x8.store_slice(v226, mut data, off + 1 * stride)
-    std.simd.f32x8.store_slice(v228, mut data, off + 2 * stride)
-    std.simd.f32x8.store_slice(v230, mut data, off + 3 * stride)
-    std.simd.f32x8.store_slice(v232, mut data, off + 4 * stride)
-    std.simd.f32x8.store_slice(v234, mut data, off + 5 * stride)
-    std.simd.f32x8.store_slice(v236, mut data, off + 6 * stride)
-    std.simd.f32x8.store_slice(v238, mut data, off + 7 * stride)
-    std.simd.f32x8.store_slice(v240, mut data, off + 8 * stride)
-    std.simd.f32x8.store_slice(v242, mut data, off + 9 * stride)
-    std.simd.f32x8.store_slice(v244, mut data, off + 10 * stride)
-    std.simd.f32x8.store_slice(v246, mut data, off + 11 * stride)
-    std.simd.f32x8.store_slice(v248, mut data, off + 12 * stride)
-    std.simd.f32x8.store_slice(v250, mut data, off + 13 * stride)
-    std.simd.f32x8.store_slice(v252, mut data, off + 14 * stride)
-    std.simd.f32x8.store_slice(v254, mut data, off + 15 * stride)
-    std.simd.f32x8.store_slice(v255, mut data, off + 16 * stride)
-    std.simd.f32x8.store_slice(v253, mut data, off + 17 * stride)
-    std.simd.f32x8.store_slice(v251, mut data, off + 18 * stride)
-    std.simd.f32x8.store_slice(v249, mut data, off + 19 * stride)
-    std.simd.f32x8.store_slice(v247, mut data, off + 20 * stride)
-    std.simd.f32x8.store_slice(v245, mut data, off + 21 * stride)
-    std.simd.f32x8.store_slice(v243, mut data, off + 22 * stride)
-    std.simd.f32x8.store_slice(v241, mut data, off + 23 * stride)
-    std.simd.f32x8.store_slice(v239, mut data, off + 24 * stride)
-    std.simd.f32x8.store_slice(v237, mut data, off + 25 * stride)
-    std.simd.f32x8.store_slice(v235, mut data, off + 26 * stride)
-    std.simd.f32x8.store_slice(v233, mut data, off + 27 * stride)
-    std.simd.f32x8.store_slice(v231, mut data, off + 28 * stride)
-    std.simd.f32x8.store_slice(v229, mut data, off + 29 * stride)
-    std.simd.f32x8.store_slice(v227, mut data, off + 30 * stride)
-    std.simd.f32x8.store_slice(v225, mut data, off + 31 * stride)
-}
-
+priv const WC_WEIGHTS_32: [f32; 16] = [
+    0.5006029982351963, 0.5054709598975436, 0.5154473099226246, 0.5310425910897841,
+    0.5531038960344445, 0.5829349682061339, 0.6225041230356648, 0.6748083414550057,
+    0.7445362710022986, 0.8393496454155268, 0.9725682378619608, 1.1694399334328847,
+    1.4841646163141662, 2.057781009953411, 3.407608418468719, 10.190008123548033,
+]
 
 priv const WC_WEIGHTS_64: [f32; 32] = [
     0.500150636020651, 0.5013584524464084, 0.5037887256810443, 0.5074711720725553,
@@ -1121,63 +298,60 @@ priv const WC_WEIGHTS_256: [f32; 128] = [
 ]
 
 priv fn wc_weight(n: u64, i: u64) -> f32 {
+    if n == 4 { return WC_WEIGHTS_4[i] }
+    if n == 8 { return WC_WEIGHTS_8[i] }
+    if n == 16 { return WC_WEIGHTS_16[i] }
+    if n == 32 { return WC_WEIGHTS_32[i] }
     if n == 64 { return WC_WEIGHTS_64[i] }
     if n == 128 { return WC_WEIGHTS_128[i] }
     WC_WEIGHTS_256[i]
 }
 
-priv fn idct_large(mut data: [f32], n: u64) {
-    if n == 32 {
-        idct_32(mut data, 0, 1)
+// libjxl's recursive 1D IDCT (`IDCT1DImpl` in lib/jxl/dct-inl.h).
+priv fn idct_1d_libjxl(mut data: [f32], off: u64, stride: u64, n: u64) {
+    idct_1d_libjxl_mul(mut data, off, stride, n, false)
+}
+
+// `mul_first` carries libjxl's `BTranspose` multiply by sqrt(2) into the base
+// case, where the reference build (GCC, `-ffp-contract=fast`) contracts it with
+// the final add and subtract into FMAs.
+priv fn idct_1d_libjxl_mul(mut data: [f32], off: u64, stride: u64, n: u64, mul_first: bool) {
+    if n == 2 {
+        let a: f32 = data[off]
+        let b: f32 = data[off + stride]
+        if mul_first {
+            data[off] = fma32(a, SQRT_2, b)
+            data[off + stride] = fma32(a, SQRT_2, -b)
+        } else {
+            data[off] = a + b
+            data[off + stride] = a - b
+        }
         return
     }
     let half: u64 = n / 2
-    let first: [f32; 128] = [0.0; 128]
-    let second: [f32; 128] = [0.0; 128]
+    let tmp: [f32; 256] = [0.0; 256]
     for i in 0..half {
-        first[i] = data[i * 2]
-        second[i] = data[2 * i + 1]
+        tmp[i] = data[off + 2 * i * stride]
+        tmp[half + i] = data[off + (2 * i + 1) * stride]
     }
-    idct_large(mut first, half)
+    idct_1d_libjxl_mul(mut tmp, 0, 1, half, mul_first)
     let i: u64 = half - 1
     while i > 0 {
-        second[i] += second[i - 1]
+        tmp[half + i] += tmp[half + i - 1]
         i -= 1
     }
-    second[0] *= SQRT_2
-    idct_large(mut second, half)
-    for i in 0..half {
-        let mul: f32 = wc_weight(n, i)
-        data[i] = second[i] * mul + first[i]
-        data[n - i - 1] = -(second[i] * mul) + first[i]
-    }
-}
-
-priv fn idct_large_strided(mut data: [f32], off: u64, stride: u64, n: u64) {
-    let tmp: [f32; 256] = [0.0; 256]
-    for i in 0..n {
-        tmp[i] = data[off + i * stride]
-    }
-    idct_large(mut tmp, n)
-    for i in 0..n {
-        data[off + i * stride] = tmp[i]
+    idct_1d_libjxl_mul(mut tmp, half, 1, half, true)
+    for k in 0..half {
+        let mul: f32 = wc_weight(n, k)
+        let even: f32 = tmp[k]
+        let odd: f32 = tmp[half + k]
+        data[off + k * stride] = fma32(odd, mul, even)
+        data[off + (n - 1 - k) * stride] = fma32(-odd, mul, even)
     }
 }
 
 priv fn idct_1d(mut data: [f32], off: u64, stride: u64, n: u64) {
-    if n == 2 {
-        idct_2(mut data, off, stride)
-    } else if n == 4 {
-        idct_4(mut data, off, stride)
-    } else if n == 8 {
-        idct_8(mut data, off, stride)
-    } else if n == 16 {
-        idct_16(mut data, off, stride)
-    } else if n == 32 {
-        idct_32(mut data, off, stride)
-    } else {
-        idct_large_strided(mut data, off, stride, n)
-    }
+    idct_1d_libjxl(mut data, off, stride, n)
 }
 
 // ===== 2D IDCTs (idct2d.rs) =====
@@ -1204,16 +378,8 @@ priv fn idct2d_square(mut data: [f32], n: u64) {
 
 @inline(always)
 priv fn idct2d_square_pass(mut data: [f32], n: u64) {
-    if n == 8 || n == 32 {
-        let chunk: u64 = 0
-        while chunk < n {
-            if n == 8 { idct_8_x8(mut data, chunk, n) } else { idct_32_x8(mut data, chunk, n) }
-            chunk += 8
-        }
-    } else {
-        for c in 0..n {
-            idct_1d(mut data, c, n, n)
-        }
+    for c in 0..n {
+        idct_1d(mut data, c, n, n)
     }
 }
 
@@ -1251,7 +417,7 @@ priv fn idct_32_trq(mut data: [f32], off: u64, row_stride: u64) {
             tmp[j * 8 + r] = data[off + row_stride * (4 * r + j)]
         }
     }
-    idct_32(mut tmp, 0, 1)
+    idct_1d_libjxl(mut tmp, 0, 1, 32)
     for k in 0..32 {
         data[off + row_stride * k] = tmp[k]
     }
@@ -1356,8 +522,8 @@ priv fn reinterpreting_dct_2(mut data: [f32], off: u64, stride: u64) {
     let v1: f32 = data[off + stride]
     let v2: f32 = v0 + v1
     let v3: f32 = v0 - v1
-    data[off] = v2 * 0.500000
-    data[off + stride] = v3 * 0.554469
+    data[off] = v2 * 0.5
+    data[off + stride] = v3 * 0.5544686913490295
 }
 
 priv fn reinterpreting_dct_4(mut data: [f32], off: u64, stride: u64) {
@@ -1376,10 +542,10 @@ priv fn reinterpreting_dct_4(mut data: [f32], off: u64, stride: u64) {
     let v12: f32 = v10 + v11
     let v13: f32 = v10 - v11
     let v14: f32 = (v12 * SQRT_2) + v13
-    data[off] = v6 * 0.250000
-    data[off + 1 * stride] = v14 * 0.256440
-    data[off + 2 * stride] = v7 * 0.277234
-    data[off + 3 * stride] = v13 * 0.317640
+    data[off] = v6 * 0.25
+    data[off + 1 * stride] = v14 * 0.25644001364707947
+    data[off + 2 * stride] = v7 * 0.27723434567451477
+    data[off + 3 * stride] = v13 * 0.3176398277282715
 }
 priv fn reinterpreting_dct_8(mut data: [f32], off: u64, stride: u64) {
 // bandage-ignore-next-line code-duplication -- scalar port mirrors jxl_transforms SIMD layout
@@ -1428,14 +594,14 @@ priv fn reinterpreting_dct_8(mut data: [f32], off: u64, stride: u64) {
     let v42: f32 = (v33 * SQRT_2) + v41
     let v43: f32 = v41 + v34
     let v44: f32 = v34 + v40
-    data[off] = v14 * 0.125000
-    data[off + 1 * stride] = v42 * 0.125794
-    data[off + 2 * stride] = v22 * 0.128220
-    data[off + 3 * stride] = v43 * 0.132413
-    data[off + 4 * stride] = v15 * 0.138617
-    data[off + 5 * stride] = v44 * 0.147222
-    data[off + 6 * stride] = v21 * 0.158820
-    data[off + 7 * stride] = v40 * 0.174311
+    data[off] = v14 * 0.125
+    data[off + 1 * stride] = v42 * 0.1257941871881485
+    data[off + 2 * stride] = v22 * 0.12822000682353973
+    data[off + 3 * stride] = v43 * 0.13241271674633026
+    data[off + 4 * stride] = v15 * 0.13861717283725739
+    data[off + 5 * stride] = v44 * 0.14722207188606262
+    data[off + 6 * stride] = v21 * 0.15881991386413574
+    data[off + 7 * stride] = v40 * 0.17431123554706573
 }
 priv fn reinterpreting_dct_16(mut data: [f32], off: u64, stride: u64) {
 // bandage-ignore-next-line code-duplication -- scalar port mirrors jxl_transforms SIMD layout
@@ -1560,22 +726,22 @@ priv fn reinterpreting_dct_16(mut data: [f32], off: u64, stride: u64) {
     let v118: f32 = v84 + v113
     let v119: f32 = v113 + v90
     let v120: f32 = v90 + v109
-    data[off] = v30 * 0.062500
-    data[off + 1 * stride] = v114 * 0.062599
-    data[off + 2 * stride] = v58 * 0.062897
-    data[off + 3 * stride] = v115 * 0.063398
-    data[off + 4 * stride] = v38 * 0.064110
-    data[off + 5 * stride] = v116 * 0.065042
-    data[off + 6 * stride] = v59 * 0.066206
-    data[off + 7 * stride] = v117 * 0.067622
-    data[off + 8 * stride] = v31 * 0.069309
-    data[off + 9 * stride] = v118 * 0.071294
-    data[off + 10 * stride] = v60 * 0.073611
-    data[off + 11 * stride] = v119 * 0.076300
-    data[off + 12 * stride] = v37 * 0.079410
-    data[off + 13 * stride] = v120 * 0.083003
-    data[off + 14 * stride] = v56 * 0.087156
-    data[off + 15 * stride] = v109 * 0.091963
+    data[off] = v30 * 0.0625
+    data[off + 1 * stride] = v114 * 0.06259894371032715
+    data[off + 2 * stride] = v58 * 0.06289709359407425
+    data[off + 3 * stride] = v115 * 0.06339849531650543
+    data[off + 4 * stride] = v38 * 0.06411000341176987
+    data[off + 5 * stride] = v116 * 0.06504153460264206
+    data[off + 6 * stride] = v59 * 0.06620635837316513
+    data[off + 7 * stride] = v117 * 0.06762155145406723
+    data[off + 8 * stride] = v31 * 0.06930858641862869
+    data[off + 9 * stride] = v118 * 0.07129412144422531
+    data[off + 10 * stride] = v60 * 0.07361103594303131
+    data[off + 11 * stride] = v119 * 0.07629972696304321
+    data[off + 12 * stride] = v37 * 0.07940995693206787
+    data[off + 13 * stride] = v120 * 0.08300316333770752
+    data[off + 14 * stride] = v56 * 0.08715561777353287
+    data[off + 15 * stride] = v109 * 0.0919627696275711
 }
 priv fn reinterpreting_dct_32(mut data: [f32], off: u64, stride: u64) {
     let v0: f32 = data[off]
@@ -1883,38 +1049,38 @@ priv fn reinterpreting_dct_32(mut data: [f32], off: u64, stride: u64) {
     let v302: f32 = v206 + v289
     let v303: f32 = v289 + v225
     let v304: f32 = v225 + v278
-    data[off] = v62 * 0.031250
-    data[off + 1 * stride] = v290 * 0.031262
-    data[off + 2 * stride] = v146 * 0.031299
-    data[off + 3 * stride] = v291 * 0.031361
-    data[off + 4 * stride] = v90 * 0.031449
-    data[off + 5 * stride] = v292 * 0.031561
-    data[off + 6 * stride] = v147 * 0.031699
-    data[off + 7 * stride] = v293 * 0.031864
-    data[off + 8 * stride] = v70 * 0.032055
-    data[off + 9 * stride] = v294 * 0.032274
-    data[off + 10 * stride] = v148 * 0.032521
-    data[off + 11 * stride] = v295 * 0.032797
-    data[off + 12 * stride] = v91 * 0.033103
-    data[off + 13 * stride] = v296 * 0.033441
-    data[off + 14 * stride] = v149 * 0.033811
-    data[off + 15 * stride] = v297 * 0.034215
-    data[off + 16 * stride] = v63 * 0.034654
-    data[off + 17 * stride] = v298 * 0.035131
-    data[off + 18 * stride] = v150 * 0.035647
-    data[off + 19 * stride] = v299 * 0.036204
-    data[off + 20 * stride] = v92 * 0.036806
-    data[off + 21 * stride] = v300 * 0.037453
-    data[off + 22 * stride] = v151 * 0.038150
-    data[off + 23 * stride] = v301 * 0.038899
-    data[off + 24 * stride] = v69 * 0.039705
-    data[off + 25 * stride] = v302 * 0.040571
-    data[off + 26 * stride] = v152 * 0.041502
-    data[off + 27 * stride] = v303 * 0.042502
-    data[off + 28 * stride] = v88 * 0.043578
-    data[off + 29 * stride] = v304 * 0.044735
-    data[off + 30 * stride] = v141 * 0.045981
-    data[off + 31 * stride] = v278 * 0.047324
+    data[off] = v62 * 0.03125
+    data[off + 1 * stride] = v290 * 0.03126235678792
+    data[off + 2 * stride] = v146 * 0.031299471855163574
+    data[off + 3 * stride] = v291 * 0.03136146441102028
+    data[off + 4 * stride] = v90 * 0.031448546797037125
+    data[off + 5 * stride] = v292 * 0.03156101331114769
+    data[off + 6 * stride] = v147 * 0.031699247658252716
+    data[off + 7 * stride] = v293 * 0.03186371922492981
+    data[off + 8 * stride] = v70 * 0.032055001705884933
+    data[off + 9 * stride] = v294 * 0.03227376192808151
+    data[off + 10 * stride] = v148 * 0.03252076730132103
+    data[off + 11 * stride] = v295 * 0.03279690816998482
+    data[off + 12 * stride] = v91 * 0.033103179186582565
+    data[off + 13 * stride] = v296 * 0.033440712839365005
+    data[off + 14 * stride] = v149 * 0.033810775727033615
+    data[off + 15 * stride] = v297 * 0.03421477600932121
+    data[off + 16 * stride] = v63 * 0.034654293209314346
+    data[off + 17 * stride] = v298 * 0.035131074488162994
+    data[off + 18 * stride] = v150 * 0.035647060722112656
+    data[off + 19 * stride] = v299 * 0.03620441257953644
+    data[off + 20 * stride] = v92 * 0.036805517971515656
+    data[off + 21 * stride] = v300 * 0.037453021854162216
+    data[off + 22 * stride] = v151 * 0.038149863481521606
+    data[off + 23 * stride] = v301 * 0.03889930993318558
+    data[off + 24 * stride] = v69 * 0.039704978466033936
+    data[off + 25 * stride] = v302 * 0.040570907294750214
+    data[off + 26 * stride] = v152 * 0.04150158166885376
+    data[off + 27 * stride] = v303 * 0.042502012103796005
+    data[off + 28 * stride] = v88 * 0.043577808886766434
+    data[off + 29 * stride] = v304 * 0.044735245406627655
+    data[off + 30 * stride] = v141 * 0.04598138481378555
+    data[off + 31 * stride] = v278 * 0.04732416942715645
 }
 
 priv fn reinterpreting_dct_1d(mut data: [f32], off: u64, stride: u64, n: u64) {

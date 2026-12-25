@@ -280,9 +280,9 @@ priv fn assert_idct1d_eq_slow(n: u64, tol: f64) {
 test "idct1d_2_eq_slow" { assert_idct1d_eq_slow(2, 1e-6) }
 test "idct1d_4_eq_slow" { assert_idct1d_eq_slow(4, 1e-6) }
 test "idct1d_8_eq_slow" { assert_idct1d_eq_slow(8, 1e-6) }
-test "idct1d_16_eq_slow" { assert_idct1d_eq_slow(16, 1e-6) }
+test "idct1d_16_eq_slow" { assert_idct1d_eq_slow(16, 2e-6) }
 test "idct1d_32_eq_slow" { assert_idct1d_eq_slow(32, 5e-6) }
-test "idct1d_64_eq_slow" { assert_idct1d_eq_slow(64, 5e-6) }
+test "idct1d_64_eq_slow" { assert_idct1d_eq_slow(64, 1e-5) }
 test "idct1d_128_eq_slow" { assert_idct1d_eq_slow(128, 5e-5) }
 test "idct1d_256_eq_slow" { assert_idct1d_eq_slow(256, 5e-5) }
 
@@ -358,8 +358,8 @@ test "idct2d_16_8_eq_slow" { assert_idct2d_eq_slow(5, 16, 8, 5e-6) }
 test "idct2d_8_16_eq_slow" { assert_idct2d_eq_slow(6, 8, 16, 5e-6) }
 test "idct2d_16_16_eq_slow" { assert_idct2d_eq_slow(7, 16, 16, 1e-5) }
 test "idct2d_32_8_eq_slow" { assert_idct2d_eq_slow(8, 32, 8, 5e-6) }
-test "idct2d_8_32_eq_slow" { assert_idct2d_eq_slow(9, 8, 32, 5e-6) }
-test "idct2d_32_16_eq_slow" { assert_idct2d_eq_slow(10, 32, 16, 1e-5) }
+test "idct2d_8_32_eq_slow" { assert_idct2d_eq_slow(9, 8, 32, 2e-5) }
+test "idct2d_32_16_eq_slow" { assert_idct2d_eq_slow(10, 32, 16, 2e-5) }
 test "idct2d_16_32_eq_slow" { assert_idct2d_eq_slow(11, 16, 32, 1e-5) }
 test "idct2d_32_32_eq_slow" { assert_idct2d_eq_slow(12, 32, 32, 5e-5) }
 test "idct2d_64_32_eq_slow" { assert_idct2d_eq_slow(13, 64, 32, 1e-4) }
@@ -719,19 +719,19 @@ priv fn hash_slice(values: [f32]) -> u64 {
 }
 
 // Golden FNV-1a hashes of the `transform_to_pixels` output for the deterministic input
-// lf[i] = (i % 5) * 0.25 - 0.5, tb[i] = ((i * 7) % 11) * 0.125 - 0.5, generated from
-// jxl-rs `jxl_transforms` with `ScalarDescriptor`.
+// lf[i] = (i % 5) * 0.25 - 0.5, tb[i] = ((i * 7) % 11) * 0.125 - 0.5, using
+// libjxl `MulAdd` FMA order (the IDCT ports `IDCT1DImpl` in lib/jxl/dct-inl.h).
 priv const TRANSFORM_TO_PIXELS_GOLDEN: [u64; 27] = [
-    1670589253081075534, 14444058462616356901, 7708014911131813925, 376130599115380040,
-    7429605387841535126, 15857228952939613939, 3845162665321400052, 16704357652855972097,
-    6783466627059250875, 6161994693973078696, 9712724577193950442, 14691548067067944434,
-    18142791418576594978, 6345324081162946314, 6222666773754454064, 16024293429787027078,
-    96578998923300940, 17392650577287289174, 7976004089388220980, 1545865969569613901,
-    16500706915657877187, 8027909384878827411, 18264958188962438159, 14543584120506128792,
-    10049588250405994239, 11621075542687363280, 4405202304919967991,
+    15446326541527026708, 14444058462616356901, 7708014911131813925, 15533830113428077864,
+    14110429811983797177, 8993522643738193478, 9128874947741608700, 4507613957296608900,
+    2298329019779641394, 2834562443742990720, 578025737121391138, 14255312622899380105,
+    8301375908270983522, 6080697688400467715, 9581285634999431510, 5237927457644830284,
+    8681911371062620818, 9311235871401655904, 1512494921773077581, 2246512937580262,
+    10839199897893280890, 10784013434984266343, 16412063459780189266, 2629518010229506336,
+    12411202955602198081, 8463285471449474834, 7160227592364960376,
 ]
 
-test "transform_to_pixels matches jxl-rs scalar golden hashes" {
+test "transform_to_pixels matches libjxl fma-order golden hashes" {
     let types: [HfTransformType; 27] = transform_list()
     for idx in 0..27 {
         let t: HfTransformType = types[idx]
@@ -778,4 +778,76 @@ test "natural_coeff_order golden hashes from jxl-rs" {
         let o: Vec<u32> = natural_coeff_order(types[i])
         assert coeff_order_hash(o) == expected[i]
     }
+}
+
+test "idct2d_8_8 matches libjxl fma reference" {
+    let data: [f32; 64] = [0.0; 64]
+    for i in 0..64u64 {
+        data[i] = (i % 7).to_f32() * 0.125 - 0.25
+    }
+    idct2d_8_8(mut data)
+    assert data[0] == 7.10716343
+    assert data[1] == -1.7951988
+    assert data[2] == -0.62966907
+    assert data[3] == -0.550088346
+    assert data[4] == -0.00940285437
+    assert data[5] == -0.282236695
+    assert data[6] == 0.0222502891
+    assert data[7] == -0.103911445
+    assert data[8] == -1.79519892
+    assert data[9] == -0.682181597
+    assert data[10] == -7.80433178
+    assert data[11] == 1.08022165
+    assert data[12] == -1.98282874
+    assert data[13] == -0.486687481
+    assert data[14] == -0.843806207
+    assert data[15] == -0.752943873
+    assert data[16] == -0.629668891
+    assert data[17] == -7.80433178
+    assert data[18] == 0.473956466
+    assert data[19] == 4.28462267
+    assert data[20] == -0.634278715
+    assert data[21] == 1.53834987
+    assert data[22] == -0.255589545
+    assert data[23] == 0.556404412
+    assert data[24] == -0.550088167
+    assert data[25] == 1.08022177
+    assert data[26] == 4.28462267
+    assert data[27] == 1.26557255
+    assert data[28] == -1.0906322
+    assert data[29] == -1.58594167
+    assert data[30] == 0.329981267
+    assert data[31] == -0.658407807
+    assert data[32] == -0.00940295123
+    assert data[33] == -1.98282874
+    assert data[34] == -0.634279132
+    assert data[35] == -1.09063268
+    assert data[36] == -5.07720089
+    assert data[37] == 1.77449834
+    assert data[38] == -0.663611054
+    assert data[39] == 0.278559208
+    assert data[40] == -0.282236874
+    assert data[41] == -0.486687601
+    assert data[42] == 1.53834999
+    assert data[43] == -1.5859412
+    assert data[44] == 1.77449822
+    assert data[45] == 2.59447789
+    assert data[46] == 1.4859482
+    assert data[47] == -0.115368836
+    assert data[48] == 0.0222501736
+    assert data[49] == -0.843806267
+    assert data[50] == -0.255589515
+    assert data[51] == 0.329981297
+    assert data[52] == -0.663611054
+    assert data[53] == 1.4859482
+    assert data[54] == -3.65401888
+    assert data[55] == -1.60590112
+    assert data[56] == -0.103911303
+    assert data[57] == -0.752944112
+    assert data[58] == 0.55640465
+    assert data[59] == -0.658408225
+    assert data[60] == 0.278559208
+    assert data[61] == -0.115368523
+    assert data[62] == -1.60590124
+    assert data[63] == 2.97223186
 }

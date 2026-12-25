@@ -20,8 +20,6 @@ pub fn adaptive_lf_smoothing_444(lf_image: Vec<ImageF32>, lf_factors: [f32; 3]) 
     let ysize: u64 = lf_image[0].height
     if ysize <= 2 || xsize <= 2 { return lf_image.clone() }
 
-    let inv_dc: [f32; 3] = [1.0 / lf_factors[0], 1.0 / lf_factors[1], 1.0 / lf_factors[2]]
-
     let out: Vec<ImageF32> = [ImageF32.new(xsize, ysize) for _ in 0..3]
 
     for gy in 0..ysize {
@@ -54,10 +52,10 @@ pub fn adaptive_lf_smoothing_444(lf_image: Vec<ImageF32>, lf_factors: [f32; 3]) 
                 let s: f32 = fma32(corner, ALF_W_CORNER,  fma32(side, ALF_W_SIDE,  mcv * ALF_W_CENTER))
                 mc[c] = mcv
                 sm[c] = s
-                let g: f32 = ((mcv - s) * inv_dc[c]).abs()
+                let g: f32 = ((mcv - s) / lf_factors[c]).abs()
                 if g > gap { gap = g }
             }
-            let factor: f32 = (3.0 - 4.0 * gap).max(0.0)
+            let factor: f32 = fma32(-4.0, gap, 3.0).max(0.0)
             for c in 0..3 {
                 out[c].data[gy * xsize + gx] = fma32((sm[c] - mc[c]), factor,  mc[c])
             }
@@ -89,4 +87,35 @@ test "adaptive lf smoothing keeps borders and smooths interior" {
     assert (out[0].data[12] - 0.09).abs() < 1e-6
     // interior (1,1): smoothed with the 3x3 weighted kernel, differs from the input (0.02)
     assert (out[0].data[5] - 0.02).abs() > 1e-4
+}
+
+test "adaptive lf smoothing matches libjxl" {
+    let lf: Vec<ImageF32> = Vec.new()
+    for c in 0..3u64 {
+        let img: ImageF32 = ImageF32.new(5, 5)
+        for y in 0..5u64 {
+            for x in 0..5u64 {
+                img.data[y * 5 + x] = ((x + 2 * y) % 5).to_f32() * 0.25 - 0.5 + c.to_f32() * 0.125
+            }
+        }
+        lf.push(img)
+    }
+    let out: Vec<ImageF32> = adaptive_lf_smoothing_444(lf, [2.0, 2.5, 3.0])
+    assert out[0].data[6] == -0.0461679101
+    assert out[0].data[7] == -0.0923358202
+    assert out[0].data[8] == 0.0923358202
+    assert out[0].data[11] == 0.0923358202
+    assert out[0].data[12] == 0.0461679101
+    assert out[0].data[17] == -0.0461679101
+    assert out[0].data[18] == -0.0923358202
+    assert out[1].data[6] == 0.0788320899
+    assert out[1].data[7] == 0.0326641798
+    assert out[1].data[8] == 0.21733582
+    assert out[1].data[11] == 0.21733582
+    assert out[1].data[12] == 0.17116791
+    assert out[2].data[6] == 0.20383209
+    assert out[2].data[7] == 0.15766418
+    assert out[2].data[8] == 0.34233582
+    assert out[2].data[11] == 0.34233582
+    assert out[2].data[12] == 0.29616788
 }
