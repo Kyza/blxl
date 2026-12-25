@@ -38,7 +38,7 @@ priv fn seed(path: str, text: str) needs { std.sys.Fs } {
     std.sys.Fs.write(path, std.bytes.of_str(text)) ?? ()
 }
 
-priv fn seed_site(sample: Vec<u8>) needs { std.sys.Fs } {
+priv fn seed_site_base(sample: Vec<u8>) needs { std.sys.Fs } {
     std.sys.Fs.make_dir_all("site/vendor") ?? ()
     std.sys.Fs.make_dir_all("testdata/jxl-rs") ?? ()
     std.sys.Fs.make_dir_all("site/dist") ?? ()
@@ -50,12 +50,16 @@ priv fn seed_site(sample: Vec<u8>) needs { std.sys.Fs } {
     seed("site/codec-worker.js", "WORKER_JS")
     seed("site/vendor/van-1.5.2.js", "VAN_JS")
     seed("site/vendor/LICENSE", "VAN_LICENSE")
-    seed("site/bench.json", "BENCH_JSON")
     seed("bin/codec.wasm", "CODEC")
     std.sys.Fs.write("testdata/gradient_lossless.jxl", sample) ?? ()
     std.sys.Fs.write("testdata/gradient_lossy.jxl", sample) ?? ()
     std.sys.Fs.write("testdata/jxl-rs/orientation2_flip_horizontal.jxl", sample) ?? ()
     std.sys.Fs.write("testdata/jxl-rs/has_permutation.jxl", sample) ?? ()
+}
+
+priv fn seed_site(sample: Vec<u8>) needs { std.sys.Fs } {
+    seed_site_base(sample)
+    seed("site/bench.json", "BENCH_JSON")
 }
 
 priv fn push_args() needs { std.sys.Env.TestControl } {
@@ -144,5 +148,33 @@ test "site generator survives stdio faults over memfs" {
                 }
             }
         }.assert_survived()
+    }
+}
+
+test "site generator skips a missing bench file and copies --bench when present" {
+    let sample: Vec<u8> = provide { std.sys.SystemFs } {
+        try { std.sys.Fs.read("testdata/gradient_lossless.jxl")? } catch { std.sys.IoError { .. } => Vec.new() }
+    }
+    assert sample.len() > 0
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        std.sys.Env.Test.push_arg("site.main")
+        std.sys.Env.Test.push_arg("--out")
+        std.sys.Env.Test.push_arg("site/dist")
+        std.sys.Env.Test.push_arg("--codec")
+        std.sys.Env.Test.push_arg("bin/codec.wasm")
+        std.sys.Env.Test.push_arg("--bench")
+        std.sys.Env.Test.push_arg("site/custom-bench.json")
+        seed_site_base(sample)
+        let rc: u8 = site.main()
+        let err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert rc == 0
+        assert err.contains("note: bench data not found at site/custom-bench.json; site will show benchmark data unavailable")
+        assert !(std.sys.Fs.exists("site/dist/bench.json") ?? true)
+        assert std.sys.Fs.exists("site/dist/index.html") ?? false
+        seed("site/custom-bench.json", "CUSTOM_BENCH")
+        let rc2: u8 = site.main()
+        assert rc2 == 0
+        let copied: Vec<u8> = std.sys.Fs.read("site/dist/bench.json") ?? Vec.new()
+        assert bytes_equal(copied, std.bytes.of_str("CUSTOM_BENCH"))
     }
 }

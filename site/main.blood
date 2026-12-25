@@ -2,9 +2,9 @@ namespace site
 
 // Showcase site generator for blxl.
 //
-// `blood run site.main [-- --out DIR] [--codec FILE]` writes the static site:
-//   index.html, style.css, site.js, codec-worker.js, bench.json, corpus.json,
-//   vendor/van-1.5.2.js, vendor/LICENSE, codec.wasm, .nojekyll,
+// `blood run site.main [-- --out DIR] [--codec FILE] [--bench FILE]` writes the static site:
+//   index.html, style.css, site.js, codec-worker.js, bench.json (when the bench file exists),
+//   corpus.json, vendor/van-1.5.2.js, vendor/LICENSE, codec.wasm, .nojekyll,
 //   samples/*.jxl and samples/*.png (native reference decodes), and — when
 //   `testdata/corpus` is present — corpus/<suite>/** (every corpus image and
 //   LICENSE file).
@@ -13,6 +13,12 @@ namespace site
 // codec runs in a Web Worker (`codec-worker.js`) over a separate `codec.wasm` built from
 // `jxl_wasm`. The `samples/*.png` files are decoded at build time with the native Blood
 // codec so the page can compare the wasm decode against a reference image.
+//
+// Benchmark data is generated separately with
+// `./bin/bench --site-json site/bench.json --runs 20 --warmup 3 --threads both`;
+// `site.main` never runs benchmarks. `--bench FILE` picks another export (default
+// `site/bench.json`). A missing bench file prints a note and is skipped (the site still
+// builds and shows `benchmark data unavailable`) instead of failing.
 
 const SAMPLE_NAMES: [str; 4] = [
     "gradient_lossless.jxl",
@@ -54,6 +60,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
 priv fn run_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
     let codec_path: str = "bin/codec.wasm"
     let out_dir: str = "site/dist"
+    let bench_path: str = "site/bench.json"
     let args: Vec<str> = std.os.args()
     let i: u64 = 0
     while i < args.len() {
@@ -62,6 +69,9 @@ priv fn run_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tas
             i += 2
         } else if args[i] == "--codec" && i + 1 < args.len() {
             codec_path = args[i + 1]
+            i += 2
+        } else if args[i] == "--bench" && i + 1 < args.len() {
+            bench_path = args[i + 1]
             i += 2
         } else {
             i += 1
@@ -84,9 +94,18 @@ priv fn run_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tas
         .Some(text) => text
         .None => { return 1 }
     }
-    let bench_json: str = match read_text("site/bench.json") {
-        .Some(text) => text
-        .None => { return 1 }
+    let bench_exists: bool = try { std.sys.Fs.exists(bench_path)? } catch { std.sys.IoError { kind, .. } => {
+        eprint_line("error: cannot inspect ${bench_path}: ${std.sys.IoKind.message(kind)}")
+        return 1
+    } }
+    let bench_json: Option<str> = .None
+    if bench_exists {
+        bench_json = match read_text(bench_path) {
+            .Some(text) => .Some(text)
+            .None => { return 1 }
+        }
+    } else {
+        eprint_line("note: bench data not found at ${bench_path}; site will show benchmark data unavailable")
     }
     let van_js: str = match read_text("site/vendor/van-1.5.2.js") {
         .Some(text) => text
@@ -121,7 +140,9 @@ priv fn run_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tas
     if !write_text(out_dir, "style.css", style_css) { return 1 }
     if !write_text(out_dir, "site.js", site_js) { return 1 }
     if !write_text(out_dir, "codec-worker.js", worker_js) { return 1 }
-    if !write_text(out_dir, "bench.json", bench_json) { return 1 }
+    if bench_json is .Some(bench_text) {
+        if !write_text(out_dir, "bench.json", bench_text) { return 1 }
+    }
     if !write_text(vendor_dir, "van-1.5.2.js", van_js) { return 1 }
     if !write_text(vendor_dir, "LICENSE", van_license) { return 1 }
     // .nojekyll so GitHub Pages serves the files as-is.
