@@ -974,12 +974,21 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     let reconstruct_attempt: bool = options.reconstruct_jpeg
         || (jpeg_output && !options.pixels_to_jpeg && !options.jpeg_quality_matched)
     if reconstruct_attempt {
-        let recon_result: Result<Vec<u8>, jxl.Error> = try jxl.reconstruct_jpeg_file(jf)
-        let reconstructed: Vec<u8> = match recon_result {
-            .Ok(bytes) => bytes,
-            .Err(_) => Vec.new(),
-        }
-        if reconstructed.len() > 0 {
+        let recon_elapsed: Vec<f64> = Vec.with_capacity(options.num_reps)
+        let reconstructed: Vec<u8> = Vec.new()
+        let recon_failed: bool = for _ in 0..options.num_reps {
+            let tr0: u64 = std.perf.now_ns()
+            let recon_result: Result<Vec<u8>, jxl.Error> = try jxl.reconstruct_jpeg_file(jf)
+            match recon_result {
+                .Ok(bytes) => {
+                    reconstructed = bytes
+                    let tr1: u64 = std.perf.now_ns()
+                    if tr1 > tr0 { recon_elapsed.push((tr1 - tr0).to_f64() * 1e-9) }
+                },
+                .Err(_) => break true,
+            }
+        } else { false }
+        if !recon_failed && reconstructed.len() > 0 {
             if !options.quiet {
                 std.sys.Stdio.eprintln("Reconstructed to JPEG.")
             }
@@ -987,6 +996,11 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
                 if !write_output_bytes(options.file_out, reconstructed) {
                     return 1
                 }
+            }
+            if !options.quiet {
+                let (jw, jh) = jpeg_dimensions(reconstructed.view_of())
+                let line: str = speed_stats_line_with_size(jw, jh, reconstructed.len(), recon_elapsed, threads)
+                if line.len() > 0 { std.sys.Stdio.eprintln(line) }
             }
             return 0
         }
@@ -1228,6 +1242,12 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
 /// Formats the decode speed line like libjxl `SpeedStats::Print` (tools/speed_stats.cc).
 /// `elapsed` holds the per-rep decode times in seconds; returns "" when no rep was timed.
 pub fn speed_stats_line(width: u64, height: u64, elapsed: Vec<f64>, threads: u64) -> str {
+    speed_stats_line_with_size(width, height, 0, elapsed, threads)
+}
+
+/// Like `speed_stats_line`, with `file_size` enabling the `MB/s` section of libjxl's
+/// `SpeedStats::Print` (reconstruction sets it to the reconstructed JPEG size).
+pub fn speed_stats_line_with_size(width: u64, height: u64, file_size: u64, elapsed: Vec<f64>, threads: u64) -> str {
     if elapsed.len() == 0 { return "" }
     let min: f64 = elapsed[0]
     let max: f64 = elapsed[0]
@@ -1270,24 +1290,63 @@ pub fn speed_stats_line(width: u64, height: u64, elapsed: Vec<f64>, threads: u64
         variability = stdev.sqrt()
         kind = "median: "
     }
-    let value: f64 = width.to_f64() * height.to_f64() * 1e-6
-    let mps_stats: str = if value == 0.0 {
-        ""
-    } else {
-        let range: str = if min != max {
-            " [${fmt_f3(value / max)}, ${fmt_f3(value / min)}]"
-        } else {
-            ""
-        }
-        let variability_str: str = if variability != 0.0 {
-            " (stdev ${fmt_f3(value / variability)})"
-        } else {
-            ""
-        }
-        ", ${kind}${fmt_f3(value / central)} MP/s${range}${variability_str}"
-    }
+    let mps_stats: str = speed_summary_stat(width.to_f64() * height.to_f64() * 1e-6, "MP", kind, central, min, max, variability)
+    let mbs_stats: str = speed_summary_stat(file_size.to_f64() * 1e-6, "MB", kind, central, min, max, variability)
     let reps_str: str = if elapsed.len() > 1 { ", ${elapsed.len()} reps" } else { "" }
-    "${width} x ${height}${mps_stats}${reps_str}, ${threads} threads."
+    "${width} x ${height}${mps_stats}${mbs_stats}${reps_str}, ${threads} threads."
+}
+
+/// `SummaryStat` in libjxl tools/speed_stats.cc.
+priv fn speed_summary_stat(value: f64, unit: str, kind: str, central: f64, min_t: f64, max_t: f64, variability: f64) -> str {
+    if value == 0.0 { return "" }
+    let range: str = if min_t != max_t {
+        " [${fmt_f3(value / max_t)}, ${fmt_f3(value / min_t)}]"
+    } else {
+        ""
+    }
+    let variability_str: str = if variability != 0.0 {
+        " (stdev ${fmt_f3(value / variability)})"
+    } else {
+        ""
+    }
+    ", ${kind}${fmt_f3(value / central)} ${unit}/s${range}${variability_str}"
+}
+
+/// Reads the width and height from the first SOF marker of a JPEG bytestream.
+pub fn jpeg_dimensions(data: [u8]) -> (u64, u64) {
+    if data.len() < 4 { return (0, 0) }
+    let i: u64 = 0
+    while i + 1 < data.len() {
+        if data[i] != 0xFF {
+            i += 1
+            continue
+        }
+        let marker: u8 = data[i + 1]
+        if marker == 0xFF {
+            i += 1
+            continue
+        }
+        if marker == 0xD8 {
+            i += 2
+            continue
+        }
+        if marker == 0xD9 || marker == 0xDA { break }
+        if i + 3 >= data.len() { break }
+        let len: u64 = (data[i + 2].to_u64() << 8) | data[i + 3].to_u64()
+        if len < 2 { break }
+        let is_sof: bool = (marker >= 0xC0 && marker <= 0xC3)
+            || (marker >= 0xC5 && marker <= 0xC7)
+            || (marker >= 0xC9 && marker <= 0xCB)
+            || (marker >= 0xCD && marker <= 0xCF)
+        if is_sof {
+            if i + 8 >= data.len() { break }
+            let h: u64 = (data[i + 5].to_u64() << 8) | data[i + 6].to_u64()
+            let w: u64 = (data[i + 7].to_u64() << 8) | data[i + 8].to_u64()
+            return (w, h)
+        }
+        i += 2 + len
+    }
+    (0, 0)
 }
 
 /// Encodes the decoded image in the output format named by `extension`.

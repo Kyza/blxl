@@ -822,8 +822,10 @@ test "speed_stats_line matches libjxl SpeedStats formatting" {
     assert speed_stats_line(64, 48, empty, 24) == ""
     let one: Vec<f64> = [1.0]
     assert speed_stats_line(64, 48, one, 24) == "64 x 48, 0.003 MP/s, 24 threads."
+    assert speed_stats_line_with_size(64, 48, 1000000, one, 24) == "64 x 48, 0.003 MP/s, 1.000 MB/s, 24 threads."
     let two: Vec<f64> = [0.5, 0.25]
     assert speed_stats_line(64, 48, two, 24) == "64 x 48, second: 0.012 MP/s [0.006, 0.012], 2 reps, 24 threads."
+    assert speed_stats_line_with_size(64, 48, 1000000, two, 24) == "64 x 48, second: 0.012 MP/s [0.006, 0.012], second: 4.000 MB/s [2.000, 4.000], 2 reps, 24 threads."
     let three: Vec<f64> = [0.5, 0.25, 0.25]
     assert speed_stats_line(64, 48, three, 24) == "64 x 48, geomean: 0.012 MP/s [0.006, 0.012], 3 reps, 24 threads."
 }
@@ -1760,17 +1762,25 @@ test "djxl_run reconstructs JPEG losslessly from jbrd" {
     let cafe_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } { read_corpus_jxl("conformance/cafe.jxl") }
     let gray_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } { read_corpus_jxl("conformance/grayscale_jpeg.jxl") }
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        let pool: u64 = std.tasks.Tasks.width()
+        let banner: str = "JPEG XL decoder v0.1.0 (blxl, Blood 0.0.23)\nReconstructed to JPEG.\n"
         std.sys.Fs.write("/3x3.jxl", jpeg_data) ?? ()
         std.sys.Stdio.Capture.clear_stderr()
         assert djxl_run(["/3x3.jxl", "/default.jpg"]) == 0
-        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Reconstructed to JPEG.\n"
+        let default_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert default_err.starts_with("${banner}3 x 3, ")
+        assert default_err.contains(" MP/s, ")
+        assert default_err.ends_with(" MB/s, ${pool} threads.\n")
+        assert !default_err.contains("Warning:")
         let default_bytes: Vec<u8> = std.sys.Fs.read("/default.jpg") ?? Vec.new()
         assert default_bytes.len() == 332
         assert default_bytes[0] == 0xFF && default_bytes[1] == 0xD8
 
         std.sys.Stdio.Capture.clear_stderr()
         assert djxl_run(["-J", "/3x3.jxl", "/explicit.jpg"]) == 0
-        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Reconstructed to JPEG.\n"
+        let explicit_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert explicit_err.starts_with("${banner}3 x 3, ")
+        assert explicit_err.ends_with(" MB/s, ${pool} threads.\n")
         let explicit_bytes: Vec<u8> = std.sys.Fs.read("/explicit.jpg") ?? Vec.new()
         assert explicit_bytes.len() == default_bytes.len()
         for i in 0..default_bytes.len() { assert explicit_bytes[i] == default_bytes[i] }
@@ -1793,7 +1803,10 @@ test "djxl_run reconstructs JPEG losslessly from jbrd" {
             std.sys.Fs.write("/cafe.jxl", cafe) ?? ()
             std.sys.Stdio.Capture.clear_stderr()
             assert djxl_run(["/cafe.jxl", "/cafe.jpg"]) == 0
-            assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Reconstructed to JPEG.\n"
+            let cafe_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+            assert cafe_err.starts_with("${banner}1280 x 1600, ")
+            assert cafe_err.contains(" MP/s, ")
+            assert cafe_err.ends_with(" MB/s, ${pool} threads.\n")
             let cafe_bytes: Vec<u8> = std.sys.Fs.read("/cafe.jpg") ?? Vec.new()
             assert cafe_bytes.len() == 436641
         }
@@ -1803,7 +1816,9 @@ test "djxl_run reconstructs JPEG losslessly from jbrd" {
             std.sys.Fs.write("/gray.jxl", gray) ?? ()
             std.sys.Stdio.Capture.clear_stderr()
             assert djxl_run(["/gray.jxl", "/gray.jpg"]) == 0
-            assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Reconstructed to JPEG.\n"
+            let gray_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+            assert gray_err.starts_with("${banner}200 x 200, ")
+            assert gray_err.ends_with(" MB/s, ${pool} threads.\n")
             let gray_bytes: Vec<u8> = std.sys.Fs.read("/gray.jpg") ?? Vec.new()
             assert gray_bytes.len() == 9218
             // The reconstructed grayscale JPEG has one SOF component.
