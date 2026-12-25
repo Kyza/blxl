@@ -34,11 +34,8 @@ const IMPL = {
   libjxlDjxl: 'C++ · libjxl djxl',
   libjxlCjxl: 'C++ · libjxl cjxl',
   libjxlJxltran: 'C++ · libjxl jxltran',
-  fastLossless: 'C++ · fast_lossless',
   jxlrs: 'Rust · jxl-rs',
   jxlrsCli: 'Rust · jxl-rs jxl_cli',
-  jxloxide: 'Rust · jxl-oxide',
-  j40: 'C · j40',
   tiny: 'C++ · libjxl-tiny',
   tinyCjxl: 'C++ · libjxl-tiny cjxl_tiny',
 }
@@ -48,14 +45,11 @@ const DECODE_TOOLS = [
   { key: 'blxl', label: IMPL.blood, cls: 'tool-blxl', bar: 'bar-blxl' },
   { key: 'djxl', label: IMPL.libjxlDjxl, cls: 'tool-djxl', bar: 'bar-djxl' },
   { key: 'jxl_cli', label: IMPL.jxlrsCli, cls: 'tool-jxlrs', bar: 'bar-jxlrs' },
-  { key: 'jxl_oxide', label: IMPL.jxloxide, cls: 'tool-jxloxide', bar: 'bar-jxloxide' },
-  { key: 'j40', label: IMPL.j40, cls: 'tool-j40', bar: 'bar-j40' },
 ]
 
 const ENCODE_TOOLS = [
   { key: 'blxl', label: IMPL.blood, cls: 'tool-blxl', bar: 'bar-blxl' },
   { key: 'cjxl', label: IMPL.libjxlCjxl, cls: 'tool-cjxl', bar: 'bar-cjxl' },
-  { key: 'fast_lossless', label: IMPL.fastLossless, cls: 'tool-fastlossless', bar: 'bar-fastlossless' },
 ]
 
 const NULL_CELL = '—'
@@ -1140,7 +1134,7 @@ const ROADMAP = [
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=642 executed=642 passed=642 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'blood test → picked=636 executed=636 passed=636 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
   'bandage → no findings in 170 files · 1.5% duplicated, 37 suppressed',
   'bandage complexity → no findings in 170 files · 7 suppressed',
   'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',
@@ -1302,8 +1296,6 @@ const TOOL_LABEL = {
   blxl: 'Blood blxl',
   djxl: 'C++ libjxl djxl',
   jxl_cli: 'Rust jxl-rs jxl_cli',
-  jxl_oxide: 'Rust jxl-oxide',
-  j40: 'C j40',
   cjxl: 'C++ libjxl cjxl',
 }
 
@@ -2366,7 +2358,7 @@ function benchCaption() {
   const b = benchData()
   if (!b) return 'source: ./bin/bench --site-json site/bench.json'
   const t = b.tools || {}
-  return `source: ${b.command} · generated ${b.generated_utc} · ${b.hyperfine} · runs ${b.runs} · warmup ${b.warmup} · corpus runs ${b.corpus_runs} · Blood blxl ${t.blxl} · C++ libjxl djxl ${t.djxl} · Rust jxl-rs jxl_cli ${t.jxl_cli} · Rust jxl-oxide ${t.jxl_oxide} · C j40 ${t.j40} · C++ fast_lossless ${t.fast_lossless}`
+  return `source: ${b.command} · generated ${b.generated_utc} · ${b.hyperfine} · runs ${b.runs} · warmup ${b.warmup} · corpus runs ${b.corpus_runs} · Blood blxl ${t.blxl} · C++ libjxl djxl ${t.djxl} · Rust jxl-rs jxl_cli ${t.jxl_cli}`
 }
 
 function benchCommands() {
@@ -2821,9 +2813,6 @@ const SIZE_PRODUCERS = [
   ['libjxl', IMPL.libjxl, 'tool-djxl'],
   ['libjxlTiny', IMPL.tiny, 'tool-tiny'],
   ['jxlrs', IMPL.jxlrs, 'tool-jxlrs'],
-  ['jxloxide', IMPL.jxloxide, 'tool-jxloxide'],
-  ['j40', IMPL.j40, 'tool-j40'],
-  ['fastLossless', IMPL.fastLossless, 'tool-fastlossless'],
 ]
 
 const SIZE_MATRIX = [
@@ -2834,9 +2823,6 @@ const SIZE_MATRIX = [
   { key: 'cjxl_tiny', label: 'cjxl_tiny', bins: { blood: 'cjxl_tiny', libjxlTiny: 'ref cjxl_tiny' } },
   { key: 'codec.wasm', label: 'codec.wasm', bins: { blood: 'codec.wasm' } },
   { key: 'jxl_cli', label: 'jxl_cli', bins: { jxlrs: 'jxl_cli' } },
-  { key: 'jxl-oxide', label: 'jxl-oxide', bins: { jxloxide: 'jxl-oxide' } },
-  { key: 'dj40', label: 'dj40', bins: { j40: 'dj40' } },
-  { key: 'fast_lossless', label: 'fast_lossless', bins: { fastLossless: 'fast_lossless' } },
 ]
 
 const SIZE_BIN_LABEL = {
@@ -2851,9 +2837,6 @@ const SIZE_BIN_LABEL = {
   'ref jxltran': 'C++ · libjxl jxltran',
   'ref cjxl_tiny': 'C++ · libjxl-tiny cjxl_tiny',
   'jxl_cli': 'Rust · jxl-rs jxl_cli',
-  'jxl-oxide': 'Rust · jxl-oxide',
-  'dj40': 'C · j40',
-  'fast_lossless': 'C++ · fast_lossless',
 }
 
 function sizeBinLabel(name) {
@@ -2919,7 +2902,7 @@ function benchSizesBlock() {
     p({ class: 'caption' }, 'blxl is the combined CLI; no reference implements everything it does.'),
     p({ class: 'caption' }, 'C++ · libjxl includes the reference djxl, cjxl and jxltran binaries.'),
     p({ class: 'caption' }, 'C++ · libjxl-tiny produces cjxl_tiny.'),
-    p({ class: 'caption' }, 'Rust · jxl-rs (jxl_cli), Rust · jxl-oxide, C · j40 and C++ · fast_lossless are separate reference implementations.'),
+    p({ class: 'caption' }, 'Rust · jxl-rs (jxl_cli) is a separate reference implementation.'),
     p({ class: 'size-totals' },
       span({ class: 'size-ours' }, 'Blood (including combined blxl + codec.wasm)'),
       ` ${totals.ours_count ?? 0} binaries ${fmtInt(oursBytes)} B / ${fmtKib(oursBytes)} KiB vs `,
@@ -2937,10 +2920,7 @@ function implLegend() {
     [IMPL.blood, 'combined CLI blxl, plus Blood binaries djxl, cjxl, jxltran, cjxl_tiny, codec.wasm', 'encoder + decoder + transcoder', 'lang-blood'],
     [IMPL.libjxl, 'reference binaries djxl, cjxl, jxltran', 'encoder + decoder + transcoder', 'lang-cpp'],
     [IMPL.tiny, 'cjxl_tiny', 'tiny encoder only', 'lang-cpp'],
-    [IMPL.fastLossless, 'fast_lossless', 'fast lossless encoder', 'lang-cpp'],
     [IMPL.jxlrs, 'jxl_cli', 'decoder only · no JPEG XL encoder', 'lang-rust'],
-    [IMPL.jxloxide, 'jxl-oxide', 'decoder', 'lang-rust'],
-    [IMPL.j40, 'dj40', 'single-header C decoder', 'lang-c'],
   ]
   return div({ class: 'impl-legend', id: 'impl-legend' },
     p({ class: 'mini-label' }, 'Implementations'),
@@ -2966,11 +2946,8 @@ function benchmarksBand() {
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-blxl' }), IMPL.blood),
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-djxl' }), IMPL.libjxlDjxl),
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-jxlrs' }), IMPL.jxlrsCli),
-      span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-jxloxide' }), IMPL.jxloxide),
-      span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-j40' }), IMPL.j40),
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-cjxl' }), IMPL.libjxlCjxl),
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-ref' }), IMPL.tinyCjxl),
-      span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-fastlossless' }), IMPL.fastLossless),
       span({ class: 'legend-item' }, 'shorter = faster · ▲ = fastest · ▼ = lowest RSS'),
     ),
     () => {
@@ -3032,7 +3009,7 @@ function benchmarksBand() {
     () => {
       if (!benchData()) return ''
       return details({ class: 'bench-details', id: 'encode-benchmarks' },
-        summary({ class: 'opt-group-summary' }, span(`encode · ${encodeRows().length} real PNG images`), span({ class: 'opt-count' }, 'Blood blxl vs C++ libjxl cjxl · C++ fast_lossless')),
+        summary({ class: 'opt-group-summary' }, span(`encode · ${encodeRows().length} real PNG images`), span({ class: 'opt-count' }, 'Blood blxl vs C++ libjxl cjxl')),
         div({ class: 'bench-table-block' },
           p({ class: 'mini-label' }, 'encode speed table · threads: 1 (matched)'),
           encodeTable('1'),

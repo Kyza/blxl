@@ -50,8 +50,6 @@ pub struct CompareConfig {
     pub blxl_path: str,
     pub djxl_path: str,
     pub jxl_cli_path: str,
-    pub jxl_oxide_path: str,
-    pub j40_path: str,
     pub hyperfine_path: str,
     pub runs: u64,
     pub warmup: u64,
@@ -62,7 +60,6 @@ pub struct EncodeConfig {
     pub file: str,
     pub ours_path: str,
     pub cjxl_path: str,
-    pub fast_lossless_path: str,
     pub hyperfine_path: str,
     pub runs: u64,
     pub warmup: u64,
@@ -71,16 +68,12 @@ pub struct EncodeConfig {
 
 pub struct ReferenceDecoderPaths {
     pub jxl_cli: str,
-    pub jxl_oxide: str,
-    pub j40: str,
 }
 
 /// Resolves the reference decoder paths shared by decode mode and `--all`.
 pub fn resolve_reference_decoders(options: Options) -> ReferenceDecoderPaths needs { std.sys.Fs, std.sys.Env } {
     ReferenceDecoderPaths {
         jxl_cli: if options.jxl_cli.len() > 0 { expand_home(options.jxl_cli) } else { resolve_binary("", DEFAULT_REF_JXL_CLI, "jxl_cli") },
-        jxl_oxide: resolve_binary(options.jxl_oxide, DEFAULT_REF_JXL_OXIDE, "jxl-oxide"),
-        j40: resolve_binary(options.j40, DEFAULT_REF_J40, "dj40"),
     }
 }
 
@@ -110,7 +103,7 @@ priv fn run_bench() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, st
             let blxl_path: str = if options.blxl.len() > 0 { options.blxl.clone() } else { "./bin/blxl" }
             let djxl_path: str = if options.djxl.len() > 0 { options.djxl.clone() } else { "djxl" }
             let refs: ReferenceDecoderPaths = resolve_reference_decoders(options)
-            bench_compare(CompareConfig { file: options.file.clone(), blxl_path, djxl_path, jxl_cli_path: refs.jxl_cli, jxl_oxide_path: refs.jxl_oxide, j40_path: refs.j40, hyperfine_path: options.hyperfine.clone(), runs: options.runs, warmup: options.warmup, threads: options.threads })
+            bench_compare(CompareConfig { file: options.file.clone(), blxl_path, djxl_path, jxl_cli_path: refs.jxl_cli, hyperfine_path: options.hyperfine.clone(), runs: options.runs, warmup: options.warmup, threads: options.threads })
         },
         .Encode => {
             let ours: str = if options.our_cjxl.len() > 0 {
@@ -121,8 +114,7 @@ priv fn run_bench() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, st
                 "./bin/cjxl"
             }
             let cjxl_path: str = if options.cjxl.len() > 0 { options.cjxl.clone() } else { "cjxl" }
-            let fast_lossless_path: str = resolve_binary(options.fast_lossless, DEFAULT_REF_FAST_LOSSLESS, "fast_lossless")
-            bench_encode(EncodeConfig { file: options.file.clone(), ours_path: ours, cjxl_path, fast_lossless_path, hyperfine_path: options.hyperfine.clone(), runs: options.runs, warmup: options.warmup, threads: options.threads })
+            bench_encode(EncodeConfig { file: options.file.clone(), ours_path: ours, cjxl_path, hyperfine_path: options.hyperfine.clone(), runs: options.runs, warmup: options.warmup, threads: options.threads })
         },
         .Corpus => bench_corpus(options.file, options.runs),
         .Sizes => run_sizes_cli(options, options.json_out),
@@ -140,15 +132,13 @@ priv fn run_bench() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, st
 
 priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage: bench FILE.jxl [--runs N] [--warmup N] [--threads 1|max|both]")
-    std.sys.Stdio.eprintln("                    [--blxl PATH] [--djxl PATH] [--jxl-cli PATH] [--jxl-oxide PATH]")
-    std.sys.Stdio.eprintln("                    [--j40 PATH] [--hyperfine PATH]")
+    std.sys.Stdio.eprintln("                    [--blxl PATH] [--djxl PATH] [--jxl-cli PATH] [--hyperfine PATH]")
     std.sys.Stdio.eprintln("       bench --encode FILE [--runs N] [--warmup N] [--threads 1|max|both]")
-    std.sys.Stdio.eprintln("                           [--blxl PATH] [--cjxl PATH] [--fast-lossless PATH] [--hyperfine PATH]")
+    std.sys.Stdio.eprintln("                           [--blxl PATH] [--cjxl PATH] [--hyperfine PATH]")
     std.sys.Stdio.eprintln("       bench DIR [--runs N]")
     std.sys.Stdio.eprintln("       bench --corpus [DIR] [--runs N]")
     std.sys.Stdio.eprintln("       bench --sizes [--blxl PATH] [--our-cjxl PATH] [--our-djxl PATH] [--djxl PATH]")
-    std.sys.Stdio.eprintln("                       [--cjxl PATH] [--jxl-cli PATH] [--jxl-oxide PATH]")
-    std.sys.Stdio.eprintln("                       [--j40 PATH] [--fast-lossless PATH] [--jxltran PATH] [--ref-jxltran PATH]")
+    std.sys.Stdio.eprintln("                       [--cjxl PATH] [--jxl-cli PATH] [--jxltran PATH] [--ref-jxltran PATH]")
     std.sys.Stdio.eprintln("                       [--cjxl-tiny PATH] [--ref-cjxl-tiny PATH] [--json OUT]")
     std.sys.Stdio.eprintln("       bench --conformance [DIR] [--all-cases] [--json OUT]")
     std.sys.Stdio.eprintln("       bench --tiny [PFM] [--runs N] [--warmup N] [--depth D] [--cjxl-tiny PATH]")
@@ -157,12 +147,10 @@ priv fn print_usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("                                [--ref-jxltran PATH] [--hyperfine PATH]")
     std.sys.Stdio.eprintln("       bench --all [--runs N] [--warmup N] [--corpus DIR] [--json OUT]")
     std.sys.Stdio.eprintln("                     [--blxl PATH] [--our-cjxl PATH] [--cjxl PATH] [--djxl PATH]")
-    std.sys.Stdio.eprintln("                     [--jxl-cli PATH] [--jxl-oxide PATH] [--j40 PATH]")
-    std.sys.Stdio.eprintln("                     [--fast-lossless PATH] [--jxltran PATH] [--cjxl-tiny PATH]")
+    std.sys.Stdio.eprintln("                     [--jxl-cli PATH] [--jxltran PATH] [--cjxl-tiny PATH]")
     std.sys.Stdio.eprintln("       bench --site-json OUT [--runs N] [--warmup N] [--threads 1|max|both]")
     std.sys.Stdio.eprintln("                            [--corpus DIR] [--blxl PATH] [--djxl PATH] [--jxl-cli PATH]")
-    std.sys.Stdio.eprintln("                            [--jxl-oxide PATH] [--j40 PATH]")
-    std.sys.Stdio.eprintln("                            [--our-cjxl PATH] [--cjxl PATH] [--fast-lossless PATH] [--cjxl-tiny PATH]")
+    std.sys.Stdio.eprintln("                            [--our-cjxl PATH] [--cjxl PATH] [--cjxl-tiny PATH]")
     std.sys.Stdio.eprintln("                            [--ref-cjxl-tiny PATH] [--jxltran PATH] [--ref-jxltran PATH]")
     std.sys.Stdio.eprintln("       bench --help | -h")
 }
@@ -234,20 +222,6 @@ pub fn jxl_cli_command(binary: str, input: str, output: str, mode: ThreadMode) -
     }
 }
 
-/// `jxl-oxide -j 1 -f npy -o OUT IN` (threads 1) or `jxl-oxide -f npy -o OUT IN` (max).
-pub fn jxl_oxide_command(binary: str, input: str, output: str, mode: ThreadMode) -> str {
-    if mode is .One {
-        "${std.os.shell_quote(binary)} -j 1 -f npy -o ${std.os.shell_quote(output)} ${std.os.shell_quote(input)}"
-    } else {
-        "${std.os.shell_quote(binary)} -f npy -o ${std.os.shell_quote(output)} ${std.os.shell_quote(input)}"
-    }
-}
-
-/// `j40` has no thread flag: the same command runs for both thread modes.
-pub fn j40_command(binary: str, input: str, output: str) -> str {
-    "${std.os.shell_quote(binary)} ${std.os.shell_quote(input)} ${std.os.shell_quote(output)}"
-}
-
 pub fn encode_ours_command(binary: str, input: str, output: str) -> str {
     "${std.os.shell_quote(binary)} ${std.os.shell_quote(input)} ${std.os.shell_quote(output)} -d 0"
 }
@@ -258,12 +232,6 @@ pub fn encode_cjxl_command(binary: str, input: str, output: str, mode: ThreadMod
     } else {
         "${std.os.shell_quote(binary)} ${std.os.shell_quote(input)} ${std.os.shell_quote(output)} -d 0"
     }
-}
-
-/// `fast_lossless IN OUT.jxl 2 1 <threads>`: effort 2, 1 repetition, threads 1 or 0 (auto).
-pub fn encode_fast_lossless_command(binary: str, input: str, output: str, mode: ThreadMode) -> str {
-    let threads: str = if mode is .One { "1" } else { "0" }
-    "${std.os.shell_quote(binary)} ${std.os.shell_quote(input)} ${std.os.shell_quote(output)} 2 1 ${threads}"
 }
 
 pub struct Row {
@@ -308,7 +276,7 @@ pub fn encode_json_path(tmp_dir: str, tag: str, mode: ThreadMode) -> str {
     std.path.join(tmp_dir, "blxl_bench_${tag}_${mode_tag}_enc.json")
 }
 
-priv fn build_rows(config: CompareConfig, mode: ThreadMode, tmp_dir: str, tag: str, have_blxl: bool, have_djxl: bool, have_jxl_cli: bool, have_jxl_oxide: bool, have_j40: bool) -> Vec<Row> {
+priv fn build_rows(config: CompareConfig, mode: ThreadMode, tmp_dir: str, tag: str, have_blxl: bool, have_djxl: bool, have_jxl_cli: bool) -> Vec<Row> {
     let rows: Vec<Row> = Vec.new()
     if have_blxl {
         let output: str = benchmark_output_path(tmp_dir, tag, mode, "blxl")
@@ -322,18 +290,10 @@ priv fn build_rows(config: CompareConfig, mode: ThreadMode, tmp_dir: str, tag: s
         let output: str = benchmark_output_path(tmp_dir, tag, mode, "jxl_cli")
         rows.push(Row { name: "jxl_cli", label: "jxl-rs (jxl_cli)", command: jxl_cli_command(config.jxl_cli_path, config.file, output, mode) })
     }
-    if have_jxl_oxide {
-        let output: str = benchmark_output_path(tmp_dir, tag, mode, "jxl_oxide")
-        rows.push(Row { name: "jxl_oxide", label: "jxl-oxide (Rust)", command: jxl_oxide_command(config.jxl_oxide_path, config.file, output, mode) })
-    }
-    if have_j40 {
-        let output: str = benchmark_output_path_ext(tmp_dir, tag, mode, "j40", "png")
-        rows.push(Row { name: "j40", label: "j40 (C)", command: j40_command(config.j40_path, config.file, output) })
-    }
     rows
 }
 
-priv fn build_encode_rows(config: EncodeConfig, mode: ThreadMode, tmp_dir: str, tag: str, have_ours: bool, have_cjxl: bool, have_fast_lossless: bool) -> Vec<Row> {
+priv fn build_encode_rows(config: EncodeConfig, mode: ThreadMode, tmp_dir: str, tag: str, have_ours: bool, have_cjxl: bool) -> Vec<Row> {
     let rows: Vec<Row> = Vec.new()
     if have_ours {
         let output: str = encode_output_path(tmp_dir, tag, mode, "ours")
@@ -342,10 +302,6 @@ priv fn build_encode_rows(config: EncodeConfig, mode: ThreadMode, tmp_dir: str, 
     if have_cjxl {
         let output: str = encode_output_path(tmp_dir, tag, mode, "cjxl")
         rows.push(Row { name: "cjxl", label: "libjxl (cjxl)", command: encode_cjxl_command(config.cjxl_path, config.file, output, mode) })
-    }
-    if have_fast_lossless {
-        let output: str = encode_output_path(tmp_dir, tag, mode, "fast_lossless")
-        rows.push(Row { name: "fast_lossless", label: "libjxl (fast_lossless)", command: encode_fast_lossless_command(config.fast_lossless_path, config.file, output, mode) })
     }
     rows
 }
@@ -556,13 +512,9 @@ pub fn bench_compare(config: CompareConfig) -> u8 needs { std.sys.Stdio, std.sys
     let have_blxl: bool = std.sys.which(config.blxl_path, std.sys.WhichMode.BinaryOnly) is .Some(_)
     let have_djxl: bool = std.sys.which(config.djxl_path, std.sys.WhichMode.BinaryOnly) is .Some(_)
     let have_jxl_cli: bool = std.sys.which(config.jxl_cli_path, std.sys.WhichMode.BinaryOnly) is .Some(_)
-    let have_jxl_oxide: bool = std.sys.which(config.jxl_oxide_path, std.sys.WhichMode.BinaryOnly) is .Some(_)
-    let have_j40: bool = std.sys.which(config.j40_path, std.sys.WhichMode.BinaryOnly) is .Some(_)
     if !have_blxl { std.sys.Stdio.eprintln("error: blxl not found: ${config.blxl_path}") }
     if !have_djxl { std.sys.Stdio.eprintln("error: djxl not found: ${config.djxl_path}") }
     if !have_jxl_cli { std.sys.Stdio.eprintln("error: jxl_cli not found: ${config.jxl_cli_path}") }
-    if !have_jxl_oxide { std.sys.Stdio.eprintln("note: jxl-oxide not found: ${config.jxl_oxide_path} (skipped)") }
-    if !have_j40 { std.sys.Stdio.eprintln("note: j40 not found: ${config.j40_path} (skipped)") }
     if !have_blxl && !have_djxl && !have_jxl_cli {
         std.sys.Stdio.eprintln("error: no decoder binaries found for the comparison")
         return 1
@@ -584,7 +536,7 @@ pub fn bench_compare(config: CompareConfig) -> u8 needs { std.sys.Stdio, std.sys
     for mode in modes {
         if !first_block { std.sys.Stdio.eprintln("") }
         first_block = false
-        let rc: u8 = run_thread_block(config, mode, tmp_dir, tag, megapixels, have_blxl, have_djxl, have_jxl_cli, have_jxl_oxide, have_j40)
+        let rc: u8 = run_thread_block(config, mode, tmp_dir, tag, megapixels, have_blxl, have_djxl, have_jxl_cli)
         if rc != 0 { return rc }
     }
     0
@@ -793,8 +745,8 @@ priv fn print_failed_rows(rows: [Row], run: HyperfineRun) needs { std.sys.Stdio 
     }
 }
 
-priv fn run_thread_block(config: CompareConfig, mode: ThreadMode, tmp_dir: str, tag: str, megapixels: f64, have_blxl: bool, have_djxl: bool, have_jxl_cli: bool, have_jxl_oxide: bool, have_j40: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
-    let rows: Vec<Row> = build_rows(config, mode, tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli, have_jxl_oxide, have_j40)
+priv fn run_thread_block(config: CompareConfig, mode: ThreadMode, tmp_dir: str, tag: str, megapixels: f64, have_blxl: bool, have_djxl: bool, have_jxl_cli: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let rows: Vec<Row> = build_rows(config, mode, tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli)
     let json_path: str = benchmark_json_path(tmp_dir, tag, mode)
     let fallback: FallbackRun = run_rows_with_fallback(config.hyperfine_path, config.runs, config.warmup, json_path, rows.view_of(), false)
     let rows: Vec<Row> = fallback.rows
@@ -831,10 +783,8 @@ pub fn bench_encode(config: EncodeConfig) -> u8 needs { std.sys.Stdio, std.sys.F
     }
     let have_ours: bool = std.sys.which(config.ours_path, std.sys.WhichMode.BinaryOnly) is .Some(_)
     let have_cjxl: bool = std.sys.which(config.cjxl_path, std.sys.WhichMode.BinaryOnly) is .Some(_)
-    let have_fast_lossless: bool = std.sys.which(config.fast_lossless_path, std.sys.WhichMode.BinaryOnly) is .Some(_)
     if !have_ours { std.sys.Stdio.eprintln("error: blxl encoder not found: ${config.ours_path}") }
     if !have_cjxl { std.sys.Stdio.eprintln("error: cjxl not found: ${config.cjxl_path}") }
-    if !have_fast_lossless { std.sys.Stdio.eprintln("note: fast_lossless not found: ${config.fast_lossless_path} (skipped)") }
     if !have_ours && !have_cjxl {
         std.sys.Stdio.eprintln("error: no encoder binaries found for the comparison")
         return 1
@@ -850,20 +800,20 @@ pub fn bench_encode(config: EncodeConfig) -> u8 needs { std.sys.Stdio, std.sys.F
     for mode in modes {
         if !first_block { std.sys.Stdio.eprintln("") }
         first_block = false
-        let rc: u8 = run_encode_block(config, mode, tmp_dir, tag, have_ours, have_cjxl, have_fast_lossless)
+        let rc: u8 = run_encode_block(config, mode, tmp_dir, tag, have_ours, have_cjxl)
         if rc != 0 { return rc }
     }
     0
 }
 
-priv fn run_encode_rows(config: EncodeConfig, mode: ThreadMode, tmp_dir: str, tag: str, have_ours: bool, have_cjxl: bool, have_fast_lossless: bool) -> FallbackRun needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
-    let rows: Vec<Row> = build_encode_rows(config, mode, tmp_dir, tag, have_ours, have_cjxl, have_fast_lossless)
+priv fn run_encode_rows(config: EncodeConfig, mode: ThreadMode, tmp_dir: str, tag: str, have_ours: bool, have_cjxl: bool) -> FallbackRun needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let rows: Vec<Row> = build_encode_rows(config, mode, tmp_dir, tag, have_ours, have_cjxl)
     let json_path: str = encode_json_path(tmp_dir, tag, mode)
     run_rows_with_fallback(config.hyperfine_path, config.runs, config.warmup, json_path, rows.view_of(), false)
 }
 
-priv fn run_encode_block(config: EncodeConfig, mode: ThreadMode, tmp_dir: str, tag: str, have_ours: bool, have_cjxl: bool, have_fast_lossless: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
-    let fallback: FallbackRun = run_encode_rows(config, mode, tmp_dir, tag, have_ours, have_cjxl, have_fast_lossless)
+priv fn run_encode_block(config: EncodeConfig, mode: ThreadMode, tmp_dir: str, tag: str, have_ours: bool, have_cjxl: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let fallback: FallbackRun = run_encode_rows(config, mode, tmp_dir, tag, have_ours, have_cjxl)
     let rows: Vec<Row> = fallback.rows
     let run: HyperfineRun = fallback.run
     let size_list: Vec<Option<u64>> = Vec.new()
