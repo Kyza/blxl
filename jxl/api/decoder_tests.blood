@@ -962,3 +962,136 @@ test "streaming flush decodes a truncated progressive file when partial is enabl
         for i in 0..expected.data.len() { assert got.data[i] == expected.data[i] }
     }
 }
+
+priv fn passes_case(num_passes: u32, downsample: Vec<u32>, last_pass: Vec<u32>) -> Passes {
+    Passes { num_passes, num_ds: downsample.len().to_u32(), shift: Vec.new(), downsample: downsample.clone(), last_pass: last_pass.clone() }
+}
+
+priv fn samples_differ(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return true }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return true }
+    }
+    false
+}
+
+test "passes_for_downsampling matches libjxl pause points" {
+    let single: Passes = Passes.default()
+    assert single.downsampling_target(0) == 8
+    assert single.downsampling_target(1) == 1
+    assert passes_for_downsampling(single, 0) == 1
+    assert passes_for_downsampling(single, 1) == 1
+    assert passes_for_downsampling(single, 2) == 1
+    assert passes_for_downsampling(single, 8) == 1
+
+    let no_ds: Passes = Passes { num_passes: 4, num_ds: 0, shift: Vec.new(), downsample: Vec.new(), last_pass: Vec.new() }
+    assert passes_for_downsampling(no_ds, 2) == 4
+    assert passes_for_downsampling(no_ds, 4) == 4
+    assert passes_for_downsampling(no_ds, 8) == 4
+
+    let ds_desc: Vec<u32> = Vec.new()
+    ds_desc.push(8)
+    ds_desc.push(4)
+    ds_desc.push(2)
+    ds_desc.push(1)
+    let lp: Vec<u32> = Vec.new()
+    lp.push(0)
+    lp.push(1)
+    lp.push(2)
+    lp.push(3)
+    let p: Passes = passes_case(5, ds_desc, lp)
+    assert p.downsampling_target(0) == 8
+    assert p.downsampling_target(1) == 8
+    assert p.downsampling_target(2) == 4
+    assert p.downsampling_target(3) == 2
+    assert p.downsampling_target(4) == 1
+    assert p.downsampling_target(5) == 1
+    assert passes_for_downsampling(p, 0) == 5
+    assert passes_for_downsampling(p, 1) == 5
+    assert passes_for_downsampling(p, 2) == 3
+    assert passes_for_downsampling(p, 3) == 3
+    assert passes_for_downsampling(p, 4) == 2
+    assert passes_for_downsampling(p, 8) == 0
+    assert passes_for_downsampling(p, 16) == 0
+
+    // Unsorted last_pass: pause points sort to [1, 3]; both have target 2 at max 2/4.
+    let us: Vec<u32> = Vec.new()
+    us.push(4)
+    us.push(2)
+    let ulp: Vec<u32> = Vec.new()
+    ulp.push(2)
+    ulp.push(0)
+    let unsorted: Passes = passes_case(5, us, ulp)
+    assert unsorted.downsampling_target(1) == 2
+    assert unsorted.downsampling_target(3) == 2
+    assert passes_for_downsampling(unsorted, 2) == 1
+    assert passes_for_downsampling(unsorted, 4) == 1
+
+    // No pause point qualifies at max 2/4: all passes are decoded.
+    let high: Vec<u32> = Vec.new()
+    high.push(8)
+    let hlp: Vec<u32> = Vec.new()
+    hlp.push(0)
+    let p8: Passes = passes_case(3, high, hlp)
+    assert passes_for_downsampling(p8, 2) == 3
+    assert passes_for_downsampling(p8, 4) == 3
+    assert passes_for_downsampling(p8, 8) == 0
+
+    // The progressive conformance fixture: 2 passes, one downsample point (2, last_pass 0).
+    let pd: Vec<u32> = Vec.new()
+    pd.push(2)
+    let plp: Vec<u32> = Vec.new()
+    plp.push(0)
+    let pp: Passes = passes_case(2, pd, plp)
+    assert passes_for_downsampling(pp, 1) == 2
+    assert passes_for_downsampling(pp, 2) == 1
+    assert passes_for_downsampling(pp, 4) == 1
+    assert passes_for_downsampling(pp, 8) == 0
+}
+
+test "progressive_downsampling limits VarDCT passes and keeps full dimensions" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let prog_opt: Option<Vec<u8>> = progressive_fixture_opt()
+        if prog_opt is .None {
+            let _ = dbg("skipping progressive downsampling decode test: reference conformance fixture not found")
+            return
+        }
+        let prog: Vec<u8> = prog_opt ?? Vec.new()
+        let jf: File = parse_jxl_file(prog.view_of())?
+        let full: DecodedImageF32 = decode_codestream_f32(jf.codestream.view_of())?
+        let ds1: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions { progressive_downsampling: 1 })?
+        let ds2: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions { progressive_downsampling: 2 })?
+        let ds8: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions { progressive_downsampling: 8 })?
+        assert full.width == 4064 && full.height == 2704 && full.channels == 3
+        assert ds1.width == 4064 && ds1.height == 2704 && ds1.channels == 3
+        assert ds2.width == 4064 && ds2.height == 2704 && ds2.channels == 3
+        assert ds8.width == 4064 && ds8.height == 2704 && ds8.channels == 3
+        assert !samples_differ(full.data.view_of(), ds1.data.view_of())
+        assert samples_differ(full.data.view_of(), ds2.data.view_of())
+        assert samples_differ(ds2.data.view_of(), ds8.data.view_of())
+        assert samples_differ(full.data.view_of(), ds8.data.view_of())
+    }
+}
+
+test "progressive_downsampling leaves non-progressive and modular frames unchanged" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let hp: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("jxl-rs/has_permutation.jxl"))?
+        let hjf: File = parse_jxl_file(hp.view_of())?
+        let hfull: DecodedImageF32 = decode_codestream_f32(hjf.codestream.view_of())?
+        let hds2: DecodedImageF32 = decode_codestream_f32_with_options(hjf.codestream.view_of(), DecodeOptions { progressive_downsampling: 2 })?
+        assert hfull.width == 2143 && hfull.height == 1050
+        assert hds2.width == hfull.width && hds2.height == hfull.height
+        assert !samples_differ(hfull.data.view_of(), hds2.data.view_of())
+
+        let gl: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("gradient_lossless.jxl"))?
+        let gjf: File = parse_jxl_file(gl.view_of())?
+        let gfull: DecodedImageF32 = decode_codestream_f32(gjf.codestream.view_of())?
+        let gds2: DecodedImageF32 = decode_codestream_f32_with_options(gjf.codestream.view_of(), DecodeOptions { progressive_downsampling: 2 })?
+        let gds8: DecodedImageF32 = decode_codestream_f32_with_options(gjf.codestream.view_of(), DecodeOptions { progressive_downsampling: 8 })?
+        assert gfull.width == 64 && gfull.height == 48
+        assert gds2.width == gfull.width && gds2.height == gfull.height
+        assert gds8.width == gfull.width && gds8.height == gfull.height
+        assert !samples_differ(gfull.data.view_of(), gds2.data.view_of())
+        assert !samples_differ(gfull.data.view_of(), gds8.data.view_of())
+    }
+}

@@ -117,6 +117,44 @@ pub fn Passes.downsampling_bracket(p: Passes, pass: u64) -> (u64, u64) {
     }
 }
 
+/// libjxl `Passes::GetDownsamplingTargetForCompletedPasses`: the intended downsampling ratio
+/// after `num_p` complete passes (1 = full resolution, 8 = DC only).
+pub fn Passes.downsampling_target(p: Passes, num_p: u32) -> u32 {
+    if num_p >= p.num_passes { return 1 }
+    let retval: u32 = 8
+    for i in 0..p.num_ds.to_u64() {
+        if i >= p.last_pass.len() || i >= p.downsample.len() { break }
+        if num_p > p.last_pass[i] {
+            if p.downsample[i] < retval { retval = p.downsample[i] }
+        }
+    }
+    retval
+}
+
+/// Number of leading passes to decode for libjxl's `djxl --downsampling=MAX` hint.
+/// All passes are decoded for `MAX <= 1`, single-pass frames and frames without
+/// downsample points. Otherwise this follows libjxl's `kLastPasses` pause sequence: the DC
+/// pause (0 complete passes, target 8), then each sorted `last_pass[i] + 1` pause point.
+/// Returns the first pause count whose target is `<= MAX`, or all passes if none qualifies.
+pub fn passes_for_downsampling(p: Passes, max_downsampling: u32) -> u32 {
+    if max_downsampling <= 1 || p.num_passes <= 1 || p.num_ds == 0 { return p.num_passes }
+    // libjxl's kLastPasses implies kDC: the pause after DC only has intended ratio 8.
+    if max_downsampling >= 8 { return 0 }
+    let pause: Vec<u32> = Vec.with_capacity(p.num_ds.to_u64())
+    for i in 0..p.num_ds.to_u64() {
+        if i >= p.last_pass.len() { break }
+        let t: u32 = p.last_pass[i] + 1
+        if t > 0 && t < p.num_passes { pause.push(t) }
+    }
+    // last_pass is validated increasing, but libjxl sorts its pause points anyway.
+    pause.sort()
+    for j in 0..pause.len() {
+        let np: u32 = pause[j]
+        if p.downsampling_target(np) <= max_downsampling { return np }
+    }
+    p.num_passes
+}
+
 // ── Blending info ──────────────────────────────────────────────────────────────────────────────
 
 @derive(Copy, Eq)

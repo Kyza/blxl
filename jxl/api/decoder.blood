@@ -132,6 +132,11 @@ pub struct DecodeOptions {
     pub num_threads: i64 = -1,
     /// Output downsampling shift (0..=3): render at 1/2^shift resolution.
     pub downsampling_shift: u64 = 0,
+    /// libjxl `--downsampling=N` progressive-pass hint: 0 or 1 decodes all passes; 2, 4, 8
+    /// (or any value >= 2) limit the decoded leading passes of VarDCT frames by the frame's
+    /// intended downsampling ratio at its pause points. Output dimensions stay full size;
+    /// other values are compared as-is against the intended ratio (>= 8 pauses at DC only).
+    pub progressive_downsampling: u32 = 0,
     /// Render spot colors onto the color channels (`JxlDecoderSetRenderSpotcolors`).
     pub render_spotcolors: bool = true,
     /// Blend layers onto a canvas (`JxlDecoderSetCoalescing`, default true). When false,
@@ -544,13 +549,14 @@ pub fn decode_codestream16_with_options(data: [u8], options: DecodeOptions) -> D
 
 /// Decodes every visible frame of a bare JPEG XL codestream into coalesced float samples.
 pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
-    decode_codestream_f32_shifted_ex(data, 0, true, true, false, DecodeColorSettings.default(), false)?
+    decode_codestream_f32_shifted_ex(data, 0, true, true, false, DecodeColorSettings.default(), false, 0)?
 }
 
 /// Decodes every visible frame at 1/2^downsampling_shift resolution.
 /// Optionally decodes the complete sections of a truncated input instead of failing with
-/// `Error.SectionTooShort`.
-priv fn decode_codestream_f32_shifted_ex(data: [u8], downsampling_shift: u64, render_spotcolors: bool, coalescing: bool, keep_orientation: bool, color_settings: DecodeColorSettings, allow_partial: bool) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+/// `Error.SectionTooShort`. `progressive_downsampling` limits the decoded VarDCT passes like
+/// libjxl's `djxl --downsampling=N`.
+priv fn decode_codestream_f32_shifted_ex(data: [u8], downsampling_shift: u64, render_spotcolors: bool, coalescing: bool, keep_orientation: bool, color_settings: DecodeColorSettings, allow_partial: bool, progressive_downsampling: u32) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
     let br: BitReader = BitReader.new(data)
     let file: FileHeader = read_file_header(mut br)?
     let embedded_icc: Vec<u8> = if file.image_metadata.color_encoding.want_icc {
@@ -635,10 +641,26 @@ priv fn decode_codestream_f32_shifted_ex(data: [u8], downsampling_shift: u64, re
         }
         let truncated: bool = !all_sections_present(spans)
         if truncated { saw_truncated = true }
+        // libjxl pauses only multi-section VarDCT frames without extra channels (and not
+        // SkipProgressive); modular frames keep all their passes.
+        let pass_limit: u32 = if progressive_downsampling > 1
+            && fh.encoding is .VarDCT
+            && spans.len() > 1
+            && !(fh.frame_type is .SkipProgressive)
+            && file.image_metadata.extra_channel_info.len() == 0 {
+            passes_for_downsampling(fh.passes, progressive_downsampling)
+        } else {
+            fh.passes.num_passes
+        }
+        let decode_spans: Vec<SectionSpan> = if pass_limit < fh.passes.num_passes {
+            limit_frame_passes(spans, fh, pass_limit)
+        } else {
+            spans
+        }
         let cur_counters: (u32, u32) = if fh.is_visible() { (frame_counters.0 + 1, 0) } else { (frame_counters.0, frame_counters.1 + 1) }
         frame_counters = cur_counters
         let pf_refs: Vec<ReferenceFrameInfo> = if fh.has_patches() { patch_reference_infos(st.refs) } else { Vec.new() }
-        let planes: FramePlanes = decode_frame_planes(data, file, fh, spans, pf_refs, st.lf_frames, cur_counters, downsampling_shift)?
+        let planes: FramePlanes = decode_frame_planes(data, file, fh, decode_spans, pf_refs, st.lf_frames, cur_counters, downsampling_shift)?
         pf_refs = Vec.new()
         // The last frame needs no reference frames after patches were applied; release them
         // before color conversion / output allocation to keep peak memory down.
@@ -705,10 +727,10 @@ pub fn decode_codestream_f32_with_options(data: [u8], options: DecodeOptions) ->
         embedded_icc: Vec.new(),
     }
     let img: DecodedImageF32 = if options.num_threads < 0 {
-        decode_codestream_f32_shifted_ex(data, options.downsampling_shift, options.render_spotcolors, options.coalescing, options.keep_orientation, settings, options.allow_partial_files)?
+        decode_codestream_f32_shifted_ex(data, options.downsampling_shift, options.render_spotcolors, options.coalescing, options.keep_orientation, settings, options.allow_partial_files, options.progressive_downsampling)?
     } else {
         let limit: u64 = effective_worker_limit(options.num_threads, std.tasks.Tasks.width())
-        provide { LimitedTasks(limit) } { decode_codestream_f32_shifted_ex(data, options.downsampling_shift, options.render_spotcolors, options.coalescing, options.keep_orientation, settings, options.allow_partial_files)? }
+        provide { LimitedTasks(limit) } { decode_codestream_f32_shifted_ex(data, options.downsampling_shift, options.render_spotcolors, options.coalescing, options.keep_orientation, settings, options.allow_partial_files, options.progressive_downsampling)? }
     }
     if !options.unpremultiply_alpha || !img.alpha_premultiplied { return img }
     let br: BitReader = BitReader.new(data)
@@ -727,6 +749,7 @@ pub fn decode_codestream_frames_f32(data: [u8], options: DecodeOptions) -> Vec<D
         unpremultiply_alpha: options.unpremultiply_alpha,
         num_threads: options.num_threads,
         downsampling_shift: options.downsampling_shift,
+        progressive_downsampling: options.progressive_downsampling,
         render_spotcolors: options.render_spotcolors,
         coalescing: false,
         output_color: options.output_color,
@@ -910,6 +933,22 @@ pub fn decode_codestream_f32_xyb_rows(data: [u8], sink: |u64, [f32]| -> ()) -> (
         sink(y, chunk.view_of()[0..n])
         y += rows
     }
+}
+
+/// Marks the HF pass sections for passes `limit..num_passes` absent so the VarDCT decoders
+/// render only the leading passes (the same path as partial decode). Section spans keep their
+/// real start/len so the caller can still skip the full frame data.
+priv fn limit_frame_passes(spans: Vec<SectionSpan>, fh: FrameHeader, limit: u32) -> Vec<SectionSpan> {
+    let out: Vec<SectionSpan> = spans.clone()
+    let num_lf_groups: u64 = fh.num_lf_groups()
+    let num_groups: u64 = fh.num_groups()
+    for p in limit.to_u64()..fh.passes.num_passes.to_u64() {
+        for g in 0..num_groups {
+            let idx: u64 = 2 + num_lf_groups + num_groups * p + g
+            if idx < out.len() { out[idx].present = false }
+        }
+    }
+    out
 }
 
 /// Decodes one frame's planes (after filters, before the colour transform) and dispatches on

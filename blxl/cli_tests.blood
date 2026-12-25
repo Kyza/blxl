@@ -1534,3 +1534,66 @@ test "djxl_run -J validates JPEG output and fails without lossless reconstructio
         assert !(std.sys.Fs.exists("/out.jpg") ?? false)
     }
 }
+
+priv fn png_size(data: Vec<u8>) -> (u64, u64) {
+    if data.len() < 24 { return (0, 0) }
+    let w: u64 = (data[16].to_u64() << 24) | (data[17].to_u64() << 16) | (data[18].to_u64() << 8) | data[19].to_u64()
+    let h: u64 = (data[20].to_u64() << 24) | (data[21].to_u64() << 16) | (data[22].to_u64() << 8) | data[23].to_u64()
+    (w, h)
+}
+
+priv fn bytes_differ(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return true }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return true }
+    }
+    false
+}
+
+test "djxl_run --downsampling applies progressive pass hints without rescaling" {
+    let grad: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient_lossless.jxl")? }
+    let hp: Vec<u8> = provide { std.sys.SystemFs } { read_test("jxl-rs/has_permutation.jxl")? }
+    let prog_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } {
+        let path: str = "/home/kyza/Projects/.reference/conformance/testcases/progressive/input.jxl"
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists { .None } else { try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None } }
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        // Modular lossless: --downsampling is a no-op (identical bytes).
+        std.sys.Fs.write("/grad.jxl", grad) ?? ()
+        assert djxl_run(["--quiet", "/grad.jxl", "/grad_def.png"]) == 0
+        assert djxl_run(["--quiet", "--downsampling=2", "/grad.jxl", "/grad_ds2.png"]) == 0
+        let gdef: Vec<u8> = std.sys.Fs.read("/grad_def.png") ?? Vec.new()
+        let gds2: Vec<u8> = std.sys.Fs.read("/grad_ds2.png") ?? Vec.new()
+        assert gdef.len() > 0 && gdef.len() == gds2.len()
+        for i in 0..gdef.len() { assert gdef[i] == gds2[i] }
+
+        // Non-progressive single-pass VarDCT: --downsampling=2 is a no-op too.
+        std.sys.Fs.write("/hp.jxl", hp) ?? ()
+        assert djxl_run(["--quiet", "/hp.jxl", "/hp_def.png"]) == 0
+        assert djxl_run(["--quiet", "--downsampling=2", "/hp.jxl", "/hp_ds2.png"]) == 0
+        let hdef: Vec<u8> = std.sys.Fs.read("/hp_def.png") ?? Vec.new()
+        let hds2: Vec<u8> = std.sys.Fs.read("/hp_ds2.png") ?? Vec.new()
+        assert hdef.len() > 0 && hdef.len() == hds2.len()
+        for i in 0..hdef.len() { assert hdef[i] == hds2[i] }
+
+        if prog_opt is .Some(prog) {
+            std.sys.Fs.write("/prog.jxl", prog) ?? ()
+            assert djxl_run(["--quiet", "/prog.jxl", "/prog_def.png"]) == 0
+            assert djxl_run(["--quiet", "--downsampling=2", "/prog.jxl", "/prog_ds2.png"]) == 0
+            assert djxl_run(["--quiet", "--downsampling=8", "/prog.jxl", "/prog_ds8.png"]) == 0
+            let pdef: Vec<u8> = std.sys.Fs.read("/prog_def.png") ?? Vec.new()
+            let pds2: Vec<u8> = std.sys.Fs.read("/prog_ds2.png") ?? Vec.new()
+            let pds8: Vec<u8> = std.sys.Fs.read("/prog_ds8.png") ?? Vec.new()
+            let (w2, h2) = png_size(pds2)
+            let (w8, h8) = png_size(pds8)
+            assert w2 == 4064 && h2 == 2704
+            assert w8 == 4064 && h8 == 2704
+            assert bytes_differ(pdef, pds2)
+            assert bytes_differ(pdef, pds8)
+            assert bytes_differ(pds2, pds8)
+        } else {
+            let _ = dbg("skipping progressive CLI downsampling test: reference conformance fixture not found")
+        }
+    }
+}
