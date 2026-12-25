@@ -38,7 +38,6 @@ const IMPL = {
   jxlrs: 'Rust · jxl-rs',
   jxlrsCli: 'Rust · jxl-rs jxl_cli',
   jxloxide: 'Rust · jxl-oxide',
-  jxlatte: 'Java · jxlatte',
   j40: 'C · j40',
   tiny: 'C++ · libjxl-tiny',
   tinyCjxl: 'C++ · libjxl-tiny cjxl_tiny',
@@ -50,7 +49,6 @@ const DECODE_TOOLS = [
   { key: 'djxl', label: IMPL.libjxlDjxl, cls: 'tool-djxl', bar: 'bar-djxl' },
   { key: 'jxl_cli', label: IMPL.jxlrsCli, cls: 'tool-jxlrs', bar: 'bar-jxlrs' },
   { key: 'jxl_oxide', label: IMPL.jxloxide, cls: 'tool-jxloxide', bar: 'bar-jxloxide' },
-  { key: 'jxlatte', label: IMPL.jxlatte, cls: 'tool-jxlatte', bar: 'bar-jxlatte' },
   { key: 'j40', label: IMPL.j40, cls: 'tool-j40', bar: 'bar-j40' },
 ]
 
@@ -85,6 +83,9 @@ const KIND_ENCODED = 2
 
 // Small tolerance: wasm vs native decode rounding (up to ~2) plus canvas color rounding.
 const NATIVE_RENDER_TOLERANCE = 8
+// Normalized max-error threshold (matches the 6.1e-5 corpus tolerance shown on the site).
+const PARITY_THRESHOLD = 6.1e-5
+const PARITY_THRESHOLD_LABEL = '6.1e-5'
 
 const EMPTY_PIXEL = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7'
 // tiny valid JXL (52 bytes) used only to probe native <img> JPEG XL support
@@ -1180,7 +1181,8 @@ const ui = {
   gaugeQuality: state(''),
   gaugeTone: state('muted'),
   gaugeSpeed: state(''),
-  gaugeLive: state(null),
+  gaugeParity: state(''),
+  gaugeParityTone: state('muted'),
   gaugeNote: state(''),
   nativeMismatch: state(false),
   nativeMismatchReason: state(''),
@@ -1195,7 +1197,6 @@ const ui = {
   dragging: state(false),
   copied: state(false),
   sampleActive: state(''),
-  benchThreads: state('max'),
   benchData: state(null),
   benchError: state(false),
   corpusData: state(null),
@@ -1302,7 +1303,6 @@ const TOOL_LABEL = {
   djxl: 'C++ libjxl djxl',
   jxl_cli: 'Rust jxl-rs jxl_cli',
   jxl_oxide: 'Rust jxl-oxide',
-  jxlatte: 'Java jxlatte',
   j40: 'C j40',
   cjxl: 'C++ libjxl cjxl',
 }
@@ -1800,7 +1800,6 @@ function heroToolChips() {
     ['cjxl_tiny', 'tiny', 'tiny VarDCT PFM encoder'],
     ['jxl', 'lib', 'JPEG XL library'],
     ['jxl_wasm', 'wasm', 'WebAssembly converter'],
-    ['bench', 'bench', 'benchmark harness'],
   ]
   return div({ class: 'hero-tools', role: 'list', 'aria-label': 'implemented tools and libraries' },
     span({ class: 'hero-tools-label' }, 'Blood implements:'),
@@ -2087,7 +2086,10 @@ function previewGauge() {
       span({ class: 'gauge-label' }, 'live speed'),
       span({ id: 'gauge-speed', class: 'gauge-value' }, () => ui.gaugeSpeed.val || 'measuring…'),
     ),
-    () => gaugeCompareBlock(),
+    div({ class: 'gauge-row' },
+      span({ class: 'gauge-label' }, 'parity'),
+      span({ id: 'gauge-parity', class: () => `gauge-value ${ui.gaugeParityTone.val}` }, () => ui.gaugeParity.val || 'measuring…'),
+    ),
     () => ui.gaugeNote.val ? div({ class: 'gauge-note', id: 'gauge-note' }, ui.gaugeNote.val) : '',
   )
 }
@@ -2364,7 +2366,7 @@ function benchCaption() {
   const b = benchData()
   if (!b) return 'source: ./bin/bench --site-json site/bench.json'
   const t = b.tools || {}
-  return `source: ${b.command} · generated ${b.generated_utc} · ${b.hyperfine} · runs ${b.runs} · warmup ${b.warmup} · corpus runs ${b.corpus_runs} · Blood blxl ${t.blxl} · C++ libjxl djxl ${t.djxl} · Rust jxl-rs jxl_cli ${t.jxl_cli} · Rust jxl-oxide ${t.jxl_oxide} · Java jxlatte ${t.jxlatte} · C j40 ${t.j40} · C++ fast_lossless ${t.fast_lossless}`
+  return `source: ${b.command} · generated ${b.generated_utc} · ${b.hyperfine} · runs ${b.runs} · warmup ${b.warmup} · corpus runs ${b.corpus_runs} · Blood blxl ${t.blxl} · C++ libjxl djxl ${t.djxl} · Rust jxl-rs jxl_cli ${t.jxl_cli} · Rust jxl-oxide ${t.jxl_oxide} · C j40 ${t.j40} · C++ fast_lossless ${t.fast_lossless}`
 }
 
 function benchCommands() {
@@ -2382,12 +2384,11 @@ function benchCommands() {
   ]
 }
 
-function benchChart() {
+function benchChart(mode) {
   const b = benchData()
   if (!b || !b.decode) return benchUnavailable()
   const rows = b.decode.rows || []
   if (!rows.length) return benchUnavailable()
-  const mode = ui.benchThreads.val
   const maxMs = Math.max(...rows.flatMap((r) => {
     const m = r.modes[mode] || {}
     return DECODE_TOOLS.map((t) => m[t.key]).filter(Boolean).map((t) => t.mean_ms)
@@ -2410,12 +2411,11 @@ function benchChart() {
   )
 }
 
-function benchMemoryChart() {
+function benchMemoryChart(mode) {
   const b = benchData()
   if (!b || !b.decode) return benchUnavailable()
   const rows = b.decode.rows || []
   if (!rows.length) return benchUnavailable()
-  const mode = ui.benchThreads.val
   const maxRss = Math.max(...rows.flatMap((r) => {
     const m = r.modes[mode] || {}
     return DECODE_TOOLS.map((t) => m[t.key]).filter(Boolean).map((t) => t.rss_mean_mib || 0)
@@ -2717,10 +2717,24 @@ function binaryBytes(sizesData, name) {
 function sizesLines() {
   const b = benchData()
   if (!b || !b.sizes) return ['benchmark data unavailable']
+  const binaries = b.sizes.binaries || []
   const lines = []
-  for (const e of b.sizes.binaries) {
-    const bytes = e.bytes === null || e.bytes === undefined ? '-' : String(e.bytes)
-    lines.push(`${sizeBinLabel(e.name).padEnd(30)} ${bytes.padStart(10)} B  path=${e.path}`)
+  for (const e of binaries) {
+    // A paired reference is rendered on its Blood binary's row, not as its own row.
+    if (e.kind === 'reference' && binaries.some((o) => o.reference === e.name)) continue
+    const hasBytes = e.bytes !== null && e.bytes !== undefined
+    const bytes = hasBytes ? String(e.bytes) : '-'
+    const kib = hasBytes ? fmtKib(e.bytes) : '-'
+    if (e.reference) {
+      const ref = binaries.find((o) => o.name === e.reference)
+      const hasRefBytes = !!ref && ref.bytes !== null && ref.bytes !== undefined
+      const refBytes = hasRefBytes ? String(ref.bytes) : '-'
+      const refKib = hasRefBytes ? fmtKib(ref.bytes) : '-'
+      const ratio = e.ratio === null || e.ratio === undefined ? '-' : `${fmt(e.ratio)}x`
+      lines.push(`${sizeBinLabel(e.name).padEnd(30)} ${bytes.padStart(10)} B ${kib.padStart(10)} KiB  ref ${refBytes.padStart(10)} B ${refKib.padStart(10)} KiB  ratio ${ratio.padStart(6)}  reference=${sizeBinLabel(e.reference)}  path=${e.path}`)
+    } else {
+      lines.push(`${sizeBinLabel(e.name).padEnd(30)} ${bytes.padStart(10)} B ${kib.padStart(10)} KiB  path=${e.path}`)
+    }
   }
   const t = b.sizes.totals || {}
   lines.push(`totals: Blood (including combined blxl + codec.wasm) ${t.ours_count ?? 0} binaries ${t.ours_bytes ?? 0} B | references ${t.reference_count ?? 0} binaries ${t.reference_bytes ?? 0} B | ratio ${t.ratio == null ? '-' : fmt(t.ratio) + 'x'} | Rust jxl-rs jxl_cli ${t.jxl_cli_bytes ?? 0} B`)
@@ -2808,7 +2822,6 @@ const SIZE_PRODUCERS = [
   ['libjxlTiny', IMPL.tiny, 'tool-tiny'],
   ['jxlrs', IMPL.jxlrs, 'tool-jxlrs'],
   ['jxloxide', IMPL.jxloxide, 'tool-jxloxide'],
-  ['jxlatte', IMPL.jxlatte, 'tool-jxlatte'],
   ['j40', IMPL.j40, 'tool-j40'],
   ['fastLossless', IMPL.fastLossless, 'tool-fastlossless'],
 ]
@@ -2822,7 +2835,6 @@ const SIZE_MATRIX = [
   { key: 'codec.wasm', label: 'codec.wasm', bins: { blood: 'codec.wasm' } },
   { key: 'jxl_cli', label: 'jxl_cli', bins: { jxlrs: 'jxl_cli' } },
   { key: 'jxl-oxide', label: 'jxl-oxide', bins: { jxloxide: 'jxl-oxide' } },
-  { key: 'jxlatte', label: 'jxlatte', bins: { jxlatte: 'jxlatte' } },
   { key: 'dj40', label: 'dj40', bins: { j40: 'dj40' } },
   { key: 'fast_lossless', label: 'fast_lossless', bins: { fastLossless: 'fast_lossless' } },
 ]
@@ -2840,7 +2852,6 @@ const SIZE_BIN_LABEL = {
   'ref cjxl_tiny': 'C++ · libjxl-tiny cjxl_tiny',
   'jxl_cli': 'Rust · jxl-rs jxl_cli',
   'jxl-oxide': 'Rust · jxl-oxide',
-  'jxlatte': 'Java · jxlatte',
   'dj40': 'C · j40',
   'fast_lossless': 'C++ · fast_lossless',
 }
@@ -2908,7 +2919,7 @@ function benchSizesBlock() {
     p({ class: 'caption' }, 'blxl is the combined CLI; no reference implements everything it does.'),
     p({ class: 'caption' }, 'C++ · libjxl includes the reference djxl, cjxl and jxltran binaries.'),
     p({ class: 'caption' }, 'C++ · libjxl-tiny produces cjxl_tiny.'),
-    p({ class: 'caption' }, 'Rust · jxl-rs (jxl_cli), Rust · jxl-oxide, Java · jxlatte, C · j40 and C++ · fast_lossless are separate reference implementations.'),
+    p({ class: 'caption' }, 'Rust · jxl-rs (jxl_cli), Rust · jxl-oxide, C · j40 and C++ · fast_lossless are separate reference implementations.'),
     p({ class: 'size-totals' },
       span({ class: 'size-ours' }, 'Blood (including combined blxl + codec.wasm)'),
       ` ${totals.ours_count ?? 0} binaries ${fmtInt(oursBytes)} B / ${fmtKib(oursBytes)} KiB vs `,
@@ -2929,7 +2940,6 @@ function implLegend() {
     [IMPL.fastLossless, 'fast_lossless', 'fast lossless encoder', 'lang-cpp'],
     [IMPL.jxlrs, 'jxl_cli', 'decoder only · no JPEG XL encoder', 'lang-rust'],
     [IMPL.jxloxide, 'jxl-oxide', 'decoder', 'lang-rust'],
-    [IMPL.jxlatte, 'jxlatte.jar', 'decoder (JVM)', 'lang-java'],
     [IMPL.j40, 'dj40', 'single-header C decoder', 'lang-c'],
   ]
   return div({ class: 'impl-legend', id: 'impl-legend' },
@@ -2957,16 +2967,11 @@ function benchmarksBand() {
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-djxl' }), IMPL.libjxlDjxl),
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-jxlrs' }), IMPL.jxlrsCli),
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-jxloxide' }), IMPL.jxloxide),
-      span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-jxlatte' }), IMPL.jxlatte),
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-j40' }), IMPL.j40),
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-cjxl' }), IMPL.libjxlCjxl),
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-ref' }), IMPL.tinyCjxl),
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-fastlossless' }), IMPL.fastLossless),
       span({ class: 'legend-item' }, 'shorter = faster · ▲ = fastest · ▼ = lowest RSS'),
-      div({ class: 'tabs bench-tabs' },
-        button({ type: 'button', class: 'tab', 'aria-selected': () => ui.benchThreads.val === '1' ? 'true' : 'false', onclick: () => { ui.benchThreads.val = '1' } }, 'threads: 1'),
-        button({ type: 'button', class: 'tab', 'aria-selected': () => ui.benchThreads.val === 'max' ? 'true' : 'false', onclick: () => { ui.benchThreads.val = 'max' } }, 'threads: max'),
-      ),
     ),
     () => {
       if (!benchData()) return ''
@@ -2981,14 +2986,18 @@ function benchmarksBand() {
       return details({ class: 'bench-details', id: 'featured-benchmarks' },
         summary({ class: 'opt-group-summary' }, span(`featured decode · speed + memory · ${featuredRows().length} real corpus images`), span({ class: 'opt-count' }, 'threads 1 + max')),
         div({ class: 'bench-table-block' },
-          p({ class: 'mini-label' }, () => ui.benchThreads.val === '1' ? 'speed chart · threads: 1 (matched) · shorter = faster' : 'speed chart · threads: max (machine default) · shorter = faster'),
-          benchChart(),
+          p({ class: 'mini-label' }, 'speed chart · threads: 1 (matched) · shorter = faster'),
+          benchChart('1'),
+          p({ class: 'mini-label' }, 'speed chart · threads: max (machine default) · shorter = faster'),
+          benchChart('max'),
           p({ class: 'mini-label' }, 'speed table · threads: 1 (matched)'),
           benchTable('1'),
           p({ class: 'mini-label' }, 'speed table · threads: max (machine default)'),
           benchTable('max'),
-          p({ class: 'mini-label' }, 'peak memory (RSS, MiB) · shorter = less memory'),
-          benchMemoryChart(),
+          p({ class: 'mini-label' }, 'peak memory (RSS, MiB) · threads: 1 (matched) · shorter = less memory'),
+          benchMemoryChart('1'),
+          p({ class: 'mini-label' }, 'peak memory (RSS, MiB) · threads: max (machine default) · shorter = less memory'),
+          benchMemoryChart('max'),
           p({ class: 'mini-label' }, 'memory table (RSS, MiB) · threads: 1 (matched)'),
           benchMemoryTable('1'),
           p({ class: 'mini-label' }, 'memory table (RSS, MiB) · threads: max (machine default)'),
@@ -3390,7 +3399,8 @@ function revokeUrls() {
   ui.gaugeQuality.val = ''
   ui.gaugeTone.val = 'muted'
   ui.gaugeSpeed.val = ''
-  ui.gaugeLive.val = null
+  ui.gaugeParity.val = ''
+  ui.gaugeParityTone.val = 'muted'
   ui.gaugeNote.val = ''
   ui.nativeMismatch.val = false
   ui.nativeMismatchReason.val = ''
@@ -3466,7 +3476,7 @@ function samplesToCanvas(width, height, channels, samplesBuf) {
 }
 
 // ---------------------------------------------------------------------------
-// Live conversion gauge: pixel quality + live speed vs recorded bench.json
+// Live conversion gauge: pixel quality + live speed + parity threshold
 // ---------------------------------------------------------------------------
 
 function samplesToRgba(width, height, channels, samplesBuf) {
@@ -3477,7 +3487,7 @@ function samplesToRgba(width, height, channels, samplesBuf) {
 
 function maxChannelDiff(rgbaA, rgbaB) {
   if (rgbaA.length !== rgbaB.length) {
-    return { maxDiff: 255, diffPixels: Math.max(rgbaA.length, rgbaB.length) / 4, psnr: 0 }
+    return { maxDiff: 255, diffPixels: Math.max(rgbaA.length, rgbaB.length) / 4, psnr: 0, mse: 255 * 255, rmse: 255, normalizedMax: 1, normalizedRmse: 1 }
   }
   let maxDiff = 0
   let diffPixels = 0
@@ -3495,8 +3505,21 @@ function maxChannelDiff(rgbaA, rgbaB) {
     if (pixelDiff > 0) diffPixels += 1
   }
   const mse = count > 0 ? sumSq / count : 0
+  const rmse = Math.sqrt(mse)
   const psnr = mse > 0 ? 10 * Math.log10((255 * 255) / mse) : Infinity
-  return { maxDiff, diffPixels, psnr }
+  return { maxDiff, diffPixels, psnr, mse, rmse, normalizedMax: maxDiff / 255, normalizedRmse: rmse / 255 }
+}
+
+function formatParityGap(cmp, hasReference) {
+  if (!hasReference) {
+    return { text: `no reference available · threshold ${PARITY_THRESHOLD_LABEL}: not checked`, tone: 'muted' }
+  }
+  const passed = cmp.maxDiff / 255 <= PARITY_THRESHOLD
+  const psnr = Number.isFinite(cmp.psnr) ? `${cmp.psnr.toFixed(2)} dB` : '∞ dB'
+  return {
+    text: `parity gap: max Δ ${cmp.maxDiff} (${(cmp.maxDiff / 255).toExponential(3)} normalized) · ${cmp.diffPixels} pixels differ · PSNR ${psnr} · threshold ${PARITY_THRESHOLD_LABEL}: ${passed ? 'PASS' : 'FAIL'}`,
+    tone: passed ? 'good' : 'bad',
+  }
 }
 
 function qualityText(cmp, reference) {
@@ -3651,75 +3674,7 @@ function makeLiveGauge(op, fileName, width, height, elapsedMs) {
 }
 
 function setGaugeLive(live) {
-  ui.gaugeLive.val = live
   ui.gaugeSpeed.val = `${live.elapsedMs.toFixed(2)} ms · ${live.mp.toFixed(3)} MP · ${live.mps.toFixed(2)} MP/s`
-}
-
-function median(values) {
-  const sorted = values.filter((v) => Number.isFinite(v) && v > 0).sort((a, b) => a - b)
-  if (!sorted.length) return 0
-  const mid = Math.floor(sorted.length / 2)
-  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
-}
-
-function findBenchRow(rows, fileName) {
-  const base = String(fileName || '').split('/').pop()
-  if (!base) return null
-  for (const r of rows || []) {
-    if (String(r.name || '').split('/').pop() === base || String(r.path || '').split('/').pop() === base) return r
-  }
-  return null
-}
-
-function gaugeCompareBlock() {
-  const live = ui.gaugeLive.val
-  if (!live) return ''
-  const b = benchData()
-  if (!b) {
-    return div({ class: 'gauge-note' },
-      ui.benchError.val ? 'benchmark data unavailable; showing live speed only.' : 'benchmark data loading; showing live speed only.',
-    )
-  }
-  const mode = ui.benchThreads.val === '1' ? '1' : 'max'
-  const rows = live.op === 'encode' ? encodeRows() : featuredRows()
-  const matched = findBenchRow(rows, live.fileName)
-  const tools = live.op === 'encode'
-    ? [
-        ['cjxl', IMPL.libjxlCjxl, 'tool-cjxl'],
-        ['fast_lossless', IMPL.fastLossless, 'tool-fastlossless'],
-      ]
-    : [
-        ['djxl', IMPL.libjxlDjxl, 'tool-djxl'],
-        ['jxl_cli', IMPL.jxlrsCli, 'tool-jxlrs'],
-        ['jxl_oxide', IMPL.jxloxide, 'tool-jxloxide'],
-        ['jxlatte', IMPL.jxlatte, 'tool-jxlatte'],
-        ['j40', IMPL.j40, 'tool-j40'],
-      ]
-  const lines = []
-  for (const [key, label, cls] of tools) {
-    let refMps = 0
-    let source = ''
-    if (matched) {
-      const tool = matched.modes && matched.modes[mode] && matched.modes[mode][key]
-      if (tool && tool.mps > 0) { refMps = tool.mps; source = 'featured row' }
-      else continue
-    } else {
-      const values = rows.map((r) => r.modes && r.modes[mode] && r.modes[mode][key] && r.modes[mode][key].mps)
-      refMps = median(values)
-      source = 'corpus median'
-    }
-    if (!refMps) continue
-    const ratio = live.mps / refMps
-    lines.push(div({ class: 'gauge-ref' },
-      span({ class: `gauge-ref-label ${cls}` }, label),
-      ` ${refMps.toFixed(2)} MP/s recorded (${source}) · live vs ${label}: `,
-      span({ class: `gauge-ratio ${ratio >= 1 ? 'good' : 'bad'}` }, `${ratio.toFixed(2)}x`),
-    ))
-  }
-  return div({ class: 'gauge-refs' },
-    ...lines,
-    div({ class: 'gauge-note' }, 'C++/Rust/Java/C numbers are from the recorded benchmark in bench.json; only the Blood wasm codec runs in the browser.'),
-  )
 }
 
 async function checkNativePreview(wasmRgba, width, height) {
@@ -3756,9 +3711,15 @@ async function updateEncodeGauge(reply, fileName, original) {
     const cmp = maxChannelDiff(wasmRgba, reference.pixels)
     ui.gaugeQuality.val = qualityText(cmp, `vs original ${imageFormatLabel(fileName)}`)
     ui.gaugeTone.val = cmp.maxDiff === 0 ? 'good' : (cmp.maxDiff <= 2 ? 'warn' : 'bad')
+    const parity = formatParityGap(cmp, true)
+    ui.gaugeParity.val = parity.text
+    ui.gaugeParityTone.val = parity.tone
   } else {
     ui.gaugeQuality.val = 'no reference available'
     ui.gaugeTone.val = 'muted'
+    const parity = formatParityGap(null, false)
+    ui.gaugeParity.val = parity.text
+    ui.gaugeParityTone.val = parity.tone
   }
   await checkNativePreview(wasmRgba, reply.decodedWidth, reply.decodedHeight)
 }
@@ -3782,11 +3743,17 @@ async function updateDecodeGauge(reply, fileName, original) {
       ui.nativeMismatch.val = true
       ui.gaugeQuality.val = qualityText(cmp, 'vs native JXL render')
       ui.gaugeTone.val = 'bad'
+      const parity = formatParityGap(cmp, true)
+      ui.gaugeParity.val = parity.text
+      ui.gaugeParityTone.val = parity.tone
       ui.gaugeNote.val = `native JXL render mismatch (max Δ ${cmp.maxDiff}); showing canvas preview`
       return
     } else {
       ui.gaugeQuality.val = qualityText(cmp, 'vs native JXL render')
       ui.gaugeTone.val = cmp.maxDiff === 0 ? 'good' : 'warn'
+      const parity = formatParityGap(cmp, true)
+      ui.gaugeParity.val = parity.text
+      ui.gaugeParityTone.val = parity.tone
       return
     }
   }
@@ -3797,6 +3764,9 @@ async function updateDecodeGauge(reply, fileName, original) {
         const cmp = maxChannelDiff(wasmRgba, reference.pixels)
         ui.gaugeQuality.val = qualityText(cmp, 'vs bundled libjxl reference PNG')
         ui.gaugeTone.val = cmp.maxDiff === 0 ? 'good' : (cmp.maxDiff <= 2 ? 'warn' : 'bad')
+        const parity = formatParityGap(cmp, true)
+        ui.gaugeParity.val = parity.text
+        ui.gaugeParityTone.val = parity.tone
         return
       }
     } catch {
@@ -3805,6 +3775,9 @@ async function updateDecodeGauge(reply, fileName, original) {
   }
   ui.gaugeQuality.val = 'no reference available'
   ui.gaugeTone.val = 'muted'
+  const parity = formatParityGap(null, false)
+  ui.gaugeParity.val = parity.text
+  ui.gaugeParityTone.val = parity.tone
 }
 
 async function acceptReply(reply, fileName, inputLen, original) {

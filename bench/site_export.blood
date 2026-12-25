@@ -48,10 +48,8 @@ pub struct SiteTools {
     pub codec_wasm: str,
     pub hyperfine: str,
     pub jxl_oxide: str,
-    pub jxlatte: str,
     pub j40: str,
     pub fast_lossless: str,
-    pub java: str,
 }
 
 /// Fastest tool name among `stats` (`""` when all are missing).
@@ -194,14 +192,10 @@ pub fn tools_json(t: SiteTools) -> str {
     out.push(std.json.encode(t.hyperfine))
     out.push(",\"jxl_oxide\":")
     out.push(std.json.encode(t.jxl_oxide))
-    out.push(",\"jxlatte\":")
-    out.push(std.json.encode(t.jxlatte))
     out.push(",\"j40\":")
     out.push(std.json.encode(t.j40))
     out.push(",\"fast_lossless\":")
     out.push(std.json.encode(t.fast_lossless))
-    out.push(",\"java\":")
-    out.push(std.json.encode(t.java))
     out.push("}")
     out
 }
@@ -240,10 +234,8 @@ pub fn resolve_site_tools(options: Options) -> SiteTools needs { std.sys.Fs, std
             .None => options.hyperfine.clone(),
         },
         jxl_oxide: resolve_binary(options.jxl_oxide, DEFAULT_REF_JXL_OXIDE, "jxl-oxide"),
-        jxlatte: resolve_file(options.jxlatte, DEFAULT_REF_JXLATTE),
         j40: resolve_binary(options.j40, DEFAULT_REF_J40, "dj40"),
         fast_lossless: resolve_binary(options.fast_lossless, DEFAULT_REF_FAST_LOSSLESS, "fast_lossless"),
-        java: resolve_java(options.java),
     }
 }
 
@@ -349,8 +341,8 @@ pub fn site_document_json(doc: SiteExportDocument) -> str {
 }
 
 /// Runs one file's decode rows for a single thread mode with the shared per-tool fallback.
-priv fn run_decode_mode(config: CompareConfig, mode: ThreadMode, tmp_dir: str, tag: str, have_blxl: bool, have_djxl: bool, have_jxl_cli: bool, have_jxl_oxide: bool, have_jxlatte: bool, have_j40: bool) -> Option<(Vec<Row>, HyperfineRun)> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
-    let rows: Vec<Row> = build_rows(config, mode, tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli, have_jxl_oxide, have_jxlatte, have_j40)
+priv fn run_decode_mode(config: CompareConfig, mode: ThreadMode, tmp_dir: str, tag: str, have_blxl: bool, have_djxl: bool, have_jxl_cli: bool, have_jxl_oxide: bool, have_j40: bool) -> Option<(Vec<Row>, HyperfineRun)> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let rows: Vec<Row> = build_rows(config, mode, tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli, have_jxl_oxide, have_j40)
     let json_path: str = benchmark_json_path(tmp_dir, tag, mode)
     let fallback: FallbackRun = run_rows_with_fallback(config.hyperfine_path, config.runs, config.warmup, json_path, rows.view_of(), true)
     .Some((fallback.rows, fallback.run))
@@ -363,22 +355,20 @@ priv struct DecodeTriple {
     pub djxl: Option<Stats>,
     pub jxl_cli: Option<Stats>,
     pub jxl_oxide: Option<Stats>,
-    pub jxlatte: Option<Stats>,
     pub j40: Option<Stats>,
 }
 
 /// Measures one decode configuration and pulls out every decoder's stats.
-priv fn measure_decode_triple(config: CompareConfig, mode: ThreadMode, tmp_dir: str, tag: str, have_blxl: bool, have_djxl: bool, have_jxl_cli: bool, have_jxl_oxide: bool, have_jxlatte: bool, have_j40: bool) -> Option<DecodeTriple> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
-    let measured: Option<(Vec<Row>, HyperfineRun)> = run_decode_mode(config, mode, tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli, have_jxl_oxide, have_jxlatte, have_j40)
+priv fn measure_decode_triple(config: CompareConfig, mode: ThreadMode, tmp_dir: str, tag: str, have_blxl: bool, have_djxl: bool, have_jxl_cli: bool, have_jxl_oxide: bool, have_j40: bool) -> Option<DecodeTriple> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let measured: Option<(Vec<Row>, HyperfineRun)> = run_decode_mode(config, mode, tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli, have_jxl_oxide, have_j40)
     if measured is .None { return .None }
     let (rows, run) = measured ?? (Vec.new(), HyperfineRun { stats: Vec.new(), memory: Vec.new(), missing_memory: Vec.new() })
     let b: Option<Stats> = stats_of(run, rows.view_of(), "blxl")
     let d: Option<Stats> = stats_of(run, rows.view_of(), "djxl")
     let j: Option<Stats> = stats_of(run, rows.view_of(), "jxl_cli")
     let o: Option<Stats> = stats_of(run, rows.view_of(), "jxl_oxide")
-    let jl: Option<Stats> = stats_of(run, rows.view_of(), "jxlatte")
     let j4: Option<Stats> = stats_of(run, rows.view_of(), "j40")
-    .Some(DecodeTriple { rows, run, blxl: b, djxl: d, jxl_cli: j, jxl_oxide: o, jxlatte: jl, j40: j4 })
+    .Some(DecodeTriple { rows, run, blxl: b, djxl: d, jxl_cli: j, jxl_oxide: o, j40: j4 })
 }
 
 /// Writes the shared `suite`/`name`/`path`/`width`/`height`/`bytes` JSON prefix.
@@ -404,9 +394,7 @@ priv fn compare_config_for(base: CompareConfig, file: str, runs: u64, warmup: u6
         djxl_path: base.djxl_path.clone(),
         jxl_cli_path: base.jxl_cli_path.clone(),
         jxl_oxide_path: base.jxl_oxide_path.clone(),
-        jxlatte_path: base.jxlatte_path.clone(),
         j40_path: base.j40_path.clone(),
-        java_path: base.java_path.clone(),
         hyperfine_path: base.hyperfine_path.clone(),
         runs,
         warmup,
@@ -416,25 +404,21 @@ priv fn compare_config_for(base: CompareConfig, file: str, runs: u64, warmup: u6
 
 priv struct DecoderExtraStats {
     pub jxl_oxide: Option<Stats>,
-    pub jxlatte: Option<Stats>,
     pub j40: Option<Stats>,
     pub jxl_oxide_mem: Option<Stats>,
-    pub jxlatte_mem: Option<Stats>,
     pub j40_mem: Option<Stats>,
 }
 
 priv fn decoder_extra_stats(t: DecodeTriple) -> DecoderExtraStats {
     DecoderExtraStats {
         jxl_oxide: t.jxl_oxide,
-        jxlatte: t.jxlatte,
         j40: t.j40,
         jxl_oxide_mem: memory_of(t.run, t.rows.view_of(), "jxl_oxide"),
-        jxlatte_mem: memory_of(t.run, t.rows.view_of(), "jxlatte"),
         j40_mem: memory_of(t.run, t.rows.view_of(), "j40"),
     }
 }
 
-priv fn decode_file_row(rel: str, root: str, config_base: CompareConfig, modes: [ThreadMode], tmp_dir: str, tag: str, have_blxl: bool, have_djxl: bool, have_jxl_cli: bool, have_jxl_oxide: bool, have_jxlatte: bool, have_j40: bool) -> Option<str> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+priv fn decode_file_row(rel: str, root: str, config_base: CompareConfig, modes: [ThreadMode], tmp_dir: str, tag: str, have_blxl: bool, have_djxl: bool, have_jxl_cli: bool, have_jxl_oxide: bool, have_j40: bool) -> Option<str> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let path: str = std.path.join(root, rel)
     if !path_exists(path) {
         std.sys.Stdio.eprintln("note: featured image missing: ${path} (skipped)")
@@ -449,9 +433,9 @@ priv fn decode_file_row(rel: str, root: str, config_base: CompareConfig, modes: 
     for mi in 0..modes.len() {
         let mode: ThreadMode = modes[mi]
         let config: CompareConfig = compare_config_for(config_base, path, config_base.runs, config_base.warmup, config_base.threads)
-        let measured: Option<DecodeTriple> = measure_decode_triple(config, mode, tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli, have_jxl_oxide, have_jxlatte, have_j40)
+        let measured: Option<DecodeTriple> = measure_decode_triple(config, mode, tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli, have_jxl_oxide, have_j40)
         if measured is .None { return .None }
-        let t: DecodeTriple = measured ?? DecodeTriple { rows: Vec.new(), run: HyperfineRun { stats: Vec.new(), memory: Vec.new(), missing_memory: Vec.new() }, blxl: .None, djxl: .None, jxl_cli: .None, jxl_oxide: .None, jxlatte: .None, j40: .None }
+        let t: DecodeTriple = measured ?? DecodeTriple { rows: Vec.new(), run: HyperfineRun { stats: Vec.new(), memory: Vec.new(), missing_memory: Vec.new() }, blxl: .None, djxl: .None, jxl_cli: .None, jxl_oxide: .None, j40: .None }
         let rows: Vec<Row> = t.rows.clone()
         let b: Option<Stats> = t.blxl
         let d: Option<Stats> = t.djxl
@@ -465,7 +449,7 @@ priv fn decode_file_row(rel: str, root: str, config_base: CompareConfig, modes: 
         if mi > 0 { modes_json.push(",") }
         modes_json.push("\"${site_mode_key(mode)}\":{")
         modes_json.push("\"commands\":")
-        modes_json.push(commands_json(rows.view_of(), ["blxl", "djxl", "jxl_cli", "jxl_oxide", "jxlatte", "j40"]))
+        modes_json.push(commands_json(rows.view_of(), ["blxl", "djxl", "jxl_cli", "jxl_oxide", "j40"]))
         modes_json.push(",\"blxl\":")
         modes_json.push(tool_json("blxl (Blood)", b, b_mem, megapixels, baseline, has_baseline, .None, width, height, .None))
         modes_json.push(",\"djxl\":")
@@ -474,12 +458,10 @@ priv fn decode_file_row(rel: str, root: str, config_base: CompareConfig, modes: 
         modes_json.push(tool_json("jxl-rs (jxl_cli)", j, j_mem, megapixels, baseline, has_baseline, .None, width, height, .None))
         modes_json.push(",\"jxl_oxide\":")
         modes_json.push(tool_json("jxl-oxide (Rust)", extra.jxl_oxide, extra.jxl_oxide_mem, megapixels, baseline, has_baseline, .None, width, height, .None))
-        modes_json.push(",\"jxlatte\":")
-        modes_json.push(tool_json("jxlatte (Java)", extra.jxlatte, extra.jxlatte_mem, megapixels, baseline, has_baseline, .None, width, height, .None))
         modes_json.push(",\"j40\":")
         modes_json.push(tool_json("j40 (C)", extra.j40, extra.j40_mem, megapixels, baseline, has_baseline, .None, width, height, .None))
         modes_json.push(",\"winner\":")
-        modes_json.push(std.json.encode(winner_of([b, d, j, extra.jxl_oxide, extra.jxlatte, extra.j40], ["blxl", "djxl", "jxl_cli", "jxl_oxide", "jxlatte", "j40"])))
+        modes_json.push(std.json.encode(winner_of([b, d, j, extra.jxl_oxide, extra.j40], ["blxl", "djxl", "jxl_cli", "jxl_oxide", "j40"])))
         modes_json.push("}")
     }
     modes_json.push("}")
@@ -493,15 +475,15 @@ priv fn decode_file_row(rel: str, root: str, config_base: CompareConfig, modes: 
 }
 
 /// Measures one full-corpus file (every decoder, threads 1). Returns a complete JSON row.
-priv fn corpus_file_row(path: str, root: str, config_base: CompareConfig, tmp_dir: str, tag: str, have_blxl: bool, have_djxl: bool, have_jxl_cli: bool, have_jxl_oxide: bool, have_jxlatte: bool, have_j40: bool) -> Option<str> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+priv fn corpus_file_row(path: str, root: str, config_base: CompareConfig, tmp_dir: str, tag: str, have_blxl: bool, have_djxl: bool, have_jxl_cli: bool, have_jxl_oxide: bool, have_j40: bool) -> Option<str> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let size: Option<u64> = file_size(path)
     let dims: Option<(u64, u64)> = read_image_size(path)
     let (width, height) = dims ?? (0, 0)
     let megapixels: f64 = megapixels_of(width, height)
     let config: CompareConfig = compare_config_for(config_base, path, SITE_CORPUS_RUNS, SITE_CORPUS_WARMUP, .One)
-    let measured: Option<DecodeTriple> = measure_decode_triple(config, .One, tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli, have_jxl_oxide, have_jxlatte, have_j40)
+    let measured: Option<DecodeTriple> = measure_decode_triple(config, .One, tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli, have_jxl_oxide, have_j40)
     if measured is .None { return .None }
-    let t: DecodeTriple = measured ?? DecodeTriple { rows: Vec.new(), run: HyperfineRun { stats: Vec.new(), memory: Vec.new(), missing_memory: Vec.new() }, blxl: .None, djxl: .None, jxl_cli: .None, jxl_oxide: .None, jxlatte: .None, j40: .None }
+    let t: DecodeTriple = measured ?? DecodeTriple { rows: Vec.new(), run: HyperfineRun { stats: Vec.new(), memory: Vec.new(), missing_memory: Vec.new() }, blxl: .None, djxl: .None, jxl_cli: .None, jxl_oxide: .None, j40: .None }
     let b: Option<Stats> = t.blxl
     let d: Option<Stats> = t.djxl
     let j: Option<Stats> = t.jxl_cli
@@ -517,12 +499,10 @@ priv fn corpus_file_row(path: str, root: str, config_base: CompareConfig, tmp_di
     out.push(corpus_tool_json(j, megapixels))
     out.push(",\"jxl_oxide\":")
     out.push(corpus_tool_json(extra.jxl_oxide, megapixels))
-    out.push(",\"jxlatte\":")
-    out.push(corpus_tool_json(extra.jxlatte, megapixels))
     out.push(",\"j40\":")
     out.push(corpus_tool_json(extra.j40, megapixels))
     out.push(",\"winner\":")
-    out.push(std.json.encode(winner_of([b, d, j, extra.jxl_oxide, extra.jxlatte, extra.j40], ["blxl", "djxl", "jxl_cli", "jxl_oxide", "jxlatte", "j40"])))
+    out.push(std.json.encode(winner_of([b, d, j, extra.jxl_oxide, extra.j40], ["blxl", "djxl", "jxl_cli", "jxl_oxide", "j40"])))
     out.push("}")
     .Some(out)
 }
@@ -612,8 +592,6 @@ pub fn run_site_export(options: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs
     let have_cjxl: bool = path_exists(tools.cjxl)
     let have_cjxl_ref: bool = path_exists(tools.cjxl_ref)
     let have_jxl_oxide: bool = path_exists(tools.jxl_oxide)
-    let have_java: bool = std.sys.which(tools.java, std.sys.WhichMode.BinaryOnly) is .Some(_)
-    let have_jxlatte: bool = path_exists(tools.jxlatte) && have_java
     let have_j40: bool = path_exists(tools.j40)
     let have_fast_lossless: bool = path_exists(tools.fast_lossless)
     if !have_blxl {
@@ -621,8 +599,6 @@ pub fn run_site_export(options: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs
         return 1
     }
     if !have_jxl_oxide { std.sys.Stdio.eprintln("note: jxl-oxide not found: ${tools.jxl_oxide} (skipped)") }
-    if !have_java { std.sys.Stdio.eprintln("note: java not found: ${tools.java} (skipped)") }
-    if !have_jxlatte { std.sys.Stdio.eprintln("note: jxlatte not found: ${tools.jxlatte} (skipped)") }
     if !have_j40 { std.sys.Stdio.eprintln("note: j40 not found: ${tools.j40} (skipped)") }
     if !have_fast_lossless { std.sys.Stdio.eprintln("note: fast_lossless not found: ${tools.fast_lossless} (skipped)") }
     let hyperfine_ver: str = hyperfine_version(tools.hyperfine)
@@ -638,9 +614,7 @@ pub fn run_site_export(options: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs
         djxl_path: tools.djxl.clone(),
         jxl_cli_path: tools.jxl_cli.clone(),
         jxl_oxide_path: tools.jxl_oxide.clone(),
-        jxlatte_path: tools.jxlatte.clone(),
         j40_path: tools.j40.clone(),
-        java_path: tools.java.clone(),
         hyperfine_path: tools.hyperfine.clone(),
         runs: options.runs,
         warmup: options.warmup,
@@ -662,7 +636,7 @@ pub fn run_site_export(options: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs
     let featured_rows: Vec<str> = Vec.new()
     for rel in SITE_FEATURED_JXL {
         std.sys.Stdio.eprintln("  decode ${rel}")
-        let row_opt: Option<str> = decode_file_row(rel, jxl_dir, decode_base, modes.view_of(), tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli, have_jxl_oxide, have_jxlatte, have_j40)
+        let row_opt: Option<str> = decode_file_row(rel, jxl_dir, decode_base, modes.view_of(), tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli, have_jxl_oxide, have_j40)
         if row_opt is .Some(row) { featured_rows.push(row) }
     }
 
@@ -672,7 +646,7 @@ pub fn run_site_export(options: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs
     let corpus_rows: Vec<str> = Vec.new()
     for i in 0..corpus_files.len() {
         let path: str = corpus_files[i].clone()
-        let row_opt: Option<str> = corpus_file_row(path, jxl_dir, decode_base, tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli, have_jxl_oxide, have_jxlatte, have_j40)
+        let row_opt: Option<str> = corpus_file_row(path, jxl_dir, decode_base, tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli, have_jxl_oxide, have_j40)
         match row_opt {
             .Some(row) => corpus_rows.push(row),
             .None => {

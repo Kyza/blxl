@@ -254,7 +254,7 @@ pub fn encode_tiny(width: u64, height: u64, rgb: [f32], distance: f32) -> Vec<u8
 - Blood 0.0.23 (`workspace.blood` pins `toolchain: "0.0.23"`).
 - Clang 16 or newer.
 - `wasm-ld` for the WebAssembly build (export `BLOOD_WASM_LD`).
-- [hyperfine](https://github.com/sharkdp/hyperfine) for benchmarks. Optional reference tools (`djxl`, `cjxl`, `jxl_cli`, `jxl-oxide`, `jxlatte`, `j40`, `fast_lossless`, reference `jxltran` and `cjxl_tiny`) are resolved from default paths or `PATH` and skipped with a note when absent.
+- [hyperfine](https://github.com/sharkdp/hyperfine) for benchmarks. Optional reference tools (`djxl`, `cjxl`, `jxl_cli`, `jxl-oxide`, `j40`, `fast_lossless`, reference `jxltran` and `cjxl_tiny`) are resolved from default paths or `PATH` and skipped with a note when absent.
 
 ### Specification
 
@@ -267,7 +267,7 @@ The free 2019 Committee Draft of Part 1 (arXiv 1908.03565) predates the final bi
 
 ### Benchmark modes
 
-`bench` compares `blxl` with the reference implementations (libjxl 0.13.0 `djxl` and `cjxl`, jxl-rs `jxl_cli`, jxl-oxide, jxlatte, j40, libjxl `fast_lossless`, libjxl-tiny `cjxl_tiny` and reference `jxltran`) through hyperfine, and measures binary sizes and conformance. Every decoder runs as a whole process reading the same input file and writing its own output, so process startup and file I/O are included for every tool.
+`bench` compares `blxl` with the reference implementations (libjxl 0.13.0 `djxl` and `cjxl`, jxl-rs `jxl_cli`, jxl-oxide, j40, libjxl `fast_lossless`, libjxl-tiny `cjxl_tiny` and reference `jxltran`) through hyperfine, and measures binary sizes and conformance. Every decoder runs as a whole process reading the same input file and writing its own output, so process startup and file I/O are included for every tool.
 
 | Mode | Purpose |
 |---|---|
