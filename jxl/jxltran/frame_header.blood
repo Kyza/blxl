@@ -85,12 +85,14 @@ pub fn JxtFrameHeader.new() -> JxtFrameHeader {
     }
 }
 
+@overflow(wrap)
 pub fn jxt_pack_signed(s: i32) -> u32 {
     if s >= 0 { (s.to_u32()) * 2 } else { (-s).to_u32() * 2 - 1 }
 }
 
 // ── Passes ──────────────────────────────────────────────────────────────────────────────────────
 
+@overflow(wrap)
 pub fn read_jxt_passes(mut br: BitReader) -> JxtPasses fails { Error } {
     let p: JxtPasses = JxtPasses.default()
     p.num_passes = read_u32_dist(mut br, U32Dist.imm(1), U32Dist.imm(2), U32Dist.imm(3), U32Dist.off(3, 4))?
@@ -111,6 +113,7 @@ pub fn read_jxt_passes(mut br: BitReader) -> JxtPasses fails { Error } {
     p
 }
 
+@overflow(wrap)
 pub fn write_jxt_passes(mut bw: BitWriter, p: JxtPasses) {
     write_u32_dist(mut bw, p.num_passes, U32Dist.imm(1), U32Dist.imm(2), U32Dist.imm(3), U32Dist.off(3, 4))
     if p.num_passes != 1 {
@@ -129,6 +132,7 @@ pub fn write_jxt_passes(mut bw: BitWriter, p: JxtPasses) {
 
 // ── Blending info ──────────────────────────────────────────────────────────────────────────────
 
+@overflow(wrap)
 pub fn read_jxt_blending_info(mut br: BitReader, num_extra: u32, is_partial_frame: bool) -> JxtBlendingInfo fails { Error } {
     let bi: JxtBlendingInfo = JxtBlendingInfo {}
     bi.mode = read_u32_dist(mut br, U32Dist.imm(0), U32Dist.imm(1), U32Dist.imm(2), U32Dist.off(2, 3))?
@@ -159,6 +163,7 @@ pub fn write_jxt_blending_info(mut bw: BitWriter, bi: JxtBlendingInfo, num_extra
     }
 }
 
+@overflow(wrap)
 pub fn jxt_frame_needs_blending_source_field(fh: JxtFrameHeader, canvas_w: u32, canvas_h: u32) -> bool {
     let normal: bool = fh.frame_type == JXT_FRAME_TYPE_REGULAR || fh.frame_type == JXT_FRAME_TYPE_SKIP_PROG
     if !fh.have_crop || !normal { return false }
@@ -174,6 +179,7 @@ pub fn jxt_frame_needs_blending_source_field(fh: JxtFrameHeader, canvas_w: u32, 
     is_partial
 }
 
+@overflow(wrap)
 pub fn jxt_compute_full_frame(fh: JxtFrameHeader, canvas_w: u32, canvas_h: u32) -> bool {
     if !fh.have_crop { return true }
     let x0: i32 = if fh.frame_type != JXT_FRAME_TYPE_REF_ONLY { jxl.unpack_signed(fh.ux0) } else { 0 }
@@ -183,6 +189,7 @@ pub fn jxt_compute_full_frame(fh: JxtFrameHeader, canvas_w: u32, canvas_h: u32) 
 
 // ── Read ────────────────────────────────────────────────────────────────────────────────────────
 
+@overflow(wrap)
 pub fn materialize_all_default_frame_header(meta: JxtImageMetadata) -> JxtFrameHeader {
     let fh: JxtFrameHeader = JxtFrameHeader.new()
     fh.all_default = false
@@ -223,6 +230,7 @@ pub fn materialize_all_default_frame_header(meta: JxtImageMetadata) -> JxtFrameH
     fh
 }
 
+@overflow(wrap)
 pub fn jxt_frame_header_packs_as_one_default_bit(fh: JxtFrameHeader, meta: JxtImageMetadata) -> bool {
     let r: JxtFrameHeader = materialize_all_default_frame_header(meta)
     if fh.rf_reencode != r.rf_reencode { return false }
@@ -264,6 +272,7 @@ pub fn read_jxt_frame_header(mut br: BitReader, meta: JxtImageMetadata, canvas_w
     read_jxt_frame_header_traced(mut br, meta, canvas_w, canvas_h, 0, mut tr0)?
 }
 
+@overflow(wrap)
 pub fn read_jxt_frame_header_traced(mut br: BitReader, meta: JxtImageMetadata, canvas_w: u32, canvas_h: u32, base_bit: u64, mut tr: JxtTrace) -> JxtFrameHeader fails { Error } {
     let p_all: u64 = br.total_bits_read()
     let packed: bool = br.read(1)? != 0
@@ -425,6 +434,7 @@ pub fn read_jxt_frame_header_traced(mut br: BitReader, meta: JxtImageMetadata, c
     fh
 }
 
+@overflow(wrap)
 priv fn skip_frame_header_extension_payloads(mut br: BitReader, mask: u64) fails { Error } {
     if mask == 0 { return }
     let count: u64 = jxt_popcount64(mask)
@@ -445,6 +455,7 @@ pub fn write_jxt_frame_header_from_crop(mut bw: BitWriter, fh: JxtFrameHeader, m
     write_jxt_frame_header_from_crop_traced(mut bw, fh, meta, original, frame_base_byte, canvas_w, canvas_h, mut tr0)
 }
 
+@overflow(wrap)
 pub fn write_jxt_frame_header_from_crop_traced(mut bw: BitWriter, fh: JxtFrameHeader, meta: JxtImageMetadata, original: [u8], frame_base_byte: u64, canvas_w: u32, canvas_h: u32, mut tr: JxtTrace) -> bool {
     let normal_frame: bool = fh.frame_type == JXT_FRAME_TYPE_REGULAR || fh.frame_type == JXT_FRAME_TYPE_SKIP_PROG
     if fh.frame_type != JXT_FRAME_TYPE_LF {
@@ -560,6 +571,7 @@ pub fn write_jxt_frame_header(mut bw: BitWriter, fh: JxtFrameHeader, meta: JxtIm
     write_jxt_frame_header_traced(mut bw, fh, meta, original, frame_base_byte, canvas_w, canvas_h, mut tr0)
 }
 
+@overflow(wrap)
 pub fn write_jxt_frame_header_traced(mut bw: BitWriter, fh: JxtFrameHeader, meta: JxtImageMetadata, original: [u8], frame_base_byte: u64, canvas_w: u32, canvas_h: u32, mut tr: JxtTrace) -> bool {
     let pack: bool = jxt_frame_header_packs_as_one_default_bit(fh, meta)
     let p0: u64 = bw.len_bits()
@@ -645,15 +657,18 @@ pub struct JxtFrameTocMetrics {
     pub ysize_dc_groups: u64 = 0,
 }
 
+@overflow(wrap)
 pub fn jxt_div_ceil(a: u64, b: u64) -> u64 {
     (a + b - 1) / b
 }
 
+@overflow(wrap)
 pub fn jxt_num_toc_entries_from_groups(num_groups: u64, num_dc_groups: u64, num_passes: u64) -> u64 {
     if num_groups == 1 && num_passes == 1 { return 1 }
     (2 + num_dc_groups + 0 * num_groups + 0) + num_groups * num_passes
 }
 
+@overflow(wrap)
 pub fn compute_jxt_frame_toc_metrics(fh: JxtFrameHeader, meta: JxtImageMetadata, canvas_w: u32, canvas_h: u32) -> JxtFrameTocMetrics {
     let m: JxtFrameTocMetrics = JxtFrameTocMetrics {}
     let xsize_px: u64 = if fh.have_crop { fh.crop_width.to_u64() } else { canvas_w.to_u64() }

@@ -25,6 +25,7 @@ priv const ANS_PREFIX_SYM: [u8; 128] = [10, 12, 7, 3, 6, 8, 9, 5, 10, 4, 7, 1, 6
 priv const ANS_PREFIX_BITS: [u8; 128] = [3, 7, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4, 3, 5, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4, 3, 6, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4, 3, 5, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4, 3, 7, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4, 3, 5, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4, 3, 6, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4, 3, 5, 3, 4, 3, 3, 3, 4, 3, 4, 3, 4, 3, 3, 3, 4]
 
 /// HybridUint token for an unsigned residual (`token_for_u`, config (4, 2, 0)).
+@overflow(wrap)
 pub fn ans_token(uu: u32) -> u32 {
     if uu < 16 { return uu }
     let nbits: u32 = floor_log2_u32(uu) - 2
@@ -33,11 +34,13 @@ pub fn ans_token(uu: u32) -> u32 {
 }
 
 /// Number of extra bits carried by a HybridUint token of config (4, 2, 0).
+@overflow(wrap)
 pub fn ans_token_extra_bits(token: u32) -> u32 {
     if token < 16 { 0 } else { 2 + ((token - 16) >> 2) }
 }
 
 /// The extra bits value of `uu` given its token's extra bit count.
+@overflow(wrap)
 pub fn ans_token_extra(uu: u32, token: u32) -> u32 {
     let nbits: u32 = ans_token_extra_bits(token)
     if nbits == 0 { 0 } else { uu & ((1u32 << nbits) - 1) }
@@ -66,12 +69,14 @@ pub fn hybrid_uint_candidates() -> Vec<HybridUintConfig> {
 }
 
 /// Encoding bits used to signal `config` in the histogram header.
+@overflow(wrap)
 pub fn hybrid_config_signal_bits(config: HybridUintConfig) -> f64 {
     ceil_log2_u32(config.split_exponent + 1).to_f64() + ceil_log2_u32(config.split_exponent - config.msb_in_token + 1).to_f64()
 }
 
 /// Encodes `value` with `config`: returns (token, extra_bits_count, extra_bits_value).
 /// Mirrors HybridUintConfig::Encode in libjxl lib/jxl/dec_ans.h.
+@overflow(wrap)
 pub fn hybrid_encode(config: HybridUintConfig, value: u32) -> (u32, u32, u32) {
     let split_token: u32 = 1u32 << config.split_exponent
     if value < split_token {
@@ -98,6 +103,7 @@ pub struct AnsDistribution {
 
 /// Normalizes symbol counts to `ANS_SUM_PROBS` with every observed symbol keeping
 /// at least probability 1.
+@overflow(wrap)
 pub fn normalize_ans_frequencies(counts: [u32]) -> AnsDistribution {
     let alphabet_size: u64 = 1
     let nonzero: u64 = 0
@@ -166,6 +172,7 @@ pub fn normalize_ans_frequencies(counts: [u32]) -> AnsDistribution {
 }
 
 /// Writes one value with the ANS histogram's `read_u8` encoding.
+@overflow(wrap)
 pub fn write_ans_u8(mut w: BitWriter, v: u32) {
     if v == 0 {
         w.write(0, 1)
@@ -180,6 +187,7 @@ pub fn write_ans_u8(mut w: BitWriter, v: u32) {
 }
 
 /// Writes the prefix-code symbol `sym` of the ANS histogram distribution.
+@overflow(wrap)
 pub fn write_ans_prefix(mut w: BitWriter, sym: u32) {
     for i in 0..128u64 {
         if ANS_PREFIX_SYM[i].to_u32() == sym {
@@ -192,6 +200,7 @@ pub fn write_ans_prefix(mut w: BitWriter, sym: u32) {
 }
 
 /// Prefix code of a frequency value (`0` -> 0, `1` -> 1, else floor_log2 + 1).
+@overflow(wrap)
 pub fn ans_prob_code(p: u32) -> u32 {
     if p == 0 { return 0 }
     if p == 1 { return 1 }
@@ -199,6 +208,7 @@ pub fn ans_prob_code(p: u32) -> u32 {
 }
 
 /// True when `dist` is exactly what the decoder's evenly-distributed format yields.
+@overflow(wrap)
 pub fn ans_is_evenly_distributed(dist: AnsDistribution) -> bool {
     let a: u64 = dist.alphabet_size.to_u64()
     if a < 3 || a > ANS_TABLE_SIZE { return false }
@@ -212,6 +222,7 @@ pub fn ans_is_evenly_distributed(dist: AnsDistribution) -> bool {
 }
 
 /// Writes one ANS histogram (`decode_histogram` in the decoder).
+@overflow(wrap)
 pub fn write_ans_histogram(mut w: BitWriter, dist: AnsDistribution) {
     let a: u64 = dist.alphabet_size.to_u64()
     let nonzero: u64 = 0
@@ -300,6 +311,7 @@ priv struct EncWorkBucket {
 }
 
 /// Builds the cumulative starts and slot lookup for an ANS distribution.
+@overflow(wrap)
 pub fn ans_codec(dist: AnsDistribution) -> AnsCodec {
     let a: u64 = dist.alphabet_size.to_u64()
     let cum_starts: Vec<u32> = Vec.with_capacity(a)
@@ -389,6 +401,7 @@ pub struct AnsStreamPlan {
 }
 
 /// Default HybridUint config for every leaf id used by `stream`.
+@overflow(wrap)
 priv fn default_configs_for_stream(stream: AnsTokenStream) -> Vec<HybridUintConfig> {
     let max_leaf: u64 = 0
     for leaf in stream.leaves {
@@ -411,6 +424,7 @@ pub fn write_ans_symbols(mut w: BitWriter, plan: AnsStreamPlan, stream: AnsToken
 }
 
 /// Like `plan_ans_stream`, but tokenizes each value with its leaf's HybridUint config.
+@overflow(wrap)
 pub fn plan_ans_stream_configs(codecs: [AnsCodec], configs: [HybridUintConfig], stream: AnsTokenStream) -> AnsStreamPlan {
     let uu_vals: [u32] = stream.uu.view_of()
     let leaves: [u32] = stream.leaves.view_of()
@@ -440,6 +454,7 @@ pub fn plan_ans_stream_configs(codecs: [AnsCodec], configs: [HybridUintConfig], 
 }
 
 /// Like `write_ans_symbols`, but writes the extra bits of each leaf's HybridUint config.
+@overflow(wrap)
 pub fn write_ans_symbols_configs(mut w: BitWriter, plan: AnsStreamPlan, configs: [HybridUintConfig], stream: AnsTokenStream) {
     w.write(plan.initial_state.to_u64(), 32)
     let uu_vals: [u32] = stream.uu.view_of()
@@ -459,6 +474,7 @@ pub fn write_ans_symbols_configs(mut w: BitWriter, plan: AnsStreamPlan, configs:
 }
 
 /// Writes a HybridUint config (`HybridUint.decode` in jxl/entropy/hybrid_uint.blood).
+@overflow(wrap)
 pub fn write_hybrid_uint(mut w: BitWriter, log_alpha_size: u32, split_exponent: u32, msb_in_token: u32, lsb_in_token: u32) {
     let split_bits: u32 = ceil_log2_u32(log_alpha_size + 1)
     w.write(split_exponent.to_u64(), split_bits)
@@ -471,6 +487,7 @@ pub fn write_hybrid_uint(mut w: BitWriter, log_alpha_size: u32, split_exponent: 
 }
 
 /// Estimates the cost in bits of a token histogram plus extra bits.
+@overflow(wrap)
 pub fn entropy_cost_bits(counts: [u32], extra_bits: u64) -> f64 {
     let total: u64 = 0
     for c in counts { total += c.to_u64() }
@@ -487,6 +504,7 @@ pub fn entropy_cost_bits(counts: [u32], extra_bits: u64) -> f64 {
 
 /// Shannon entropy in bits of a token histogram (ignores HybridUint extra bits, which
 /// are additive and do not change when histograms are merged).
+@overflow(wrap)
 pub fn shannon_entropy_bits(counts: [u32]) -> f64 {
     let total: u64 = 0
     for c in counts { total += c.to_u64() }
@@ -502,6 +520,7 @@ pub fn shannon_entropy_bits(counts: [u32]) -> f64 {
 }
 
 /// Entropy increase in bits from coding `a` and `b` with one shared histogram.
+@overflow(wrap)
 priv fn merged_entropy_increase(a: [u32], b: [u32], ent_a: f64, ent_b: f64) -> f64 {
     let total: u64 = 0
     for i in 0..a.len() { total += (a[i] + b[i]).to_u64() }
@@ -521,6 +540,7 @@ priv fn merged_entropy_increase(a: [u32], b: [u32], ent_a: f64, ent_b: f64) -> f
 /// histogram, then repeatedly add the histogram farthest from the existing cluster
 /// centers while its distance is at least 48 bits, then assign every histogram to its
 /// nearest center. Returns the leaf -> cluster map.
+@overflow(wrap)
 pub fn cluster_histogram_counts(counts: [Vec<u32>], max_clusters: u64) -> Vec<u8> {
     let n: u64 = counts.len()
     let out: Vec<u8> = Vec.with_capacity(n)
@@ -591,6 +611,7 @@ pub fn cluster_histogram_counts(counts: [Vec<u32>], max_clusters: u64) -> Vec<u8
 
 /// Writes a context map (`decode_context_map` in jxl/entropy/context_map.blood):
 /// the simple form when every entry is below 8, otherwise the non-simple ANS-coded form.
+@overflow(wrap)
 pub fn write_context_map(mut w: BitWriter, entries: [u8]) {
     if entries.len() <= 1 { return }
     let maxv: u8 = 0

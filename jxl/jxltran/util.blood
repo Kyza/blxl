@@ -16,6 +16,7 @@ pub fn fmt_g17(value: f64) -> str {
 }
 
 /// C `printf("%.<sig>g")` formatting.
+@overflow(wrap)
 pub fn fmt_g(value: f64, sig: u64) -> str {
     if value == 0.0 { return "0" }
     if value != value { return "nan" }
@@ -94,6 +95,7 @@ pub fn fmt_g(value: f64, sig: u64) -> str {
 }
 
 /// Exact round-half-even of v * scale using an FMA residual for the low part.
+@overflow(wrap)
 priv fn round_scaled_half_even(v: f64, scale: f64) -> u64 {
     let hi: f64 = v * scale
     let lo: f64 = std.f64.fma(v, scale, -hi)
@@ -129,6 +131,7 @@ priv fn round_scaled_half_even(v: f64, scale: f64) -> u64 {
     n.to_u64()
 }
 
+@overflow(wrap)
 priv fn pow10(n: i64) -> f64 {
     let r: f64 = 1.0
     for _ in 0..n {
@@ -137,6 +140,7 @@ priv fn pow10(n: i64) -> f64 {
     r
 }
 
+@overflow(wrap)
 priv fn pow10_u64(n: u64) -> u64 {
     let r: u64 = 1
     for _ in 0..n {
@@ -146,6 +150,7 @@ priv fn pow10_u64(n: u64) -> u64 {
 }
 
 /// Left-pads the decimal representation of `v` with zeros to `width` digits.
+@overflow(wrap)
 pub fn zero_pad_u64(v: u64, width: u64) -> str {
     let s: str = "${v}"
     let out: str = ""
@@ -169,6 +174,7 @@ pub fn json_bool(b: bool) -> str {
 }
 
 /// Lower-case hex encoding of a byte slice.
+@overflow(wrap)
 pub fn hex_encode(bytes: [u8]) -> str {
     let out: str = ""
     for b in bytes {
@@ -179,6 +185,7 @@ pub fn hex_encode(bytes: [u8]) -> str {
 }
 
 /// Escapes a byte string for a JSON string literal (no surrounding quotes).
+@overflow(wrap)
 pub fn json_escape(bytes: [u8]) -> str {
     let out: str = ""
     for b in bytes {
@@ -207,18 +214,21 @@ pub fn json_escape(bytes: [u8]) -> str {
 }
 
 /// Parses an unsigned decimal integer; returns None on malformed input or overflow.
+@overflow(wrap)
 pub fn parse_u64_opt(s: str) -> Option<u64> {
     if s.len() == 0 { return .None }
     try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
 }
 
 /// Parses a signed decimal integer; returns None on malformed input or overflow.
+@overflow(wrap)
 pub fn parse_i64_opt(s: str) -> Option<i64> {
     if s.len() == 0 { return .None }
     try { .Some(std.num.parse_i64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
 }
 
 /// Parses a finite float; returns None on malformed input or non-finite values.
+@overflow(wrap)
 pub fn parse_f64_opt(s: str) -> Option<f64> {
     if s.len() == 0 { return .None }
     let v: Option<f64> = try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None }
@@ -229,6 +239,7 @@ pub fn parse_f64_opt(s: str) -> Option<f64> {
 }
 
 /// 4-byte box type as a string (raw bytes; callers print it as-is).
+@overflow(wrap)
 pub fn box_type_str(t: [u8; 4]) -> str {
     let out: str = ""
     let bytes: [u8; 4] = t
@@ -243,6 +254,7 @@ pub fn box_type_str(t: [u8; 4]) -> str {
 }
 
 /// Builds a 4-byte box type from a 4-character string.
+@overflow(wrap)
 pub fn box_type_from_str(name: str) -> [u8; 4] {
     let out: [u8; 4] = [0, 0, 0, 0]
     for i in 0..4 {
@@ -252,16 +264,19 @@ pub fn box_type_from_str(name: str) -> [u8; 4] {
 }
 
 /// Big-endian u32 read at `at`.
+@overflow(wrap)
 pub fn read_be32(data: [u8], at: u64) -> u32 {
     (data[at].to_u32() << 24) | (data[at + 1].to_u32() << 16) | (data[at + 2].to_u32() << 8) | data[at + 3].to_u32()
 }
 
 /// Big-endian u64 read at `at`.
+@overflow(wrap)
 pub fn read_be64(data: [u8], at: u64) -> u64 {
     (read_be32(data, at).to_u64() << 32) | read_be32(data, at + 4).to_u64()
 }
 
 /// Appends a big-endian u32.
+@overflow(wrap)
 pub fn push_be32(mut out: Vec<u8>, v: u32) {
     out.push((v >> 24).to_u8())
     out.push(((v >> 16) & 0xff).to_u8())
@@ -270,6 +285,7 @@ pub fn push_be32(mut out: Vec<u8>, v: u32) {
 }
 
 /// Appends a big-endian u64.
+@overflow(wrap)
 pub fn push_be64(mut out: Vec<u8>, v: u64) {
     push_be32(mut out, (v >> 32).to_u32())
     push_be32(mut out, (v & 0xffff_ffff).to_u32())
@@ -284,11 +300,13 @@ pub fn JxtTrace.new() -> JxtTrace {
 }
 
 /// Queues one `--verbose` trace line (reference src/trace.cc Emit).
+@overflow(wrap)
 pub fn jxt_trace_emit(mut tr: JxtTrace, abs_bit: u64, field: str, value: str) {
     if !tr.on { return }
     tr.lines.push("${abs_bit / 8u64}+${abs_bit % 8u64} | ${field} | ${value}")
 }
 
+@overflow(wrap)
 pub fn jxt_trace_flush(tr: JxtTrace) needs { std.sys.Stdio } {
     for line in tr.lines {
         std.sys.Stdio.eprintln(line)
@@ -299,6 +317,7 @@ pub fn jxt_bool_str(v: bool) -> str {
     if v { "true" } else { "false" }
 }
 
+@overflow(wrap)
 pub fn jxt_hex4_upper(v: u32) -> str {
     let d: str = "0123456789ABCDEF"
     let out: str = "0x"
@@ -309,6 +328,7 @@ pub fn jxt_hex4_upper(v: u32) -> str {
     out
 }
 
+@overflow(wrap)
 pub fn jxt_hex_lower_u64(v: u64) -> str {
     let d: str = "0123456789abcdef"
     if v == 0 { return "0" }
@@ -328,6 +348,7 @@ pub fn jxt_hex_lower_u64(v: u64) -> str {
 }
 
 /// Reference CompactNameHex(name, max_bytes).
+@overflow(wrap)
 pub fn jxt_compact_name_hex(name: [u8], max_bytes: u64) -> str {
     let out: str = ""
     let n: u64 = if name.len() < max_bytes { name.len() } else { max_bytes }
@@ -344,6 +365,7 @@ pub fn jxt_compact_name_hex(name: [u8], max_bytes: u64) -> str {
 }
 
 /// Reference NameUtf8LossyDisplay(name, max_chars).
+@overflow(wrap)
 pub fn jxt_name_utf8_lossy(name: [u8], max_chars: u64) -> str {
     let out: str = ""
     let i: u64 = 0
@@ -394,6 +416,7 @@ pub fn jxt_name_utf8_lossy(name: [u8], max_chars: u64) -> str {
 }
 
 /// Reference FormatFrameNameTraceLine.
+@overflow(wrap)
 pub fn jxt_format_frame_name_trace(name: [u8]) -> str {
     let hex: str = jxt_compact_name_hex(name, 32)
     let utf: str = jxt_name_utf8_lossy(name, 96).replace("%", "?")

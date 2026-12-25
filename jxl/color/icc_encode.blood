@@ -4,6 +4,7 @@ namespace jxl
 // (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
 // Generates the ICC profiles libjxl writes for `--icc_out` and `--orig_icc_out`.
 
+@overflow(wrap)
 priv fn icc_u32_push(mut b: Vec<u8>, value: u32) {
     b.push((value >> 24).to_u8())
     b.push((value >> 16).to_u8())
@@ -11,16 +12,19 @@ priv fn icc_u32_push(mut b: Vec<u8>, value: u32) {
     b.push(value.to_u8())
 }
 
+@overflow(wrap)
 priv fn icc_u16_push(mut b: Vec<u8>, value: u16) {
     b.push((value >> 8).to_u8())
     b.push(value.to_u8())
 }
 
+@overflow(wrap)
 priv fn icc_u16_write(mut b: Vec<u8>, pos: u64, value: u16) {
     b[pos] = (value >> 8).to_u8()
     b[pos + 1] = value.to_u8()
 }
 
+@overflow(wrap)
 priv fn icc_u32_write(mut b: Vec<u8>, pos: u64, value: u32) {
     b[pos] = (value >> 24).to_u8()
     b[pos + 1] = (value >> 16).to_u8()
@@ -28,14 +32,17 @@ priv fn icc_u32_write(mut b: Vec<u8>, pos: u64, value: u32) {
     b[pos + 3] = value.to_u8()
 }
 
+@overflow(wrap)
 priv fn icc_tag_push(mut b: Vec<u8>, tag: str) {
     for i in 0..4 { b.push(tag.byte(i)) }
 }
 
+@overflow(wrap)
 priv fn icc_tag_write(mut b: Vec<u8>, pos: u64, tag: str) {
     for i in 0..4 { b[pos + i] = tag.byte(i) }
 }
 
+@overflow(wrap)
 priv fn icc_lround(value: f32) -> i32 {
     if value >= 0.0 {
         (value + 0.5).floor().to_i32()
@@ -60,12 +67,14 @@ priv fn icc_add_tag(mut tagtable: Vec<u8>, mut offsets: Vec<u64>, tag: str, offs
     offsets.push(offset)
 }
 
+@overflow(wrap)
 priv fn icc_finalize_tag(mut tags: Vec<u8>, tag_offset: u64, tag_size: u64) -> (u64, u64) {
     while (tags.len() & 3) != 0 { tags.push(0) }
     let new_offset: u64 = tag_offset + tag_size
     (new_offset, tags.len() - new_offset)
 }
 
+@overflow(wrap)
 priv fn icc_mluc_tag(mut tags: Vec<u8>, text: str) {
     icc_tag_push(mut tags, "mluc")
     icc_u32_push(mut tags, 0)
@@ -80,12 +89,14 @@ priv fn icc_mluc_tag(mut tags: Vec<u8>, text: str) {
     }
 }
 
+@overflow(wrap)
 priv fn icc_xyz_tag(mut tags: Vec<u8>, xyz: [f64; 3]) -> () fails { Error } {
     icc_tag_push(mut tags, "XYZ ")
     icc_u32_push(mut tags, 0)
     for i in 0..3 { icc_s15fixed16(mut tags, xyz[i].to_f32())? }
 }
 
+@overflow(wrap)
 priv fn icc_chad_tag(mut tags: Vec<u8>, chad: Matrix3x3) -> () fails { Error } {
     icc_tag_push(mut tags, "sf32")
     icc_u32_push(mut tags, 0)
@@ -108,6 +119,7 @@ priv fn icc_cicp_tag(mut tags: Vec<u8>, c: ColorEncoding) {
     }
 }
 
+@overflow(wrap)
 priv fn icc_para_tag(mut tags: Vec<u8>, params: [f32], curve_type: u64) -> () fails { Error } {
     icc_tag_push(mut tags, "para")
     icc_u32_push(mut tags, 0)
@@ -116,6 +128,7 @@ priv fn icc_para_tag(mut tags: Vec<u8>, params: [f32], curve_type: u64) -> () fa
     for p in params { icc_s15fixed16(mut tags, p)? }
 }
 
+@overflow(wrap)
 priv fn icc_curv_tag(mut tags: Vec<u8>, curve: Vec<u16>) {
     icc_tag_push(mut tags, "curv")
     icc_u32_push(mut tags, 0)
@@ -125,6 +138,7 @@ priv fn icc_curv_tag(mut tags: Vec<u8>, curve: Vec<u16>) {
 
 // ── Transfer functions (libjxl lib/jxl/cms/transfer_functions.h) ─────────────────────────────
 
+@overflow(wrap)
 priv fn icc_pq_display_from_encoded(display_intensity_target: f32, e: f64) -> f64 {
     if e == 0.0 { return 0.0 }
     let a: f64 = e.abs()
@@ -164,6 +178,7 @@ priv fn icc_hlg_display_from_encoded(e: f64) -> f64 {
 
 // ── Tone mapping (libjxl lib/jxl/cms/tone_mapping.h) ─────────────────────────────────────────
 
+@overflow(wrap)
 priv fn icc_rec2408_tone_map(mut rgb: [f32; 3], luminances: [f64; 3], source_peak: f32, target_peak: f32) {
     let red_y: f32 = luminances[0].to_f32()
     let green_y: f32 = luminances[1].to_f32()
@@ -210,6 +225,7 @@ priv fn icc_rec2408_tone_map(mut rgb: [f32; 3], luminances: [f64; 3], source_pea
     }
 }
 
+@overflow(wrap)
 priv fn icc_hlg_ootf(mut rgb: [f32; 3], luminances: [f64; 3], source_luminance: f32, target_luminance: f32) {
     // HlgOOTF_Base: gamma = pow(1.111f, log2(target/source)).
     let gamma: f32 = 1.111f32.pow((target_luminance / source_luminance).log2())
@@ -223,6 +239,7 @@ priv fn icc_hlg_ootf(mut rgb: [f32; 3], luminances: [f64; 3], source_luminance: 
     rgb[2] *= ratio
 }
 
+@overflow(wrap)
 priv fn icc_gamut_map(mut rgb: [f32; 3], luminances: [f64; 3], preserve_saturation: f32) {
     let ly: f32 = luminances[0].to_f32() * rgb[0] + luminances[1].to_f32() * rgb[1] + luminances[2].to_f32() * rgb[2]
     let gray_mix_saturation: f32 = 0.0
@@ -252,6 +269,7 @@ priv fn icc_gamut_map(mut rgb: [f32; 3], luminances: [f64; 3], preserve_saturati
     for idx in 0..3 { rgb[idx] *= normalizer }
 }
 
+@overflow(wrap)
 priv fn icc_tone_map_pixel(c: ColorEncoding, input: [f32; 3]) -> [u8; 3] fails { Error } {
     let pp: [(f32, f32); 3] = primaries_xy(c.primaries, c.custom_primaries)
     let wp: (f32, f32) = white_point_xy(c.white_point, c.white)
@@ -297,6 +315,7 @@ priv fn icc_lab_f(x: f64) -> f64 {
     }
 }
 
+@overflow(wrap)
 priv fn icc_table_curve(n: u64, is_pq: bool, tone_map: bool) -> Vec<u16> {
     let table: Vec<u16> = Vec.with_capacity(n)
     let luminances: [f64; 3] = [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]
@@ -341,6 +360,7 @@ priv fn icc_xyb_scale(idx: u64) -> f32 {
 
 /// Port of libjxl `jxl::cms::UnscaledA2BCube[x][y][b][channel]`
 /// (`lib/jxl/cms/opsin_params.h`).
+@overflow(wrap)
 priv fn icc_xyb_cube_value(ix: u32, iy: u32, ib: u32, channel: u64) -> u16 {
     let x: f32 = ix.to_f32()
     let y: f32 = iy.to_f32()
@@ -363,6 +383,7 @@ priv fn icc_xyb_cube_value(ix: u32, iy: u32, ib: u32, channel: u64) -> u16 {
     icc_lround(65535.0f32 * v).to_u16()
 }
 
+@overflow(wrap)
 priv fn icc_lut_xyb(mut tags: Vec<u8>) -> () fails { Error } {
     icc_tag_push(mut tags, "mAB ")
     icc_u32_push(mut tags, 0)
@@ -418,6 +439,7 @@ priv fn icc_lut_xyb(mut tags: Vec<u8>) -> () fails { Error } {
     }
 }
 
+@overflow(wrap)
 priv fn icc_lut_noop_btoa(mut tags: Vec<u8>) {
     icc_tag_push(mut tags, "mBA ")
     icc_u32_push(mut tags, 0)
@@ -457,6 +479,7 @@ priv fn icc_add_ab_tags(
     icc_add_tag(mut tagtable, mut offsets, "B2A0", tag_offset, tag_size)
 }
 
+@overflow(wrap)
 priv fn icc_lut_hdr(mut tags: Vec<u8>, c: ColorEncoding) -> () fails { Error } {
     let dim: u64 = 9
     icc_tag_push(mut tags, "mft1")
@@ -701,6 +724,7 @@ pub fn output_encoding_is_icc_primary(header: FileHeader) -> bool {
 
 /// Creates the ICC profile libjxl synthesizes for `c` (default 255-nit intensity target for
 /// the table curves). Fails on invalid/out-of-range color encodings.
+@overflow(wrap)
 pub fn create_icc_profile(c: ColorEncoding, intensity_target: f32) -> Vec<u8> fails { Error } {
     if c.color_space is .Unknown || c.tf.transfer_function is .Unknown {
         fail Error.InvalidColorEncoding

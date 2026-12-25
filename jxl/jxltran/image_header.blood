@@ -26,6 +26,7 @@ pub fn U32Dist.off(n: u32, o: u32) -> U32Dist {
 }
 
 /// Writes a U32 value using the first distribution that fits (reference `WriteU32`).
+@overflow(wrap)
 pub fn write_u32_dist(mut w: BitWriter, value: u32, d0: U32Dist, d1: U32Dist, d2: U32Dist, d3: U32Dist) {
     let ds: [U32Dist; 4] = [d0, d1, d2, d3]
     for sel in 0..4u64 {
@@ -56,6 +57,7 @@ pub fn write_jxt_enum(mut w: BitWriter, value: u32) {
 }
 
 /// Writes U64 (same as jxl.read_varint).
+@overflow(wrap)
 pub fn write_jxt_varint(mut w: BitWriter, value: u64) {
     if value == 0 {
         w.write(0, 2)
@@ -252,6 +254,7 @@ pub struct JxtImageHeader {
 
 // ── Read ────────────────────────────────────────────────────────────────────────────────────────
 
+@overflow(wrap)
 pub fn read_u32_dist(mut br: BitReader, d0: U32Dist, d1: U32Dist, d2: U32Dist, d3: U32Dist) -> u32 fails { Error } {
     let ds: [U32Dist; 4] = [d0, d1, d2, d3]
     let sel: u64 = br.read(2)?
@@ -266,6 +269,7 @@ pub fn read_jxt_size_header(mut br: BitReader) -> JxtSizeHeader fails { Error } 
     read_jxt_size_header_traced(mut br, 0, mut tr0)?
 }
 
+@overflow(wrap)
 pub fn read_jxt_size_header_traced(mut br: BitReader, base_bit: u64, mut tr: JxtTrace) -> JxtSizeHeader fails { Error } {
     let p0: u64 = br.total_bits_read()
     let small: bool = br.read(1)? != 0
@@ -288,12 +292,14 @@ pub fn read_jxt_size_header_traced(mut br: BitReader, base_bit: u64, mut tr: Jxt
     JxtSizeHeader { width: xsize, height: ysize }
 }
 
+@overflow(wrap)
 pub fn jxt_aspect_ratio_width(ysize: u32, ratio: u32) -> u32 {
     let n: u64 = if ratio == 1 { 1 } else if ratio == 2 { 12 } else if ratio == 3 { 4 } else if ratio == 4 { 3 } else if ratio == 5 { 16 } else if ratio == 6 { 5 } else { 2 }
     let d: u64 = if ratio == 1 { 1 } else if ratio == 2 { 10 } else if ratio == 3 { 3 } else if ratio == 4 { 2 } else if ratio == 5 { 9 } else if ratio == 6 { 4 } else { 1 }
     (ysize.to_u64() * n / d).to_u32()
 }
 
+@overflow(wrap)
 pub fn jxt_find_aspect_ratio(xsize: u32, ysize: u32) -> u32 {
     for r in 1..8u32 {
         if xsize == jxt_aspect_ratio_width(ysize, r) { return r }
@@ -301,6 +307,7 @@ pub fn jxt_find_aspect_ratio(xsize: u32, ysize: u32) -> u32 {
     0
 }
 
+@overflow(wrap)
 priv fn read_jxt_preview_header(mut br: BitReader) -> JxtSizeHeader fails { Error } {
     let div8: bool = br.read(1)? != 0
     let height: u32 = if div8 {
@@ -319,6 +326,7 @@ priv fn read_jxt_preview_header(mut br: BitReader) -> JxtSizeHeader fails { Erro
     JxtSizeHeader { width, height }
 }
 
+@overflow(wrap)
 priv fn read_jxt_animation_header(mut br: BitReader) -> JxtAnimationHeader fails { Error } {
     let num: u32 = read_u32_dist(mut br, U32Dist.imm(100), U32Dist.imm(1000), U32Dist.off(10, 1), U32Dist.off(30, 1))?
     let den: u32 = read_u32_dist(mut br, U32Dist.imm(1), U32Dist.imm(1001), U32Dist.off(8, 1), U32Dist.off(10, 1))?
@@ -327,6 +335,7 @@ priv fn read_jxt_animation_header(mut br: BitReader) -> JxtAnimationHeader fails
     JxtAnimationHeader { tps_numerator: num, tps_denominator: den, num_loops: loops, have_timecodes: tc }
 }
 
+@overflow(wrap)
 pub fn read_jxt_bit_depth(mut br: BitReader) -> JxtBitDepth fails { Error } {
     let fs: bool = br.read(1)? != 0
     if !fs {
@@ -345,6 +354,7 @@ priv fn read_jxt_custom_xy(mut br: BitReader) -> (u32, u32) fails { Error } {
     (x, y)
 }
 
+@overflow(wrap)
 priv fn read_jxt_colour_encoding(mut br: BitReader) -> JxtColourEncoding fails { Error } {
     let ce: JxtColourEncoding = JxtColourEncoding.default()
     ce.all_default = br.read(1)? != 0
@@ -391,6 +401,7 @@ priv fn read_jxt_colour_encoding(mut br: BitReader) -> JxtColourEncoding fails {
     ce
 }
 
+@overflow(wrap)
 priv fn read_jxt_tone_mapping(mut br: BitReader) -> JxtToneMapping fails { Error } {
     let tm: JxtToneMapping = JxtToneMapping.default()
     tm.all_default = br.read(1)? != 0
@@ -402,6 +413,7 @@ priv fn read_jxt_tone_mapping(mut br: BitReader) -> JxtToneMapping fails { Error
     tm
 }
 
+@overflow(wrap)
 priv fn read_jxt_extensions(mut br: BitReader) -> JxtExtensions fails { Error } {
     let ext: JxtExtensions = JxtExtensions.default()
     ext.mask = read_varint(mut br)?
@@ -419,6 +431,7 @@ priv fn read_jxt_extensions(mut br: BitReader) -> JxtExtensions fails { Error } 
     ext
 }
 
+@overflow(wrap)
 pub fn jxt_popcount64(v: u64) -> u64 {
     let x: u64 = v
     let n: u64 = 0
@@ -429,6 +442,7 @@ pub fn jxt_popcount64(v: u64) -> u64 {
     n
 }
 
+@overflow(wrap)
 priv fn read_jxt_extra_channel_info(mut br: BitReader) -> JxtExtraChannelInfo fails { Error } {
     let ec: JxtExtraChannelInfo = JxtExtraChannelInfo.default()
     ec.d_alpha = br.read(1)? != 0
@@ -456,6 +470,7 @@ priv fn read_jxt_extra_channel_info(mut br: BitReader) -> JxtExtraChannelInfo fa
     ec
 }
 
+@overflow(wrap)
 priv fn read_jxt_opsin_inverse_matrix(mut br: BitReader) -> JxtOpsinInverseMatrix fails { Error } {
     let oim: JxtOpsinInverseMatrix = JxtOpsinInverseMatrix.default()
     oim.all_default = br.read(1)? != 0
@@ -473,6 +488,7 @@ pub fn read_jxt_image_header(mut br: BitReader) -> JxtImageHeader fails { Error 
     read_jxt_image_header_traced(mut br, mut tr0)?
 }
 
+@overflow(wrap)
 pub fn read_jxt_image_header_traced(mut br: BitReader, mut tr: JxtTrace) -> JxtImageHeader fails { Error } {
     let p_sig: u64 = br.total_bits_read()
     let sig: u64 = br.read(16)?
@@ -499,6 +515,7 @@ pub fn read_jxt_image_header_traced(mut br: BitReader, mut tr: JxtTrace) -> JxtI
     JxtImageHeader { size, metadata, icc_start_bit, icc_end_bit, icc, end_bit: br.total_bits_read() }
 }
 
+@overflow(wrap)
 priv fn read_jxt_image_metadata_traced(mut br: BitReader, base_bit: u64, mut tr: JxtTrace) -> JxtImageMetadata fails { Error } {
     let m: JxtImageMetadata = JxtImageMetadata.default()
     let p_ad: u64 = br.total_bits_read()
@@ -560,6 +577,7 @@ pub fn write_jxt_size_header(mut w: BitWriter, s: JxtSizeHeader) {
     write_jxt_size_header_traced(mut w, s, mut tr0)
 }
 
+@overflow(wrap)
 pub fn write_jxt_size_header_traced(mut w: BitWriter, s: JxtSizeHeader, mut tr: JxtTrace) {
     let p0: u64 = w.len_bits()
     let ratio: u32 = jxt_find_aspect_ratio(s.width, s.height)
@@ -582,6 +600,7 @@ pub fn write_jxt_size_header_traced(mut w: BitWriter, s: JxtSizeHeader, mut tr: 
     }
 }
 
+@overflow(wrap)
 pub fn write_jxt_bit_depth(mut w: BitWriter, bd: JxtBitDepth) {
     w.write(if bd.float_sample { 1 } else { 0 }, 1)
     if !bd.float_sample {
@@ -654,6 +673,7 @@ priv fn write_jxt_tone_mapping(mut w: BitWriter, tm: JxtToneMapping) {
     w.write(tm.linear_below.to_u64(), 16)
 }
 
+@overflow(wrap)
 priv fn write_jxt_extensions(mut w: BitWriter, ext: JxtExtensions) {
     write_jxt_varint(mut w, ext.mask)
     if ext.mask == 0 { return }
@@ -661,6 +681,7 @@ priv fn write_jxt_extensions(mut w: BitWriter, ext: JxtExtensions) {
     for b in ext.bits { w.write(b.to_u64(), 1) }
 }
 
+@overflow(wrap)
 priv fn write_jxt_extra_channel_info(mut w: BitWriter, ec: JxtExtraChannelInfo) {
     w.write(if ec.d_alpha { 1 } else { 0 }, 1)
     if !ec.d_alpha {
@@ -684,6 +705,7 @@ priv fn write_jxt_extra_channel_info(mut w: BitWriter, ec: JxtExtraChannelInfo) 
     }
 }
 
+@overflow(wrap)
 priv fn write_jxt_opsin_inverse_matrix(mut w: BitWriter, oim: JxtOpsinInverseMatrix) {
     w.write(if oim.all_default { 1 } else { 0 }, 1)
     if oim.all_default { return }
@@ -698,6 +720,7 @@ pub fn image_metadata_extra_fields(m: JxtImageMetadata) -> bool {
     m.orientation != 1 || m.have_intr_size || m.have_preview || m.have_animation || !m.tone_mapping.all_default
 }
 
+@overflow(wrap)
 pub fn write_jxt_image_metadata(mut w: BitWriter, m: JxtImageMetadata) {
     let extra_fields: bool = image_metadata_extra_fields(m)
     w.write(if m.all_default { 1 } else { 0 }, 1)
@@ -738,6 +761,7 @@ pub fn write_jxt_image_header(mut w: BitWriter, hdr: JxtImageHeader, original: [
     write_jxt_image_header_traced(mut w, hdr, original, mut tr0)
 }
 
+@overflow(wrap)
 pub fn write_jxt_image_header_traced(mut w: BitWriter, hdr: JxtImageHeader, original: [u8], mut tr: JxtTrace) {
     let p_sig: u64 = w.len_bits()
     w.write(0x0aff, 16)
@@ -757,6 +781,7 @@ pub fn write_jxt_image_header_traced(mut w: BitWriter, hdr: JxtImageHeader, orig
 }
 
 /// Appends `count` bits from `src` starting at `start_bit` to the bit writer.
+@overflow(wrap)
 pub fn append_bits_range(mut w: BitWriter, src: [u8], start_bit: u64, count: u64) {
     let done: u64 = 0
     let bit: u64 = start_bit

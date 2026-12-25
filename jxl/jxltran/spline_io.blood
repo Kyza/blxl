@@ -14,6 +14,7 @@ pub struct JxtSplineTok {
     pub extrabits: u32 = 0,
 }
 
+@overflow(wrap)
 priv fn jxt_floor_log2_nonzero_u32(v: u32) -> u32 {
     let x: u32 = v
     let b: u32 = 0
@@ -25,6 +26,7 @@ priv fn jxt_floor_log2_nonzero_u32(v: u32) -> u32 {
 }
 
 /// Hybrid-uint encode for the spline bundle's fixed config (split_exponent=4, msb=0, lsb=0).
+@overflow(wrap)
 pub fn jxt_spline_hybrid_encode(value: u32) -> Option<(u32, u32, u32)> {
     if value < 16u32 { return .Some((value, 0u32, 0u32)) }
     let n: u32 = jxt_floor_log2_nonzero_u32(value)
@@ -49,6 +51,7 @@ priv fn jxt_push_spline_pack(mut order: Vec<JxtSplineTok>, s: i32) -> bool {
 
 /// Encodes a spline bundle into the LF-global entropy bitstream
 /// (reference EncodeSplinesBundleBits). Returns (bytes, bit_len).
+@overflow(wrap)
 pub fn jxt_encode_splines_bundle_bits(spl: Splines, num_pixels: u64) -> Option<(Vec<u8>, u64)> {
     if spl.splines.len() == 0 || spl.starting_points.len() != spl.splines.len() { return .None }
     let max_control_points: u64 = {
@@ -143,6 +146,7 @@ pub fn jxt_encode_splines_bundle_bits(spl: Splines, num_pixels: u64) -> Option<(
     .Some((bytes, nbits))
 }
 
+@overflow(wrap)
 priv fn jxt_lf_global_section0_span(fu: JxtFramedUnit, total_len: u64) -> Option<(u64, u64)> {
     let p0_opt: Option<u64> = jxt_physical_stream_index_for_logical0(fu)
     if p0_opt is .None { return .None }
@@ -158,6 +162,7 @@ priv fn jxt_lf_global_section0_span(fu: JxtFramedUnit, total_len: u64) -> Option
 }
 
 /// Reads the splines bundle from section 0 of frame `fi`, skipping any patch dictionary.
+@overflow(wrap)
 pub fn jxt_read_frame_splines(cs: JxtParsedCodestream, fi: u64, original: [u8]) -> Option<Splines> {
     let fu: JxtFramedUnit = cs.frames[fi]
     if (fu.frame.flags & JXT_FLAG_SPLINES) == 0 { return .None }
@@ -192,6 +197,7 @@ pub fn jxt_read_frame_splines(cs: JxtParsedCodestream, fi: u64, original: [u8]) 
 }
 
 /// Reference slot sizes saved by frames before `frame_index`.
+@overflow(wrap)
 pub fn jxt_lf_global_ref_slots(cs: JxtParsedCodestream, frame_index: u64) -> ([u64; 4], [u64; 4]) {
     let rw: [u64; 4] = [0; 4]
     let rh: [u64; 4] = [0; 4]
@@ -216,6 +222,7 @@ pub fn jxt_lf_global_ref_slots(cs: JxtParsedCodestream, frame_index: u64) -> ([u
 }
 
 /// Builds the text written by `--extract-splines` (reference SplinesTextFromCodestream).
+@overflow(wrap)
 pub fn jxt_splines_text_from_codestream(cs: JxtParsedCodestream, o: JxltranOptions, original: [u8]) -> Option<str> {
     let out: str = "# jxltran splines v1\n"
     let any: bool = false
@@ -260,6 +267,7 @@ pub fn jxt_splines_text_from_codestream(cs: JxtParsedCodestream, o: JxltranOptio
     .Some(out)
 }
 
+@overflow(wrap)
 priv fn jxt_next_token(line: str, pos: u64) -> Option<(str, u64)> {
     let i: u64 = pos
     while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t' || line.byte(i) == '\r') { i += 1 }
@@ -270,6 +278,7 @@ priv fn jxt_next_token(line: str, pos: u64) -> Option<(str, u64)> {
 }
 
 /// Parses spline text (reference SplinesParseText).
+@overflow(wrap)
 pub fn jxt_splines_parse_text(text: str) -> Option<Vec<(u64, Splines)>> {
     let blocks: Vec<(u64, Splines)> = Vec.new()
     let cur_frame: u64 = 0
@@ -385,6 +394,7 @@ pub fn jxt_splines_parse_text(text: str) -> Option<Vec<(u64, Splines)>> {
     .Some(blocks)
 }
 
+@overflow(wrap)
 priv fn jxt_spline_edit_lf_chunk0_payload_bits(fu: JxtFramedUnit) -> Option<u64> {
     if (fu.spline_edit_delta_bits % 8) != 0 { return .None }
     let p0_opt: Option<u64> = jxt_physical_stream_index_for_logical0(fu)
@@ -404,6 +414,7 @@ priv fn jxt_spline_edit_lf_chunk0_payload_bits(fu: JxtFramedUnit) -> Option<u64>
 
 /// Grows the LF-global section 0 budget when the spliced spline payload is larger than
 /// the section (reference EnsureSplineEditLfChunk0Budget).
+@overflow(wrap)
 priv fn jxt_ensure_spline_edit_lf_chunk0_budget(mut fu: JxtFramedUnit) -> bool {
     if fu.toc_perm.len() != 0 { return true }
     let payload_opt: Option<u64> = jxt_spline_edit_lf_chunk0_payload_bits(fu)
@@ -431,6 +442,7 @@ pub struct JxtSplinesApplySummary {
 }
 
 /// Applies spline bundles from a text file (`--set-splines-from`).
+@overflow(wrap)
 pub fn jxt_apply_splines_from_file(mut cs: JxtParsedCodestream, o: JxltranOptions, path: str) -> Option<JxtSplinesApplySummary> needs { std.sys.Stdio, std.sys.Fs } {
     let summary: JxtSplinesApplySummary = JxtSplinesApplySummary { added_on_spline_free: Vec.new(), replaced_existing_splines: false }
     let text_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
@@ -541,6 +553,7 @@ pub fn jxt_apply_splines_from_file(mut cs: JxtParsedCodestream, o: JxltranOption
 }
 
 /// Clears splines on one frame (reference ApplyRemoveSplinesAddOnly, no exact undo delta).
+@overflow(wrap)
 pub fn jxt_remove_splines_on_frame(mut cs: JxtParsedCodestream, fi: u64) -> bool needs { std.sys.Stdio } {
     if fi >= cs.frames.len() {
         std.sys.Stdio.eprintln("jxltran: --clear-splines-frames: frame ${fi} is out of range")
@@ -602,6 +615,7 @@ pub fn jxt_remove_splines_on_frame(mut cs: JxtParsedCodestream, fi: u64) -> bool
 }
 
 /// Clears splines on the listed frames (reference ApplyClearSplinesOnFrames).
+@overflow(wrap)
 pub fn jxt_apply_clear_splines_on_frames(mut cs: JxtParsedCodestream, frame_indices: Vec<u32>) -> bool needs { std.sys.Stdio } {
     let uniq: Vec<u32> = Vec.new()
     for idx in frame_indices {
@@ -619,6 +633,7 @@ pub fn jxt_apply_clear_splines_on_frames(mut cs: JxtParsedCodestream, frame_indi
 }
 
 /// Extracts physical LF-global section 0 bytes for frame `fi`.
+@overflow(wrap)
 pub fn jxt_extract_section0_bytes(cs: JxtParsedCodestream, fi: u64, bytes: [u8]) -> Option<Vec<u8>> {
     if fi >= cs.frames.len() { return .None }
     let fu: JxtFramedUnit = cs.frames[fi]
@@ -631,6 +646,7 @@ pub fn jxt_extract_section0_bytes(cs: JxtParsedCodestream, fi: u64, bytes: [u8])
 }
 
 /// Reference ComputeLfGlobalChunk0TailPaddingTrimBytes.
+@overflow(wrap)
 pub fn jxt_compute_lf_chunk0_tail_trim(long_parsed: JxtParsedCodestream, long_cs: [u8], ref_parsed: JxtParsedCodestream, ref_cs: [u8], fi: u64) -> u8 {
     let cL_opt: Option<Vec<u8>> = jxt_extract_section0_bytes(long_parsed, fi, long_cs)
     let cR_opt: Option<Vec<u8>> = jxt_extract_section0_bytes(ref_parsed, fi, ref_cs)

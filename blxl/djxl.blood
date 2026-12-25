@@ -19,6 +19,7 @@ pub fn write_stdout(s: str) -> bool needs { std.sys.Stdio } {
 }
 
 /// Lowercases ASCII letters in `s`, leaving every other byte unchanged.
+@overflow(wrap)
 pub fn lower_ascii(s: str) -> str {
     let out: str = ""
     let i: u64 = 0
@@ -40,6 +41,7 @@ pub fn lower_ascii(s: str) -> str {
 }
 
 /// Extension of the final path component, including the dot ("" when none).
+@overflow(wrap)
 pub fn extension_of(path: str) -> str {
     let sep: i64 = -1
     for i in 0..path.len() {
@@ -57,6 +59,7 @@ pub fn extension_of(path: str) -> str {
     path[base_start + dot.to_u64()..path.len()]
 }
 
+@overflow(wrap)
 priv fn argv0_name() -> str needs { std.sys.Env } {
     match std.os.argv0_bytes() {
         .Some(b) => try { std.bytes.to_str(b.view_of())? } catch { std.Malformed { .. } => "djxl" },
@@ -65,6 +68,7 @@ priv fn argv0_name() -> str needs { std.sys.Env } {
 }
 
 /// Formats a float with 6 decimals like C++ `std::to_string(double)`.
+@overflow(wrap)
 pub fn fmt_f6(v: f64) -> str {
     let neg: bool = v < 0.0
     let av: f64 = v.abs()
@@ -107,6 +111,7 @@ pub fn parse_djxl_args(args: [str], mut options: blxl_cli.DjxlOptions) -> bool n
 
 // ── Output encoding ──────────────────────────────────────────────────────────────────────────
 
+@overflow(wrap)
 pub fn fmt_f1(v: f64) -> str {
     let neg: bool = v < 0.0
     let av: f64 = v.abs()
@@ -117,6 +122,7 @@ pub fn fmt_f1(v: f64) -> str {
     "${sign}${ip}.${frac}"
 }
 
+@overflow(wrap)
 pub fn fmt_f3(v: f64) -> str {
     let neg: bool = v < 0.0
     let av: f64 = v.abs()
@@ -155,6 +161,7 @@ priv fn source_channel(img_channels: u64, out_channels: u64, c: u64) -> u64 {
 }
 
 /// 8-bit samples for `out_channels` channels (dither at maxval 255, round ties even otherwise).
+@overflow(wrap)
 pub fn to_u8_out(img: jxl.DecodedImageF32, maxval: u32, out_channels: u64) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(img.width * img.height * out_channels)
     for y in 0..img.height {
@@ -178,6 +185,7 @@ pub fn to_u8_out(img: jxl.DecodedImageF32, maxval: u32, out_channels: u64) -> Ve
 /// Grayscale output is expanded to RGB because `pkg/image` has no 1-component JPEG encoder
 /// (libjxl writes a grayscale JPEG for grayscale JXL input). Quality 0 is clamped to 1 like
 /// libjpeg; quality above 100 fails here and the caller reports "Encode failed".
+@overflow(wrap)
 pub fn jpeg_from_image(img: jxl.DecodedImageF32, quality: u64) -> Vec<u8> {
     if quality > 100 { return Vec.new() }
     let rgb: Vec<u8> = to_u8_out(img, 255, 3)
@@ -198,6 +206,7 @@ pub fn jpeg_from_image(img: jxl.DecodedImageF32, quality: u64) -> Vec<u8> {
 }
 
 /// 16-bit big-endian samples for `out_channels` channels.
+@overflow(wrap)
 pub fn to_u16_out(img: jxl.DecodedImageF32, maxval: u32, out_channels: u64) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(img.width * img.height * out_channels * 2)
     let m: f32 = maxval.to_f32()
@@ -216,6 +225,7 @@ pub fn to_u16_out(img: jxl.DecodedImageF32, maxval: u32, out_channels: u64) -> V
 }
 
 /// Extracts interleaved float samples of `out_channels` channels.
+@overflow(wrap)
 pub fn extract_channels(img: jxl.DecodedImageF32, out_channels: u64) -> Vec<f32> {
     let out: Vec<f32> = Vec.with_capacity(img.width * img.height * out_channels)
     for y in 0..img.height {
@@ -231,6 +241,7 @@ pub fn extract_channels(img: jxl.DecodedImageF32, out_channels: u64) -> Vec<f32>
 
 /// PFM (bottom-up rows, big-endian floats) for 1 or 3 interleaved channels, matching
 /// libjxl `PFMEncoder::EncodeImage` (lib/extras/enc/pnm.cc): big-endian format with scale 1.0.
+@overflow(wrap)
 pub fn pfm_bytes_interleaved(width: u64, height: u64, channels: u64, data: [f32]) -> Vec<u8> {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32 + data.len() * 4)
     let magic: str = if channels == 1 { "Pf" } else { "PF" }
@@ -247,6 +258,7 @@ pub fn pfm_bytes_interleaved(width: u64, height: u64, channels: u64, data: [f32]
 
 /// PGX (big-endian, grayscale only) matching libjxl `EncodeImagePGX` (lib/extras/enc/pgx.cc).
 /// Returns empty bytes when the bit depth is neither 8 nor 16 (libjxl `EncodeHeader` failure).
+@overflow(wrap)
 pub fn pgx_from_image(img: jxl.DecodedImageF32, bits: u64) -> Vec<u8> {
     if bits != 8 && bits != 16 { return Vec.new() }
     let header: str = "PG ML + ${bits} ${img.width} ${img.height}\n"
@@ -278,6 +290,7 @@ pub fn png_from_image(img: jxl.DecodedImageF32, bits: u32) -> Vec<u8> {
 
 /// PNG/APNG encoder used by djxl: writes libjxl's colour chunks, iCCP, text metadata and
 /// APNG animation chunks (for animated multi-frame output). Extra channels get plain PNG.
+@overflow(wrap)
 pub fn png_encode_output(img: jxl.DecodedImageF32, bits: u32, jf: jxl.File, file_header: jxl.FileHeader, is_extra: bool) -> Vec<u8> {
     if is_extra { return png_from_image(img, bits) }
     let encoding: Option<jxl.ColorEncoding> = if jxl.output_encoding_is_icc_primary(file_header) {
@@ -339,6 +352,7 @@ pub fn png_encode_output(img: jxl.DecodedImageF32, bits: u32, jf: jxl.File, file
 }
 
 /// PNM (P5/P6) for the given bit depth and channel selection.
+@overflow(wrap)
 pub fn pnm_from_image(img: jxl.DecodedImageF32, bits: u64, mode: PnmMode) -> Vec<u8> {
     let b: u64 = if bits < 1 { 8 } else if bits > 16 { 16 } else { bits }
     let maxval: u64 = (1u64 << b.to_u32()) - 1
@@ -354,6 +368,7 @@ pub fn pnm_from_image(img: jxl.DecodedImageF32, bits: u64, mode: PnmMode) -> Vec
 /// PAM (P7) for any channel count. `extra_channels` are the extra channels that appear
 /// after the color/alpha channels; each adds a `TUPLTYPE` header line (libjxl
 /// `PAMEncoder::EncodeFrame`).
+@overflow(wrap)
 pub fn pam_from_image(img: jxl.DecodedImageF32, bits: u64, extra_channels: Vec<jxl.ExtraChannelInfo>) -> Vec<u8> {
     let b: u64 = if bits < 1 { 8 } else if bits > 16 { 16 } else { bits }
     let maxval: u64 = (1u64 << b.to_u32()) - 1
@@ -394,6 +409,7 @@ pub fn extra_channel_type_name(t: jxl.ExtraChannel) -> str {
 
 /// Escapes a frame name as a JSON string literal, matching libjxl `JSONStringLiteral`
 /// in lib/extras/enc/npy.cc (RFC 8259 section 7 escaping).
+@overflow(wrap)
 pub fn json_string_literal(name: [u8]) -> str {
     let out: str = "\""
     let text: str = std.text.from_utf8_lossy(name)
@@ -444,6 +460,7 @@ pub fn json_string_literal(name: [u8]) -> str {
 
 /// Builds the `--metadata_out` JSON (same field order as libjxl `GenerateMetadata`
 /// in lib/extras/enc/npy.cc).
+@overflow(wrap)
 pub fn metadata_json(file: jxl.FileHeader, frames: Vec<jxl.FrameMetadata>, extra_channels: Vec<jxl.ExtraChannelInfo>, float_output: bool) -> str {
     let meta: jxl.ImageMetadata = file.image_metadata
     let out: str = "{\n  \"frames\": ["
@@ -499,6 +516,7 @@ pub fn metadata_json(file: jxl.FileHeader, frames: Vec<jxl.FrameMetadata>, extra
 
 /// Parses `--background`: "black", "white" (default) or "#RRGGBB".
 /// Mirrors libjxl `ParseBackgroundColor` in tools/djxl_main.cc.
+@overflow(wrap)
 pub fn parse_background_color(spec: str) -> Option<[f32; 3]> {
     if spec == "black" { return .Some([0.0, 0.0, 0.0]) }
     if spec == "white" { return .Some([1.0, 1.0, 1.0]) }
@@ -513,6 +531,7 @@ pub fn parse_background_color(spec: str) -> Option<[f32; 3]> {
     .Some([vals[0].to_f32() * (1.0f32 / 255.0f32), vals[1].to_f32() * (1.0f32 / 255.0f32), vals[2].to_f32() * (1.0f32 / 255.0f32)])
 }
 
+@overflow(wrap)
 priv fn lower_hex_digit(hex: str, c: u8) -> u64 {
     let low: u8 = if c >= 'A' && c <= 'F' { c + 32 } else { c }
     for i in 0..16 {
@@ -522,6 +541,7 @@ priv fn lower_hex_digit(hex: str, c: u8) -> u64 {
 }
 
 /// Index of the first alpha extra channel, or -1 when there is none.
+@overflow(wrap)
 pub fn first_alpha_extra(metadata: jxl.ImageMetadata) -> i64 {
     for i in 0..metadata.extra_channel_info.len() {
         if metadata.extra_channel_info[i].ec_type is .Alpha { return i.to_i64() }
@@ -535,6 +555,7 @@ pub fn color_channel_count(file: jxl.FileHeader) -> u64 {
 }
 
 /// Formats `n` padded with leading zeroes to the width of `m - 1` (libjxl `NofM`).
+@overflow(wrap)
 pub fn nofm(n: u64, m: u64) -> str {
     let s: str = std.text.show(n)
     let width: u64 = std.text.show(m - 1).len()
@@ -571,6 +592,7 @@ pub fn format_has_alpha(extension: str) -> bool {
 }
 
 /// Splits frame `f` out of a multi-frame decoded image.
+@overflow(wrap)
 pub fn frame_at(img: jxl.DecodedImageF32, f: u64) -> jxl.DecodedImageF32 {
     let (w, h) = jxl.frame_dimensions(img, f)
     let off: u64 = jxl.frame_data_offset(img, f)
@@ -593,6 +615,7 @@ pub fn frame_at(img: jxl.DecodedImageF32, f: u64) -> jxl.DecodedImageF32 {
 }
 
 /// Extracts one channel of every frame as a single-channel image.
+@overflow(wrap)
 pub fn extract_channel(img: jxl.DecodedImageF32, channel: u64, bit_depth: u32) -> jxl.DecodedImageF32 {
     let count: u64 = 0
     for f in 0..img.num_frames { count += jxl.frame_pixel_count(img, f) }
@@ -619,6 +642,7 @@ pub fn extract_channel(img: jxl.DecodedImageF32, channel: u64, bit_depth: u32) -
 
 /// True when `data` starts with a valid TIFF header at an Exif offset (libjxl `IsExif`,
 /// lib/jxl/base/exif.h).
+@overflow(wrap)
 priv fn exif_has_tiff_header(data: [u8]) -> bool {
     if data.len() < 12 { return false }
     let le: u32 = data[0].to_u32() | (data[1].to_u32() << 8) | (data[2].to_u32() << 16) | (data[3].to_u32() << 24)
@@ -627,6 +651,7 @@ priv fn exif_has_tiff_header(data: [u8]) -> bool {
 
 /// Strips the 4-byte Exif offset prefix and validates the TIFF header, matching libjxl
 /// `DecodeImageJXL` (lib/extras/dec/jxl.cc). Prints libjxl's warnings for invalid boxes.
+@overflow(wrap)
 pub fn strip_exif_offset(exif: Vec<u8>) -> Vec<u8> needs { std.sys.Stdio } {
     if exif.len() == 0 { return exif.clone() }
     if exif.len() < 16 {
@@ -648,6 +673,7 @@ pub fn strip_exif_offset(exif: Vec<u8>) -> Vec<u8> needs { std.sys.Stdio } {
     out
 }
 
+@overflow(wrap)
 priv fn read_u16_at(data: [u8], at: u64, big_endian: bool) -> u16 {
     if big_endian {
         ((data[at].to_u32() << 8) | data[at + 1].to_u32()).to_u16()
@@ -656,6 +682,7 @@ priv fn read_u16_at(data: [u8], at: u64, big_endian: bool) -> u16 {
     }
 }
 
+@overflow(wrap)
 priv fn read_u32_at(data: [u8], at: u64, big_endian: bool) -> u32 {
     if big_endian {
         (data[at].to_u32() << 24) | (data[at + 1].to_u32() << 16) | (data[at + 2].to_u32() << 8) | data[at + 3].to_u32()
@@ -667,6 +694,7 @@ priv fn read_u32_at(data: [u8], at: u64, big_endian: bool) -> u32 {
 /// Resets the TIFF Orientation tag (0x0112, SHORT, count 1) to 1, matching libjxl
 /// `ResetExifOrientation` (lib/extras/exif.cc). Returns the input unchanged when it is not a
 /// valid TIFF/IFD or has no matching Orientation tag.
+@overflow(wrap)
 pub fn reset_exif_orientation(exif: Vec<u8>) -> Vec<u8> {
     let out: Vec<u8> = exif.clone()
     if out.len() < 12 { return out }
@@ -716,6 +744,7 @@ priv fn with_pixels(move img: jxl.DecodedImageF32, channels: u64, move data: Vec
 /// `AlphaBlend` (lib/extras/alpha_blend.cc): `c * a + bg * (1 - a)`. When `clamp_color` is
 /// set (integer output formats), colour samples are clamped to [0, 1] before blending like
 /// libjxl's 16-bit PackedImage path; float outputs (`npy`, `pfm`) keep the unclamped values.
+@overflow(wrap)
 pub fn alpha_blend_image(move img: jxl.DecodedImageF32, color_channels: u64, alpha_ch: u64, background: [f32; 3], clamp_color: bool) -> jxl.DecodedImageF32 {
     let out_channels: u64 = img.channels - 1
     let total_out: u64 = 0
@@ -752,6 +781,7 @@ pub fn alpha_blend_image(move img: jxl.DecodedImageF32, color_channels: u64, alp
 /// Selects the channels that libjxl puts in the main output image: the color channels,
 /// the first alpha channel when present, then any remaining extra channels.
 /// `alpha_ch` is the interleaved channel index of the alpha channel, or -1.
+@overflow(wrap)
 pub fn select_channels(move img: jxl.DecodedImageF32, color_channels: u64, alpha_ch: i64, keep_extra: bool) -> jxl.DecodedImageF32 {
     let order: Vec<u64> = Vec.with_capacity(img.channels)
     for c in 0..color_channels { order.push(c) }
@@ -786,6 +816,7 @@ pub fn select_channels(move img: jxl.DecodedImageF32, color_channels: u64, alpha
 }
 
 /// Extra channel list without `idx`.
+@overflow(wrap)
 pub fn extra_channels_without(list: Vec<jxl.ExtraChannelInfo>, idx: u64) -> Vec<jxl.ExtraChannelInfo> {
     let out: Vec<jxl.ExtraChannelInfo> = Vec.with_capacity(list.len() - 1)
     for i in 0..list.len() {
@@ -796,6 +827,7 @@ pub fn extra_channels_without(list: Vec<jxl.ExtraChannelInfo>, idx: u64) -> Vec<
 
 // ── Writing files ────────────────────────────────────────────────────────────────────────────
 
+@overflow(wrap)
 pub fn write_output_bytes(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     if path == "-" {
         try {
@@ -811,6 +843,7 @@ pub fn write_output_bytes(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs,
 }
 
 /// Reads the whole input file, or stdin when path is "-".
+@overflow(wrap)
 pub fn read_input_bytes(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if path == "-" {
         let b: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -838,6 +871,7 @@ pub fn decode_failure_is_truncation(data: [u8], err: jxl.Error) -> bool {
 /// Prints the libjxl-style decode failure diagnostics: a truncation message (or the
 /// `--allow_partial_files` no-preview message), `Failed to decode image` for corrupt
 /// inputs with a valid signature, and the trailing failure line.
+@overflow(wrap)
 pub fn report_decode_failure(allow_partial: bool, data: [u8], err: jxl.Error) needs { std.sys.Stdio } {
     if decode_failure_is_truncation(data, err) {
         if allow_partial {
@@ -854,6 +888,7 @@ pub fn report_decode_failure(allow_partial: bool, data: [u8], err: jxl.Error) ne
 // ── Main ──────────────────────────────────────────────────────────────────────────────────────
 
 // bandage-ignore-next-line high-complexity -- djxl_run mirrors libjxl djxl_main.cc option and output flow
+@overflow(wrap)
 pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
     let argv0: str = argv0_name()
     let options: blxl_cli.DjxlOptions = blxl_cli.DjxlOptions.default()
@@ -1247,6 +1282,7 @@ pub fn speed_stats_line(width: u64, height: u64, elapsed: Vec<f64>, threads: u64
 
 /// Like `speed_stats_line`, with `file_size` enabling the `MB/s` section of libjxl's
 /// `SpeedStats::Print` (reconstruction sets it to the reconstructed JPEG size).
+@overflow(wrap)
 pub fn speed_stats_line_with_size(width: u64, height: u64, file_size: u64, elapsed: Vec<f64>, threads: u64) -> str {
     if elapsed.len() == 0 { return "" }
     let min: f64 = elapsed[0]
@@ -1297,6 +1333,7 @@ pub fn speed_stats_line_with_size(width: u64, height: u64, file_size: u64, elaps
 }
 
 /// `SummaryStat` in libjxl tools/speed_stats.cc.
+@overflow(wrap)
 priv fn speed_summary_stat(value: f64, unit: str, kind: str, central: f64, min_t: f64, max_t: f64, variability: f64) -> str {
     if value == 0.0 { return "" }
     let range: str = if min_t != max_t {
@@ -1313,6 +1350,7 @@ priv fn speed_summary_stat(value: f64, unit: str, kind: str, central: f64, min_t
 }
 
 /// Reads the width and height from the first SOF marker of a JPEG bytestream.
+@overflow(wrap)
 pub fn jpeg_dimensions(data: [u8]) -> (u64, u64) {
     if data.len() < 4 { return (0, 0) }
     let i: u64 = 0

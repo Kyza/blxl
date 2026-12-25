@@ -97,6 +97,7 @@ priv fn pnm_token(data: [u8], mut pos: u64) -> Option<str> {
 }
 
 /// Reads the next whitespace-separated token and returns it together with the new position.
+@overflow(wrap)
 priv fn pnm_next_token(data: [u8], mut pos: u64) -> (Option<str>, u64) {
     while pos < data.len() {
         if pnm_space(data[pos]) {
@@ -116,6 +117,7 @@ priv fn pnm_next_token(data: [u8], mut pos: u64) -> (Option<str>, u64) {
 
 /// Reads a binary PPM (P6) or PGM (P5) image. 8-bit samples go to `samples`; images with
 /// maxval > 255 go to `samples16` as 16-bit samples scaled from maxval to 65535.
+@overflow(wrap)
 pub fn read_pnm(data: [u8]) -> InputImage fails { jxl.Error } {
     let pos: u64 = 0
     let magic: str = match pnm_token(data, mut pos) { .Some(s) => s, .None => fail jxl.Error.InvalidSignature }
@@ -163,6 +165,7 @@ pub fn read_pnm(data: [u8]) -> InputImage fails { jxl.Error } {
 
 /// Reads a Netpbm PAM (P7) image: 8/16-bit, gray/gray+alpha/RGB/RGBA (libjxl
 /// `lib/extras/dec/pnm.cc` `ParseHeaderPAM`).
+@overflow(wrap)
 pub fn read_pam(data: [u8]) -> InputImage fails { jxl.Error } {
     if !is_pam(data) { fail jxl.Error.InvalidSignature }
     let pos: u64 = 2
@@ -237,6 +240,7 @@ pub fn read_pam(data: [u8]) -> InputImage fails { jxl.Error } {
 // ── PGX ───────────────────────────────────────────────────────────────────────────────────────
 
 /// Reads an unsigned decimal integer from `data` at `pos`, returning (value, new position).
+@overflow(wrap)
 priv fn pgx_number(data: [u8], mut pos: u64) -> (u64, u64) fails { jxl.Error } {
     if pos >= data.len() || data[pos] < '0' || data[pos] > '9' { fail jxl.Error.InvalidSignature }
     let value: u64 = 0
@@ -250,6 +254,7 @@ priv fn pgx_number(data: [u8], mut pos: u64) -> (u64, u64) fails { jxl.Error } {
 
 /// Reads a PGX image (libjxl `lib/extras/dec/pgx.cc`): always grayscale, unsigned, <=16 bits,
 /// big-endian (`ML`) or little-endian (`LM`).
+@overflow(wrap)
 pub fn read_pgx(data: [u8]) -> InputImage fails { jxl.Error } {
     if !is_pgx(data) { fail jxl.Error.InvalidSignature }
     // Signature: "PG" " " "ML"|"LM" " " "+"|"-"
@@ -322,6 +327,7 @@ pub fn read_pfm_input(data: [u8]) -> InputImage needs { std.sys.Stdio } fails { 
 /// Decodes RGBA8 pixels from the Blood `image` package and converts them to an InputImage.
 /// `check_gray` collapses gray-looking JPEG pixels to one color channel; `relative_intent`
 /// selects libjxl's JPEG (relative) vs GIF (perceptual) default rendering intent.
+@overflow(wrap)
 priv fn read_via_image_package(data: [u8], check_gray: bool, relative_intent: bool) -> InputImage fails { jxl.Error } {
     let img: image.Image = try { image.decode(data, image.Caps.default())? } catch {
         image.Error.Malformed => fail jxl.Error.InvalidBox,
@@ -380,6 +386,7 @@ pub fn read_gif(data: [u8]) -> InputImage fails { jxl.Error } {
 
 /// Reads an existing JXL file (bare codestream or container) as input: decodes the first
 /// visible frame to samples and carries over ICC and metadata boxes.
+@overflow(wrap)
 pub fn read_jxl_input(data: [u8]) -> InputImage needs { std.tasks.Tasks } fails { jxl.Error } {
     let jf: jxl.File = jxl.parse_jxl_file(data)?
     let br: jxl.BitReader = jxl.BitReader.new(jf.codestream.view_of())
@@ -458,10 +465,13 @@ pub fn read_jxl_input(data: [u8]) -> InputImage needs { std.tasks.Tasks } fails 
 
 // ── PNG ───────────────────────────────────────────────────────────────────────────────────────
 
+// bandage-ignore-next-line code-duplication -- big-endian reader matches jxl/api/box.blood
+@overflow(wrap)
 priv fn be32(data: [u8], at: u64) -> u32 {
     (data[at].to_u32() << 24) | (data[at + 1].to_u32() << 16) | (data[at + 2].to_u32() << 8) | data[at + 3].to_u32()
 }
 
+@overflow(wrap)
 priv fn paeth(a: i32, b: i32, c: i32) -> i32 {
     let p: i32 = a + b - c
     let pa: i32 = (p - a).abs()
@@ -474,6 +484,7 @@ priv fn paeth(a: i32, b: i32, c: i32) -> i32 {
 
 /// Sample `index` (row-major) from a PNG row buffer whose samples are packed with
 /// `bit_depth` < 8 bits, most significant bits first within each byte.
+@overflow(wrap)
 priv fn png_packed_sample(out: [u8], stride: u64, width: u64, index: u64, bit_depth: u64) -> u64 {
     let per_byte: u64 = 8 / bit_depth
     let x: u64 = index % width
@@ -485,6 +496,7 @@ priv fn png_packed_sample(out: [u8], stride: u64, width: u64, index: u64, bit_de
 
 /// Unfilters `height` rows of `stride` bytes starting at `start` in `raw` (PNG filter types
 /// 0..4), returning the unfiltered rows and the position after them.
+@overflow(wrap)
 priv fn png_unfilter_rows(raw: [u8], start: u64, stride: u64, height: u64, bpp: u64) -> (Vec<u8>, u64) fails { jxl.Error } {
     let out: Vec<u8> = Vec.with_capacity(stride * height)
     for _ in 0..(stride * height) { out.push(0) }
@@ -528,6 +540,7 @@ priv const PNG_ADAM7_DX: [u64; 7] = [8, 8, 4, 4, 2, 2, 1]
 priv const PNG_ADAM7_DY: [u64; 7] = [8, 8, 8, 4, 4, 2, 2]
 
 /// Scatters one unfiltered Adam7 pass (`rows`) into the full-size raw sample buffer `out`.
+@overflow(wrap)
 priv fn png_scatter_pass(rows: [u8], pw: u64, ph: u64, x0: u64, y0: u64, dx: u64, dy: u64, channels: u64, bit_depth: u64, mut out: Vec<u8>, full_stride: u64) {
     let pass_stride: u64 = rows.len() / ph
     if bit_depth < 8 {
@@ -560,10 +573,12 @@ priv fn png_scatter_pass(rows: [u8], pw: u64, ph: u64, x0: u64, y0: u64, dx: u64
     }
 }
 
+@overflow(wrap)
 priv fn png_key_bytes(data: [u8], at: u64, len: u64) -> str {
     std.text.from_utf8_lossy(data[at..at + len])
 }
 
+@overflow(wrap)
 priv fn png_text_chunk(key: str, text: [u8], mut xmp: Vec<u8>) {
     if key == "XML:com.adobe.xmp" {
         xmp.clear()
@@ -595,6 +610,7 @@ priv struct PngChunks {
     pub chrm_primaries: [jxl.CustomXY; 3] = [jxl.CustomXY.default(), jxl.CustomXY.default(), jxl.CustomXY.default()],
 }
 
+@overflow(wrap)
 priv fn png_read_icc_chunk(data: [u8], chunk_start: u64, chunk_len: u64) -> Vec<u8> fails { jxl.Error } {
     let nul: u64 = chunk_start
     while nul < chunk_start + chunk_len && data[nul] != 0 { nul += 1 }
@@ -604,6 +620,7 @@ priv fn png_read_icc_chunk(data: [u8], chunk_start: u64, chunk_len: u64) -> Vec<
 }
 
 /// Reads a PNG text chunk: kind 0 = tEXt, 1 = zTXt (zlib), 2 = iTXt (raw or zlib).
+@overflow(wrap)
 priv fn png_handle_text_chunk(data: [u8], chunk_start: u64, chunk_len: u64, kind: u64, mut xmp: Vec<u8>) -> () fails { jxl.Error } {
     let end: u64 = chunk_start + chunk_len
     let nul1: u64 = chunk_start
@@ -639,6 +656,7 @@ priv fn png_handle_text_chunk(data: [u8], chunk_start: u64, chunk_len: u64, kind
 }
 
 /// Applies one PNG chunk (other than IEND) to `c`.
+@overflow(wrap)
 priv fn png_apply_chunk(mut c: PngChunks, data: [u8], pos: u64) -> () fails { jxl.Error } {
     let chunk_len: u64 = be32(data, pos).to_u64()
     let chunk_start: u64 = pos + 8
@@ -702,6 +720,7 @@ priv fn png_apply_chunk(mut c: PngChunks, data: [u8], pos: u64) -> () fails { jx
     }
 }
 
+@overflow(wrap)
 priv fn png_read_chunks(data: [u8]) -> PngChunks fails { jxl.Error } {
     let chunks: PngChunks = PngChunks {}
     let pos: u64 = 8
@@ -720,6 +739,7 @@ priv fn png_read_chunks(data: [u8]) -> PngChunks fails { jxl.Error } {
 /// grayscale keeps its bit depth), interlaced (Adam7) and non-interlaced, tRNS transparency,
 /// and iCCP/sRGB/gAMA/cHRM/eXIf/tEXt metadata.
 /// Inflates and unfilters the PNG IDAT stream into the full-size raw sample buffer.
+@overflow(wrap)
 priv fn png_decode_raw(chunks: PngChunks, raw_channels: u64, full_stride: u64) -> Vec<u8> fails { jxl.Error } {
     let width: u64 = chunks.width
     let height: u64 = chunks.height
@@ -756,6 +776,7 @@ priv fn png_decode_raw(chunks: PngChunks, raw_channels: u64, full_stride: u64) -
 
 /// Builds the colour encoding described by the PNG chunks (iCCP/sRGB/gAMA/cHRM, else sRGB
 /// with relative intent and the white point/primaries matching the color type).
+@overflow(wrap)
 priv fn png_color_encoding(chunks: PngChunks, is_gray_out: bool) -> jxl.ColorEncoding fails { jxl.Error } {
     let color_info: u64 = chunks.color_info
     let intent_value: u32 = if color_info == 4 { chunks.srgb_intent } else { 1u32 }
@@ -796,6 +817,7 @@ priv fn png_make_input(chunks: PngChunks, channels: u64, move samples: Vec<u8>, 
 }
 
 /// Palette PNG: expands indices to 8-bit RGB (or RGBA with tRNS alpha).
+@overflow(wrap)
 priv fn png_build_palette_input(chunks: PngChunks, out: [u8], full_stride: u64, has_trns: bool, ce: jxl.ColorEncoding, color_from_file: bool) -> InputImage fails { jxl.Error } {
     let width: u64 = chunks.width
     let height: u64 = chunks.height
@@ -823,6 +845,7 @@ priv fn png_build_palette_input(chunks: PngChunks, out: [u8], full_stride: u64, 
 }
 
 /// 1/2/4-bit grayscale PNG: keeps its bit depth; tRNS adds a same-depth alpha channel.
+@overflow(wrap)
 priv fn png_build_subbyte_input(chunks: PngChunks, out: [u8], full_stride: u64, out_channels: u64, has_trns: bool, ce: jxl.ColorEncoding, color_from_file: bool) -> InputImage {
     let width: u64 = chunks.width
     let height: u64 = chunks.height
@@ -842,6 +865,7 @@ priv fn png_build_subbyte_input(chunks: PngChunks, out: [u8], full_stride: u64, 
 }
 
 /// 16-bit PNG (gray, gray+alpha, RGB or RGBA), with tRNS alpha for gray/RGB.
+@overflow(wrap)
 priv fn png_build_16_input(chunks: PngChunks, out: [u8], raw_channels: u64, out_channels: u64, has_trns: bool, ce: jxl.ColorEncoding, color_from_file: bool) -> InputImage {
     let width: u64 = chunks.width
     let height: u64 = chunks.height
@@ -878,6 +902,7 @@ priv fn png_build_16_input(chunks: PngChunks, out: [u8], raw_channels: u64, out_
 
 /// 8-bit PNG: returns the raw samples directly when there is no tRNS; otherwise inserts the
 /// tRNS alpha channel.
+@overflow(wrap)
 priv fn png_build_8_input(chunks: PngChunks, out: [u8], raw_channels: u64, out_channels: u64, has_trns: bool, ce: jxl.ColorEncoding, color_from_file: bool) -> InputImage {
     let width: u64 = chunks.width
     let height: u64 = chunks.height
@@ -915,6 +940,7 @@ priv fn png_build_8_input(chunks: PngChunks, out: [u8], raw_channels: u64, out_c
 /// Reads a PNG (or APNG, first frame): color types 0/2/3/4/6 at 1/2/4/8/16 bits (sub-byte
 /// grayscale keeps its bit depth), interlaced (Adam7) and non-interlaced, tRNS transparency,
 /// and iCCP/sRGB/gAMA/cHRM/eXIf/tEXt metadata.
+@overflow(wrap)
 pub fn read_png(data: [u8]) -> InputImage fails { jxl.Error } {
     if !is_png(data) { fail jxl.Error.InvalidSignature }
     let chunks: PngChunks = png_read_chunks(data)?
@@ -972,6 +998,7 @@ pub struct ResolvedHint {
 
 /// Turns parsed `-x` hints into resolved hints, reading `icc_pathname`/`exif`/`xmp`/`jumbf`
 /// files. Returns the offending flag spelling on a read failure (libjxl `Error parsing flag`).
+@overflow(wrap)
 pub fn resolve_dec_hints(options: blxl_cli.CjxlOptions) -> Result<Vec<ResolvedHint>, str> needs { std.sys.Fs } {
     let out: Vec<ResolvedHint> = Vec.with_capacity(options.dec_hints.len())
     for hint in options.dec_hints {
@@ -997,6 +1024,7 @@ pub fn resolve_dec_hints(options: blxl_cli.CjxlOptions) -> Result<Vec<ResolvedHi
 /// Applies resolved `-x` hints to a decoded image. Color hints are ignored when the input
 /// format already carried colour information (`color_from_file`), matching libjxl's
 /// `ApplyColorHints`; metadata hints apply regardless.
+@overflow(wrap)
 pub fn apply_dec_hints(move img: InputImage, hints: [ResolvedHint]) -> InputImage fails { jxl.Error } {
     let out: InputImage = img
     for h in hints {
@@ -1212,6 +1240,7 @@ test "read png 16-bit gray+alpha encodes and decodes losslessly" {
 /// Builds a non-interlaced PNG with packed sub-byte samples (`rows` holds `stride * height`
 /// unfiltered bytes, filter type 0) and an optional PLTE chunk.
 // bandage-ignore-next-line test-only-definition -- fixture builder used by the sub-byte PNG tests
+@overflow(wrap)
 priv fn png_packed_bytes(width: u64, height: u64, bit_depth: u8, color_type: u8, palette: [u8], rows: [u8]) -> Vec<u8> {
     let stride: u64 = (width * bit_depth.to_u64() + 7) / 8
     let raw: Vec<u8> = Vec.with_capacity((stride + 1) * height)
@@ -1332,6 +1361,7 @@ test "4-bit palette png encodes and decodes losslessly" {
 
 /// Byte buffer for building PNG chunks in tests.
 // bandage-ignore-next-line test-only-definition -- fixture builder used by the PNG tests
+@overflow(wrap)
 priv fn png_fixture_start(mut out: std.bytes.Bytes) {
     out.push_bytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 }
@@ -1466,6 +1496,7 @@ test "read png iCCP and tEXt XMP chunks" {
 
 /// Builds a 1x1 8-bit RGB PNG carrying `extra` chunks between IHDR and IDAT.
 // bandage-ignore-next-line test-only-definition -- fixture builder used by the PNG color-chunk test
+@overflow(wrap)
 priv fn png_one_pixel_with_chunks(extra: [u8]) -> Vec<u8> {
     let ihdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(13)
     push_u32_be(mut ihdr, 1)

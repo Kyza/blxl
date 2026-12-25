@@ -59,6 +59,7 @@ pub fn Passes.default() -> Passes {
     Passes { num_passes: 1, num_ds: 0, shift: Vec.new(), downsample: Vec.new(), last_pass: Vec.new() }
 }
 
+@overflow(wrap)
 pub fn read_passes(mut br: BitReader) -> Passes fails { Error } {
     let num_passes: u32 = read_u32_select(mut br, U32Coder.constant(1), U32Coder.constant(2), U32Coder.constant(3), U32Coder.bits_offset(3, 4))?
     if num_passes == 1 { return Passes { num_passes: 1, num_ds: 0, shift: Vec.new(), downsample: Vec.new(), last_pass: Vec.new() } }
@@ -79,6 +80,7 @@ pub fn read_passes(mut br: BitReader) -> Passes fails { Error } {
 }
 
 /// (min_shift, max_shift, is_end, is_start)
+@overflow(wrap)
 pub fn Passes.bracket(p: Passes, pass: u64) -> (u32, u32, bool, bool) {
     let min_shift: u32 = 3
     let is_start: bool = true
@@ -108,6 +110,7 @@ pub fn Passes.bracket(p: Passes, pass: u64) -> (u32, u32, bool, bool) {
     (0, 0, false, false)
 }
 
+@overflow(wrap)
 pub fn Passes.downsampling_bracket(p: Passes, pass: u64) -> (u64, u64) {
     let (min_shift, max_shift, is_end, _) = p.bracket(pass)
     if is_end && min_shift < max_shift {
@@ -119,6 +122,7 @@ pub fn Passes.downsampling_bracket(p: Passes, pass: u64) -> (u64, u64) {
 
 /// libjxl `Passes::GetDownsamplingTargetForCompletedPasses`: the intended downsampling ratio
 /// after `num_p` complete passes (1 = full resolution, 8 = DC only).
+@overflow(wrap)
 pub fn Passes.downsampling_target(p: Passes, num_p: u32) -> u32 {
     if num_p >= p.num_passes { return 1 }
     let retval: u32 = 8
@@ -137,6 +141,7 @@ pub fn Passes.downsampling_target(p: Passes, num_p: u32) -> u32 {
 /// libjxl's `kLastPasses` pause sequence: first the DC pause (0 complete passes, target 8),
 /// then each sorted `last_pass[i] + 1` pause point. Returns the first pause count whose
 /// target is `<= MAX`, or all passes if none qualifies.
+@overflow(wrap)
 pub fn passes_for_downsampling(p: Passes, max_downsampling: u32) -> u32 {
     if max_downsampling <= 1 { return p.num_passes }
     // libjxl's kLastPasses implies kDC: the pause after DC only has intended ratio 8.
@@ -240,6 +245,7 @@ pub fn RestorationFilter.default() -> RestorationFilter {
     }
 }
 
+@overflow(wrap)
 pub fn read_restoration_filter(mut br: BitReader, encoding: Encoding) -> RestorationFilter fails { Error } {
     let all_default: bool = read_bool(mut br)?
     if all_default { return RestorationFilter.default() }
@@ -357,6 +363,7 @@ pub struct FrameHeader {
 pub const H_SHIFT: [u64; 4] = [0, 1, 1, 0]
 pub const V_SHIFT: [u64; 4] = [0, 1, 0, 1]
 
+@overflow(wrap)
 pub fn compute_jpeg_shift(jpeg_upsampling: [u32; 3], shift_table: [u64; 4]) -> u32 {
     let m: u64 = 0
     for v in jpeg_upsampling {
@@ -366,6 +373,7 @@ pub fn compute_jpeg_shift(jpeg_upsampling: [u32; 3], shift_table: [u64; 4]) -> u
     m.to_u32()
 }
 
+@overflow(wrap)
 pub fn read_frame_header(mut br: BitReader, ctx: FrameHeaderContext) -> FrameHeader fails { Error } {
     br.jump_to_byte_boundary()?
     let all_default: bool = read_bool(mut br)?
@@ -507,6 +515,7 @@ pub fn read_frame_header(mut br: BitReader, ctx: FrameHeaderContext) -> FrameHea
     fh
 }
 
+@overflow(wrap)
 pub fn check_frame_header(fh: FrameHeader, ctx: FrameHeaderContext) -> () fails { Error } {
     if fh.width == 0 || fh.height == 0 {
         fail Error.InvalidImageSize
@@ -573,6 +582,7 @@ pub fn check_frame_header(fh: FrameHeader, ctx: FrameHeaderContext) -> () fails 
 }
 
 /// Applies the post-read adjustments (ec upsampling shift, x_qm_scale, preview flags).
+@overflow(wrap)
 pub fn postprocess_frame_header(mut fh: FrameHeader, ctx: FrameHeaderContext) -> () {
     for i in 0..fh.ec_upsampling.len() {
         let info: ExtraChannelInfo = ctx.extra_channel_info[i].clone()
@@ -603,6 +613,7 @@ pub fn FrameHeader.raw_hshift(fh: FrameHeader, c: u64) -> u64 {
     H_SHIFT[fh.jpeg_upsampling[c].to_u64()]
 }
 
+@overflow(wrap)
 pub fn FrameHeader.hshift(fh: FrameHeader, c: u64) -> u64 {
     fh.maxhs.to_u64() - fh.raw_hshift(c)
 }
@@ -611,6 +622,7 @@ pub fn FrameHeader.raw_vshift(fh: FrameHeader, c: u64) -> u64 {
     V_SHIFT[fh.jpeg_upsampling[c].to_u64()]
 }
 
+@overflow(wrap)
 pub fn FrameHeader.vshift(fh: FrameHeader, c: u64) -> u64 {
     fh.maxvs.to_u64() - fh.raw_vshift(c)
 }
@@ -623,19 +635,23 @@ pub fn FrameHeader.is_visible(fh: FrameHeader) -> bool {
     (fh.is_last || fh.duration > 0) && (fh.frame_type is .RegularFrame || fh.frame_type is .SkipProgressive)
 }
 
+@overflow(wrap)
 pub fn FrameHeader.log_group_dim(fh: FrameHeader) -> u64 {
     8 - 1 + fh.group_size_shift.to_u64()
 }
 
+@overflow(wrap)
 pub fn FrameHeader.group_dim(fh: FrameHeader) -> u64 {
     1u64 << fh.log_group_dim()
 }
 
+@overflow(wrap)
 pub fn FrameHeader.lf_group_dim(fh: FrameHeader) -> u64 {
     fh.group_dim() * BLOCK_DIM
 }
 
 /// Dimensions of the frame as coded, excluding padding pixels.
+@overflow(wrap)
 pub fn FrameHeader.size(fh: FrameHeader) -> (u64, u64) {
     let (w, h) = fh.size_upsampled()
     let ups: u64 = fh.upsampling.to_u64()
@@ -643,6 +659,7 @@ pub fn FrameHeader.size(fh: FrameHeader) -> (u64, u64) {
 }
 
 /// Dimensions of the frame in 8x8 blocks (coded size).
+@overflow(wrap)
 pub fn FrameHeader.size_blocks(fh: FrameHeader) -> (u64, u64) {
     let (w, h) = fh.size()
     let mh: u64 = fh.maxhs.to_u64()
@@ -653,6 +670,7 @@ pub fn FrameHeader.size_blocks(fh: FrameHeader) -> (u64, u64) {
 }
 
 /// Dimensions including padding pixels.
+@overflow(wrap)
 pub fn FrameHeader.size_padded(fh: FrameHeader) -> (u64, u64) {
     if fh.encoding is .Modular {
         fh.size()
@@ -663,33 +681,39 @@ pub fn FrameHeader.size_padded(fh: FrameHeader) -> (u64, u64) {
 }
 
 /// Dimensions after upsampling.
+@overflow(wrap)
 pub fn FrameHeader.size_upsampled(fh: FrameHeader) -> (u64, u64) {
     let d: u64 = 1u64 << (3 * fh.lf_level)
     ((fh.width.to_u64() + d - 1) / d, (fh.height.to_u64() + d - 1) / d)
 }
 
+@overflow(wrap)
 pub fn FrameHeader.size_groups(fh: FrameHeader) -> (u64, u64) {
     let (w, h) = fh.size()
     let gd: u64 = fh.group_dim()
     ((w + gd - 1) / gd, (h + gd - 1) / gd)
 }
 
+@overflow(wrap)
 pub fn FrameHeader.size_lf_groups(fh: FrameHeader) -> (u64, u64) {
     let (w, h) = fh.size_blocks()
     let gd: u64 = fh.group_dim()
     ((w + gd - 1) / gd, (h + gd - 1) / gd)
 }
 
+@overflow(wrap)
 pub fn FrameHeader.num_groups(fh: FrameHeader) -> u64 {
     let (a, b) = fh.size_groups()
     a * b
 }
 
+@overflow(wrap)
 pub fn FrameHeader.num_lf_groups(fh: FrameHeader) -> u64 {
     let (a, b) = fh.size_lf_groups()
     a * b
 }
 
+@overflow(wrap)
 pub fn FrameHeader.num_toc_entries(fh: FrameHeader) -> u64 {
     let num_groups: u64 = fh.num_groups()
     let num_dc_groups: u64 = fh.num_lf_groups()
@@ -699,6 +723,7 @@ pub fn FrameHeader.num_toc_entries(fh: FrameHeader) -> u64 {
 /// Dimensions of frame data after upsampling, in pixels.
 pub fn FrameHeader.is_visible_static(fh: FrameHeader) -> bool { fh.is_visible() }
 
+@overflow(wrap)
 pub fn FrameHeader.group_rect(fh: FrameHeader, group: u64) -> Rect {
     let (gx_n, gy_n) = fh.size_groups()
     let (dw, dh) = fh.size()
@@ -713,6 +738,7 @@ pub fn FrameHeader.group_rect(fh: FrameHeader, group: u64) -> Rect {
     Rect { origin_x: ox, origin_y: oy, width: w, height: h }
 }
 
+@overflow(wrap)
 pub fn FrameHeader.block_group_rect(fh: FrameHeader, group: u64) -> Rect {
     let (gx_n, gy_n) = fh.size_groups()
     let (dw, dh) = fh.size_blocks()
@@ -727,6 +753,7 @@ pub fn FrameHeader.block_group_rect(fh: FrameHeader, group: u64) -> Rect {
     Rect { origin_x: ox, origin_y: oy, width: w, height: h }
 }
 
+@overflow(wrap)
 pub fn FrameHeader.lf_group_rect(fh: FrameHeader, group: u64) -> Rect {
     let (gx_n, gy_n) = fh.size_lf_groups()
     let (dw, dh) = fh.size_blocks()
@@ -740,6 +767,7 @@ pub fn FrameHeader.lf_group_rect(fh: FrameHeader, group: u64) -> Rect {
     Rect { origin_x: ox, origin_y: oy, width: w, height: h }
 }
 
+@overflow(wrap)
 pub fn FrameHeader.needs_blending(fh: FrameHeader) -> bool {
     if !(fh.frame_type is .RegularFrame || fh.frame_type is .SkipProgressive) { return false }
     let replace_all: bool = (fh.blending_info.mode is .Replace)

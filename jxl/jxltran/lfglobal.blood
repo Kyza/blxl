@@ -9,6 +9,7 @@ pub const JXT_LF_DC_QUANT_WIRE_DEFAULT: [f32; 3] = [1.0f32 / 32.0f32, 1.0f32 / 4
 pub const JXT_LF_DC_QUANT_WIRE_MIN_POSITIVE: f32 = 1e-12f32
 
 /// Packs the 49-bit explicit LF dequant bundle: all_default=0 followed by three F16 values.
+@overflow(wrap)
 pub fn jxt_pack_lf_dc_quant_new_region49(wire: [f32; 3]) -> Vec<u8> {
     let bw: BitWriter = BitWriter.new()
     bw.write(0, 1)
@@ -20,6 +21,7 @@ pub fn jxt_pack_lf_dc_quant_new_region49(wire: [f32; 3]) -> Vec<u8> {
 }
 
 /// U32 selector fits check (reference U32SelectorFits).
+@overflow(wrap)
 pub fn jxt_u32_selector_fits(value: u32, d: U32Dist) -> bool {
     if d.kind == 0 { return value == d.val }
     if d.kind == 1 {
@@ -32,11 +34,13 @@ pub fn jxt_u32_selector_fits(value: u32, d: U32Dist) -> bool {
     diff < (1u64 << d.bits)
 }
 
+@overflow(wrap)
 pub fn jxt_u32_selector_total_bits(d: U32Dist) -> u64 {
     if d.kind == 0 { return 2 }
     2u64 + d.bits.to_u64()
 }
 
+@overflow(wrap)
 priv fn jxt_u32_write_at_selector(mut bw: BitWriter, value: u32, d: U32Dist, sel: u64) {
     bw.write(sel, 2)
     if d.kind == 0 { return }
@@ -49,6 +53,7 @@ priv fn jxt_u32_write_at_selector(mut bw: BitWriter, value: u32, d: U32Dist, sel
 
 /// Tries to pack (global_scale, quant_dc) so that the total bit-length change relative to
 /// `old_len_bits` is a multiple of 8. Returns None when no selector combination qualifies.
+@overflow(wrap)
 pub fn jxt_pack_quantizer_params_byte_aligned(global_scale: u32, quant_dc: u32, old_len_bits: u64) -> Option<(Vec<u8>, u64)> {
     let gs_dists: [U32Dist; 4] = [U32Dist.off(11, 1), U32Dist.off(11, 2049), U32Dist.off(12, 4097), U32Dist.off(16, 8193)]
     let qd_dists: [U32Dist; 4] = [U32Dist.imm(16), U32Dist.off(5, 1), U32Dist.off(8, 1), U32Dist.off(16, 1)]
@@ -82,6 +87,7 @@ pub fn jxt_pack_quantizer_params_byte_aligned(global_scale: u32, quant_dc: u32, 
 }
 
 /// Packs the quantizer bundle; returns (bytes, bit_len, tail_pad_bits).
+@overflow(wrap)
 pub fn jxt_pack_quantizer_params_bundle(global_scale: u32, quant_dc: u32, old_len_bits: u64) -> (Vec<u8>, u64, u64) {
     let aligned: Option<(Vec<u8>, u64)> = jxt_pack_quantizer_params_byte_aligned(global_scale, quant_dc, old_len_bits)
     if aligned is .Some(a) {
@@ -100,6 +106,7 @@ pub fn jxt_pack_quantizer_params_bundle(global_scale: u32, quant_dc: u32, old_le
 }
 
 /// `--lf-dc-quant-mul`.
+@overflow(wrap)
 pub fn jxt_apply_lf_dc_quant_mul(mut cs: JxtParsedCodestream, o: JxltranOptions, mul: [f32; 3]) -> bool needs { std.sys.Stdio } {
     for fi in 0..cs.frames.len() {
         if !jxt_frame_selected(o, fi) { continue }
@@ -221,6 +228,7 @@ pub fn jxt_apply_lf_dc_quant_mul(mut cs: JxtParsedCodestream, o: JxltranOptions,
 }
 
 /// `--lf-global-scale`.
+@overflow(wrap)
 pub fn jxt_apply_lf_global_scale(mut cs: JxtParsedCodestream, o: JxltranOptions, global_scale: u32) -> bool needs { std.sys.Stdio } {
     for fi in 0..cs.frames.len() {
         if !jxt_frame_selected(o, fi) { continue }
@@ -317,6 +325,7 @@ pub fn jxt_apply_lf_global_scale(mut cs: JxtParsedCodestream, o: JxltranOptions,
 }
 
 /// `--lf-global-chunk0-tail-trim-bytes`.
+@overflow(wrap)
 pub fn jxt_apply_lf_global_chunk0_tail_trim(mut cs: JxtParsedCodestream, fi: u64, trim_bytes: u8) -> bool needs { std.sys.Stdio } {
     if trim_bytes == 0 { return true }
     if fi >= cs.frames.len() {

@@ -32,6 +32,7 @@ priv fn pfm_is_whitespace(c: u8) -> bool {
     c == 32 || c == 9 || c == 10 || c == 13
 }
 
+@overflow(wrap)
 priv fn pfm_parse_header(bytes: [u8]) -> PfmHeader needs { std.sys.Stdio } fails { Error } {
     if bytes.len() < 2 { fail Error.InvalidSignature }
     let b0: u8 = bytes[0]
@@ -156,6 +157,7 @@ priv fn pfm_parse_header(bytes: [u8]) -> PfmHeader needs { std.sys.Stdio } fails
     PfmHeader { width: width, height: height, channels: channels, big_endian: big_endian, data_offset: pos }
 }
 
+@overflow(wrap)
 priv fn pfm_sample(bytes: [u8], o: u64, big_endian: bool) -> f32 {
     let raw: u32 = if big_endian {
         (bytes[o].to_u32() << 24) | (bytes[o + 1].to_u32() << 16) | (bytes[o + 2].to_u32() << 8) | bytes[o + 3].to_u32()
@@ -168,6 +170,7 @@ priv fn pfm_sample(bytes: [u8], o: u64, big_endian: bool) -> f32 {
 /// Parses a PFM file. Errors: `.InvalidSignature` for a bad magic, `.Unsupported` for a
 /// malformed header or a scale factor other than ±1.0, `.InvalidImageSize` for zero or
 /// oversized dimensions, `.OutOfBounds` for truncated pixel data.
+@overflow(wrap)
 pub fn parse_pfm(bytes: [u8]) -> PfmImage needs { std.sys.Stdio } fails { Error } {
     let h: PfmHeader = pfm_parse_header(bytes)?
     let samples: u64 = h.width.saturating_mul(h.height).saturating_mul(h.channels)
@@ -189,6 +192,7 @@ priv const PFM_CHUNK: u64 = 1048576
 
 /// Reads and parses a PFM file from the filesystem, streaming the pixel data in chunks so the
 /// whole file is never resident in memory.
+@overflow(wrap)
 pub fn read_pfm(path: str) -> PfmImage needs { std.sys.Fs, std.sys.Stdio } fails { Error, std.sys.IoError } {
     let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
     defer std.sys.Fs.close_quiet(move fd);

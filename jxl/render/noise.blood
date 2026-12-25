@@ -81,6 +81,7 @@ pub fn Xorshift128Plus.fill_u16_into(mut rng: Xorshift128Plus, mut dest: [u16]) 
 ///
 /// `dst_x0`/`dst_y0` are global frame pixel coordinates corresponding to the
 /// subregion origin in the group's noise buffer.
+@overflow(wrap)
 priv fn render_noise_subregion_channel(
     mut rng: Xorshift128Plus,
     mut raw: Vec<u16>,
@@ -142,6 +143,7 @@ priv fn noise_convolve_rows(raw: [u16], width: u64, height: u64, y0: u64, rows: 
 
 /// 5x5 noise convolution: `fma(sum_5x5, 0.16/65536, center * (-4.0/65536))`,
 /// with mirrored edges of radius 2. Writes `width * height` values into `out`.
+@overflow(wrap)
 pub fn convolve_noise_into(raw: [u16], width: u64, height: u64, mut out: Vec<f32>) {
     if width == 0 || height == 0 { return }
     // Sliding ring of horizontal sums for the last five raw rows.
@@ -152,8 +154,8 @@ pub fn convolve_noise_into(raw: [u16], width: u64, height: u64, mut out: Vec<f32
 }
 
 /// Writes convolution row `y` into `dst[out_row*width .. (out_row+1)*width]`.
-@overflow(wrap)
 @inline(always)
+@overflow(wrap)
 priv fn noise_fill_row(raw: [u16], ring: [i32], width: u64, y: u64, height: u64, mut dst: [f32], out_row: u64) {
     let c_sum: f32 = 0.16 / 65536.0
     let c_center: f32 = -4.0 / 65536.0
@@ -178,6 +180,7 @@ priv fn noise_fill_row(raw: [u16], ring: [i32], width: u64, y: u64, height: u64,
 
 /// Convolved noise plane for one channel, parallelized across row bands when the image is
 /// large enough.
+@overflow(wrap)
 pub fn convolve_noise_parallel(raw: [u16], width: u64, height: u64) -> Vec<f32> needs { std.tasks.Tasks } {
     let out: Vec<f32> = Vec.filled(width * height, 0.0)
     let workers: u64 = std.tasks.Tasks.width()
@@ -197,12 +200,14 @@ pub fn convolve_noise_parallel(raw: [u16], width: u64, height: u64) -> Vec<f32> 
 }
 
 /// Allocates and returns the convolved noise plane for one channel.
+@overflow(wrap)
 pub fn convolve_noise(raw: [u16], width: u64, height: u64) -> Vec<f32> {
     let out: Vec<f32> = Vec.filled(width * height, 0.0)
     convolve_noise_into(raw, width, height, mut out)
     out
 }
 
+@overflow(wrap)
 priv fn noise_lut_is_zero(noise: Noise) -> bool {
     for i in 0..8 {
         if noise.lut[i] != 0.0 { return false }
@@ -211,6 +216,7 @@ priv fn noise_lut_is_zero(noise: Noise) -> bool {
 }
 
 /// Noise strength lookup: `noise_strength(v)` from jxl-rs `AddNoiseStage`.
+@overflow(wrap)
 pub fn noise_strength(noise: Noise, v: f32) -> f32 {
     let scaled: f32 = (v * 6.0).max(0.0)
     let floor: f32 = scaled.floor()
@@ -227,6 +233,7 @@ pub fn noise_strength(noise: Noise, v: f32) -> f32 {
 
 /// Vector form of `noise_strength`, matching its scalar result for finite inputs.
 @inline(always)
+@overflow(wrap)
 priv fn noise_strength_x8(noise: Noise, v: simd<f32, 8>) -> simd<f32, 8> {
     let scaled: simd<f32, 8> = std.simd.f32x8.max(
         v * std.simd.f32x8.splat(6.0),
@@ -336,6 +343,7 @@ pub fn add_noise_rows(mut color: Vec<ImageF32>, rnd: Vec<ImageF32>, noise: Noise
 
 /// Adds convolved noise to channels 0..3 for every group of the frame
 /// (full-frame planes of size `upsampled_width x upsampled_height`).
+@overflow(wrap)
 pub fn add_noise_frame(
     mut channels: Vec<ImageF32>,
     upsampled_width: u64,

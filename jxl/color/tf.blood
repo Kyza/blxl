@@ -65,6 +65,7 @@ priv const TF_LOG2F_Q: [f32; 3] = [
 ]
 
 /// Computes `(p0 + p1 x + p2 x^2 + ...) / (q0 + q1 x + q2 x^2 + ...)` in f32.
+@overflow(wrap)
 priv fn tf_eval_rational_poly(x: f32, p: [f32], q: [f32]) -> f32 {
     let yp: f32 = p[p.len() - 1]
     let i: u64 = p.len() - 1
@@ -83,6 +84,7 @@ priv fn tf_eval_rational_poly(x: f32, p: [f32], q: [f32]) -> f32 {
 
 /// Same as `tf_eval_rational_poly` without fused multiply-add, matching libjxl builds
 /// where Highway `MulAdd` lowers to separate multiply and add.
+@overflow(wrap)
 priv fn tf_eval_rational_poly_soft(x: f32, p: [f32], q: [f32]) -> f32 {
     let yp: f32 = p[p.len() - 1]
     let i: u64 = p.len() - 1
@@ -100,6 +102,7 @@ priv fn tf_eval_rational_poly_soft(x: f32, p: [f32], q: [f32]) -> f32 {
 }
 
 /// Linear to sRGB transfer curve. Max error ~5e-7.
+@overflow(wrap)
 pub fn linear_to_srgb(x: f32) -> f32 {
     let a: f32 = x.abs()
     let y: f32 = if 0.0031308 > a {
@@ -111,6 +114,7 @@ pub fn linear_to_srgb(x: f32) -> f32 {
 }
 
 /// Linear to BT.709 transfer curve. Max error ~3e-7.
+@overflow(wrap)
 pub fn linear_to_bt709(x: f32) -> f32 {
     let low: f32 = x * 4.5
     let hi: f32 = tf_eval_rational_poly(x.max(0.0).sqrt(), TF_BT709_P, TF_BT709_Q)
@@ -119,6 +123,7 @@ pub fn linear_to_bt709(x: f32) -> f32 {
 
 /// Eight-lane `linear_to_srgb`; same operation order as the scalar path.
 @inline(always)
+@overflow(wrap)
 pub fn linear_to_srgb_x8(x: simd<f32, 8>) -> simd<f32, 8> {
     let a = std.simd.f32x8.abs(x)
     let sq = std.simd.f32x8.sqrt(a)
@@ -140,6 +145,7 @@ pub fn linear_to_srgb_x8(x: simd<f32, 8>) -> simd<f32, 8> {
 
 /// Eight-lane `linear_to_bt709`; same operation order as the scalar path.
 @inline(always)
+@overflow(wrap)
 pub fn linear_to_bt709_x8(x: simd<f32, 8>) -> simd<f32, 8> {
     let clamped = std.simd.f32x8.max(x, std.simd.f32x8.splat(0.0f32))
     let sq = std.simd.f32x8.sqrt(clamped)
@@ -160,6 +166,7 @@ pub fn linear_to_bt709_x8(x: simd<f32, 8>) -> simd<f32, 8> {
 
 /// Converts PQ signal to linear sample using the PQ EOTF, where linear 1.0 represents
 /// `intensity_target` display nits. f64 arithmetic internally.
+@overflow(wrap)
 pub fn pq_to_linear_precise(intensity_target: f32, mut samples: [f32]) -> () {
     let mult: f64 = 10000.0 / intensity_target.to_f64()
     for s in mut samples {
@@ -210,6 +217,7 @@ priv const TF_PQ_QLO: [f32; 5] = [
 /// polynomial on `x_scaled**0.25`, with the low polynomial selected below
 /// `x < 1e-4` (the libjxl v0.13.0 threshold; newer libjxl compares the scaled
 /// value against 1.2e-4 instead).
+@overflow(wrap)
 pub fn linear_to_pq(intensity_target: f32, x: f32) -> f32 {
     let a: f32 = x.abs()
     let x_scaled: f32 = a * (intensity_target * (1.0f32 / 10000.0f32))
@@ -223,6 +231,7 @@ pub fn linear_to_pq(intensity_target: f32, x: f32) -> f32 {
 }
 
 /// Linear-to-PQ using the non-FMA polynomial evaluation used by libjxl's CMS/tone path.
+@overflow(wrap)
 pub fn linear_to_pq_cms(intensity_target: f32, x: f32) -> f32 {
     let a: f32 = x.abs()
     let x_scaled: f32 = a * (intensity_target * (1.0f32 / 10000.0f32))
@@ -236,6 +245,7 @@ pub fn linear_to_pq_cms(intensity_target: f32, x: f32) -> f32 {
 }
 
 /// Standard sRGB encoded-to-linear transfer curve (sign symmetric).
+@overflow(wrap)
 pub fn srgb_to_linear(x: f32) -> f32 {
     let a: f64 = x.abs().to_f64()
     let y: f64 = if a <= 0.04045 {
@@ -247,6 +257,7 @@ pub fn srgb_to_linear(x: f32) -> f32 {
 }
 
 /// Standard BT.709 encoded-to-linear transfer curve.
+@overflow(wrap)
 pub fn bt709_to_linear(x: f32) -> f32 {
     let a: f64 = x.abs().to_f64()
     let y: f64 = if a <= 0.081 {
@@ -258,6 +269,7 @@ pub fn bt709_to_linear(x: f32) -> f32 {
 }
 
 /// Inverse gamma curve: linear = encoded^(1/g), zero below libjxl's 1e-5 threshold.
+@overflow(wrap)
 pub fn gamma_to_linear(x: f32, g: f32) -> f32 {
     if x <= 1e-5 {
         0.0
@@ -268,6 +280,7 @@ pub fn gamma_to_linear(x: f32, g: f32) -> f32 {
 
 /// Converts linear samples to PQ signal (OETF), where linear 1.0 represents
 /// `intensity_target` display nits. f64 arithmetic internally.
+@overflow(wrap)
 pub fn linear_to_pq_precise(intensity_target: f32, mut samples: [f32]) -> () {
     let mult: f64 = intensity_target.to_f64() * (1.0 / 10000.0)
     for s in mut samples {
@@ -283,6 +296,7 @@ pub fn linear_to_pq_precise(intensity_target: f32, mut samples: [f32]) -> () {
 
 /// Linear-to-PQ inverse matching libjxl `TF_PQ::DisplayFromEncoded` (rational polynomial,
 /// includes its approximation floor at zero).
+@overflow(wrap)
 pub fn pq_to_linear(intensity_target: f32, x: f32) -> f32 {
     let xpxx: f32 = x * x + x
     let magnitude: f32 = tf_eval_rational_poly_soft(xpxx, [2.62975656e-04f32, -6.23553089e-03f32, 7.38602301e-01f32, 2.64553172f32, 5.50034862e-01f32], [4.21350107e+02f32, -4.28736818e+02f32, 1.74364667e+02f32, -3.39078883e+01f32, 2.67718770f32])
@@ -297,6 +311,7 @@ pub fn hlg_system_gamma(intensity_display: f32) -> f32 {
 }
 
 /// Scalar `tf_fast_log2f` from jxl-rs `util/fast_math.rs`.
+@overflow(wrap)
 priv fn tf_fast_log2f(x: f32) -> f32 {
     let x_bits: i32 = x.to_bits().to_i32()
     let exp_bits: i32 = x_bits.wrapping_sub(0x3f2aaaab)
@@ -309,6 +324,7 @@ priv fn tf_fast_log2f(x: f32) -> f32 {
 }
 
 /// Scalar `tf_fast_pow2f` from jxl-rs `util/fast_math.rs`.
+@overflow(wrap)
 priv fn tf_fast_pow2f(x: f32) -> f32 {
     let x_floor: f32 = x.floor()
     let exp: f32 = std.f32.from_bits((x_floor.to_i32().wrapping_add(127)).to_u32() << 23)
@@ -332,6 +348,7 @@ priv fn tf_fast_powf(base: f32, exp: f32) -> f32 {
 }
 
 /// HLG OOTF from display-referred RGB to scene-referred RGB.
+@overflow(wrap)
 pub fn hlg_display_to_scene(intensity_display: f32, luminance_rgb: [f32; 3], rgb: [f32; 3]) -> [f32; 3] {
     let system_gamma: f32 = hlg_system_gamma(intensity_display)
     let exp: f32 = (1.0 - system_gamma) / system_gamma
@@ -344,6 +361,7 @@ pub fn hlg_display_to_scene(intensity_display: f32, luminance_rgb: [f32; 3], rgb
 
 /// HLG OOTF from scene-referred RGB to display-referred RGB (libjxl
 /// `HlgOOTF::FromSceneLight`), the inverse of `hlg_display_to_scene`.
+@overflow(wrap)
 pub fn hlg_scene_to_display(intensity_display: f32, luminance_rgb: [f32; 3], rgb: [f32; 3]) -> [f32; 3] {
     let system_gamma: f32 = hlg_system_gamma(intensity_display)
     let exponent: f32 = system_gamma - 1.0
@@ -357,6 +375,7 @@ pub fn hlg_scene_to_display(intensity_display: f32, luminance_rgb: [f32; 3], rgb
 }
 
 /// Converts scene-referred linear sample to HLG signal, clamped to `[-0.074, 1.1]`.
+@overflow(wrap)
 pub fn scene_to_hlg(x: f32) -> f32 {
     let a: f32 = x.abs()
     let y_small: f32 = (3.0 * a).sqrt()
@@ -371,6 +390,7 @@ pub fn scene_to_hlg(x: f32) -> f32 {
 }
 
 /// Converts HLG signal to scene-referred linear sample. Max error ~5e-6.
+@overflow(wrap)
 pub fn hlg_to_scene(x: f32) -> f32 {
     let a: f32 = x.abs()
     let y: f32 = if a <= 0.5 {
@@ -439,6 +459,7 @@ pub fn tf_apply(tf: Tf, r: f32, g: f32, b: f32) -> [f32; 3] {
 
 /// Applies a gamma transfer function to one linear sample.
 /// libjxl clamps negative linear values to 0 before the power; jxl-rs keeps the sign.
+@overflow(wrap)
 priv fn gamma_from_linear(x: f32, gamma: f32) -> f32 {
     if x <= 0.0 { 0.0 } else { x.pow(gamma) }
 }

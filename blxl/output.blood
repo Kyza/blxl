@@ -4,6 +4,7 @@ namespace blxl
 // The `.npy` layout follows libjxl `lib/extras/enc/npy.cc`
 // (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
 
+@overflow(wrap)
 pub fn push_u32_be(mut b: std.bytes.Bytes, v: u32) {
     b.push_byte((v >> 24).to_u8())
     b.push_byte((v >> 16).to_u8())
@@ -11,6 +12,7 @@ pub fn push_u32_be(mut b: std.bytes.Bytes, v: u32) {
     b.push_byte(v.to_u8())
 }
 
+@overflow(wrap)
 pub fn png_chunk(mut out: std.bytes.Bytes, ty: str, data: [u8]) {
     push_u32_be(mut out, data.len().to_u32())
     let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4 + data.len())
@@ -32,6 +34,7 @@ pub struct PngFrame {
 }
 
 /// Bytes per pixel for a PNG color type and bit depth.
+@overflow(wrap)
 pub fn png_bpp(color_type: u8, bit_depth: u8) -> u64 {
     let channels: u64 = if color_type == 0 {
         1
@@ -58,6 +61,7 @@ pub fn png_color_type(channels: u64) -> u8 {
     }
 }
 
+@overflow(wrap)
 priv fn png_predict(filter: u8, left: i32, up: i32, ul: i32) -> i32 {
     if filter == 0 {
         0
@@ -85,6 +89,7 @@ priv fn png_predict(filter: u8, left: i32, up: i32, ul: i32) -> i32 {
 /// Adaptive per-row PNG filtering: chooses the filter with the smallest sum of absolute
 /// signed residuals, like libpng's `png_write_find_filter` (filters 0..4, ties keep the
 /// lower filter number).
+@overflow(wrap)
 priv fn png_filter_rows(width: u64, height: u64, bpp: u64, pixels: [u8]) -> Vec<u8> {
     let row_len: u64 = width * bpp
     let raw: Vec<u8> = Vec.with_capacity((row_len + 1) * height)
@@ -134,6 +139,7 @@ priv fn png_maybe_srgb(c: jxl.ColorEncoding) -> bool {
             || (c.color_space is .RGB && c.primaries is .SRGB && c.white_point is .D65))
 }
 
+@overflow(wrap)
 priv fn png_chrm_standard(mut out: std.bytes.Bytes) {
     let data: [u32; 8] = [31270u32, 32900u32, 64000u32, 33000u32, 30000u32, 60000u32, 15000u32, 6000u32]
     let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
@@ -141,6 +147,7 @@ priv fn png_chrm_standard(mut out: std.bytes.Bytes) {
     png_chunk(mut out, "cHRM", scratch.view_of())
 }
 
+@overflow(wrap)
 priv fn png_chrm_for(c: jxl.ColorEncoding, mut out: std.bytes.Bytes) {
     if !(c.color_space is .RGB) { return }
     let wp: (f32, f32) = jxl.white_point_xy(c.white_point, c.white)
@@ -154,12 +161,14 @@ priv fn png_chrm_for(c: jxl.ColorEncoding, mut out: std.bytes.Bytes) {
     png_chunk(mut out, "cHRM", scratch.view_of())
 }
 
+@overflow(wrap)
 priv fn png_gama_value(mut out: std.bytes.Bytes, v: u32) {
     let scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4)
     push_u32_be(mut scratch, v)
     png_chunk(mut out, "gAMA", scratch.view_of())
 }
 
+@overflow(wrap)
 priv fn png_icc_chunk(mut out: std.bytes.Bytes, icc: [u8]) {
     if icc.len() == 0 { return }
     let compressed: Vec<u8> = std.compress.deflate.deflate_zlib_level(icc, 6)
@@ -180,6 +189,7 @@ priv fn png_cicp_for(c: jxl.ColorEncoding, mut out: std.bytes.Bytes) {
     }
 }
 
+@overflow(wrap)
 priv fn png_clli_for(c: jxl.ColorEncoding, intensity_target: f32, mut out: std.bytes.Bytes) {
     if !(c.tf.transfer_function is .PQ) { return }
     if intensity_target == 10000.0f32 { return }
@@ -190,6 +200,7 @@ priv fn png_clli_for(c: jxl.ColorEncoding, intensity_target: f32, mut out: std.b
     png_chunk(mut out, "cLLI", data.view_of())
 }
 
+@overflow(wrap)
 priv fn png_pad8(v: u64) -> str {
     let text: str = "${v}"
     let pad: str = ""
@@ -197,6 +208,7 @@ priv fn png_pad8(v: u64) -> str {
     "${pad}${text}"
 }
 
+@overflow(wrap)
 priv fn png_ztxt_raw_profile(mut out: std.bytes.Bytes, kind: str, data: [u8]) {
     if data.len() == 0 { return }
     let hex: str = "0123456789abcdef"
@@ -220,6 +232,7 @@ priv fn png_ztxt_raw_profile(mut out: std.bytes.Bytes, kind: str, data: [u8]) {
     png_chunk(mut out, "zTXt", chunk.view_of())
 }
 
+@overflow(wrap)
 priv fn png_exif_for_text(exif: [u8]) -> Vec<u8> {
     if exif.len() == 0 { return Vec.new() }
     let has_sig: bool = exif.len() >= 6
@@ -238,6 +251,7 @@ priv fn png_exif_for_text(exif: [u8]) -> Vec<u8> {
 
 /// Writes the PNG signature, IHDR and ancillary chunks (colour profile, cLLI, text) up to
 /// the point where animation chunks / IDAT follow.
+@overflow(wrap)
 pub fn png_write_headers(
     mut out: std.bytes.Bytes,
     width: u64,
@@ -298,6 +312,7 @@ pub fn png_write_headers(
     png_ztxt_raw_profile(mut out, "xmp", xmp)
 }
 
+@overflow(wrap)
 priv fn png_bytes_typed(width: u64, height: u64, bit_depth: u8, color_type: u8, pixel_bytes: [u8], bytes_per_pixel: u64) -> Vec<u8> {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pixel_bytes.len() + 128)
     png_write_headers(mut out, width, height, bit_depth, color_type, .None, [], 255.0f32, [], [])
@@ -309,6 +324,7 @@ priv fn png_bytes_typed(width: u64, height: u64, bit_depth: u8, color_type: u8, 
 
 /// Encodes a single PNG with libjxl-compatible ancillary chunks. `color_encoding` is None
 /// when the embedded ICC is the primary colour profile (only iCCP is written then).
+@overflow(wrap)
 pub fn png_encode_single(
     width: u64,
     height: u64,
@@ -331,6 +347,7 @@ pub fn png_encode_single(
 }
 
 /// Encodes an APNG (or a normal PNG when there is one frame).
+@overflow(wrap)
 pub fn png_encode_animated(
     frames: Vec<PngFrame>,
     bit_depth: u8,
@@ -417,6 +434,7 @@ pub fn png_bytes_gray_alpha16(width: u64, height: u64, ga: [u8]) -> Vec<u8> {
 }
 
 /// 8-bit grayscale PGM (P5).
+@overflow(wrap)
 pub fn pgm_bytes(width: u64, height: u64, gray: [u8]) -> Vec<u8> {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32 + gray.len())
     b.push_str("P5\n${width} ${height}\n255\n")
@@ -425,6 +443,7 @@ pub fn pgm_bytes(width: u64, height: u64, gray: [u8]) -> Vec<u8> {
 }
 
 /// 8-bit RGB PPM (P6).
+@overflow(wrap)
 pub fn ppm_bytes(width: u64, height: u64, rgb: [u8]) -> Vec<u8> {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32 + rgb.len())
     b.push_str("P6\n${width} ${height}\n255\n")
@@ -443,6 +462,7 @@ pub fn png_bytes_gray_alpha(width: u64, height: u64, ga: [u8]) -> Vec<u8> {
 }
 
 /// Grayscale+alpha byte stream to tightly packed gray.
+@overflow(wrap)
 pub fn gray_from_gray_alpha(ga: [u8]) -> Vec<u8> {
     let n: u64 = ga.len() / 2
     let out: Vec<u8> = Vec.with_capacity(n)
@@ -453,6 +473,7 @@ pub fn gray_from_gray_alpha(ga: [u8]) -> Vec<u8> {
 }
 
 /// RGBA byte stream to tightly packed RGB.
+@overflow(wrap)
 pub fn rgb_from_rgba(rgba: [u8]) -> Vec<u8> {
     let n: u64 = rgba.len() / 4
     let out: Vec<u8> = Vec.with_capacity(n * 3)
@@ -465,6 +486,7 @@ pub fn rgb_from_rgba(rgba: [u8]) -> Vec<u8> {
 }
 
 /// NumPy v1.0 header matching libjxl `WriteNPYHeader`: shape (frames, ysize, xsize, channels).
+@overflow(wrap)
 pub fn npy_header(xsize: u64, ysize: u64, num_channels: u64, num_frames: u64) -> Vec<u8> {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
     b.push_bytes([0x93, 'N', 'U', 'M', 'P', 'Y', 0x01, 0x00])
@@ -477,6 +499,7 @@ pub fn npy_header(xsize: u64, ysize: u64, num_channels: u64, num_frames: u64) ->
 }
 
 /// NumPy float32 4D array: frames, ysize, xsize, channels (interleaved, row-major).
+@overflow(wrap)
 pub fn npy_bytes_f32(xsize: u64, ysize: u64, num_channels: u64, num_frames: u64, data: [f32]) -> Vec<u8> {
     let hdr: Vec<u8> = npy_header(xsize, ysize, num_channels, num_frames)
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hdr.len() + data.len() * 4)
@@ -516,6 +539,7 @@ pub fn f32_to_le_bytes_into(mut dst: [u8], data: [f32], start: u64, n: u64) -> u
 
 /// Writes a NumPy float32 4D array to `path` in bounded chunks, so the whole `.npy`
 /// payload never needs a second full-frame buffer.
+@overflow(wrap)
 pub fn write_npy_f32(path: str, xsize: u64, ysize: u64, num_channels: u64, num_frames: u64, data: [f32]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
     let hdr: Vec<u8> = npy_header(xsize, ysize, num_channels, num_frames)
     let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
@@ -590,6 +614,7 @@ test "rgb_from_rgba drops alpha" {
 }
 
 /// Generic PNM (P5 for 1 channel, P6 for 3 channels) with 8-bit samples.
+@overflow(wrap)
 pub fn pnm_bytes_8(width: u64, height: u64, channels: u64, maxval: u64, data: [u8]) -> Vec<u8> {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32 + data.len())
     let magic: str = if channels == 1 { "P5" } else { "P6" }
@@ -599,6 +624,7 @@ pub fn pnm_bytes_8(width: u64, height: u64, channels: u64, maxval: u64, data: [u
 }
 
 /// Generic PNM (P5 for 1 channel, P6 for 3 channels) with 16-bit big-endian samples.
+@overflow(wrap)
 pub fn pnm_bytes_16(width: u64, height: u64, channels: u64, maxval: u64, data_be: [u8]) -> Vec<u8> {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32 + data_be.len())
     let magic: str = if channels == 1 { "P5" } else { "P6" }
@@ -609,6 +635,7 @@ pub fn pnm_bytes_16(width: u64, height: u64, channels: u64, maxval: u64, data_be
 
 /// PAM (P7) writer, with optional additional `TUPLTYPE` header lines (already including
 /// the trailing newline of each line) for extra channels appended after the color channels.
+@overflow(wrap)
 pub fn pam_bytes_extra(width: u64, height: u64, depth: u64, maxval: u64, tupltype: str, extra_tupltypes: str, data: [u8]) -> Vec<u8> {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128 + data.len())
     b.push_str("P7\nWIDTH ${width}\nHEIGHT ${height}\nDEPTH ${depth}\nMAXVAL ${maxval}\nTUPLTYPE ${tupltype}\n")
@@ -619,6 +646,7 @@ pub fn pam_bytes_extra(width: u64, height: u64, depth: u64, maxval: u64, tupltyp
 }
 
 /// Converts frame `f` of the image to 8-bit samples using the blue-noise dither.
+@overflow(wrap)
 pub fn to_u8_dithered_frame(img: jxl.DecodedImageF32, f: u64) -> Vec<u8> {
     let (w, h) = jxl.frame_dimensions(img, f)
     let off: u64 = jxl.frame_data_offset(img, f)
@@ -640,6 +668,7 @@ pub fn to_u8_dithered(img: jxl.DecodedImageF32) -> Vec<u8> {
 }
 
 /// Converts frame `f` to big-endian u16 samples at `maxval` (round ties even, clamped).
+@overflow(wrap)
 pub fn to_u16_be_frame(img: jxl.DecodedImageF32, maxval: u32, f: u64) -> Vec<u8> {
     let (w, h) = jxl.frame_dimensions(img, f)
     let off: u64 = jxl.frame_data_offset(img, f)
@@ -674,6 +703,7 @@ test "pam header" {
 }
 
 // bandage-ignore-next-line test-only-definition -- PNG chunk parser shared by output tests
+@overflow(wrap)
 priv fn test_png_chunk_types(data: [u8]) -> str {
     let out: str = ""
     let pos: u64 = 8
@@ -689,6 +719,7 @@ priv fn test_png_chunk_types(data: [u8]) -> str {
 }
 
 // bandage-ignore-next-line test-only-definition -- PNG chunk parser shared by output tests
+@overflow(wrap)
 priv fn test_png_first_chunk(data: [u8], kind: str) -> Vec<u8> {
     let out: Vec<u8> = Vec.new()
     let pos: u64 = 8

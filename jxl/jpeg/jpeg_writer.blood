@@ -26,6 +26,7 @@ priv fn jbw_emit_byte(mut w: JpegBitWriter, byte: u8) {
 }
 
 /// Writes the low `nbits` bits of `bits`, most significant bit first.
+@overflow(wrap)
 pub fn JpegBitWriter.write_bits(mut w: JpegBitWriter, bits: u64, nbits: u32) {
     if nbits == 0 { return }
     if nbits > 56 {
@@ -52,6 +53,7 @@ pub fn JpegBitWriter.write_bits(mut w: JpegBitWriter, bits: u64, nbits: u32) {
 /// Pads the current byte with `padding_bits` (or 1-bits when no padding bits are stored),
 /// consuming `pos` of the stored padding bits. Returns the new padding position, or -1 on
 /// malformed padding.
+@overflow(wrap)
 priv fn jbw_jump_to_byte_boundary(mut w: JpegBitWriter, pad_bits: [u8], pos0: u64) -> i64 {
     let n_bits: u32 = (8 - (w.bit_count & 7)) & 7
     if n_bits == 0 { return pos0.to_i64() }
@@ -90,6 +92,7 @@ pub fn JpegHuffmanTable.new() -> JpegHuffmanTable {
 }
 
 /// `BuildHuffmanCodeTable` in `dec_jpeg_data_writer.cc`.
+@overflow(wrap)
 priv fn build_huffman_code_table(huff: JPEGHuffmanCode, mut table: JpegHuffmanTable) -> bool {
     let huff_code: [i32; 256] = [0; 256]
     let huff_size: [u32; 257] = [0; 257]
@@ -139,6 +142,7 @@ pub fn DctCodingState.new() -> DctCodingState {
 }
 
 /// Flushes buffered EOB run and refinement bits (`Flush` in `dec_jpeg_data_writer.cc`).
+@overflow(wrap)
 priv fn flush_coding_state(mut s: DctCodingState, mut bw: JpegBitWriter, ac_tables: Vec<JpegHuffmanTable>) {
     if s.eob_run > 0 {
         let nbits: u32 = floor_log2_u32(s.eob_run)
@@ -158,6 +162,7 @@ priv fn flush_coding_state(mut s: DctCodingState, mut bw: JpegBitWriter, ac_tabl
 }
 
 /// Buffers an end-of-band event and optional refinement bits (`BufferEndOfBand`).
+@overflow(wrap)
 priv fn buffer_end_of_band(mut s: DctCodingState, ac_idx: u64, new_bits: [u8], mut bw: JpegBitWriter, ac_tables: Vec<JpegHuffmanTable>) {
     if s.eob_run == 0 {
         s.cur_ac_idx = ac_idx
@@ -173,6 +178,7 @@ priv fn buffer_end_of_band(mut s: DctCodingState, ac_idx: u64, new_bits: [u8], m
 
 /// Sequential (baseline) 8x8 block encoder (`EncodeDCTBlockSequential`).
 /// Returns the updated DC predictor.
+@overflow(wrap)
 priv fn encode_dct_block_sequential(coeffs: [i16], dc_huff: JpegHuffmanTable, ac_huff: JpegHuffmanTable, num_zero_runs: u32, last_dc_in: i32, mut bw: JpegBitWriter) -> i32 {
     let temp2_dc: i32 = coeffs[0].to_i32()
     let mut_temp: i32 = temp2_dc - last_dc_in
@@ -235,6 +241,7 @@ priv fn encode_dct_block_sequential(coeffs: [i16], dc_huff: JpegHuffmanTable, ac
 
 /// First-pass progressive block encoder (`EncodeDCTBlockProgressive`).
 /// Returns `(ok, updated DC predictor)`.
+@overflow(wrap)
 priv fn encode_dct_block_progressive(coeffs: [i16], dc_huff: JpegHuffmanTable, ac_huff: JpegHuffmanTable, Ss_in: u32, Se: u32, Al: u32, num_zero_runs: u32, mut coding: DctCodingState, last_dc_in: i32, mut bw: JpegBitWriter, ac_tables: Vec<JpegHuffmanTable>, ac_idx: u64) -> (bool, i32) {
     let Ss: u32 = Ss_in
     let eob_run_allowed: bool = Ss > 0
@@ -313,6 +320,7 @@ priv fn encode_dct_block_progressive(coeffs: [i16], dc_huff: JpegHuffmanTable, a
 }
 
 /// Successive-approximation refinement block encoder (`EncodeRefinementBits`).
+@overflow(wrap)
 priv fn encode_refinement_bits(coeffs: [i16], ac_huff: JpegHuffmanTable, Ss_in: u32, Se: u32, Al: u32, mut coding: DctCodingState, mut bw: JpegBitWriter, ac_tables: Vec<JpegHuffmanTable>, ac_idx: u64) {
     let Ss: u32 = Ss_in
     let eob_run_allowed: bool = Ss > 0
@@ -391,6 +399,7 @@ pub fn JpegSerializationState.new() -> JpegSerializationState {
     JpegSerializationState {}
 }
 
+@overflow(wrap)
 priv fn encode_sof(jpg: JPEGData, marker: u8, mut st: JpegSerializationState) -> bool {
     if marker <= 0xC2 { st.is_progressive = marker == 0xC2 }
     let n_comps: u64 = jpg.components.len()
@@ -416,6 +425,7 @@ priv fn encode_sof(jpg: JPEGData, marker: u8, mut st: JpegSerializationState) ->
     true
 }
 
+@overflow(wrap)
 priv fn encode_sos(jpg: JPEGData, scan: JPEGScanInfo, mut st: JpegSerializationState) -> bool {
     let n_scans: u64 = scan.num_components.to_u64()
     let marker_len: u64 = 6 + 2 * n_scans
@@ -437,6 +447,7 @@ priv fn encode_sos(jpg: JPEGData, scan: JPEGScanInfo, mut st: JpegSerializationS
     true
 }
 
+@overflow(wrap)
 priv fn encode_dht(jpg: JPEGData, mut st: JpegSerializationState) -> bool {
     let marker_len: u64 = 2
     for i in st.dht_index..jpg.huffman_code.len() {
@@ -489,6 +500,7 @@ priv fn encode_dht(jpg: JPEGData, mut st: JpegSerializationState) -> bool {
     true
 }
 
+@overflow(wrap)
 priv fn encode_dqt(jpg: JPEGData, mut st: JpegSerializationState) -> bool {
     let marker_len: u64 = 2
     for i in st.dqt_index..jpg.quant.len() {
@@ -519,6 +531,7 @@ priv fn encode_dqt(jpg: JPEGData, mut st: JpegSerializationState) -> bool {
     true
 }
 
+@overflow(wrap)
 priv fn encode_dri(jpg: JPEGData, mut st: JpegSerializationState) {
     st.seen_dri_marker = true
     st.out.push(0xFF)
@@ -530,6 +543,7 @@ priv fn encode_dri(jpg: JPEGData, mut st: JpegSerializationState) {
 }
 
 /// Encodes one scan (SOS header + entropy-coded MCUs + any restart markers).
+@overflow(wrap)
 priv fn encode_scan(jpg: JPEGData, scan_idx: u64, mut st: JpegSerializationState) -> bool {
     let scan: JPEGScanInfo = jpg.scan_info[scan_idx]
     if !encode_sos(jpg, scan, mut st) { return false }
@@ -634,6 +648,7 @@ priv fn encode_scan(jpg: JPEGData, scan_idx: u64, mut st: JpegSerializationState
 
 /// Serializes a `JPEGData` into a complete JPEG bytestream.
 /// Port of libjxl `jpeg::WriteJpeg` (lib/jxl/jpeg/dec_jpeg_data_writer.cc).
+@overflow(wrap)
 pub fn write_jpeg(jpg: JPEGData) -> Vec<u8> fails { Error } {
     if jpg.marker_order.len() == 0 { fail Error.InvalidBox }
     let st: JpegSerializationState = JpegSerializationState.new()

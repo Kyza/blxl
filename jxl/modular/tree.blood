@@ -54,6 +54,7 @@ pub struct PrunedTree {
 /// Builds the flattened BFS traversal arrays for `Tree.walk` (jxl-rs `flat_tree.rs`).
 /// A split node stores its own condition plus its children's conditions; leaf children are
 /// queued twice so both child slots resolve to the leaf.
+@overflow(wrap)
 pub fn build_flat_tree(tree: [TreeNode]) -> (Vec<[u8; 3]>, Vec<[i32; 3]>, Vec<u32>) {
     let properties: Vec<[u8; 3]> = Vec.with_capacity(tree.len())
     let splitvals: Vec<[i32; 3]> = Vec.with_capacity(tree.len())
@@ -113,11 +114,13 @@ pub fn TreeNode.default() -> TreeNode {
 }
 
 @inline(always)
+@overflow(wrap)
 pub fn Tree.walk(t: Tree, properties: [i32]) -> TreeNode {
     walk_flat(t.nodes.view_of(), t.flat_properties.view_of(), t.flat_splitvals.view_of(), t.flat_targets.view_of(), properties)
 }
 
 /// Validates that no split is on an empty property range.
+@overflow(wrap)
 pub fn validate_tree(tree: [TreeNode], num_properties: u64, level5_limits: bool) -> () fails { Error } {
     if tree.len() == 0 { return }
     let max_depth: u64 = if level5_limits { 64 } else { 2048 }
@@ -218,6 +221,7 @@ pub fn validate_tree(tree: [TreeNode], num_properties: u64, level5_limits: bool)
 }
 
 /// Reads a MA tree from the bitstream (both its structure and its histograms).
+@overflow(wrap)
 pub fn read_tree(mut br: BitReader, size_limit: u64, level5_limits: bool, mut lz77_scratch: Vec<u32>) -> Tree fails { Error } {
     let tree_histograms: Histograms = Histograms.decode(NUM_TREE_CONTEXTS, mut br, true, mut lz77_scratch)?
     let tree_reader: SymbolReader = SymbolReader.new(tree_histograms, mut br, .None, mut lz77_scratch)?
@@ -267,6 +271,7 @@ pub fn read_tree(mut br: BitReader, size_limit: u64, level5_limits: bool, mut lz
 }
 
 /// True if the tree splits on the weighted-predictor property or has a Weighted leaf.
+@overflow(wrap)
 priv fn nodes_need_weighted_predictor(nodes: [TreeNode]) -> bool {
     for node in nodes {
         match node {
@@ -290,6 +295,7 @@ pub fn tree_needs_weighted_predictor(t: Tree) -> bool {
 /// `property_buffer` has 256 entries: [0] channel, [1] stream, [2] y, [3] x, [4..16] neighbours and
 /// gradients, [16..] reference properties.
 @inline(always)
+@overflow(wrap)
 pub fn compute_properties(data: PredictionData, mut wp_state: WeightedPredictorState, has_wp: bool, x: u64, y: u64, references: [i32], num_ref_props: u64, mut property_buffer: [i32; 256]) -> i64 {
     property_buffer[2] = y.to_i32()
     property_buffer[3] = x.to_i32()
@@ -320,6 +326,7 @@ pub fn compute_properties(data: PredictionData, mut wp_state: WeightedPredictorS
 
 /// Applies a walked leaf (or the default result for a Split) to produce the prediction.
 @inline(always)
+@overflow(wrap)
 priv fn leaf_prediction(leaf: TreeNode, data: PredictionData, wp_pred: i64) -> PredictionResult {
     match leaf {
         .Leaf { predictor, offset, multiplier, id } => {
@@ -332,6 +339,7 @@ priv fn leaf_prediction(leaf: TreeNode, data: PredictionData, wp_pred: i64) -> P
 
 /// Predicts one pixel via the tree; returns guess/multiplier/context.
 @inline(always)
+@overflow(wrap)
 pub fn tree_predict(tree: Tree, data: PredictionData, mut wp_state: WeightedPredictorState, has_wp: bool, x: u64, y: u64, references: [i32], num_ref_props: u64, mut property_buffer: [i32; 256]) -> PredictionResult {
     let wp_pred: i64 = compute_properties(data, mut wp_state, has_wp, x, y, references, num_ref_props, mut property_buffer)
     let leaf: TreeNode = tree.walk(property_buffer[0..256])
@@ -359,6 +367,7 @@ priv fn resolve_static(tree: [TreeNode], idx_in: u64, channel: i32, stream: i32)
 
 /// Prunes splits on the channel and stream properties for this channel and remaps leaf ids to
 /// histogram cluster ids. Fills `fast_props`/`fast_lut` for the remaining dynamic properties.
+@overflow(wrap)
 pub fn prune_tree(tree: Tree, channel: u64, stream: u64) -> PrunedTree {
     let chan: i32 = channel.to_i32()
     let strm: i32 = stream.to_i32()
@@ -477,6 +486,7 @@ pub fn pruned_tree_needs_weighted_predictor(t: PrunedTree) -> bool {
     nodes_need_weighted_predictor(t.nodes)
 }
 
+@overflow(wrap)
 pub fn PrunedTree.uses_reference_properties(t: PrunedTree) -> bool {
     for node in t.nodes {
         match node {
@@ -489,6 +499,7 @@ pub fn PrunedTree.uses_reference_properties(t: PrunedTree) -> bool {
 
 /// Walks a flattened tree (BFS arrays) for `properties`.
 @inline(always)
+@overflow(wrap)
 pub fn walk_flat(nodes: [TreeNode], props: [[u8; 3]], vals: [[i32; 3]], targets: [u32], properties: [i32]) -> TreeNode {
     let idx: u64 = 0
     loop {
@@ -512,6 +523,7 @@ pub fn walk_flat(nodes: [TreeNode], props: [[u8; 3]], vals: [[i32; 3]], targets:
 /// Predicts one pixel with a pruned tree; `mode` 0 = single leaf, 1 = single-property LUT,
 /// 2 = flat walk.
 @inline(always)
+@overflow(wrap)
 pub fn predict_pruned(t: PrunedTree, data: PredictionData, mut wp_state: WeightedPredictorState, needs_wp: bool, x: u64, y: u64, references: [i32], num_ref_props: u64, mut property_buffer: [i32; 256], mode: u64) -> PredictionResult {
     let wp_pred: i64 = 0
     let leaf_idx: u64 = 0

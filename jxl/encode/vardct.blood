@@ -161,6 +161,7 @@ priv fn tiny_clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
 }
 
 
+@overflow(wrap)
 priv fn tiny_div_ceil(a: u64, b: u64) -> u64 {
     if a == 0 { 0 } else { (a - 1) / b + 1 }
 }
@@ -170,6 +171,7 @@ priv fn tiny_min_u64(a: u64, b: u64) -> u64 {
 }
 
 
+@overflow(wrap)
 priv fn tiny_clamped_gradient_i32(top: i32, left: i32, topleft: i32) -> i32 {
     let mn: i32 = if top < left { top } else { left }
     let mx: i32 = if top > left { top } else { left }
@@ -190,6 +192,7 @@ priv struct TinyDistanceParams {
     epf_iters: u32,
 }
 
+@overflow(wrap)
 priv fn tiny_quant_dc(distance: f32) -> f32 {
     let effective: f32 = 2.9 * (distance / 2.9).pow(0.57)
     let eff: f32 = tiny_clamp_f32(effective, 0.5 * distance, distance)
@@ -197,6 +200,7 @@ priv fn tiny_quant_dc(distance: f32) -> f32 {
     if v < 50.0 { v } else { 50.0 }
 }
 
+@overflow(wrap)
 priv fn tiny_distance_params(distance: f32) -> TinyDistanceParams {
     let quant_dc_f: f32 = tiny_quant_dc(distance)
     let scale_raw: f32 = 65536.0 * 0.8 / (distance * 5.0)
@@ -246,6 +250,7 @@ priv fn vardct_effort_quant_field(effort: u64) -> u8 {
 /// libjxl `SpeedTier` for an effort value (`JxlEncoderFrameSettingsSetOption` sets
 /// `speed_tier = 10 - effort`): effort 1 -> kLightning (9), effort 7 -> kSquirrel (3),
 /// effort 10 -> kGlacier (0).
+@overflow(wrap)
 priv fn vardct_speed_tier(effort: u64) -> i64 {
     10 - effort.to_i64()
 }
@@ -261,6 +266,7 @@ priv fn vardct_effort_use_aq(effort: u64) -> bool { effort >= 7 }
 /// EPF thresholds are 0.7/1.5/4.0; gaborish is on when `speed_tier <= kHare` (effort >= 5),
 /// `faster_decoding < 4` and `distance > 0.5`. Explicit `epf`/`gaborish` override the
 /// defaults.
+@overflow(wrap)
 priv fn vardct_loop_filter(distance: f32, effort: u64, epf: i64, gaborish: i64, faster_decoding: u64) -> (u32, bool) {
     let speed_tier: i64 = vardct_speed_tier(effort)
     let gab_default: bool = speed_tier <= 5 && faster_decoding < 4 && distance > 0.5
@@ -301,6 +307,7 @@ priv fn tiny_qw_interpolate(scaled_pos: f32, bands: [f32], log_ratios: [f64]) ->
 }
 
 /// Returns the inverse of the dequant table (the matrix QuantizeBlockAC multiplies by).
+@overflow(wrap)
 priv fn tiny_get_quant_weights(rows: u64, cols: u64, params: [[f32; 17]; 3], num_bands: u64) -> Vec<f32> {
     let bands_all: [[f32; 17]; 3] = [[0.0; 17], [0.0; 17], [0.0; 17]]
     let log_ratios_all: [[f64; 17]; 3] = [[0.0; 17], [0.0; 17], [0.0; 17]]
@@ -358,6 +365,7 @@ priv fn tiny_qm_8x8() -> Vec<f32> {
 }
 
 
+@overflow(wrap)
 priv fn tiny_invert_table(t: [f32]) -> Vec<f32> {
     let out: Vec<f32> = Vec.with_capacity(t.len())
     for v in t {
@@ -373,6 +381,7 @@ priv fn tiny_zero_if_negative(x: f32) -> f32 {
 }
 
 /// Returns cbrt(x) + add with 6 ulp max error.
+@overflow(wrap)
 priv fn tiny_cube_root_and_add(x: f32, add: f32) -> f32 {
     let k_exp_bias: i32 = 0x54800000
     let k_exp_mul: i32 = 0x002AAAAA
@@ -411,6 +420,7 @@ priv fn tiny_to_xyb(r: f32, g: f32, b: f32, intensity_mul: f32) -> (f32, f32, f3
 
 /// 8x8 forward DCT in decoder buffer units (orthonormal 2D DCT / sqrt(64)).
 /// Output index is vertical_freq * 8 + horizontal_freq.
+@overflow(wrap)
 priv fn tiny_dct8_plane(plane: [f32], stride: u64, px0: u64, py0: u64) -> [f32; 64] {
     let tmp: [f32; 64] = [0.0; 64]
     for y in 0..8u64 {
@@ -438,6 +448,7 @@ priv fn tiny_dct8_plane(plane: [f32], stride: u64, px0: u64, py0: u64) -> [f32; 
 
 // ===== Quantization =====
 
+@overflow(wrap)
 priv fn tiny_quantize_block_ac(block: [f32], c: u64, qm: [f32], quant_ac: u64, scale: f32, qm_multiplier: f32, xsize: u64, ysize: u64) -> Vec<i32> {
     let th: [f32; 4] = [0.58, 0.635, 0.66, 0.7]
     if c == 0 {
@@ -470,6 +481,7 @@ priv fn tiny_quantize_block_ac(block: [f32], c: u64, qm: [f32], quant_ac: u64, s
     out
 }
 
+@overflow(wrap)
 priv fn tiny_quantize_roundtrip_y(block: [f32], qm: [f32], dqm: [f32], scale: f32, quant_ac: u64, xsize: u64, ysize: u64) -> (Vec<i32>, Vec<f32>) {
     let q: Vec<i32> = tiny_quantize_block_ac(block, 1, qm, quant_ac, scale, 1.0, xsize, ysize)
     let inv_qac: f32 = 1.0 / (scale * quant_ac.to_f32())
@@ -490,6 +502,7 @@ priv struct TinyCode {
     dists: Vec<AnsDistribution>,
 }
 
+@overflow(wrap)
 priv fn tiny_counts_total(c: [u32]) -> u64 {
     let t: u64 = 0
     for v in c { t += v.to_u64() }
@@ -497,6 +510,7 @@ priv fn tiny_counts_total(c: [u32]) -> u64 {
 }
 
 
+@overflow(wrap)
 priv fn tiny_hist_distance(a: [u32], b: [u32], a_cost: f64, b_cost: f64) -> f64 {
     let combined: Vec<u32> = Vec.with_capacity(256)
     for i in 0..256u64 {
@@ -507,6 +521,7 @@ priv fn tiny_hist_distance(a: [u32], b: [u32], a_cost: f64, b_cost: f64) -> f64 
     entropy_cost_bits(combined.view_of(), 0) - a_cost - b_cost
 }
 
+@overflow(wrap)
 priv fn tiny_cluster_counts(input: Vec<Vec<u32>>, max_clusters: u64) -> (Vec<u8>, Vec<Vec<u32>>) {
     let n: u64 = input.len()
     let totals: Vec<u64> = Vec.with_capacity(n)
@@ -589,6 +604,7 @@ priv fn tiny_cluster_counts(input: Vec<Vec<u32>>, max_clusters: u64) -> (Vec<u8>
     (context_map, out_clusters)
 }
 
+@overflow(wrap)
 priv fn tiny_build_code(input: Vec<Vec<u32>>) -> TinyCode {
     let n: u64 = input.len()
     let max_clusters: u64 = tiny_min_u64(TINY_MAX_CLUSTERS, n)
@@ -603,6 +619,7 @@ priv fn tiny_build_code(input: Vec<Vec<u32>>) -> TinyCode {
     TinyCode { context_map: context_map, codecs: codecs, dists: dists }
 }
 
+@overflow(wrap)
 priv fn tiny_write_histogram_header(mut w: BitWriter, num_contexts: u64, context_map: [u8], dists: [AnsDistribution]) {
     w.write(0, 1) // lz77 disabled
     if num_contexts > 1 {
@@ -628,6 +645,7 @@ priv fn tiny_emit(mut uu: Vec<u32>, mut leaves: Vec<u32>, leaf: u64, value: u32)
 
 // ===== Tree =====
 
+@overflow(wrap)
 priv fn tiny_tree_leaf(channel: u64, stream: u64, num_dc_groups: u64, x: u64, y: u64, left: i32, top: i32, topleft: i32) -> u64 {
     let grad: i32 = (left.to_i64() + top.to_i64() - topleft.to_i64()).to_i32()
     let idx: u64 = 0
@@ -732,6 +750,7 @@ priv struct TinyDcStreams {
 /// Computes one coded XYB pixel. With `resampling` > 1 this is the box average of the
 /// source `resampling` x `resampling` region (libjxl `DownsampleImage`); out-of-range
 /// coordinates replicate the last source pixel.
+@overflow(wrap)
 priv fn tiny_xyb_pixel(rgb: [f32], src_w: u64, src_h: u64, cx: u64, cy: u64, resampling: u64, intensity_mul: f32) -> (f32, f32, f32) {
     if resampling <= 1 {
         let ix: u64 = if cx < src_w { cx } else { src_w - 1 }
@@ -768,6 +787,7 @@ priv fn tiny_xyb_pixel(rgb: [f32], src_w: u64, src_h: u64, cx: u64, cy: u64, res
     (sx * inv, sy * inv, sb * inv)
 }
 
+@overflow(wrap)
 priv fn tiny_plane_at(plane: [f32], stride: u64, x: i64, y: i64) -> f32 {
     plane[y.to_u64() * stride + x.to_u64()]
 }
@@ -775,6 +795,7 @@ priv fn tiny_plane_at(plane: [f32], stride: u64, x: i64, y: i64) -> f32 {
 /// libjxl `GaborishInverse`: 5x5 symmetric convolution in XYB space that pre-compensates
 /// the decoder's gaborish filter (lib/jxl/enc_gaborish.cc). `plane` holds a stripe with a
 /// 2-pixel border; pixel (x, y) of the output is at (x + 2, y + 2).
+@overflow(wrap)
 priv fn vardct_inverse_gaborish_plane(plane: [f32], stride: u64, w: u64, h: u64) -> Vec<f32> {
     let k0: f32 = -0.09495815671340026
     let k1: f32 = -0.041031725066768575
@@ -816,6 +837,7 @@ priv fn vardct_inverse_gaborish_plane(plane: [f32], stride: u64, w: u64, h: u64)
 /// rows and columns to fill partial 8x8 blocks (libjxl-tiny CopyAndPadImage). With
 /// `resampling` > 1 the source is box-averaged in XYB; with `inverse_gaborish` the stripe is
 /// filtered with libjxl's 5x5 `GaborishInverse` kernel in XYB space.
+@overflow(wrap)
 priv fn tiny_make_stripe(rgb: [f32], src_w: u64, src_h: u64, coded_w: u64, coded_h: u64, px0: u64, py0: u64, pw: u64, ph: u64, resampling: u64, inverse_gaborish: bool, intensity_mul: f32) -> TinyStripe {
     let halo: u64 = if inverse_gaborish { 2 } else { 0 }
     let hw: u64 = pw + 2 * halo
@@ -869,6 +891,7 @@ priv fn tiny_block_context(c: u64, raw_strategy: u64) -> u64 {
     }
 }
 
+@overflow(wrap)
 priv fn tiny_nonzero_context(nonzeros: u64, block_ctx: u64) -> u64 {
     let b: u64 = if nonzeros < 8 {
         nonzeros
@@ -894,6 +917,7 @@ priv fn tiny_predict_nzeros(has_top: bool, top_row: [u8], cur_row: [u8], base: u
 
 /// `shift_right_round0` from lib/jxl/enc_progressive_split.cc: right shift with rounding
 /// away from zero for negative values.
+@overflow(wrap)
 priv fn progressive_shift_right_round0(v: i32, shift: u32) -> i32 {
     if shift == 0 { return v }
     let s: i32 = shift.to_i32()
@@ -904,6 +928,7 @@ priv fn progressive_shift_right_round0(v: i32, shift: u32) -> i32 {
 
 /// Splits one DCT8 block's quantized coefficients into pass `pass_idx` of `spec`
 /// (`ProgressiveSplitter::SplitACCoefficients`, DCT8, 1x1 blocks).
+@overflow(wrap)
 priv fn vardct_split_block(block: [i32], pass_idx: u64, spec: ProgressiveSpec) -> [i32; 64] {
     let out: [i32; 64] = [0; 64]
     let ncoeffs_done: u64 = 1
@@ -989,6 +1014,7 @@ priv fn tiny_tokenize_channel(
 
 /// Mean squared local second difference of the stripe's Y and X planes for one 8x8 block
 /// (edge-clamped), used as the adaptive quantization detail measure.
+@overflow(wrap)
 priv fn tiny_block_detail(stripe: TinyStripe, bx: u64, by: u64) -> f32 {
     let w: u64 = stripe.width
     let h: u64 = stripe.height
@@ -1016,6 +1042,7 @@ priv fn tiny_block_detail(stripe: TinyStripe, bx: u64, by: u64) -> f32 {
 /// Adaptive quantization: per-block quant field from local XYB detail. Detailed blocks get
 /// a smaller quant field (finer quantization); factors are normalized to mean 1 and clamped
 /// to [0.5, 2.0] around the effort's base quant field.
+@overflow(wrap)
 priv fn tiny_aq_quant_field(stripe: TinyStripe, sbw: u64, sbh: u64, base_qf: u8) -> Vec<u8> {
     let nblocks: u64 = sbw * sbh
     let factors: Vec<f32> = Vec.with_capacity(nblocks)
@@ -1043,6 +1070,7 @@ priv fn tiny_aq_quant_field(stripe: TinyStripe, sbw: u64, sbh: u64, base_qf: u8)
 /// Per-tile chroma-from-luma factors, following libjxl-tiny `ComputeCmapTile` +
 /// `FindBestMultiplier` (kInvColorFactor = 1/84, kDistanceMultiplierAC = 1e-3, tile =
 /// 64x64 px = 8x8 blocks).
+@overflow(wrap)
 priv fn tiny_cfl_tiles(cy_all: [f32], cx_all: [f32], cb_all: [f32], sbw: u64, sbh: u64, qm: [f32]) -> (Vec<i32>, Vec<i32>) {
     let tile_cols: u64 = tiny_div_ceil(sbw, 8)
     let ytox: Vec<i32> = Vec.with_capacity(tile_cols)
@@ -1088,6 +1116,7 @@ priv fn tiny_cfl_tiles(cy_all: [f32], cx_all: [f32], cb_all: [f32], sbw: u64, sb
 
 // ===== AC group encoding =====
 
+@overflow(wrap)
 priv fn tiny_encode_ac_group(cfg: TinyConfig, rgb: [f32], gx: u64, gy: u64, spec: ProgressiveSpec) -> TinyGroupResult {
     let gbw: u64 = tiny_min_u64(TINY_GROUP_BLOCKS, cfg.blocks_x - gx * TINY_GROUP_BLOCKS)
     let gbh: u64 = tiny_min_u64(TINY_GROUP_BLOCKS, cfg.blocks_y - gy * TINY_GROUP_BLOCKS)
@@ -1266,6 +1295,7 @@ priv fn tiny_emit_pixel(
     tiny_emit(mut uu, mut leaves, leaf, residual_u(value - guess))
 }
 
+@overflow(wrap)
 priv fn tiny_build_dc_group(cfg: TinyConfig, dcx: u64, dcy: u64, results: [TinyGroupResult], groups_x: u64, num_dc_groups: u64) -> TinyDcStreams {
     let dcg: u64 = dcy * cfg.dcg_x + dcx
     let lf_stream: u64 = 1 + dcg
@@ -1393,6 +1423,7 @@ priv fn tiny_strategy_code(raw_strategy: u64) -> i32 {
 
 // ===== Tree tokens =====
 
+@overflow(wrap)
 priv fn tiny_tree_tokens(num_dc_groups: u64) -> AnsTokenStream {
     let uu: Vec<u32> = Vec.new()
     let leaves: Vec<u32> = Vec.new()
@@ -1422,6 +1453,7 @@ priv fn tiny_tree_tokens(num_dc_groups: u64) -> AnsTokenStream {
 
 // ===== Histogram helpers =====
 
+@overflow(wrap)
 priv fn tiny_empty_counts(num_contexts: u64) -> Vec<Vec<u32>> {
     let counts: Vec<Vec<u32>> = Vec.with_capacity(num_contexts)
     for _ in 0..num_contexts {
@@ -1432,6 +1464,7 @@ priv fn tiny_empty_counts(num_contexts: u64) -> Vec<Vec<u32>> {
     counts
 }
 
+@overflow(wrap)
 priv fn tiny_add_stream_counts(mut counts: Vec<Vec<u32>>, stream: AnsTokenStream) -> () {
     let uu: [u32] = stream.uu.view_of()
     let leaves: [u32] = stream.leaves.view_of()
@@ -1444,6 +1477,7 @@ priv fn tiny_add_stream_counts(mut counts: Vec<Vec<u32>>, stream: AnsTokenStream
 
 // ===== Bitstream writers =====
 
+@overflow(wrap)
 priv fn tiny_write_size_value(mut w: BitWriter, size: u64) {
     let v: u64 = size - 1
     if v < (1u64 << 9) {
@@ -1468,6 +1502,7 @@ priv fn tiny_write_size_header(mut w: BitWriter, width: u64, height: u64) {
     tiny_write_size_value(mut w, width)
 }
 
+@overflow(wrap)
 priv fn tiny_write_quant_scales(mut w: BitWriter, global_scale: u32, quant_dc: u32) {
     if global_scale < 2049 {
         w.write(0, 2)
@@ -1496,6 +1531,7 @@ priv fn tiny_write_quant_scales(mut w: BitWriter, global_scale: u32, quant_dc: u
     }
 }
 
+@overflow(wrap)
 priv fn tiny_write_frame_header(mut w: BitWriter, x_qm_scale: u32, epf_iters: u32, gab: bool, upsampling: u64, ec_count: u64, spec: ProgressiveSpec, has_lf_frame: bool) {
     w.write(0, 1) // not all default
     w.write(0, 2) // regular frame
@@ -1553,6 +1589,7 @@ priv fn tiny_write_frame_header(mut w: BitWriter, x_qm_scale: u32, epf_iters: u3
     w.write(0, 2) // no frame header extensions
 }
 
+@overflow(wrap)
 priv fn tiny_write_toc_entry(mut w: BitWriter, section_len: u64) {
     // bandage-ignore-next-line code-duplication -- TOC entry bit encoding mirrors jxl/encode/modular.blood write_toc_entry
     if section_len < 1024 {
@@ -1603,6 +1640,7 @@ priv fn tiny_write_lf_global(
     }
 }
 
+@overflow(wrap)
 priv fn tiny_write_dc_group_into(mut w: BitWriter, ds: TinyDcStreams, dc_code: TinyCode, write_lf: bool) -> () {
     if write_lf {
         w.write(0, 2) // extra_dc_precision
@@ -1618,6 +1656,7 @@ priv fn tiny_write_dc_group_into(mut w: BitWriter, ds: TinyDcStreams, dc_code: T
     write_ans_symbols(mut w, meta_plan, ds.meta)
 }
 
+@overflow(wrap)
 priv fn tiny_write_hf_global(
     mut w: BitWriter,
     num_groups: u64,
@@ -1644,6 +1683,7 @@ priv fn tiny_write_hf_group(mut w: BitWriter, ac_code: TinyCode, stream: AnsToke
 
 // ===== Public API =====
 
+@overflow(wrap)
 priv fn vardct_srgb_to_linear(v: f32) -> f32 {
     if v <= 0.04045 {
         v / 12.92
@@ -1710,6 +1750,7 @@ priv fn vardct_write_image_metadata(mut w: BitWriter, bits_per_sample: u32, srgb
 
 /// Downsamples raw alpha samples to the coded frame resolution, box-averaging by
 /// `resampling` (rounded) when the encoder downsamples the color channels too.
+@overflow(wrap)
 priv fn tiny_downsample_alpha(alpha: [u32], src_w: u64, src_h: u64, coded_w: u64, coded_h: u64, resampling: u64) -> Vec<i32> {
     let out: Vec<i32> = Vec.with_capacity(coded_w * coded_h)
     for cy in 0..coded_h {
@@ -1740,6 +1781,7 @@ priv fn tiny_downsample_alpha(alpha: [u32], src_w: u64, src_h: u64, coded_w: u64
 
 /// Emits the modular tree tokens for one tile of the alpha extra channel, using local tile
 /// coordinates and the fixed global tree (the same tree used for the LF/DC streams).
+@overflow(wrap)
 priv fn tiny_emit_alpha_tile(alpha: [i32], plane_w: u64, x0: u64, y0: u64, tw: u64, th: u64, channel: u64, stream: u64, num_dc_groups: u64, mut uu: Vec<u32>, mut leaves: Vec<u32>) -> () {
     for y in 0..th {
         let row: u64 = (y0 + y) * plane_w + x0
@@ -1770,6 +1812,7 @@ priv fn vardct_progressive_dc_level(progressive_dc_opt: i64, rs: u64) -> i64 fai
 /// Builds the alpha extra-channel modular token streams for a VarDCT frame: images that fit
 /// in one group code alpha in LfGlobal's section-0 stream (stream 0); larger images code one
 /// tile per HF group with stream id `1 + num_dc_groups * 3 + 17 + g`.
+@overflow(wrap)
 priv fn tiny_build_alpha_streams(alpha_plane: [i32], coded_w: u64, coded_h: u64, groups_x: u64, num_groups: u64, num_dc_groups: u64, has_alpha: bool) -> (bool, AnsTokenStream, Vec<AnsTokenStream>) {
     let alpha_small: bool = has_alpha && coded_w <= TINY_GROUP_DIM && coded_h <= TINY_GROUP_DIM
     let alpha_global: AnsTokenStream = if alpha_small {
@@ -1802,6 +1845,7 @@ priv fn tiny_build_alpha_streams(alpha_plane: [i32], coded_w: u64, coded_h: u64,
 }
 
 /// Appends complete encoded frame bytes to the output bitstream.
+@overflow(wrap)
 priv fn tiny_write_frames(mut w: BitWriter, frames: [Vec<u8>]) {
     for frame_bytes in frames {
         for b in frame_bytes {
@@ -1812,6 +1856,7 @@ priv fn tiny_write_frames(mut w: BitWriter, frames: [Vec<u8>]) {
 
 /// Encodes one modular XYB LF frame from float XYB planes (modular layout [Y, X, B-Y] with
 /// libjxl's InverseDCQuant factors kInvDCQuant = [4096, 512, 256] for [X, Y, B]).
+@overflow(wrap)
 priv fn tiny_encode_lf_planes(y: [f32], x: [f32], b: [f32], w: u64, h: u64, num_extra_channels: u64, lf_level: u32) -> Vec<u8> needs { std.tasks.Tasks } {
     let n: u64 = w * h
     let ch_y: Vec<i32> = Vec.with_capacity(n)
@@ -1831,6 +1876,7 @@ priv fn tiny_encode_lf_planes(y: [f32], x: [f32], b: [f32], w: u64, h: u64, num_
 /// Builds the LF frame(s) for progressive DC: the main frame's LF image (dequantized DC of
 /// every block) at lf_level 1, plus for `progressive_dc >= 2` its own DC at lf_level 2.
 /// Frames are returned in bitstream order (highest level first).
+@overflow(wrap)
 priv fn tiny_build_lf_frames(coded_w: u64, coded_h: u64, results: [TinyGroupResult], groups_x: u64, inv_factor_x: f32, inv_factor_y: f32, inv_factor_b: f32, num_extra_channels: u64, progressive_dc: i64) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
     if progressive_dc <= 0 { return Vec.new() }
     let bw: u64 = (coded_w + 7) / 8
@@ -1897,6 +1943,7 @@ priv fn tiny_build_lf_frames(coded_w: u64, coded_h: u64, results: [TinyGroupResu
 /// `options` selects effort (base quant field + CfL/adaptive quantization), loop filter
 /// overrides, resampling, container wrapping, alpha, and the output metadata (float linear by
 /// default, or integer samples with an sRGB transfer function).
+@overflow(wrap)
 pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, options: VardctOptions) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     if width == 0 || height == 0 {
         fail Error.InvalidImageSize
@@ -2215,6 +2262,7 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
 /// Encodes interleaved integer sRGB RGB samples (`bits_per_sample` 1..16) as a VarDCT JPEG XL
 /// codestream. Samples are linearized before the XYB transform and the output is tagged with the
 /// sRGB transfer function and the same integer bit depth, so decoding returns sRGB values.
+@overflow(wrap)
 pub fn encode_vardct_srgb(width: u64, height: u64, rgb: [u32], bits_per_sample: u32, distance: f32, options: VardctOptions) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     if bits_per_sample == 0 || bits_per_sample > MAX_BITS_PER_SAMPLE {
         fail Error.InvalidBitsPerSample { value: bits_per_sample }

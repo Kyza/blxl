@@ -28,11 +28,13 @@ priv fn jpeg_channel_map(color_transform_ycbcr: bool, is_gray: bool) -> [u64; 3]
 }
 
 /// libjxl `ColorCorrelation::RatioJPEG`.
+@overflow(wrap)
 priv fn jpeg_ratio(factor: i32) -> i32 {
     factor * (1i32 << JPEG_RECON_CFL_PRECISION.to_i32()) / JPEG_RECON_DEFAULT_COLOR_FACTOR
 }
 
 /// Reads the LfGlobal part of a VarDCT frame up to (and including) the modular section 0.
+@overflow(wrap)
 priv fn read_jpeg_lf_global(mut br: BitReader, fh: FrameHeader, metadata: ImageMetadata) -> JpegLfGlobal fails { Error } {
     let _feat: FrameFeatures = read_frame_features(mut br, fh, Vec.new(), 0)?
     let lf_quant: LfQuantFactors = read_lf_quant_factors(mut br)?
@@ -68,6 +70,7 @@ priv fn read_jpeg_lf_global(mut br: BitReader, fh: FrameHeader, metadata: ImageM
 /// Copies the dequantized raw quantization table into the JPEGData quant tables, validates the
 /// JPEG quantization table, and computes the scaled table and DC offsets used for coefficient
 /// extraction. Port of the ProcessACGlobal / dec_group JPEG setup in libjxl.
+@overflow(wrap)
 priv fn jpeg_setup_quant(mut jpg: JPEGData, dequant_matrices: DequantMatrices, jpeg_c_map: [u64; 3], is_gray: bool, do_ycbcr: bool) -> ([i32; 192], [i32; 3]) fails { Error } {
     let qtable: [i32] = dequant_matrices.raw_qtable.view_of()
     if qtable.len() != 192 { fail Error.InvalidQuantEncoding }
@@ -309,6 +312,7 @@ pub fn decode_vardct_group_to_jpeg(group: u64, mut pass_bits: Vec<BitReader>, fh
 }
 
 /// Decodes a single-pass/single-group frame where the whole frame is one section.
+@overflow(wrap)
 priv fn decode_jpeg_frame_single(mut br: BitReader, file: FileHeader, fh: FrameHeader, mut jpg: JPEGData, jpeg_c_map: [u64; 3], is_gray: bool) -> () fails { Error } {
     if fh.num_groups() != 1 { fail Error.Unsupported }
     let metadata: ImageMetadata = file.image_metadata
@@ -356,6 +360,7 @@ priv fn decode_jpeg_frame_single(mut br: BitReader, file: FileHeader, fh: FrameH
 // placeholder replaced below
 
 /// Decodes a multi-section frame's groups into the JPEGData coefficients.
+@overflow(wrap)
 priv fn decode_jpeg_frame_multi(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, mut jpg: JPEGData, jpeg_c_map: [u64; 3], is_gray: bool) -> () fails { Error } {
     let metadata: ImageMetadata = file.image_metadata
     let num_lf_groups: u64 = fh.num_lf_groups()
@@ -420,6 +425,7 @@ priv fn decode_jpeg_frame_multi(data: [u8], file: FileHeader, fh: FrameHeader, s
 
 /// Injects the ICC, Exif and XMP metadata into the JPEG APP markers.
 /// Port of libjxl `SetJPEGDataFromICC`, `SetExif` and `SetXmp` in decode_to_jpeg.h.
+@overflow(wrap)
 pub fn inject_jpeg_metadata(mut jpg: JPEGData, icc: [u8], exif: [u8], xmp: [u8]) -> () fails { Error } {
     // ICC profile: spread it over all APP2 "ICC_PROFILE" markers.
     let icc_pos: u64 = 0
@@ -468,6 +474,7 @@ pub fn inject_jpeg_metadata(mut jpg: JPEGData, icc: [u8], exif: [u8], xmp: [u8])
     }
 }
 
+@overflow(wrap)
 priv fn has_app_marker(jpg: JPEGData, t: AppMarkerType) -> bool {
     for m in jpg.app_marker_type {
         if (m is .Exif) && (t is .Exif) { return true }
@@ -480,6 +487,7 @@ priv fn has_app_marker(jpg: JPEGData, t: AppMarkerType) -> bool {
 
 /// Losslessly reconstructs the original JPEG from a `jbrd` box and the JPEG XL codestream.
 /// Port of libjxl `DecodeToJpeg` / `jxl::jpeg::WriteJpeg` usage in decode_to_jpeg.cc.
+@overflow(wrap)
 pub fn reconstruct_jpeg_from_parts(codestream: [u8], jbrd: [u8], exif: [u8], xmp: [u8]) -> Vec<u8> fails { Error } {
     if jbrd.len() == 0 { fail Error.InvalidBox }
     let jpg: JPEGData = decode_jpeg_data(jbrd)?
