@@ -7,10 +7,12 @@ namespace jxl
 // hybrid uint (4,2,0) config, ANS-only entropy coding, no LZ77 / backward references.
 //
 // Generalized beyond libjxl-tiny for the `cjxl` VarDCT path: `encode_vardct_f32` accepts an
-// explicit `VardctOptions` (effort maps to quant field and EPF iterations, container wrapping,
-// integer output bit depth and sRGB transfer function), and `encode_vardct_srgb` converts
-// interleaved integer sRGB samples to linear RGB first. `encode_tiny_f32` in `tiny.blood`
-// wraps `encode_vardct_f32` with libjxl-tiny's defaults.
+// explicit `VardctOptions` (effort maps to quant field, CfL, AQ, gaborish and EPF; explicit
+// epf/gaborish/faster_decoding overrides; resampling and already-downsampled signalling;
+// alpha extra channel; intensity target; container wrapping; integer output bit depth and
+// sRGB transfer function), and `encode_vardct_srgb` converts interleaved integer sRGB samples
+// to linear RGB first. `encode_tiny_f32` in `tiny.blood` wraps `encode_vardct_f32` with
+// libjxl-tiny's defaults.
 //
 // Reference sources consulted/ported, all under /home/kyza/Projects/.reference/libjxl-tiny:
 //   encoder/enc_file.cc, encoder/enc_frame.cc, encoder/enc_group.cc, encoder/enc_xyb.cc,
@@ -36,10 +38,14 @@ namespace jxl
 //     encoder/enc_entropy_code.cc, encoder/enc_frame.cc, encoder/enc_group.cc.
 //   - The PFM reader is in jxl/encode/pfm.blood, ported from encoder/read_pfm.cc.
 //
-// Not ported from libjxl-tiny: adaptive quantization (every 8x8 block uses quant field 6),
-// chroma-from-luma (factors fixed at 0), and 8x16/16x8 AC strategies (DCT8 only).
-// Decoder-side behaviour was verified against jxl-rs (BSD-3-Clause) and this repo's jxl/vardct,
-// jxl/headers and jxl/entropy modules.
+// Not ported from libjxl-tiny: AC strategy search (DCT8 only; 8x16/16x8 and all larger
+// transforms are not searched), which is why every block uses raw strategy 0 with a single
+// 8x8 coefficient order. Adaptive quantization follows libjxl-tiny's idea (per-block quant
+// field from local XYB detail, mean-normalized) and chroma-from-luma follows
+// `ComputeCmapTile` + `FindBestMultiplier`, both gated by effort. Progressive AC/DC frames,
+// lossy alpha, noise frames and patches are not encoded. Decoder-side behaviour was verified
+// against jxl-rs (BSD-3-Clause) and this repo's jxl/vardct, jxl/headers and jxl/entropy
+// modules.
 
 priv const TREE_PROP: [u8; 89] = [1, 0, 9, 0, 0, 9, 9, 255, 2, 255, 255, 9, 9, 9, 9, 7, 7, 9, 9, 9, 9, 9, 9, 9, 9, 7, 7, 7, 7, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 9, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 9, 255, 255, 255, 255]
 priv const TREE_VAL: [i32; 89] = [3, 1, 0, 2, 0, 47, -31, 0, 0, 0, 0, 191, 11, -7, -127, 5, 5, 392, 95, 23, 5, -3, -15, -63, -255, 11, 3, 11, 3, 500, 255, 127, 63, 31, 15, 7, 3, -1, -4, -11, -23, -47, -95, -191, -392, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -500, 0, 0, 0, 0]
@@ -56,12 +62,14 @@ pub const TINY_MIN_DISTANCE: f32 = 0.03
 
 /// VarDCT encoder options.
 ///
-/// `effort` follows libjxl's `--effort` range (1..10, or 11 with expert options). Effort 7 is
-/// the libjxl-tiny baseline and preserves `encode_tiny_f32` output exactly:
-/// - effort 1..2: quant field 8, EPF disabled
-/// - effort 3..5: quant field 7, EPF capped at 1 iteration
-/// - effort 6..8: quant field 6, distance-derived EPF iterations (tiny baseline)
-/// - effort 9..11: quant field 5, distance-derived EPF iterations
+/// `effort` follows libjxl's `--effort` range (1..10, or 11 with expert options) and maps to
+/// the base quant field (8/7/6/5 for efforts 1-2/3-5/6-8/9-11) plus the encoder feature set:
+/// effort >= 5 enables chroma-from-luma and effort >= 7 enables adaptive quantization
+/// (per-block quant field from local detail, written in the LF/QF modular metadata).
+///
+/// Loop filter selection follows libjxl `LoopFilterFromParams`: EPF comes from the distance
+/// thresholds (0.7, 1.5, 4.0), gaborish is on for `speed_tier <= kHare` (effort >= 5) when
+/// `distance > 0.5` and `faster_decoding < 4`. `epf`/`gaborish` override those defaults.
 ///
 /// `bits_per_sample == 0` writes 32-bit float samples with a linear transfer function (the
 /// libjxl-tiny header); a non-zero value writes integer samples of that depth, with an sRGB
@@ -80,6 +88,29 @@ pub struct VardctOptions {
     /// Codestream level: -1 = no `jxll` box, 5 or 10 = write a `jxll` box (forcing the
     /// container when `container` is false, like libjxl does for level 10).
     pub codestream_level: i64 = -1,
+    /// `--epf`: -1 = derive from the distance, 0..3 = explicit EPF iterations.
+    pub epf: i64 = -1,
+    /// `--gaborish`: -1 = libjxl default, 0 = off, 1 = on. When on, the encoder applies
+    /// libjxl's `GaborishInverse` in XYB space before quantization.
+    pub gaborish: i64 = -1,
+    /// `--faster_decoding` 0..4; like libjxl, tier 2 drops EPF pass 0, tier 3+ drops EPF
+    /// and tier 4 also disables gaborish.
+    pub faster_decoding: u64 = 0,
+    /// `--resampling`: 1, 2, 4 or 8 (values <= 1 mean 1). The image is box-downsampled in
+    /// XYB by this factor and the frame header signals upsampling.
+    pub resampling: u64 = 1,
+    /// `--already_downsampled`: the input is already downsampled by `resampling`; the image
+    /// metadata size is `width * resampling` x `height * resampling`.
+    pub already_downsampled: bool = false,
+    /// Alpha samples (raw integer values, in raster order): when non-empty, an alpha extra
+    /// channel is written and coded in modular mode. Requires `bits_per_sample > 0`.
+    pub alpha: Vec<u32> = Vec.new(),
+    /// `--premultiply=1`: marks the alpha extra channel as associated (premultiplied).
+    pub alpha_associated: bool = false,
+    /// `--intensity_target`: 0 = default for the color encoding (255 for SDR, 10000 for PQ,
+    /// 1000 for HLG). Non-default values are written in the tone mapping metadata and scale
+    /// the opsin absorbance matrix like libjxl `ToXYB`.
+    pub intensity_target: f32 = 0.0,
 }
 
 priv const TINY_GROUP_DIM: u64 = 256
@@ -185,7 +216,8 @@ priv fn tiny_distance_params(distance: f32) -> TinyDistanceParams {
 
 // ===== Effort mapping =====
 
-/// Quant field used for every 8x8 block: lower means finer quantization (larger output).
+/// Quant field used as the base for every 8x8 block: lower means finer quantization
+/// (larger output).
 priv fn vardct_effort_quant_field(effort: u64) -> u8 {
     if effort <= 2 {
         8u8
@@ -198,19 +230,48 @@ priv fn vardct_effort_quant_field(effort: u64) -> u8 {
     }
 }
 
-/// Upper bound on distance-derived EPF iterations for an effort level.
-priv fn vardct_effort_epf_cap(effort: u64) -> u32 {
-    if effort <= 2 {
-        0
-    } else if effort <= 5 {
-        1
-    } else {
-        3
-    }
+/// libjxl `SpeedTier` for an effort value (`JxlEncoderFrameSettingsSetOption` sets
+/// `speed_tier = 10 - effort`): effort 1 -> kLightning (9), effort 7 -> kSquirrel (3),
+/// effort 10 -> kGlacier (0).
+priv fn vardct_speed_tier(effort: u64) -> i64 {
+    10 - effort.to_i64()
 }
 
-priv fn min_u32(a: u32, b: u32) -> u32 {
-    if a < b { a } else { b }
+/// True when effort enables chroma-from-luma (libjxl enables CfL heuristics at
+/// SpeedTier <= kWombat; ours starts at effort 5).
+priv fn vardct_effort_use_cfl(effort: u64) -> bool { effort >= 5 }
+
+/// True when effort enables adaptive quantization (per-block quant field).
+priv fn vardct_effort_use_aq(effort: u64) -> bool { effort >= 7 }
+
+/// libjxl `LoopFilterFromParams` for a VarDCT frame: returns `(epf_iters, gaborish)`.
+/// EPF thresholds are 0.7/1.5/4.0; gaborish is on when `speed_tier <= kHare` (effort >= 5),
+/// `faster_decoding < 4` and `distance > 0.5`. Explicit `epf`/`gaborish` override the
+/// defaults.
+priv fn vardct_loop_filter(distance: f32, effort: u64, epf: i64, gaborish: i64, faster_decoding: u64) -> (u32, bool) {
+    let speed_tier: i64 = vardct_speed_tier(effort)
+    let gab_default: bool = speed_tier <= 5 && faster_decoding < 4 && distance > 0.5
+    let gab: bool = if gaborish == 1 {
+        true
+    } else if gaborish == 0 {
+        false
+    } else {
+        gab_default
+    }
+    let epf_iters: u32 = if epf >= 0 {
+        epf.to_u32()
+    } else if faster_decoding >= 3 {
+        0
+    } else {
+        let thresholds: [f32; 3] = [0.7, 1.5, 4.0]
+        let start: u64 = if faster_decoding == 2 { 1 } else { 0 }
+        let n: u32 = 0
+        for i in start..3u64 {
+            if distance >= thresholds[i] { n += 1 }
+        }
+        n
+    }
+    (epf_iters, gab)
 }
 
 // ===== Quant weight tables (lib_dct and lib_dct8x16) =====
@@ -321,12 +382,12 @@ priv fn tiny_cube_root_and_add(x: f32, add: f32) -> f32 {
     r3 * x + add
 }
 
-priv fn tiny_to_xyb(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
+priv fn tiny_to_xyb(r: f32, g: f32, b: f32, intensity_mul: f32) -> (f32, f32, f32) {
     let bias: f32 = 0.0037930732552754493
     let neg_bias_cbrt: f32 = -0.15595420054
-    let mixed0: f32 = 0.30 * r + 0.622 * g + 0.078 * b + bias
-    let mixed1: f32 = 0.23 * r + 0.692 * g + 0.078 * b + bias
-    let mixed2: f32 = 0.24342268924547819 * r + 0.20476744424496821 * g + 0.5518098665095536 * b + bias
+    let mixed0: f32 = (0.30 * r + 0.622 * g + 0.078 * b) * intensity_mul + bias
+    let mixed1: f32 = (0.23 * r + 0.692 * g + 0.078 * b) * intensity_mul + bias
+    let mixed2: f32 = (0.24342268924547819 * r + 0.20476744424496821 * g + 0.5518098665095536 * b) * intensity_mul + bias
     let tm0: f32 = tiny_cube_root_and_add(tiny_zero_if_negative(mixed0), neg_bias_cbrt)
     let tm1: f32 = tiny_cube_root_and_add(tiny_zero_if_negative(mixed1), neg_bias_cbrt)
     let tm2: f32 = tiny_cube_root_and_add(tiny_zero_if_negative(mixed2), neg_bias_cbrt)
@@ -613,14 +674,23 @@ priv struct TinyStripe {
 }
 
 priv struct TinyConfig {
+    /// Coded frame dimensions (after resampling).
     width: u64,
     height: u64,
+    /// Source input dimensions (the samples passed to the encoder).
+    src_w: u64,
+    src_h: u64,
     blocks_x: u64,
     blocks_y: u64,
     groups_x: u64,
     groups_y: u64,
     dcg_x: u64,
     quant_field: u8,
+    resampling: u64,
+    inverse_gaborish: bool,
+    use_aq: bool,
+    use_cfl: bool,
+    intensity_mul: f32,
     dist: TinyDistanceParams,
     qm_8x8: Vec<f32>,
     dq_8x8: Vec<f32>,
@@ -646,25 +716,134 @@ priv struct TinyDcStreams {
     count_bits: u32,
 }
 
-/// Converts one padded stripe of the linear RGB input to XYB, replicating the last pixel of
-/// rows and columns to fill partial 8x8 blocks (libjxl-tiny CopyAndPadImage).
-priv fn tiny_make_stripe(rgb: [f32], img_w: u64, img_h: u64, px0: u64, py0: u64, pw: u64, ph: u64) -> TinyStripe {
-    let xn: Vec<f32> = Vec.with_capacity(pw * ph)
-    let yn: Vec<f32> = Vec.with_capacity(pw * ph)
-    let bn: Vec<f32> = Vec.with_capacity(pw * ph)
-    for py in 0..ph {
-        let iy: u64 = if py0 + py < img_h { py0 + py } else { img_h - 1 }
-        let row: u64 = iy * img_w
-        for px in 0..pw {
-            let ix: u64 = if px0 + px < img_w { px0 + px } else { img_w - 1 }
+/// Computes one coded XYB pixel. With `resampling` > 1 this is the box average of the
+/// source `resampling` x `resampling` region (libjxl `DownsampleImage`); out-of-range
+/// coordinates replicate the last source pixel.
+priv fn tiny_xyb_pixel(rgb: [f32], src_w: u64, src_h: u64, cx: u64, cy: u64, resampling: u64, intensity_mul: f32) -> (f32, f32, f32) {
+    if resampling <= 1 {
+        let ix: u64 = if cx < src_w { cx } else { src_w - 1 }
+        let iy: u64 = if cy < src_h { cy } else { src_h - 1 }
+        let o: u64 = (iy * src_w + ix) * 3
+        return tiny_to_xyb(rgb[o], rgb[o + 1], rgb[o + 2], intensity_mul)
+    }
+    let x0: u64 = cx.saturating_mul(resampling)
+    let y0: u64 = cy.saturating_mul(resampling)
+    if x0 >= src_w || y0 >= src_h {
+        let ix: u64 = if x0 < src_w { x0 } else { src_w - 1 }
+        let iy: u64 = if y0 < src_h { y0 } else { src_h - 1 }
+        let o: u64 = (iy * src_w + ix) * 3
+        return tiny_to_xyb(rgb[o], rgb[o + 1], rgb[o + 2], intensity_mul)
+    }
+    let x1: u64 = tiny_min_u64(x0 + resampling, src_w)
+    let y1: u64 = tiny_min_u64(y0 + resampling, src_h)
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    let sb: f32 = 0.0
+    let cnt: u64 = 0
+    for iy in y0..y1 {
+        let row: u64 = iy * src_w
+        for ix in x0..x1 {
             let o: u64 = (row + ix) * 3
-            let (xx, yy, bb) = tiny_to_xyb(rgb[o], rgb[o + 1], rgb[o + 2])
-            xn.push(xx)
-            yn.push(yy)
-            bn.push(bb)
+            let (xx, yy, bb) = tiny_to_xyb(rgb[o], rgb[o + 1], rgb[o + 2], intensity_mul)
+            sx += xx
+            sy += yy
+            sb += bb
+            cnt += 1
         }
     }
-    TinyStripe { width: pw, height: ph, x: xn, y: yn, b: bn }
+    let inv: f32 = 1.0 / cnt.to_f32()
+    (sx * inv, sy * inv, sb * inv)
+}
+
+priv fn tiny_plane_at(plane: [f32], stride: u64, x: i64, y: i64) -> f32 {
+    plane[y.to_u64() * stride + x.to_u64()]
+}
+
+/// libjxl `GaborishInverse`: 5x5 symmetric convolution in XYB space that pre-compensates
+/// the decoder's gaborish filter (lib/jxl/enc_gaborish.cc). `plane` holds a stripe with a
+/// 2-pixel border; pixel (x, y) of the output is at (x + 2, y + 2).
+priv fn vardct_inverse_gaborish_plane(plane: [f32], stride: u64, w: u64, h: u64) -> Vec<f32> {
+    let k0: f32 = -0.09495815671340026
+    let k1: f32 = -0.041031725066768575
+    let k2: f32 = 0.013710004822696948
+    let k3: f32 = 0.006510206083837737
+    let k4: f32 = -0.0014789063378272242
+    let sum: f32 = 1.0 + 4.0 * (k0 + k1 + k2 + k4 + 2.0 * k3)
+    let norm: f32 = 1.0 / (if sum < 1e-5 { 1e-5 } else { sum })
+    let wr: f32 = norm * k0
+    let wR: f32 = norm * k2
+    let wd: f32 = norm * k1
+    let wL: f32 = norm * k3
+    let wD: f32 = norm * k4
+    let out: Vec<f32> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        let iy: i64 = (y + 2).to_i64()
+        for x in 0..w {
+            let ix: i64 = (x + 2).to_i64()
+            let c: f32 = tiny_plane_at(plane, stride, ix, iy)
+            let r4: f32 = tiny_plane_at(plane, stride, ix - 1, iy) + tiny_plane_at(plane, stride, ix + 1, iy)
+                + tiny_plane_at(plane, stride, ix, iy - 1) + tiny_plane_at(plane, stride, ix, iy + 1)
+            let R4: f32 = tiny_plane_at(plane, stride, ix - 2, iy) + tiny_plane_at(plane, stride, ix + 2, iy)
+                + tiny_plane_at(plane, stride, ix, iy - 2) + tiny_plane_at(plane, stride, ix, iy + 2)
+            let d4: f32 = tiny_plane_at(plane, stride, ix - 1, iy - 1) + tiny_plane_at(plane, stride, ix + 1, iy - 1)
+                + tiny_plane_at(plane, stride, ix - 1, iy + 1) + tiny_plane_at(plane, stride, ix + 1, iy + 1)
+            let L8: f32 = tiny_plane_at(plane, stride, ix - 2, iy - 1) + tiny_plane_at(plane, stride, ix - 2, iy + 1)
+                + tiny_plane_at(plane, stride, ix + 2, iy - 1) + tiny_plane_at(plane, stride, ix + 2, iy + 1)
+                + tiny_plane_at(plane, stride, ix - 1, iy - 2) + tiny_plane_at(plane, stride, ix + 1, iy - 2)
+                + tiny_plane_at(plane, stride, ix - 1, iy + 2) + tiny_plane_at(plane, stride, ix + 1, iy + 2)
+            let D4: f32 = tiny_plane_at(plane, stride, ix - 2, iy - 2) + tiny_plane_at(plane, stride, ix + 2, iy - 2)
+                + tiny_plane_at(plane, stride, ix - 2, iy + 2) + tiny_plane_at(plane, stride, ix + 2, iy + 2)
+            out.push(norm * c + wr * r4 + wR * R4 + wd * d4 + wL * L8 + wD * D4)
+        }
+    }
+    out
+}
+
+/// Converts one padded stripe of the linear RGB input to XYB, replicating the last pixel of
+/// rows and columns to fill partial 8x8 blocks (libjxl-tiny CopyAndPadImage). With
+/// `resampling` > 1 the source is box-averaged in XYB; with `inverse_gaborish` the stripe is
+/// filtered with libjxl's 5x5 `GaborishInverse` kernel in XYB space.
+priv fn tiny_make_stripe(rgb: [f32], src_w: u64, src_h: u64, coded_w: u64, coded_h: u64, px0: u64, py0: u64, pw: u64, ph: u64, resampling: u64, inverse_gaborish: bool, intensity_mul: f32) -> TinyStripe {
+    let halo: u64 = if inverse_gaborish { 2 } else { 0 }
+    let hw: u64 = pw + 2 * halo
+    let hh: u64 = ph + 2 * halo
+    let hx: Vec<f32> = Vec.with_capacity(hw * hh)
+    let hy: Vec<f32> = Vec.with_capacity(hw * hh)
+    let hb: Vec<f32> = Vec.with_capacity(hw * hh)
+    for iy in 0..hh {
+        for ix in 0..hw {
+            let gx: i64 = (px0 + ix).to_i64() - halo.to_i64()
+            let gy: i64 = (py0 + iy).to_i64() - halo.to_i64()
+            let cx: u64 = if gx < 0 {
+                mirror_index(gx, coded_w)
+            } else if gx.to_u64() >= coded_w {
+                coded_w - 1
+            } else {
+                gx.to_u64()
+            }
+            let cy: u64 = if gy < 0 {
+                mirror_index(gy, coded_h)
+            } else if gy.to_u64() >= coded_h {
+                coded_h - 1
+            } else {
+                gy.to_u64()
+            }
+            let (xx, yy, bb) = tiny_xyb_pixel(rgb, src_w, src_h, cx, cy, resampling, intensity_mul)
+            hx.push(xx)
+            hy.push(yy)
+            hb.push(bb)
+        }
+    }
+    if !inverse_gaborish {
+        return TinyStripe { width: pw, height: ph, x: hx, y: hy, b: hb }
+    }
+    TinyStripe {
+        width: pw,
+        height: ph,
+        x: vardct_inverse_gaborish_plane(hx.view_of(), hw, pw, ph),
+        y: vardct_inverse_gaborish_plane(hy.view_of(), hw, pw, ph),
+        b: vardct_inverse_gaborish_plane(hb.view_of(), hw, pw, ph),
+    }
 }
 
 // ===== AC context helpers =====
@@ -753,6 +932,105 @@ priv fn tiny_tokenize_channel(
     }
 }
 
+/// Mean squared local second difference of the stripe's Y and X planes for one 8x8 block
+/// (edge-clamped), used as the adaptive quantization detail measure.
+priv fn tiny_block_detail(stripe: TinyStripe, bx: u64, by: u64) -> f32 {
+    let w: u64 = stripe.width
+    let h: u64 = stripe.height
+    let sum: f32 = 0.0
+    for dy in 0..8u64 {
+        let py: u64 = by * 8 + dy
+        let y0: u64 = if py > 0 { py - 1 } else { py }
+        let y1: u64 = if py + 1 < h { py + 1 } else { py }
+        for dx in 0..8u64 {
+            let px: u64 = bx * 8 + dx
+            let x0: u64 = if px > 0 { px - 1 } else { px }
+            let x1: u64 = if px + 1 < w { px + 1 } else { px }
+            let yv: f32 = stripe.y[py * w + px]
+            let base_y: f32 = 0.25 * (stripe.y[y0 * w + px] + stripe.y[y1 * w + px] + stripe.y[py * w + x0] + stripe.y[py * w + x1])
+            let dyv: f32 = yv - base_y
+            let xv: f32 = stripe.x[py * w + px]
+            let base_x: f32 = 0.25 * (stripe.x[y0 * w + px] + stripe.x[y1 * w + px] + stripe.x[py * w + x0] + stripe.x[py * w + x1])
+            let dxv: f32 = xv - base_x
+            sum += dyv * dyv + 24.0 * dxv * dxv
+        }
+    }
+    (sum / 64.0).sqrt()
+}
+
+/// Adaptive quantization: per-block quant field from local XYB detail. Detailed blocks get
+/// a smaller quant field (finer quantization); factors are normalized to mean 1 and clamped
+/// to [0.5, 2.0] around the effort's base quant field.
+priv fn tiny_aq_quant_field(stripe: TinyStripe, sbw: u64, sbh: u64, base_qf: u8) -> Vec<u8> {
+    let nblocks: u64 = sbw * sbh
+    let factors: Vec<f32> = Vec.with_capacity(nblocks)
+    let sum: f64 = 0.0
+    for by in 0..sbh {
+        for bx in 0..sbw {
+            let detail: f32 = tiny_block_detail(stripe, bx, by)
+            let f: f32 = 1.0 / (1.0 + 300.0 * detail)
+            factors.push(f)
+            sum += f.to_f64()
+        }
+    }
+    let inv_mean: f32 = 1.0 / (sum / nblocks.to_f64()).to_f32()
+    let out: Vec<u8> = Vec.with_capacity(nblocks)
+    for i in 0..nblocks {
+        let raw: f32 = factors[i] * inv_mean
+        let f: f32 = if raw < 0.5 { 0.5 } else if raw > 2.0 { 2.0 } else { raw }
+        let q: i64 = (base_qf.to_f32() * f).round().to_i64()
+        let clamped: i64 = if q < 1 { 1 } else if q > 255 { 255 } else { q }
+        out.push(clamped.to_u8())
+    }
+    out
+}
+
+/// Per-tile chroma-from-luma factors, following libjxl-tiny `ComputeCmapTile` +
+/// `FindBestMultiplier` (kInvColorFactor = 1/84, kDistanceMultiplierAC = 1e-3, tile =
+/// 64x64 px = 8x8 blocks).
+priv fn tiny_cfl_tiles(cy_all: [f32], cx_all: [f32], cb_all: [f32], sbw: u64, sbh: u64, qm: [f32]) -> (Vec<i32>, Vec<i32>) {
+    let tile_cols: u64 = tiny_div_ceil(sbw, 8)
+    let ytox: Vec<i32> = Vec.with_capacity(tile_cols)
+    let ytob: Vec<i32> = Vec.with_capacity(tile_cols)
+    let inv84: f64 = 1.0 / 84.0
+    for tx in 0..tile_cols {
+        let bx0: u64 = tx * 8
+        let bx1: u64 = tiny_min_u64(bx0 + 8, sbw)
+        let ca_x: f64 = 0.0
+        let cb_x: f64 = 0.0
+        let ca_b: f64 = 0.0
+        let cb_b: f64 = 0.0
+        let num_ac: u64 = (bx1 - bx0) * sbh * 64
+        for by in 0..sbh {
+            for bx in bx0..bx1 {
+                let off: u64 = (by * sbw + bx) * 64
+                for k in 1..64u64 {
+                    // libjxl-tiny ComputeCmapTile uses the X matrix for both Y and X in the
+                    // Y->X fit and the B matrix for both Y and B in the Y->B fit.
+                    let yx: f64 = cy_all[off + k].to_f64() * qm[k].to_f64()
+                    let xv: f64 = cx_all[off + k].to_f64() * qm[k].to_f64()
+                    let ax: f64 = yx * inv84
+                    ca_x += ax * ax
+                    cb_x -= ax * xv
+                    let yb: f64 = cy_all[off + k].to_f64() * qm[128 + k].to_f64()
+                    let bv: f64 = cb_all[off + k].to_f64() * qm[128 + k].to_f64()
+                    let ab: f64 = yb * inv84
+                    ca_b += ab * ab
+                    cb_b += ab * (yb - bv)
+                }
+            }
+        }
+        let dm: f64 = num_ac.to_f64() * 1e-3 * 0.5
+        let vx: f32 = (-cb_x / (ca_x + dm)).to_f32().round()
+        let vb: f32 = (-cb_b / (ca_b + dm)).to_f32().round()
+        let ytox_v: i64 = if vx < -128.0 { -128 } else if vx > 127.0 { 127 } else { vx.to_i64() }
+        let ytob_v: i64 = if vb < -128.0 { -128 } else if vb > 127.0 { 127 } else { vb.to_i64() }
+        ytox.push(ytox_v.to_i32())
+        ytob.push(ytob_v.to_i32())
+    }
+    (ytox, ytob)
+}
+
 // ===== AC group encoding =====
 
 priv fn tiny_encode_ac_group(cfg: TinyConfig, rgb: [f32], gx: u64, gy: u64) -> TinyGroupResult {
@@ -784,12 +1062,45 @@ priv fn tiny_encode_ac_group(cfg: TinyConfig, rgb: [f32], gx: u64, gy: u64) -> T
         let py0: u64 = gy * TINY_GROUP_DIM + sby0 * 8
         let pw: u64 = sbw * 8
         let ph: u64 = sbh * 8
-        let stripe: TinyStripe = tiny_make_stripe(rgb, cfg.width, cfg.height, px0, py0, pw, ph)
-        let qf_stripe: Vec<u8> = Vec.filled(sbw * sbh, cfg.quant_field)
-        let strat_stripe: Vec<u8> = Vec.filled(sbw * sbh, 1u8)
+        let stripe: TinyStripe = tiny_make_stripe(rgb, cfg.src_w, cfg.src_h, cfg.width, cfg.height, px0, py0, pw, ph, cfg.resampling, cfg.inverse_gaborish, cfg.intensity_mul)
         let tile_cols: u64 = tiny_div_ceil(sbw, 8)
-        let ytox_tiles: Vec<i32> = Vec.filled(tile_cols, 0)
-        let ytob_tiles: Vec<i32> = Vec.filled(tile_cols, 0)
+        // Forward DCT of every block in the stripe once; CfL and AQ reuse these.
+        let nblocks: u64 = sbw * sbh
+        let cy_all: Vec<f32> = Vec.with_capacity(nblocks * 64)
+        let cx_all: Vec<f32> = Vec.with_capacity(nblocks * 64)
+        let cb_all: Vec<f32> = Vec.with_capacity(nblocks * 64)
+        for by in 0..sbh {
+            for bx in 0..sbw {
+                let cy: [f32; 64] = tiny_dct8_plane(stripe.y.view_of(), stripe.width, bx * 8, by * 8)
+                let cx: [f32; 64] = tiny_dct8_plane(stripe.x.view_of(), stripe.width, bx * 8, by * 8)
+                let cb: [f32; 64] = tiny_dct8_plane(stripe.b.view_of(), stripe.width, bx * 8, by * 8)
+                for k in 0..64u64 {
+                    cy_all.push(cy[k])
+                    cx_all.push(cx[k])
+                    cb_all.push(cb[k])
+                }
+            }
+        }
+        let qf_stripe: Vec<u8> = if cfg.use_aq {
+            tiny_aq_quant_field(stripe, sbw, sbh, cfg.quant_field)
+        } else {
+            Vec.filled(sbw * sbh, cfg.quant_field)
+        }
+        if cfg.use_aq {
+            for by in 0..sbh {
+                for bx in 0..sbw {
+                    raw_quant[(sby0 + by) * gbw + bx] = qf_stripe[by * sbw + bx]
+                }
+            }
+        }
+        let strat_stripe: Vec<u8> = Vec.filled(sbw * sbh, 1u8)
+        let cfl_pair: (Vec<i32>, Vec<i32>) = if cfg.use_cfl {
+            tiny_cfl_tiles(cy_all.view_of(), cx_all.view_of(), cb_all.view_of(), sbw, sbh, cfg.qm_8x8.view_of())
+        } else {
+            (Vec.filled(tile_cols, 0i32), Vec.filled(tile_cols, 0i32))
+        }
+        let ytox_tiles: Vec<i32> = cfl_pair.0
+        let ytob_tiles: Vec<i32> = cfl_pair.1
         for by in 0..sbh {
             for i in 0..96u64 { nzeros_cur[i] = 0 }
             let has_top: bool = (sby0 + by) > 0
@@ -803,9 +1114,10 @@ priv fn tiny_encode_ac_group(cfg: TinyConfig, rgb: [f32], gx: u64, gy: u64) -> T
                 let tx: u64 = bx / 8
                 let x_factor: f32 = ytox_tiles[tx].to_f32() * (1.0 / 84.0)
                 let b_factor: f32 = 1.0 + ytob_tiles[tx].to_f32() * (1.0 / 84.0)
-                let cy: [f32; 64] = tiny_dct8_plane(stripe.y.view_of(), stripe.width, bx * 8, by * 8)
-                let cx: [f32; 64] = tiny_dct8_plane(stripe.x.view_of(), stripe.width, bx * 8, by * 8)
-                let cb: [f32; 64] = tiny_dct8_plane(stripe.b.view_of(), stripe.width, bx * 8, by * 8)
+                let off: u64 = (by * sbw + bx) * 64
+                let cy: [f32] = cy_all.view_of()[off..off + 64]
+                let cx: [f32] = cx_all.view_of()[off..off + 64]
+                let cb: [f32] = cb_all.view_of()[off..off + 64]
                 // Y: DC + roundtrip quantization (the unapplied CfL uses the dequantized Y).
                 let q_dc_y: i32 = (inv_factor_y * cy[0]).round().to_i32()
                 quant_dc[1 * plane_size + blk_idx] = q_dc_y
@@ -813,8 +1125,9 @@ priv fn tiny_encode_ac_group(cfg: TinyConfig, rgb: [f32], gx: u64, gy: u64) -> T
                 let xcorr: [f32; 64] = [0.0; 64]
                 let bcorr: [f32; 64] = [0.0; 64]
                 for k in 0..64u64 {
-                    xcorr[k] = cx[k] - x_factor * dy[k]
-                    bcorr[k] = cb[k] - b_factor * dy[k]
+                    let yv: f32 = dy[k]
+                    xcorr[k] = cx[k] - x_factor * yv
+                    bcorr[k] = cb[k] - b_factor * yv
                 }
                 let qx: Vec<i32> = tiny_quantize_block_ac(xcorr, 0, cfg.qm_8x8[0..64], quant_ac, cfg.dist.scale, x_qm_mul, 1, 1)
                 let qb: Vec<i32> = tiny_quantize_block_ac(bcorr, 2, cfg.qm_8x8[128..192], quant_ac, cfg.dist.scale, 1.0, 1, 1)
@@ -1119,25 +1432,47 @@ priv fn tiny_write_quant_scales(mut w: BitWriter, global_scale: u32, quant_dc: u
     }
 }
 
-priv fn tiny_write_frame_header(mut w: BitWriter, x_qm_scale: u32, epf_iters: u32) {
+priv fn tiny_write_frame_header(mut w: BitWriter, x_qm_scale: u32, epf_iters: u32, gab: bool, upsampling: u64, ec_count: u64) {
     w.write(0, 1) // not all default
     w.write(0, 2) // regular frame
     w.write(0, 1) // VarDCT
     w.write(2, 2) // flags selector: 17 + read(8)
     w.write(111, 8) // flags = 128
-    w.write(0, 2) // no upsampling
+    // upsampling: U32Coder constants 1, 2, 4, 8 -> selectors 0, 1, 2, 3.
+    let ups_sel: u64 = if upsampling == 1 {
+        0
+    } else if upsampling == 2 {
+        1
+    } else if upsampling == 4 {
+        2
+    } else {
+        3
+    }
+    w.write(ups_sel, 2)
+    for _ in 0..ec_count {
+        // ec_upsampling follows the color upsampling (libjxl ec_resampling defaults to
+        // resampling and is clamped to at least resampling).
+        w.write(ups_sel, 2)
+    }
     w.write(x_qm_scale.to_u64(), 3)
     w.write(2, 3) // b_qm_scale
     w.write(0, 2) // one pass
     w.write(0, 1) // no custom frame size/origin
     w.write(0, 2) // replace blend mode
+    for _ in 0..ec_count {
+        w.write(0, 2) // extra channel blending: replace
+    }
     w.write(1, 1) // last frame
     w.write(0, 2) // no name
-    if epf_iters == 2 {
+    // restoration filter (libjxl `LoopFilterFromParams`): all_default means gab=true, epf_iters=2.
+    if epf_iters == 2 && gab {
         w.write(1, 1) // default loop filter
     } else {
         w.write(0, 1) // not default loop filter
-        w.write(0, 1) // no gaborish
+        w.write(if gab { 1u64 } else { 0u64 }, 1)
+        if gab {
+            w.write(0, 1) // default gab weights
+        }
         w.write(epf_iters.to_u64(), 2)
         if epf_iters > 0 {
             w.write(0, 1) // default epf sharpness
@@ -1173,6 +1508,9 @@ priv fn tiny_write_lf_global(
     dc_code: TinyCode,
     tree_code: TinyCode,
     tree_stream: AnsTokenStream,
+    has_alpha: bool,
+    alpha_global: AnsTokenStream,
+    alpha_small: bool,
 ) -> () {
     w.write(1, 1) // default LF quant factors
     tiny_write_quant_scales(mut w, global_scale, quant_dc)
@@ -1185,6 +1523,15 @@ priv fn tiny_write_lf_global(
     let tree_plan: AnsStreamPlan = plan_ans_stream(tree_code.codecs.view_of(), tree_stream)
     write_ans_symbols(mut w, tree_plan, tree_stream)
     tiny_write_histogram_header(mut w, TINY_NUM_DC_CONTEXTS, dc_code.context_map.view_of(), dc_code.dists.view_of())
+    if has_alpha {
+        // Global modular GroupHeader for the alpha extra channel: use the global tree,
+        // default weighted predictor, no transforms.
+        w.write(3, 4)
+        if alpha_small {
+            let plan: AnsStreamPlan = plan_ans_stream(dc_code.codecs.view_of(), alpha_global)
+            write_ans_symbols(mut w, plan, alpha_global)
+        }
+    }
 }
 
 priv fn tiny_write_dc_group_into(mut w: BitWriter, ds: TinyDcStreams, dc_code: TinyCode) -> () {
@@ -1235,10 +1582,13 @@ priv fn vardct_srgb_to_linear(v: f32) -> f32 {
 /// Writes the ImageMetadata for an XYB-encoded VarDCT frame. `bits_per_sample == 0`
 /// writes libjxl-tiny's 32-bit float / linear encoding; integer depths write sRGB or
 /// linear transfer function according to `srgb` unless `use_color_encoding` supplies an
-/// explicit color encoding.
-priv fn vardct_write_image_metadata(mut w: BitWriter, bits_per_sample: u32, srgb: bool, color_encoding: ColorEncoding, use_color_encoding: bool) {
+/// explicit color encoding. When `has_alpha` is true one Alpha extra channel is declared
+/// with the image bit depth. A non-default `intensity_target` sets the extra-fields bit
+/// and writes the tone mapping block (orientation Identity, no animation/preview).
+priv fn vardct_write_image_metadata(mut w: BitWriter, bits_per_sample: u32, srgb: bool, color_encoding: ColorEncoding, use_color_encoding: bool, has_alpha: bool, alpha_associated: bool, intensity_target: f32) {
+    let has_tone_mapping: bool = intensity_target > 0.0 && intensity_target != 255.0
     w.write(0, 1) // not all default image metadata
-    w.write(0, 1) // no extra fields
+    write_metadata_extra_fields(mut w, has_tone_mapping)
     if bits_per_sample == 0 {
         w.write(1, 1) // floating point samples
         w.write(0, 2) // 32 bits per sample
@@ -1248,7 +1598,18 @@ priv fn vardct_write_image_metadata(mut w: BitWriter, bits_per_sample: u32, srgb
     }
     // modular_16bit_sufficient: 1 for integer depths <= 8, matching libjxl/modular.
     w.write(if bits_per_sample > 0 && bits_per_sample <= 8 { 1 } else { 0 }, 1)
-    w.write(0, 2) // no extra channels
+    if has_alpha {
+        w.write(1, 2) // extra channel count selector 1 -> 1
+        w.write(0, 1) // ExtraChannelInfo all_default = 0
+        w.write(0, 2) // ec_type selector 0 -> Alpha
+        write_bit_depth(mut w, bits_per_sample)
+        w.write(0, 2) // dim_shift selector 0 -> 0
+        let no_name: [u8] = []
+        write_bytes(mut w, no_name)
+        w.write(if alpha_associated { 1u64 } else { 0u64 }, 1)
+    } else {
+        w.write(0, 2) // no extra channels
+    }
     w.write(1, 1) // xyb encoded
     if use_color_encoding {
         write_color_encoding(mut w, color_encoding)
@@ -1267,8 +1628,57 @@ priv fn vardct_write_image_metadata(mut w: BitWriter, bits_per_sample: u32, srgb
         }
         w.write(1, 2) // relative rendering intent
     }
+    if has_tone_mapping {
+        write_tone_mapping(mut w, intensity_target)
+    }
     w.write(0, 2) // no extensions
     w.write(1, 1) // all default transform data
+}
+
+/// Downsamples raw alpha samples to the coded frame resolution, box-averaging by
+/// `resampling` (rounded) when the encoder downsamples the color channels too.
+priv fn tiny_downsample_alpha(alpha: [u32], src_w: u64, src_h: u64, coded_w: u64, coded_h: u64, resampling: u64) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity(coded_w * coded_h)
+    for cy in 0..coded_h {
+        for cx in 0..coded_w {
+            if resampling <= 1 {
+                let ix: u64 = if cx < src_w { cx } else { src_w - 1 }
+                let iy: u64 = if cy < src_h { cy } else { src_h - 1 }
+                out.push(alpha[iy * src_w + ix].to_i32())
+            } else {
+                let x0: u64 = cx * resampling
+                let y0: u64 = cy * resampling
+                let x1: u64 = tiny_min_u64(x0 + resampling, src_w)
+                let y1: u64 = tiny_min_u64(y0 + resampling, src_h)
+                let sum: u64 = 0
+                let cnt: u64 = 0
+                for iy in y0..y1 {
+                    for ix in x0..x1 {
+                        sum += alpha[iy * src_w + ix].to_u64()
+                        cnt += 1
+                    }
+                }
+                out.push(((sum + cnt / 2) / cnt).to_i32())
+            }
+        }
+    }
+    out
+}
+
+/// Emits the modular tree tokens for one tile of the alpha extra channel, using local tile
+/// coordinates and the fixed global tree (the same tree used for the LF/DC streams).
+priv fn tiny_emit_alpha_tile(alpha: [i32], plane_w: u64, x0: u64, y0: u64, tw: u64, th: u64, channel: u64, stream: u64, num_dc_groups: u64, mut uu: Vec<u32>, mut leaves: Vec<u8>) -> () {
+    for y in 0..th {
+        let row: u64 = (y0 + y) * plane_w + x0
+        let row_top: u64 = if y > 0 { (y0 + y - 1) * plane_w + x0 } else { row }
+        for x in 0..tw {
+            let val: i32 = alpha[row + x]
+            let left: i32 = if x > 0 { alpha[row + x - 1] } else if y > 0 { alpha[row_top + x] } else { 0 }
+            let top: i32 = if y > 0 { alpha[row_top + x] } else { left }
+            let topleft: i32 = if x > 0 && y > 0 { alpha[row_top + x - 1] } else { left }
+            tiny_emit_pixel(mut uu, mut leaves, channel, stream, num_dc_groups, x, y, left, top, topleft, val)
+        }
+    }
 }
 
 /// Encodes a linear sRGB RGB image (interleaved f32 samples, top row first) as an XYB VarDCT
@@ -1276,8 +1686,9 @@ priv fn vardct_write_image_metadata(mut w: BitWriter, bits_per_sample: u32, srgb
 ///
 /// Mirrors libjxl-tiny `EncodeFile`: `distance <= 0` is rejected, distances up to 0.03 are
 /// clamped to 0.03, and `distance` selects global scale, LF/DC quantization and EPF iterations.
-/// `options` selects effort (quant field and EPF cap), container wrapping, and the output
-/// metadata (float linear by default, or integer samples with an sRGB transfer function).
+/// `options` selects effort (base quant field + CfL/adaptive quantization), loop filter
+/// overrides, resampling, container wrapping, alpha, and the output metadata (float linear by
+/// default, or integer samples with an sRGB transfer function).
 pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, options: VardctOptions) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     if width == 0 || height == 0 {
         fail Error.InvalidImageSize
@@ -1297,9 +1708,38 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
     if options.codestream_level != -1 && options.codestream_level != 5 && options.codestream_level != 10 {
         fail Error.Unsupported
     }
+    if options.epf < -1 || options.epf > 3 {
+        fail Error.Unsupported
+    }
+    if options.gaborish < -1 || options.gaborish > 1 {
+        fail Error.Unsupported
+    }
+    if options.faster_decoding > 4 {
+        fail Error.Unsupported
+    }
+    let rs: u64 = if options.resampling <= 1 { 1 } else { options.resampling }
+    if rs != 1 && rs != 2 && rs != 4 && rs != 8 {
+        fail Error.Unsupported
+    }
+    let has_alpha: bool = options.alpha.len() > 0
+    if has_alpha && options.bits_per_sample == 0 {
+        fail Error.Unsupported
+    }
     let needed: u64 = width.saturating_mul(height).saturating_mul(3)
     if rgb.len() < needed {
         fail Error.Unsupported
+    }
+    let src_pixels: u64 = width.saturating_mul(height)
+    if has_alpha && options.alpha.len() < src_pixels {
+        fail Error.Unsupported
+    }
+    if has_alpha {
+        let maxval: u64 = (1u64 << options.bits_per_sample) - 1
+        for i in 0..src_pixels {
+            if options.alpha[i].to_u64() > maxval {
+                fail Error.IntegerTooLarge
+            }
+        }
     }
     let clamped_dist: f32 = if distance <= TINY_MIN_DISTANCE { TINY_MIN_DISTANCE } else { distance }
     // shortcut: clamp very large/non-finite distances to 10000; tiny_write_quant_scales
@@ -1307,27 +1747,64 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
     let dist: f32 = if !(clamped_dist <= 10000.0) { 10000.0 } else { clamped_dist }
     let dp: TinyDistanceParams = tiny_distance_params(dist)
     let quant_field: u8 = vardct_effort_quant_field(options.effort)
-    let epf_iters: u32 = min_u32(dp.epf_iters, vardct_effort_epf_cap(options.effort))
-    let blocks_x: u64 = (width + 7) / 8
-    let blocks_y: u64 = (height + 7) / 8
-    let groups_x: u64 = tiny_div_ceil(width, TINY_GROUP_DIM)
-    let groups_y: u64 = tiny_div_ceil(height, TINY_GROUP_DIM)
+    let (epf_iters, gab) = vardct_loop_filter(distance, options.effort, options.epf, options.gaborish, options.faster_decoding)
+    let use_aq: bool = vardct_effort_use_aq(options.effort)
+    let use_cfl: bool = vardct_effort_use_cfl(options.effort)
+    // libjxl `SetIntensityTarget`: PQ 10000 nits, HLG 1000 nits, SDR 255 nits; the
+    // `--intensity_target` flag overrides it. `ToXYB` scales the opsin absorbance matrix by
+    // intensity_target / 255.
+    let intensity_target: f32 = if options.intensity_target > 0.0 {
+        options.intensity_target
+    } else if options.use_color_encoding && options.color_encoding.tf.transfer_function is .PQ {
+        10000.0
+    } else if options.use_color_encoding && options.color_encoding.tf.transfer_function is .HLG {
+        1000.0
+    } else {
+        255.0
+    }
+    let intensity_mul: f32 = intensity_target * (1.0 / 255.0)
+    // Resampling: `--already_downsampled` keeps the input as the coded image and scales only
+    // the display size; otherwise the input is downsampled by `rs`.
+    let coded_w: u64 = if options.already_downsampled { width } else { (width + rs - 1) / rs }
+    let coded_h: u64 = if options.already_downsampled { height } else { (height + rs - 1) / rs }
+    let display_w: u64 = if options.already_downsampled { width.saturating_mul(rs) } else { width }
+    let display_h: u64 = if options.already_downsampled { height.saturating_mul(rs) } else { height }
+    let effective_rs: u64 = if options.already_downsampled { 1 } else { rs }
+    if coded_w == 0 || coded_h == 0 {
+        fail Error.InvalidImageSize
+    }
+    let alpha_plane: Vec<i32> = if has_alpha {
+        tiny_downsample_alpha(options.alpha.view_of(), width, height, coded_w, coded_h, effective_rs)
+    } else {
+        Vec.new()
+    }
+    let blocks_x: u64 = (coded_w + 7) / 8
+    let blocks_y: u64 = (coded_h + 7) / 8
+    let groups_x: u64 = tiny_div_ceil(coded_w, TINY_GROUP_DIM)
+    let groups_y: u64 = tiny_div_ceil(coded_h, TINY_GROUP_DIM)
     let num_groups: u64 = groups_x * groups_y
-    let dcg_x: u64 = tiny_div_ceil(width, TINY_DC_GROUP_DIM)
-    let dcg_y: u64 = tiny_div_ceil(height, TINY_DC_GROUP_DIM)
+    let dcg_x: u64 = tiny_div_ceil(coded_w, TINY_DC_GROUP_DIM)
+    let dcg_y: u64 = tiny_div_ceil(coded_h, TINY_DC_GROUP_DIM)
     let num_dc_groups: u64 = dcg_x * dcg_y
     let qm_8x8: Vec<f32> = tiny_qm_8x8()
     let dq_8x8: Vec<f32> = tiny_invert_table(qm_8x8.view_of())
     for c in 0..3u64 { qm_8x8[c * 64] = 0.0 }
     let cfg: TinyConfig = TinyConfig {
-        width: width,
-        height: height,
+        width: coded_w,
+        height: coded_h,
+        src_w: width,
+        src_h: height,
         blocks_x: blocks_x,
         blocks_y: blocks_y,
         groups_x: groups_x,
         groups_y: groups_y,
         dcg_x: dcg_x,
         quant_field: quant_field,
+        resampling: effective_rs,
+        inverse_gaborish: gab,
+        use_aq: use_aq,
+        use_cfl: use_cfl,
+        intensity_mul: intensity_mul,
         dist: dp,
         qm_8x8: qm_8x8,
         dq_8x8: dq_8x8,
@@ -1344,11 +1821,49 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
         let dcy: u64 = d / dcg_x
         dc_streams.push(tiny_build_dc_group(cfg, dcx, dcy, results.view_of(), groups_x, num_dc_groups))
     }
+    // Alpha extra channel tokens. Images that fit in one group code alpha in LfGlobal's
+    // section-0 modular stream (stream 0); larger images code one tile per HF group with
+    // stream id `1 + num_dc_groups * 3 + 17 + g` (matching `decode_vardct_modular_tiles`).
+    let alpha_small: bool = has_alpha && coded_w <= TINY_GROUP_DIM && coded_h <= TINY_GROUP_DIM
+    let alpha_global: AnsTokenStream = if alpha_small {
+        let uu: Vec<u32> = Vec.new()
+        let leaves: Vec<u8> = Vec.new()
+        tiny_emit_alpha_tile(alpha_plane.view_of(), coded_w, 0, 0, coded_w, coded_h, 0, 0, num_dc_groups, mut uu, mut leaves)
+        AnsTokenStream { uu: uu, leaves: leaves }
+    } else {
+        AnsTokenStream { uu: Vec.new(), leaves: Vec.new() }
+    }
+    let alpha_groups: Vec<AnsTokenStream> = Vec.with_capacity(num_groups)
+    for g in 0..num_groups {
+        if has_alpha && !alpha_small {
+            let gx: u64 = g % groups_x
+            let gy: u64 = g / groups_x
+            let x0: u64 = gx * TINY_GROUP_DIM
+            let y0: u64 = gy * TINY_GROUP_DIM
+            let tw: u64 = tiny_min_u64(TINY_GROUP_DIM, coded_w - x0)
+            let th: u64 = tiny_min_u64(TINY_GROUP_DIM, coded_h - y0)
+            let stream: u64 = 1 + num_dc_groups * 3 + 17 + g
+            let uu: Vec<u32> = Vec.new()
+            let leaves: Vec<u8> = Vec.new()
+            tiny_emit_alpha_tile(alpha_plane.view_of(), coded_w, x0, y0, tw, th, 0, stream, num_dc_groups, mut uu, mut leaves)
+            alpha_groups.push(AnsTokenStream { uu: uu, leaves: leaves })
+        } else {
+            alpha_groups.push(AnsTokenStream { uu: Vec.new(), leaves: Vec.new() })
+        }
+    }
     // Global DC (tree leaf) entropy code.
     let dc_counts: Vec<Vec<u32>> = tiny_empty_counts(TINY_NUM_DC_CONTEXTS)
     for d in 0..num_dc_groups {
         tiny_add_stream_counts(mut dc_counts, dc_streams[d].lf)
         tiny_add_stream_counts(mut dc_counts, dc_streams[d].meta)
+    }
+    if alpha_small {
+        tiny_add_stream_counts(mut dc_counts, alpha_global)
+    }
+    for g in 0..num_groups {
+        if has_alpha && !alpha_small {
+            tiny_add_stream_counts(mut dc_counts, alpha_groups[g])
+        }
     }
     let dc_code: TinyCode = tiny_build_code(dc_counts)
     // Tree structure entropy code.
@@ -1375,6 +1890,18 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
             leaf = dc_code.context_map[leaf.to_u64()]
         }
     }
+    if alpha_small {
+        for leaf in mut alpha_global.leaves {
+            leaf = dc_code.context_map[leaf.to_u64()]
+        }
+    }
+    for g in 0..num_groups {
+        if has_alpha && !alpha_small {
+            for leaf in mut alpha_groups[g].leaves {
+                leaf = dc_code.context_map[leaf.to_u64()]
+            }
+        }
+    }
     for leaf in mut tree_tokens.leaves {
         leaf = tree_code.context_map[leaf.to_u64()]
     }
@@ -1392,17 +1919,23 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
         results[g].ytob = Vec.new()
     }
     // Assemble sections.
+    let ec_count: u64 = if has_alpha { 1 } else { 0 }
     let sections: Vec<Vec<u8>> = Vec.new()
     if num_groups == 1 {
         let w: BitWriter = BitWriter.new()
-        tiny_write_lf_global(mut w, dp.global_scale, dp.quant_dc, dc_code, tree_code, tree_tokens)
+        tiny_write_lf_global(mut w, dp.global_scale, dp.quant_dc, dc_code, tree_code, tree_tokens, has_alpha, alpha_global, alpha_small)
         tiny_write_dc_group_into(mut w, dc_streams[0], dc_code)
         tiny_write_hf_global(mut w, num_groups, ac_code, ac_context_map.view_of())
         tiny_write_hf_group(mut w, ac_code, results[0].tokens)
+        if has_alpha && !alpha_small {
+            w.write(3, 4) // modular group header: global tree, default wp, no transforms
+            let plan: AnsStreamPlan = plan_ans_stream(dc_code.codecs.view_of(), alpha_groups[0])
+            write_ans_symbols(mut w, plan, alpha_groups[0])
+        }
         sections.push(w.bytes())
     } else {
         let w0: BitWriter = BitWriter.new()
-        tiny_write_lf_global(mut w0, dp.global_scale, dp.quant_dc, dc_code, tree_code, tree_tokens)
+        tiny_write_lf_global(mut w0, dp.global_scale, dp.quant_dc, dc_code, tree_code, tree_tokens, has_alpha, alpha_global, alpha_small)
         sections.push(w0.bytes())
         for d in 0..num_dc_groups {
             let wd: BitWriter = BitWriter.new()
@@ -1415,6 +1948,11 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
         for g in 0..num_groups {
             let wg: BitWriter = BitWriter.new()
             tiny_write_hf_group(mut wg, ac_code, results[g].tokens)
+            if has_alpha && !alpha_small {
+                wg.write(3, 4) // modular group header: global tree, default wp, no transforms
+                let plan: AnsStreamPlan = plan_ans_stream(dc_code.codecs.view_of(), alpha_groups[g])
+                write_ans_symbols(mut wg, plan, alpha_groups[g])
+            }
             sections.push(wg.bytes())
         }
     }
@@ -1422,13 +1960,13 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
     let out_w: BitWriter = BitWriter.new()
     out_w.write(0xff, 8)
     out_w.write(0x0a, 8)
-    tiny_write_size_header(mut out_w, width, height)
-    vardct_write_image_metadata(mut out_w, options.bits_per_sample, options.srgb, options.color_encoding, options.use_color_encoding)
+    tiny_write_size_header(mut out_w, display_w, display_h)
+    vardct_write_image_metadata(mut out_w, options.bits_per_sample, options.srgb, options.color_encoding, options.use_color_encoding, has_alpha, options.alpha_associated, intensity_target)
     if options.use_color_encoding && options.color_encoding.want_icc {
         write_icc_profile(mut out_w, options.icc.view_of())
     }
     out_w.zero_pad_to_byte()
-    tiny_write_frame_header(mut out_w, dp.x_qm_scale, epf_iters)
+    tiny_write_frame_header(mut out_w, dp.x_qm_scale, epf_iters, gab, rs, ec_count)
     out_w.write(0, 1) // no permutation
     out_w.zero_pad_to_byte()
     for s in 0..sections.len() {
@@ -1481,5 +2019,14 @@ pub fn encode_vardct_srgb(width: u64, height: u64, rgb: [u32], bits_per_sample: 
         use_color_encoding: options.use_color_encoding,
         icc: options.icc.clone(),
         codestream_level: options.codestream_level,
+        epf: options.epf,
+        gaborish: options.gaborish,
+        faster_decoding: options.faster_decoding,
+        resampling: options.resampling,
+        already_downsampled: options.already_downsampled,
+        alpha: options.alpha.clone(),
+        alpha_associated: options.alpha_associated,
+        intensity_target: options.intensity_target,
     })?
 }
+

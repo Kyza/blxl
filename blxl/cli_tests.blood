@@ -397,7 +397,8 @@ test "cjxl_run honors distance and effort and wraps containers" {
         assert d2.len() < d05.len()
         assert cjxl_frame_header_of(d05.view_of())?.encoding is .VarDCT
         assert cjxl_frame_header_of(d2.view_of())?.encoding is .VarDCT
-        // Effort maps to quant field and EPF iterations (effort 1 disables EPF; 7 uses 1 iter).
+        // Effort maps to quant field, CfL (>= 5) and AQ (>= 7); EPF iterations follow the
+        // distance thresholds (0.7/1.5/4.0) like libjxl LoopFilterFromParams.
         std.sys.Stdio.Capture.clear_stderr()
         assert cjxl_run(["/in.ppm", "/e1.jxl", "-d", "1", "-e", "1"]) == 0
         let e1: Vec<u8> = std.sys.Fs.read("/e1.jxl") ?? Vec.new()
@@ -408,8 +409,9 @@ test "cjxl_run honors distance and effort and wraps containers" {
         let fh1: jxl.FrameHeader = cjxl_frame_header_of(e1.view_of())?
         let fh7: jxl.FrameHeader = cjxl_frame_header_of(e7.view_of())?
         assert fh1.encoding is .VarDCT && fh7.encoding is .VarDCT
-        assert fh1.restoration_filter.epf_iters == 0
+        assert fh1.restoration_filter.epf_iters == 1
         assert fh7.restoration_filter.epf_iters == 1
+        assert !fh1.restoration_filter.gab && fh7.restoration_filter.gab
         // --container=1 wraps the VarDCT codestream in ISOBMFF.
         std.sys.Stdio.Capture.clear_stderr()
         assert cjxl_run(["/in.ppm", "/cont.jxl", "-d", "1", "--container=1"]) == 0
@@ -430,36 +432,152 @@ test "cjxl_run honors distance and effort and wraps containers" {
     }
 }
 
-test "cjxl_run rejects alpha on the VarDCT path and expands grayscale" {
+test "cjxl_run encodes alpha on the VarDCT path and honors --strip_alpha" {
     let rgba_pixels: [u8] = [
         255u8, 0, 0, 128, 0, 255, 0, 128,
         0, 0, 255, 128, 255, 255, 255, 255,
     ]
     let rgba_png: Vec<u8> = png_bytes(2, 2, rgba_pixels)
+    let opaque_pixels: [u8] = [
+        255u8, 0, 0, 255, 0, 255, 0, 255,
+        0, 0, 255, 255, 255, 255, 255, 255,
+    ]
+    let opaque_png: Vec<u8> = png_bytes(2, 2, opaque_pixels)
     let gray_pgm: Vec<u8> = [80u8, 53, 10, 50, 32, 50, 10, 50, 53, 53, 10, 0, 128, 255, 64]
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         std.sys.Fs.write("/rgba.png", rgba_png) ?? ()
-        assert cjxl_run(["/rgba.png", "/rgba.jxl", "-d", "1"]) == 1
-        let err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
-        assert err.contains("VarDCT encoding does not support alpha channels")
-        assert !(std.sys.Fs.exists("/rgba.jxl") ?? false)
-        // Lossless modular still handles RGBA.
+        // VarDCT keeps alpha as a modular extra channel and round-trips it (lossless at
+        // resampling 1, like libjxl's default alpha_distance=0).
+        assert cjxl_run(["/rgba.png", "/rgba.jxl", "-d", "1"]) == 0
+        let rgba_var: Vec<u8> = std.sys.Fs.read("/rgba.jxl") ?? Vec.new()
+        assert cjxl_frame_header_of(rgba_var.view_of())?.encoding is .VarDCT
+        let img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(rgba_var.view_of())?
+        assert img.width == 2 && img.height == 2 && img.channels == 4
+        assert (img.data[3] - 128.0 / 255.0).abs() < 1e-6
+        assert (img.data[7] - 128.0 / 255.0).abs() < 1e-6
+        assert (img.data[11] - 128.0 / 255.0).abs() < 1e-6
+        assert (img.data[15] - 1.0).abs() < 1e-6
+        // --strip_alpha=1 removes alpha even when it is not opaque.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/rgba.png", "/rgba_strip.jxl", "-d", "1", "--strip_alpha=1"]) == 0
+        let stripped: Vec<u8> = std.sys.Fs.read("/rgba_strip.jxl") ?? Vec.new()
+        assert jxl.decode_codestream_f32(stripped.view_of())?.channels == 3
+        // Default (-1) strips alpha when it is fully opaque on the lossy path.
+        std.sys.Fs.write("/opaque.png", opaque_png) ?? ()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/opaque.png", "/opaque.jxl", "-d", "1"]) == 0
+        let opaque_var: Vec<u8> = std.sys.Fs.read("/opaque.jxl") ?? Vec.new()
+        assert jxl.decode_codestream_f32(opaque_var.view_of())?.channels == 3
+        // --strip_alpha=0 keeps it.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/opaque.png", "/opaque_keep.jxl", "-d", "1", "--strip_alpha=0"]) == 0
+        let opaque_keep: Vec<u8> = std.sys.Fs.read("/opaque_keep.jxl") ?? Vec.new()
+        assert jxl.decode_codestream_f32(opaque_keep.view_of())?.channels == 4
+        // Gray+alpha input stays Gray color space and decodes as 2 channels.
+        let ga_pam: Vec<u8> = [80u8, 55, 10, 87, 73, 68, 84, 72, 32, 50, 10, 72, 69, 73, 71, 72, 84, 32, 49, 10,
+            68, 69, 80, 84, 72, 32, 50, 10, 77, 65, 88, 86, 65, 76, 32, 50, 53, 53, 10,
+            84, 85, 80, 76, 84, 89, 80, 69, 32, 71, 82, 65, 89, 83, 67, 65, 76, 69, 95, 65, 76, 80, 72, 65, 10,
+            69, 78, 68, 72, 68, 82, 10, 64, 128, 200, 255]
+        std.sys.Fs.write("/ga.pam", ga_pam) ?? ()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/ga.pam", "/ga.jxl", "-d", "1", "--quiet"]) == 0
+        let ga: Vec<u8> = std.sys.Fs.read("/ga.jxl") ?? Vec.new()
+        let ga_br: jxl.BitReader = jxl.BitReader.new(ga.view_of())
+        let ga_fh: jxl.FileHeader = jxl.read_file_header(mut ga_br)?
+        assert ga_fh.image_metadata.color_encoding.color_space is .Gray
+        assert ga_fh.image_metadata.extra_channel_info.len() == 1
+        let ga_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(ga.view_of())?
+        assert ga_img.width == 2 && ga_img.height == 1 && ga_img.channels == 2
+        assert (ga_img.data[1] - 128.0 / 255.0).abs() < 1e-6
+        assert (ga_img.data[3] - 1.0).abs() < 1e-6
+        // Lossless modular still handles RGBA (and keeps opaque alpha by default).
         std.sys.Stdio.Capture.clear_stderr()
         assert cjxl_run(["/rgba.png", "/rgba0.jxl", "-d", "0"]) == 0
         let rgba_lossless: Vec<u8> = std.sys.Fs.read("/rgba0.jxl") ?? Vec.new()
         assert cjxl_frame_header_of(rgba_lossless.view_of())?.encoding is .Modular
-        let img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(rgba_lossless.view_of())?
-        assert img.width == 2 && img.height == 2 && img.channels == 4
-        // Grayscale input is expanded to RGB on the VarDCT path.
+        let img0: jxl.DecodedImageF32 = jxl.decode_codestream_f32(rgba_lossless.view_of())?
+        assert img0.width == 2 && img0.height == 2 && img0.channels == 4
+        // Grayscale input stays Gray color space on the VarDCT path (libjxl writes Gray
+        // metadata and replicates the sample into XYB); decoding returns one channel.
         std.sys.Fs.write("/gray.pgm", gray_pgm) ?? ()
         std.sys.Stdio.Capture.clear_stderr()
         assert cjxl_run(["/gray.pgm", "/gray.jxl", "-d", "1"]) == 0
         let gray_out: Vec<u8> = std.sys.Fs.read("/gray.jxl") ?? Vec.new()
         assert cjxl_frame_header_of(gray_out.view_of())?.encoding is .VarDCT
+        let gbr: jxl.BitReader = jxl.BitReader.new(gray_out.view_of())
+        let gfh: jxl.FileHeader = jxl.read_file_header(mut gbr)?
+        assert gfh.image_metadata.color_encoding.color_space is .Gray
         let gimg: jxl.DecodedImageF32 = jxl.decode_codestream_f32(gray_out.view_of())?
-        assert gimg.width == 2 && gimg.height == 2 && gimg.channels == 3
+        assert gimg.width == 2 && gimg.height == 2 && gimg.channels == 1
     }
 }
+test "cjxl_run honors VarDCT loop filter, resampling, effort and intensity_target" {
+    let ppm: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient.ppm")? }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Fs.write("/in.ppm", ppm) ?? ()
+        assert cjxl_run(["/in.ppm", "/base.jxl", "-d", "1", "--quiet"]) == 0
+        let base: Vec<u8> = std.sys.Fs.read("/base.jxl") ?? Vec.new()
+        // --resampling=2 downsamples color and signals upsampling; the decoded image keeps
+        // the original display size.
+        assert cjxl_run(["/in.ppm", "/rs2.jxl", "-d", "1", "--resampling=2", "--quiet"]) == 0
+        let rs2: Vec<u8> = std.sys.Fs.read("/rs2.jxl") ?? Vec.new()
+        assert rs2.len() < base.len()
+        assert cjxl_frame_header_of(rs2.view_of())?.upsampling == 2
+        let rs2_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(rs2.view_of())?
+        assert rs2_img.width == 64 && rs2_img.height == 48 && rs2_img.channels == 3
+        // --already_downsampled scales the display size instead of downsampling the input.
+        assert cjxl_run(["/in.ppm", "/ad.jxl", "-d", "1", "--resampling=2", "--already_downsampled", "--quiet"]) == 0
+        let ad: Vec<u8> = std.sys.Fs.read("/ad.jxl") ?? Vec.new()
+        assert cjxl_frame_header_of(ad.view_of())?.upsampling == 2
+        let ad_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(ad.view_of())?
+        assert ad_img.width == 128 && ad_img.height == 96 && ad_img.channels == 3
+        // --epf, --gaborish and --faster_decoding overrides reach the frame header.
+        assert cjxl_run(["/in.ppm", "/epf0.jxl", "-d", "1", "--epf=0", "--quiet"]) == 0
+        let epf0: Vec<u8> = std.sys.Fs.read("/epf0.jxl") ?? Vec.new()
+        assert cjxl_frame_header_of(epf0.view_of())?.restoration_filter.epf_iters == 0
+        assert cjxl_run(["/in.ppm", "/gab0.jxl", "-d", "1", "--gaborish=0", "--quiet"]) == 0
+        let gab0: Vec<u8> = std.sys.Fs.read("/gab0.jxl") ?? Vec.new()
+        assert !cjxl_frame_header_of(gab0.view_of())?.restoration_filter.gab
+        assert cjxl_run(["/in.ppm", "/fd4.jxl", "-d", "1", "--faster_decoding=4", "--quiet"]) == 0
+        let fd4: Vec<u8> = std.sys.Fs.read("/fd4.jxl") ?? Vec.new()
+        let fd4_fh: jxl.FrameHeader = cjxl_frame_header_of(fd4.view_of())?
+        assert !fd4_fh.restoration_filter.gab && fd4_fh.restoration_filter.epf_iters == 0
+        // Higher effort (CfL, AQ, finer quant field) produces smaller output.
+        assert cjxl_run(["/in.ppm", "/e1.jxl", "-d", "1", "-e", "1", "--quiet"]) == 0
+        let e1: Vec<u8> = std.sys.Fs.read("/e1.jxl") ?? Vec.new()
+        assert cjxl_run(["/in.ppm", "/e9.jxl", "-d", "1", "-e", "9", "--quiet"]) == 0
+        let e9: Vec<u8> = std.sys.Fs.read("/e9.jxl") ?? Vec.new()
+        assert e9.len() < e1.len()
+        // --resampling also works on the modular lossless path.
+        assert cjxl_run(["/in.ppm", "/m0.jxl", "-d", "0", "--quiet"]) == 0
+        let m0: Vec<u8> = std.sys.Fs.read("/m0.jxl") ?? Vec.new()
+        assert cjxl_run(["/in.ppm", "/m2.jxl", "-d", "0", "--resampling=2", "--quiet"]) == 0
+        let m2: Vec<u8> = std.sys.Fs.read("/m2.jxl") ?? Vec.new()
+        assert m2.len() < m0.len()
+        assert cjxl_frame_header_of(m2.view_of())?.upsampling == 2
+        let m2_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(m2.view_of())?
+        assert m2_img.width == 64 && m2_img.height == 48 && m2_img.channels == 3
+        assert cjxl_run(["/in.ppm", "/mad.jxl", "-d", "0", "--resampling=2", "--already_downsampled", "--quiet"]) == 0
+        let mad: Vec<u8> = std.sys.Fs.read("/mad.jxl") ?? Vec.new()
+        let mad_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(mad.view_of())?
+        assert mad_img.width == 128 && mad_img.height == 96 && mad_img.channels == 3
+        // --intensity_target is written into the tone mapping metadata on both paths.
+        assert cjxl_run(["/in.ppm", "/it.jxl", "-d", "1", "--intensity_target=200", "--quiet"]) == 0
+        let it: Vec<u8> = std.sys.Fs.read("/it.jxl") ?? Vec.new()
+        let it_br: jxl.BitReader = jxl.BitReader.new(it.view_of())
+        let it_fh: jxl.FileHeader = jxl.read_file_header(mut it_br)?
+        assert it_fh.image_metadata.tone_mapping.intensity_target == 200.0
+        assert cjxl_run(["/in.ppm", "/it0.jxl", "-d", "0", "--intensity_target=200", "--quiet"]) == 0
+        let it0: Vec<u8> = std.sys.Fs.read("/it0.jxl") ?? Vec.new()
+        let it0_br: jxl.BitReader = jxl.BitReader.new(it0.view_of())
+        let it0_fh: jxl.FileHeader = jxl.read_file_header(mut it0_br)?
+        assert it0_fh.image_metadata.tone_mapping.intensity_target == 200.0
+        // --disable_output encodes but writes nothing.
+        assert cjxl_run(["/in.ppm", "/disabled.jxl", "-d", "1", "--disable_output", "--quiet"]) == 0
+        assert !(std.sys.Fs.exists("/disabled.jxl") ?? false)
+    }
+}
+
 // ── Feature parity regression tests (G5, G7, G8, G22, G23, G24, G25, G26, G30) ─────────────
 
 /// Reads a file from the reference conformance checkout, or None when it is not present.

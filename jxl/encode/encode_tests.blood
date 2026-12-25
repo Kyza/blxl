@@ -944,7 +944,10 @@ test "vardct encoder round-trips 1x1, 8x8, 64x48 and non-multiple-of-8 sizes" {
         let one: VardctRoundtrip = vardct_roundtrip(1, 1, 1.0, 7)?
         assert one.max_err <= 0.1
         let eight: VardctRoundtrip = vardct_roundtrip(8, 8, 1.0, 7)?
-        assert eight.max_err <= 0.35 && eight.mean_err <= 0.05
+        // Effort 7 enables gaborish + CfL + AQ; on a single 8x8 block the inverse gaborish
+        // and CfL rounding can overshoot more than the old fixed-DCT8 path (libjxl's own
+        // 8x8 max error at d=1 is ~0.17).
+        assert eight.max_err <= 0.4 && eight.mean_err <= 0.05
         let full: VardctRoundtrip = vardct_roundtrip(64, 48, 1.0, 7)?
         assert full.max_err <= 0.35 && full.mean_err <= 0.05
         let odd: VardctRoundtrip = vardct_roundtrip(63, 47, 1.0, 7)?
@@ -986,12 +989,173 @@ test "vardct encoder effort changes quant field and epf iterations" {
         let fh_high: FrameHeader = vardct_frame_header(high.view_of())?
         assert fh_low.encoding is .VarDCT
         assert fh_high.encoding is .VarDCT
-        assert fh_low.restoration_filter.epf_iters == 0
+        assert fh_low.restoration_filter.epf_iters == 1
         assert fh_high.restoration_filter.epf_iters == 1
+        assert !fh_low.restoration_filter.gab && fh_high.restoration_filter.gab
         let dec_low: DecodedImageF32 = decode_codestream_f32(low.view_of())?
         let dec_high: DecodedImageF32 = decode_codestream_f32(high.view_of())?
         assert dec_low.width == 64 && dec_high.width == 64
         assert dec_low.bit_depth == 8 && dec_high.bit_depth == 8
+    }
+}
+
+/// Appends a deterministic alpha plane to the smooth RGB test pattern and encodes it.
+priv fn vardct_alpha_roundtrip(width: u64, height: u64, associated: bool) needs { std.tasks.Tasks } fails { Error } {
+    let rgb: Vec<u32> = vardct_smooth_srgb(width, height, 8)
+    let alpha: Vec<u32> = Vec.with_capacity(width * height)
+    for y in 0..height {
+        for x in 0..width {
+            alpha.push(((x * 7 + y * 13) % 256).to_u32())
+        }
+    }
+    let enc: Vec<u8> = encode_vardct_srgb(width, height, rgb.view_of(), 8, 1.0, VardctOptions {
+        effort: 7,
+        container: false,
+        bits_per_sample: 8,
+        srgb: true,
+        alpha: alpha.clone(),
+        alpha_associated: associated,
+    })?
+    let br: BitReader = BitReader.new(enc.view_of())
+    let file: FileHeader = read_file_header(mut br)?
+    assert file.image_metadata.extra_channel_info.len() == 1
+    assert file.image_metadata.extra_channel_info[0].ec_type is .Alpha
+    let img: DecodedImageF32 = decode_codestream_f32(enc.view_of())?
+    assert img.width == width && img.height == height && img.channels == 4
+    assert img.alpha_premultiplied == associated
+    for i in 0..(width * height) {
+        assert (img.data[i * 4 + 3] - alpha[i].to_f32() / 255.0).abs() < 1e-6
+    }
+}
+
+test "vardct encoder writes an alpha extra channel for small and multi-group images" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        vardct_alpha_roundtrip(16, 12, false)?
+        vardct_alpha_roundtrip(64, 48, false)?
+        vardct_alpha_roundtrip(300, 260, false)?
+        vardct_alpha_roundtrip(16, 12, true)?
+        // Alpha requires an integer bit depth.
+        let bad: bool = try {
+            let one: Vec<u32> = [1u32]
+            let rgb: [f32; 3] = [0.0; 3]
+            let _ = encode_vardct_f32(1, 1, rgb, 1.0, VardctOptions { alpha: one, bits_per_sample: 0 })?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert bad
+    }
+}
+
+test "vardct encoder honors resampling, epf, gaborish and faster_decoding" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let samples: Vec<u32> = vardct_smooth_srgb(64, 48, 8)
+        let base: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true,
+        })?
+        let base_fh: FrameHeader = vardct_frame_header(base.view_of())?
+        assert base_fh.upsampling == 1
+        assert base_fh.restoration_filter.gab
+        assert base_fh.restoration_filter.epf_iters == 1
+        // --resampling downsamples the coded image and signals upsampling; decoded size
+        // stays the original display size.
+        let rs2: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true, resampling: 2,
+        })?
+        let rs4: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true, resampling: 4,
+        })?
+        assert vardct_frame_header(rs2.view_of())?.upsampling == 2
+        assert vardct_frame_header(rs4.view_of())?.upsampling == 4
+        assert rs2.len() < base.len() && rs4.len() < rs2.len()
+        let img2: DecodedImageF32 = decode_codestream_f32(rs2.view_of())?
+        assert img2.width == 64 && img2.height == 48 && img2.channels == 3
+        // --already_downsampled keeps the input as the coded image and scales display size.
+        let already: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true,
+            resampling: 2, already_downsampled: true,
+        })?
+        assert vardct_frame_header(already.view_of())?.upsampling == 2
+        let already_img: DecodedImageF32 = decode_codestream_f32(already.view_of())?
+        assert already_img.width == 128 && already_img.height == 96 && already_img.channels == 3
+        // Explicit loop-filter overrides.
+        let epf0: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true, epf: 0,
+        })?
+        let epf3: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true, epf: 3,
+        })?
+        let gab0: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true, gaborish: 0,
+        })?
+        assert vardct_frame_header(epf0.view_of())?.restoration_filter.epf_iters == 0
+        assert vardct_frame_header(epf3.view_of())?.restoration_filter.epf_iters == 3
+        let gab0_fh: FrameHeader = vardct_frame_header(gab0.view_of())?
+        assert !gab0_fh.restoration_filter.gab
+        assert epf0.len() != base.len()
+        assert gab0.len() != base.len()
+        // faster_decoding=4 drops EPF and gaborish.
+        let fd4: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true, faster_decoding: 4,
+        })?
+        let fd4_fh: FrameHeader = vardct_frame_header(fd4.view_of())?
+        assert !fd4_fh.restoration_filter.gab && fd4_fh.restoration_filter.epf_iters == 0
+        let img_epf3: DecodedImageF32 = decode_codestream_f32(epf3.view_of())?
+        assert img_epf3.width == 64 && img_epf3.height == 48 && img_epf3.channels == 3
+        let img_gab0: DecodedImageF32 = decode_codestream_f32(gab0.view_of())?
+        assert img_gab0.width == 64 && img_gab0.height == 48 && img_gab0.channels == 3
+        let img_fd4: DecodedImageF32 = decode_codestream_f32(fd4.view_of())?
+        assert img_fd4.width == 64 && img_fd4.height == 48 && img_fd4.channels == 3
+    }
+}
+
+test "vardct encoder effort adds CfL and adaptive quantization" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let samples: Vec<u32> = vardct_smooth_srgb(64, 48, 8)
+        let e1: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 1, container: false, bits_per_sample: 8, srgb: true,
+        })?
+        let e5: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 5, container: false, bits_per_sample: 8, srgb: true,
+        })?
+        let e7: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true,
+        })?
+        let e9: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 9, container: false, bits_per_sample: 8, srgb: true,
+        })?
+        // Effort 5 adds CfL and effort 7 adds adaptive quantization; higher efforts use a
+        // finer base quant field.
+        assert e5.len() < e1.len()
+        assert e7.len() < e5.len()
+        assert e9.len() < e7.len()
+        let img9: DecodedImageF32 = decode_codestream_f32(e9.view_of())?
+        assert img9.width == 64 && img9.height == 48 && img9.channels == 3
+    }
+}
+
+test "vardct and modular encoders write a custom intensity target" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let samples: Vec<u32> = vardct_smooth_srgb(16, 12, 8)
+        let default_enc: Vec<u8> = encode_vardct_srgb(16, 12, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true,
+        })?
+        let custom_enc: Vec<u8> = encode_vardct_srgb(16, 12, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true, intensity_target: 200.0,
+        })?
+        assert default_enc.len() != custom_enc.len()
+        let br: BitReader = BitReader.new(custom_enc.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        assert file.image_metadata.tone_mapping.intensity_target == 200.0
+        let img: DecodedImageF32 = decode_codestream_f32(custom_enc.view_of())?
+        assert img.width == 16 && img.height == 12 && img.channels == 3
+        let opts: EncodeOptions = EncodeOptions {
+            container: false,
+            squeeze: false,
+            intensity_target: 200.0,
+        }
+        let mod_enc: Vec<u8> = encode_modular_lossless_with_metadata(16, 12, 3, samples.view_of(), 8, opts, [], Vec.new())?
+        let mbr: BitReader = BitReader.new(mod_enc.view_of())
+        let mfile: FileHeader = read_file_header(mut mbr)?
+        assert mfile.image_metadata.tone_mapping.intensity_target == 200.0
     }
 }
 
