@@ -29,11 +29,34 @@ const IMPL = {
   libjxlDjxl: 'C++ · libjxl djxl',
   libjxlCjxl: 'C++ · libjxl cjxl',
   libjxlJxltran: 'C++ · libjxl jxltran',
+  fastLossless: 'C++ · fast_lossless',
   jxlrs: 'Rust · jxl-rs',
   jxlrsCli: 'Rust · jxl-rs jxl_cli',
+  jxloxide: 'Rust · jxl-oxide',
+  jxlatte: 'Java · jxlatte',
+  j40: 'C · j40',
   tiny: 'C++ · libjxl-tiny',
   tinyCjxl: 'C++ · libjxl-tiny cjxl_tiny',
 }
+
+// Decode tool columns in display order; classes map to GitHub Linguist language colours.
+const DECODE_TOOLS = [
+  { key: 'blxl', label: IMPL.blood, cls: 'tool-blxl', bar: 'bar-blxl' },
+  { key: 'djxl', label: IMPL.libjxlDjxl, cls: 'tool-djxl', bar: 'bar-djxl' },
+  { key: 'jxl_cli', label: IMPL.jxlrsCli, cls: 'tool-jxlrs', bar: 'bar-jxlrs' },
+  { key: 'jxl_oxide', label: IMPL.jxloxide, cls: 'tool-jxloxide', bar: 'bar-jxloxide' },
+  { key: 'jxlatte', label: IMPL.jxlatte, cls: 'tool-jxlatte', bar: 'bar-jxlatte' },
+  { key: 'j40', label: IMPL.j40, cls: 'tool-j40', bar: 'bar-j40' },
+]
+
+const ENCODE_TOOLS = [
+  { key: 'blxl', label: IMPL.blood, cls: 'tool-blxl', bar: 'bar-blxl' },
+  { key: 'cjxl', label: IMPL.libjxlCjxl, cls: 'tool-cjxl', bar: 'bar-cjxl' },
+  { key: 'fast_lossless', label: IMPL.fastLossless, cls: 'tool-fastlossless', bar: 'bar-fastlossless' },
+]
+
+const NULL_CELL = '—'
+const NULL_CELL_TITLE = 'not available: this tool failed or did not produce a result for this file'
 
 const DEFAULT_ENCODE_COMMAND = './cjxl photo.png photo.jxl'
 const DEFAULT_DECODE_COMMAND = './djxl in.jxl out.png'
@@ -1102,8 +1125,8 @@ const ROADMAP = [
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=500 executed=500 passed=500 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
-  'bandage → no findings in 155 files',
+  'blood test → picked=515 executed=515 passed=515 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'bandage → no findings in 157 files',
   'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',
 ]
 
@@ -1258,8 +1281,16 @@ function fmtKib(bytes) {
   return `${fmtInt(whole)}.${frac}`
 }
 
-const TOOL_KEYS = ['blxl', 'djxl', 'jxl_cli']
-const TOOL_LABEL = { blxl: 'Blood blxl', djxl: 'C++ libjxl djxl', jxl_cli: 'Rust jxl-rs jxl_cli', cjxl: 'C++ libjxl cjxl' }
+const TOOL_KEYS = DECODE_TOOLS.map((t) => t.key)
+const TOOL_LABEL = {
+  blxl: 'Blood blxl',
+  djxl: 'C++ libjxl djxl',
+  jxl_cli: 'Rust jxl-rs jxl_cli',
+  jxl_oxide: 'Rust jxl-oxide',
+  jxlatte: 'Java jxlatte',
+  j40: 'C j40',
+  cjxl: 'C++ libjxl cjxl',
+}
 
 function toolRssFlags(tools) {
   const values = tools.map((t) => t && t.rss_mean_mib !== null && t.rss_mean_mib !== undefined ? t.rss_mean_mib : Infinity)
@@ -1285,7 +1316,8 @@ function countToolWins(rows, modes, keys, valueOf) {
 }
 
 function corpusWinnerCounts() {
-  const counts = { blxl: 0, djxl: 0, jxl_cli: 0 }
+  const counts = {}
+  for (const k of TOOL_KEYS) counts[k] = 0
   for (const r of corpusRows()) {
     if (r.winner !== undefined && counts[r.winner] !== undefined) counts[r.winner] += 1
   }
@@ -1844,7 +1876,7 @@ function heroSizeTile() {
         ),
         span({ class: 'stat-note' },
           `Blood ${totals.ours_count ?? 0}: ${fmtInt(oursBytes)} B / ${fmtKib(oursBytes)} KiB · `,
-          `C++ references ${totals.reference_count ?? 0}: ${fmtInt(refBytes)} B / ${fmtKib(refBytes)} KiB = `,
+          `references ${totals.reference_count ?? 0}: ${fmtInt(refBytes)} B / ${fmtKib(refBytes)} KiB = `,
           span({ class: ratio > 1 ? 'size-ratio-bad' : 'size-ratio-good' }, ratio === null || ratio === undefined ? 'n/a' : `${fmt(ratio)}x`),
         ),
       )
@@ -2210,22 +2242,23 @@ function fmt(n, digits = 2) {
 }
 
 function toolCellText(tool) {
-  if (!tool) return 'n/a'
+  if (!tool) return NULL_CELL
+  if (tool.mean_ms === null || tool.mean_ms === undefined) return NULL_CELL
   return `${fmt(tool.mean_ms)} ms · ${fmt(tool.mps, 3)} MP/s (${fmt(tool.ratio)}x)`
 }
 
 function rssText(tool) {
-  if (!tool || tool.rss_mean_mib === null || tool.rss_mean_mib === undefined) return 'n/a'
+  if (!tool || tool.rss_mean_mib === null || tool.rss_mean_mib === undefined) return NULL_CELL
   return `${fmt(tool.rss_mean_mib)} (max ${fmt(tool.rss_max_mib)})`
 }
 
 function sizeText(tool) {
-  if (!tool || tool.output_bytes === null || tool.output_bytes === undefined) return 'n/a'
+  if (!tool || tool.output_bytes === null || tool.output_bytes === undefined) return NULL_CELL
   return `${tool.output_bytes} B · ${fmt(tool.bpp, 3)} bpp · ${fmt(tool.size_ratio)}x`
 }
 
 function corpusCellText(tool) {
-  if (!tool) return 'n/a'
+  if (!tool || tool.mean_ms === null || tool.mean_ms === undefined) return NULL_CELL
   return `${fmt(tool.mean_ms)} ms · ${fmt(tool.mps, 3)} MP/s`
 }
 
@@ -2235,19 +2268,20 @@ function toolWinFlags(tools) {
   return winFlags(values)
 }
 
-function winCell(text, isWin, label) {
+function winCell(text, isWin, label, missing = false) {
   return td({
     class: isWin ? 'num win' : 'num',
     'data-label': label,
-    title: isWin ? 'fastest (lowest mean ms)' : '',
+    title: isWin ? 'fastest (lowest mean ms)' : (missing ? NULL_CELL_TITLE : ''),
   }, text, isWin ? span({ class: 'win-mark', 'aria-hidden': 'true' }, '▲') : '')
 }
 
 function rssCell(tool, isLow, label) {
+  const missing = !tool || tool.rss_mean_mib === null || tool.rss_mean_mib === undefined
   return td({
     class: isLow ? 'num rss-cell rss-win' : 'num rss-cell',
     'data-label': label,
-    title: isLow ? 'lowest memory (lowest mean RSS)' : '',
+    title: isLow ? 'lowest memory (lowest mean RSS)' : (missing ? NULL_CELL_TITLE : ''),
   }, rssText(tool), isLow ? span({ class: 'rss-mark', 'aria-hidden': 'true' }, '▼') : '')
 }
 
@@ -2267,13 +2301,13 @@ function encodeRows() {
 }
 
 function winnerCounts(rows, mode) {
-  const counts = { blxl: 0, djxl: 0, jxl_cli: 0 }
+  const counts = {}
+  for (const t of DECODE_TOOLS) counts[t.key] = 0
   for (const r of rows) {
     const m = mode ? ((r.modes || {})[mode] || {}) : r
-    const flags = toolWinFlags([m.blxl, m.djxl, m.jxl_cli])
-    if (flags[0]) counts.blxl += 1
-    if (flags[1]) counts.djxl += 1
-    if (flags[2]) counts.jxl_cli += 1
+    const tools = DECODE_TOOLS.map((t) => m[t.key])
+    const flags = toolWinFlags(tools)
+    DECODE_TOOLS.forEach((t, i) => { if (flags[i]) counts[t.key] += 1 })
   }
   return counts
 }
@@ -2290,7 +2324,7 @@ function benchCaption() {
   const b = benchData()
   if (!b) return 'source: ./bin/bench --site-json site/bench.json'
   const t = b.tools || {}
-  return `source: ${b.command} · generated ${b.generated_utc} · ${b.hyperfine} · runs ${b.runs} · warmup ${b.warmup} · corpus runs ${b.corpus_runs} · Blood blxl ${t.blxl} · C++ libjxl djxl ${t.djxl} · Rust jxl-rs jxl_cli ${t.jxl_cli}`
+  return `source: ${b.command} · generated ${b.generated_utc} · ${b.hyperfine} · runs ${b.runs} · warmup ${b.warmup} · corpus runs ${b.corpus_runs} · Blood blxl ${t.blxl} · C++ libjxl djxl ${t.djxl} · Rust jxl-rs jxl_cli ${t.jxl_cli} · Rust jxl-oxide ${t.jxl_oxide} · Java jxlatte ${t.jxlatte} · C j40 ${t.j40} · C++ fast_lossless ${t.fast_lossless}`
 }
 
 function benchCommands() {
@@ -2316,7 +2350,7 @@ function benchChart() {
   const mode = ui.benchThreads.val
   const maxMs = Math.max(...rows.flatMap((r) => {
     const m = r.modes[mode] || {}
-    return [m.blxl, m.djxl, m.jxl_cli].filter(Boolean).map((t) => t.mean_ms)
+    return DECODE_TOOLS.map((t) => m[t.key]).filter(Boolean).map((t) => t.mean_ms)
   }), 0.000001)
   const bar = (name, nameCls, cls, tool, text) => div({ class: 'bench-line' },
     span({ class: `name ${nameCls}` }, name),
@@ -2330,9 +2364,7 @@ function benchChart() {
       const m = r.modes[mode] || {}
       return div({ class: 'bench-item' },
         div({ class: 'bench-file' }, r.name, span(`  ${r.width}×${r.height}`)),
-        bar(IMPL.blood, 'tool-blxl', 'bar-blxl', m.blxl, toolCellText(m.blxl)),
-        bar(IMPL.libjxlDjxl, 'tool-djxl', 'bar-djxl', m.djxl, toolCellText(m.djxl)),
-        bar(IMPL.jxlrsCli, 'tool-jxlrs', 'bar-jxlrs', m.jxl_cli, toolCellText(m.jxl_cli)),
+        ...DECODE_TOOLS.filter((t) => m[t.key]).map((t) => bar(t.label, t.cls, t.bar, m[t.key], toolCellText(m[t.key]))),
       )
     }),
   )
@@ -2346,7 +2378,7 @@ function benchMemoryChart() {
   const mode = ui.benchThreads.val
   const maxRss = Math.max(...rows.flatMap((r) => {
     const m = r.modes[mode] || {}
-    return [m.blxl, m.djxl, m.jxl_cli].filter(Boolean).map((t) => t.rss_mean_mib || 0)
+    return DECODE_TOOLS.map((t) => m[t.key]).filter(Boolean).map((t) => t.rss_mean_mib || 0)
   }), 0.000001)
   const bar = (name, nameCls, cls, tool, text) => div({ class: 'bench-line' },
     span({ class: `name ${nameCls}` }, name),
@@ -2360,9 +2392,8 @@ function benchMemoryChart() {
       const m = r.modes[mode] || {}
       return div({ class: 'bench-item mem-item' },
         div({ class: 'bench-file' }, r.name, span(`  ${r.width}×${r.height}`)),
-        bar(IMPL.blood, 'tool-blxl', 'bar-blxl', m.blxl, rssText(m.blxl)),
-        bar(IMPL.libjxlDjxl, 'tool-djxl', 'bar-djxl', m.djxl, rssText(m.djxl)),
-        bar(IMPL.jxlrsCli, 'tool-jxlrs', 'bar-jxlrs', m.jxl_cli, rssText(m.jxl_cli)),
+        ...DECODE_TOOLS.filter((t) => m[t.key] && m[t.key].rss_mean_mib !== null && m[t.key].rss_mean_mib !== undefined)
+          .map((t) => bar(t.label, t.cls, t.bar, m[t.key], rssText(m[t.key]))),
       )
     }),
   )
@@ -2375,18 +2406,15 @@ function benchTable(mode) {
     table({ class: 'data-table bench-table bench-speed-table bench-decode-table' },
       thead(tr(
         th('file'),
-        th({ class: 'num tool-blxl' }, IMPL.blood),
-        th({ class: 'num tool-djxl' }, IMPL.libjxlDjxl),
-        th({ class: 'num tool-jxlrs' }, IMPL.jxlrsCli),
+        ...DECODE_TOOLS.map((t) => th({ class: `num ${t.cls}` }, t.label)),
       )),
       tbody(...rows.map((r) => {
         const m = (r.modes || {})[mode] || {}
-        const flags = toolWinFlags([m.blxl, m.djxl, m.jxl_cli])
+        const tools = DECODE_TOOLS.map((t) => m[t.key])
+        const flags = toolWinFlags(tools)
         return tr(
           td({ 'data-label': 'file' }, `${r.name} (${r.width}×${r.height})`),
-          winCell(toolCellText(m.blxl), flags[0], IMPL.blood),
-          winCell(toolCellText(m.djxl), flags[1], IMPL.libjxlDjxl),
-          winCell(toolCellText(m.jxl_cli), flags[2], IMPL.jxlrsCli),
+          ...DECODE_TOOLS.map((t, i) => winCell(toolCellText(m[t.key]), flags[i], t.label, toolCellText(m[t.key]) === NULL_CELL)),
         )
       })),
     ),
@@ -2396,25 +2424,19 @@ function benchTable(mode) {
 function benchMemoryTable(mode) {
   const rows = featuredRows()
   if (!rows.length) return benchUnavailable()
-  const lBlxl = `${IMPL.blood} RSS (MiB)`
-  const lDjxl = `${IMPL.libjxlDjxl} RSS (MiB)`
-  const lJxlrs = `${IMPL.jxlrsCli} RSS (MiB)`
   return div({ class: 'table-scroll' },
     table({ class: 'data-table bench-table bench-memory-table' },
       thead(tr(
         th('file'),
-        th({ class: 'num tool-blxl' }, lBlxl),
-        th({ class: 'num tool-djxl' }, lDjxl),
-        th({ class: 'num tool-jxlrs' }, lJxlrs),
+        ...DECODE_TOOLS.map((t) => th({ class: `num ${t.cls}` }, `${t.label} RSS (MiB)`)),
       )),
       tbody(...rows.map((r) => {
         const m = (r.modes || {})[mode] || {}
-        const rssFlags = toolRssFlags([m.blxl, m.djxl, m.jxl_cli])
+        const tools = DECODE_TOOLS.map((t) => m[t.key])
+        const rssFlags = toolRssFlags(tools)
         return tr(
           td({ 'data-label': 'file' }, `${r.name} (${r.width}×${r.height})`),
-          rssCell(m.blxl, rssFlags[0], lBlxl),
-          rssCell(m.djxl, rssFlags[1], lDjxl),
-          rssCell(m.jxl_cli, rssFlags[2], lJxlrs),
+          ...DECODE_TOOLS.map((t, i) => rssCell(m[t.key], rssFlags[i], `${t.label} RSS (MiB)`)),
         )
       })),
     ),
@@ -2430,19 +2452,16 @@ function corpusTable() {
         th('suite'),
         th('file'),
         th({ class: 'num' }, 'input bytes'),
-        th({ class: 'num tool-blxl' }, IMPL.blood),
-        th({ class: 'num tool-djxl' }, IMPL.libjxlDjxl),
-        th({ class: 'num tool-jxlrs' }, IMPL.jxlrsCli),
+        ...DECODE_TOOLS.map((t) => th({ class: `num ${t.cls}` }, t.label)),
       )),
       tbody(...rows.map((r) => {
-        const flags = toolWinFlags([r.blxl, r.djxl, r.jxl_cli])
+        const tools = DECODE_TOOLS.map((t) => r[t.key])
+        const flags = toolWinFlags(tools)
         return tr(
           td({ 'data-label': 'suite' }, r.suite),
           td({ 'data-label': 'file' }, `${r.name} (${r.width}×${r.height})`),
           td({ class: 'num', 'data-label': 'input bytes' }, `${r.bytes} B`),
-          winCell(corpusCellText(r.blxl), flags[0], IMPL.blood),
-          winCell(corpusCellText(r.djxl), flags[1], IMPL.libjxlDjxl),
-          winCell(corpusCellText(r.jxl_cli), flags[2], IMPL.jxlrsCli),
+          ...DECODE_TOOLS.map((t, i) => winCell(corpusCellText(r[t.key]), flags[i], t.label, corpusCellText(r[t.key]) === NULL_CELL)),
         )
       })),
     ),
@@ -2456,16 +2475,15 @@ function encodeTable(mode) {
     table({ class: 'data-table bench-table encode-table encode-speed-table' },
       thead(tr(
         th('file'),
-        th({ class: 'num tool-blxl' }, IMPL.blood),
-        th({ class: 'num tool-cjxl' }, IMPL.libjxlCjxl),
+        ...ENCODE_TOOLS.map((t) => th({ class: `num ${t.cls}` }, t.label)),
       )),
       tbody(...rows.map((r) => {
         const m = (r.modes || {})[mode] || {}
-        const flags = toolWinFlags([m.blxl, m.cjxl])
+        const tools = ENCODE_TOOLS.map((t) => m[t.key])
+        const flags = toolWinFlags(tools)
         return tr(
           td({ 'data-label': 'file' }, `${r.name} (${r.width}×${r.height})`),
-          winCell(toolCellText(m.blxl), flags[0], IMPL.blood),
-          winCell(toolCellText(m.cjxl), flags[1], IMPL.libjxlCjxl),
+          ...ENCODE_TOOLS.map((t, i) => winCell(toolCellText(m[t.key]), flags[i], t.label, toolCellText(m[t.key]) === NULL_CELL)),
         )
       })),
     ),
@@ -2504,15 +2522,20 @@ function encodeSizeTable(mode) {
     table({ class: 'data-table bench-table encode-size-table' },
       thead(tr(
         th('file'),
-        th({ class: 'num tool-blxl' }, `${IMPL.blood} size`),
-        th({ class: 'num tool-cjxl' }, `${IMPL.libjxlCjxl} size`),
+        ...ENCODE_TOOLS.map((t) => th({ class: `num ${t.cls}` }, `${t.label} size`)),
       )),
       tbody(...rows.map((r) => {
         const m = (r.modes || {})[mode] || {}
         return tr(
           td({ 'data-label': 'file' }, `${r.name} (${r.width}×${r.height})`),
-          td({ class: 'num', 'data-label': `${IMPL.blood} size` }, sizeText(m.blxl)),
-          td({ class: 'num', 'data-label': `${IMPL.libjxlCjxl} size` }, sizeText(m.cjxl)),
+          ...ENCODE_TOOLS.map((t) => {
+            const missing = sizeText(m[t.key]) === NULL_CELL
+            return td({
+              class: 'num',
+              'data-label': `${t.label} size`,
+              title: missing ? NULL_CELL_TITLE : '',
+            }, sizeText(m[t.key]))
+          }),
         )
       })),
     ),
@@ -2742,18 +2765,26 @@ function corpusBrowser() {
 const SIZE_PRODUCERS = [
   ['blood', IMPL.blood, 'tool-blxl'],
   ['libjxl', IMPL.libjxl, 'tool-djxl'],
+  ['libjxlTiny', IMPL.tiny, 'tool-tiny'],
   ['jxlrs', IMPL.jxlrs, 'tool-jxlrs'],
-  ['tiny', IMPL.tiny, 'tool-tiny'],
+  ['jxloxide', IMPL.jxloxide, 'tool-jxloxide'],
+  ['jxlatte', IMPL.jxlatte, 'tool-jxlatte'],
+  ['j40', IMPL.j40, 'tool-j40'],
+  ['fastLossless', IMPL.fastLossless, 'tool-fastlossless'],
 ]
 
 const SIZE_MATRIX = [
   { key: 'blxl', label: 'blxl', bins: { blood: 'blxl' } },
   { key: 'djxl', label: 'djxl', bins: { blood: 'djxl', libjxl: 'ref djxl' } },
-  { key: 'cjxl', label: 'cjxl', bins: { blood: 'cjxl', libjxl: 'ref cjxl', tiny: 'ref cjxl_tiny' } },
+  { key: 'cjxl', label: 'cjxl', bins: { blood: 'cjxl', libjxl: 'ref cjxl' } },
   { key: 'jxltran', label: 'jxltran', bins: { blood: 'jxltran', libjxl: 'ref jxltran' } },
-  { key: 'cjxl_tiny', label: 'cjxl_tiny', bins: { blood: 'cjxl_tiny', tiny: 'ref cjxl_tiny' } },
+  { key: 'cjxl_tiny', label: 'cjxl_tiny', bins: { blood: 'cjxl_tiny', libjxlTiny: 'ref cjxl_tiny' } },
   { key: 'codec.wasm', label: 'codec.wasm', bins: { blood: 'codec.wasm' } },
   { key: 'jxl_cli', label: 'jxl_cli', bins: { jxlrs: 'jxl_cli' } },
+  { key: 'jxl-oxide', label: 'jxl-oxide', bins: { jxloxide: 'jxl-oxide' } },
+  { key: 'jxlatte', label: 'jxlatte', bins: { jxlatte: 'jxlatte' } },
+  { key: 'dj40', label: 'dj40', bins: { j40: 'dj40' } },
+  { key: 'fast_lossless', label: 'fast_lossless', bins: { fastLossless: 'fast_lossless' } },
 ]
 
 const SIZE_BIN_LABEL = {
@@ -2768,6 +2799,10 @@ const SIZE_BIN_LABEL = {
   'ref jxltran': 'C++ · libjxl jxltran',
   'ref cjxl_tiny': 'C++ · libjxl-tiny cjxl_tiny',
   'jxl_cli': 'Rust · jxl-rs jxl_cli',
+  'jxl-oxide': 'Rust · jxl-oxide',
+  'jxlatte': 'Java · jxlatte',
+  'dj40': 'C · j40',
+  'fast_lossless': 'C++ · fast_lossless',
 }
 
 function sizeBinLabel(name) {
@@ -2781,11 +2816,12 @@ function sizeEntry(binaries, name) {
   return null
 }
 
-function sizeMatrixCell(binaries, rowKey, binName, label) {
+function sizeMatrixCell(binaries, rowKey, binName, label, toolCls = '') {
   const e = binName ? sizeEntry(binaries, binName) : null
   if (!e) return td({ class: 'num size-blank', 'data-label': label })
   const isOurs = e.kind === 'ours'
   const cls = ['num', 'size-cell', isOurs ? 'size-ours-cell' : 'size-ref-cell']
+  if (toolCls) cls.push(toolCls)
   const children = [
     span({ class: isOurs ? 'size-ours' : 'size-ref' }, `${fmtInt(e.bytes)} B`),
     span({ class: 'size-kib' }, `${fmtKib(e.bytes)} KiB`),
@@ -2824,22 +2860,23 @@ function benchSizesBlock() {
         )),
         tbody(...SIZE_MATRIX.map((row) => tr({ class: 'size-row' },
           td({ 'data-label': 'binary' }, span({ class: 'size-kind' }, row.label)),
-          ...SIZE_PRODUCERS.map(([key, label]) => sizeMatrixCell(binaries, row.key, row.bins[key] || '', label)),
+          ...SIZE_PRODUCERS.map(([key, label, cls]) => sizeMatrixCell(binaries, row.key, row.bins[key] || '', label, cls)),
         ))),
       ),
     ),
     p({ class: 'caption' }, 'blank = this implementation does not produce that binary.'),
     p({ class: 'caption' }, 'blxl is the combined CLI; no reference implements everything it does.'),
     p({ class: 'caption' }, 'C++ · libjxl includes the reference djxl, cjxl and jxltran binaries.'),
-    p({ class: 'caption' }, 'Rust · jxl-rs is decoder-only — only jxl_cli; it also has jxltran/jxlinspect source but no built reference binary.'),
-    p({ class: 'caption' }, 'C++ · libjxl-tiny produces cjxl_tiny: it appears in the cjxl column as the tiny encoder and in its own cjxl_tiny row.'),
+    p({ class: 'caption' }, 'C++ · libjxl-tiny produces cjxl_tiny.'),
+    p({ class: 'caption' }, 'Rust · jxl-rs (jxl_cli), Rust · jxl-oxide, Java · jxlatte, C · j40 and C++ · fast_lossless are separate reference implementations.'),
     p({ class: 'size-totals' },
       span({ class: 'size-ours' }, 'Blood (including combined blxl + codec.wasm)'),
       ` ${totals.ours_count ?? 0} binaries ${fmtInt(oursBytes)} B / ${fmtKib(oursBytes)} KiB vs `,
-      span({ class: 'size-ref' }, 'C++ references'),
+      span({ class: 'size-ref' }, 'references'),
       ` ${totals.reference_count ?? 0} binaries ${fmtInt(refBytes)} B / ${fmtKib(refBytes)} KiB = `,
       span({ class: totalRatioClass }, ratio === null || ratio === undefined ? 'n/a' : `${fmt(ratio)}x`),
-      ' · Blood binaries are currently larger than the C++ references.',
+      ` · Rust · jxl-rs jxl_cli ${fmtInt(totals.jxl_cli_bytes ?? 0)} B / ${fmtKib(totals.jxl_cli_bytes ?? 0)} KiB`,
+      ` · Blood binaries are currently ${ratio !== null && ratio !== undefined && ratio > 1 ? 'larger' : 'smaller'} than the references.`,
     ),
   )
 }
@@ -2848,8 +2885,12 @@ function implLegend() {
   const items = [
     [IMPL.blood, 'combined CLI blxl, plus Blood binaries djxl, cjxl, jxltran, cjxl_tiny, codec.wasm', 'encoder + decoder + transcoder', 'lang-blood'],
     [IMPL.libjxl, 'reference binaries djxl, cjxl, jxltran', 'encoder + decoder + transcoder', 'lang-cpp'],
-    [IMPL.jxlrs, 'jxl_cli', 'decoder only · no JPEG XL encoder', 'lang-rust'],
     [IMPL.tiny, 'cjxl_tiny', 'tiny encoder only', 'lang-cpp'],
+    [IMPL.fastLossless, 'fast_lossless', 'fast lossless encoder', 'lang-cpp'],
+    [IMPL.jxlrs, 'jxl_cli', 'decoder only · no JPEG XL encoder', 'lang-rust'],
+    [IMPL.jxloxide, 'jxl-oxide', 'decoder', 'lang-rust'],
+    [IMPL.jxlatte, 'jxlatte.jar', 'decoder (JVM)', 'lang-java'],
+    [IMPL.j40, 'dj40', 'single-header C decoder', 'lang-c'],
   ]
   return div({ class: 'impl-legend', id: 'impl-legend' },
     p({ class: 'mini-label' }, 'Implementations'),
@@ -2875,8 +2916,12 @@ function benchmarksBand() {
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-blxl' }), IMPL.blood),
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-djxl' }), IMPL.libjxlDjxl),
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-jxlrs' }), IMPL.jxlrsCli),
+      span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-jxloxide' }), IMPL.jxloxide),
+      span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-jxlatte' }), IMPL.jxlatte),
+      span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-j40' }), IMPL.j40),
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-cjxl' }), IMPL.libjxlCjxl),
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-ref' }), IMPL.tinyCjxl),
+      span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-fastlossless' }), IMPL.fastLossless),
       span({ class: 'legend-item' }, 'shorter = faster · ▲ = fastest · ▼ = lowest RSS'),
       div({ class: 'tabs bench-tabs' },
         button({ type: 'button', class: 'tab', 'aria-selected': () => ui.benchThreads.val === '1' ? 'true' : 'false', onclick: () => { ui.benchThreads.val = '1' } }, 'threads: 1'),
@@ -2914,18 +2959,20 @@ function benchmarksBand() {
     () => {
       if (!benchData()) return ''
       const rows = corpusRows()
-      let totalB = 0, totalD = 0, totalJ = 0
-      for (const r of rows) {
-        if (r.blxl) totalB += r.blxl.mean_ms
-        if (r.djxl) totalD += r.djxl.mean_ms
-        if (r.jxl_cli) totalJ += r.jxl_cli.mean_ms
-      }
-      const n = rows.length || 1
-      const counts = winnerCounts(rows, null)
+      const means = DECODE_TOOLS.map((t) => {
+        let total = 0, count = 0
+        for (const r of rows) {
+          if (r[t.key] && r[t.key].mean_ms !== null && r[t.key].mean_ms !== undefined) {
+            total += r[t.key].mean_ms
+            count += 1
+          }
+        }
+        return `${t.label} ${count ? fmt(total / count) : NULL_CELL}`
+      })
       return details({ class: 'bench-details', id: 'corpus-benchmarks' },
         summary({ class: 'opt-group-summary' },
           span(`full corpus decode · ${rows.length} .jxl files`),
-          span({ class: 'opt-count' }, `mean ms Blood blxl ${fmt(totalB / n)} · C++ libjxl djxl ${fmt(totalD / n)} · Rust jxl-rs jxl_cli ${fmt(totalJ / n)}`),
+          span({ class: 'opt-count' }, `mean ms ${means.join(' · ')}`),
         ),
         div({ class: 'bench-table-block' },
           p({ class: 'mini-label' }, 'corpus decode speed (mean ms / MP/s) · threads 1'),
@@ -2936,7 +2983,7 @@ function benchmarksBand() {
     () => {
       if (!benchData()) return ''
       return details({ class: 'bench-details', id: 'encode-benchmarks' },
-        summary({ class: 'opt-group-summary' }, span(`encode · ${encodeRows().length} real PNG images`), span({ class: 'opt-count' }, 'Blood blxl vs C++ libjxl cjxl')),
+        summary({ class: 'opt-group-summary' }, span(`encode · ${encodeRows().length} real PNG images`), span({ class: 'opt-count' }, 'Blood blxl vs C++ libjxl cjxl · C++ fast_lossless')),
         div({ class: 'bench-table-block' },
           p({ class: 'mini-label' }, 'encode speed table · threads: 1 (matched)'),
           encodeTable('1'),
@@ -3596,8 +3643,17 @@ function gaugeCompareBlock() {
   const rows = live.op === 'encode' ? encodeRows() : featuredRows()
   const matched = findBenchRow(rows, live.fileName)
   const tools = live.op === 'encode'
-    ? [['cjxl', IMPL.libjxlCjxl, 'tool-cjxl'], ['fast_lossless', 'C++ · fast_lossless', 'tool-cjxl']]
-    : [['djxl', IMPL.libjxlDjxl, 'tool-djxl'], ['jxl_cli', IMPL.jxlrsCli, 'tool-jxlrs'], ['jxl_oxide', 'Rust · jxl-oxide', 'tool-jxlrs']]
+    ? [
+        ['cjxl', IMPL.libjxlCjxl, 'tool-cjxl'],
+        ['fast_lossless', IMPL.fastLossless, 'tool-fastlossless'],
+      ]
+    : [
+        ['djxl', IMPL.libjxlDjxl, 'tool-djxl'],
+        ['jxl_cli', IMPL.jxlrsCli, 'tool-jxlrs'],
+        ['jxl_oxide', IMPL.jxloxide, 'tool-jxloxide'],
+        ['jxlatte', IMPL.jxlatte, 'tool-jxlatte'],
+        ['j40', IMPL.j40, 'tool-j40'],
+      ]
   const lines = []
   for (const [key, label, cls] of tools) {
     let refMps = 0
@@ -3605,8 +3661,8 @@ function gaugeCompareBlock() {
     if (matched) {
       const tool = matched.modes && matched.modes[mode] && matched.modes[mode][key]
       if (tool && tool.mps > 0) { refMps = tool.mps; source = 'featured row' }
-    }
-    if (!refMps) {
+      else continue
+    } else {
       const values = rows.map((r) => r.modes && r.modes[mode] && r.modes[mode][key] && r.modes[mode][key].mps)
       refMps = median(values)
       source = 'corpus median'
@@ -3621,7 +3677,7 @@ function gaugeCompareBlock() {
   }
   return div({ class: 'gauge-refs' },
     ...lines,
-    div({ class: 'gauge-note' }, 'C++/Rust numbers are from the recorded benchmark in bench.json; only the Blood wasm codec runs in the browser.'),
+    div({ class: 'gauge-note' }, 'C++/Rust/Java/C numbers are from the recorded benchmark in bench.json; only the Blood wasm codec runs in the browser.'),
   )
 }
 

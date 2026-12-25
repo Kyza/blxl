@@ -412,19 +412,34 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 
 `site/main.blood` (package `site`, depending on `jxl` and `blxl`) copies `index.html`,
 `style.css`, `site.js`, `codec-worker.js`, the vendored VanJS module and `codec.wasm` into a
-cleanly recreated `site/dist`, writes the four sample `.jxl` files plus their native-decoded
-reference `samples/*.png` images and `.nojekyll`. The page keeps every spec section (hero,
-converter, results, benchmarks, decoder, encoder, interfaces, provenance, limits, footer),
-converting in the Web Worker and never blocking the UI thread. It includes searchable option
-suites for every `cjxl` and `djxl` option, and a draggable before/after revealer comparing the
-original image with the decoded/round-tripped output for the samples and uploads; the preview
-image fills the full width of the right-hand column.
+cleanly recreated `site/dist`, copies `site/bench.json` when present, writes the four sample
+`.jxl` files plus their native-decoded reference `samples/*.png` images and `.nojekyll`.
+The page keeps every spec section (hero, converter, results, benchmarks, decoder, encoder,
+interfaces, provenance, limits, footer), converting in the Web Worker and never blocking the
+UI thread. It includes searchable option suites for every `cjxl` and `djxl` option, and a
+draggable before/after revealer comparing the original image with the decoded/round-tripped
+output for the samples and uploads; the preview image fills the full width of the combined
+converter card.
 
-The benchmarks section reads `site/bench.json`, produced by `./bin/bench --site-json
-site/bench.json --runs 20 --warmup 3 --threads both`: real corpus images (all six decoders),
-the full 184-file corpus table (the whole corpus is listed and downloadable) and per-row
-fastest-cell highlighting. The export also includes the `fast_lossless` encoder row, the new
-reference tools in `tools`, and null cells for any tool that fails on a file.
+Benchmark data is generated separately from the site: `site.main` never runs benchmarks.
+The tracked export is produced with `./bin/bench --site-json site/bench.json --runs 20
+--warmup 3 --threads both`: real corpus images (all six decoders: Blood blxl, C++ libjxl
+djxl, Rust jxl-rs jxl_cli, Rust jxl-oxide, Java jxlatte, C j40), the full 184-file corpus
+table (the whole corpus is listed and downloadable), encode with `fast_lossless`, and per-row
+fastest-cell highlighting. Null cells (a tool that fails on a file) are rendered as `—` with
+an explanatory title. To iterate faster, update the served data directly with `./bin/bench
+--site-json site/dist/bench.json --runs 20 --warmup 3 --threads both` (no site rebuild; note
+`site.main` recreates `site/dist`, so run this after `site.main` when using the direct path),
+or run `site.main` with `--bench FILE` to pick another export (default `site/bench.json`). If
+the bench file is missing, `site.main` prints `note: bench data not found at <file>; site will
+show benchmark data unavailable` and still exits 0 without writing `<out>/bench.json`; the
+page shows the graceful `benchmark data unavailable` state and live-speed-only gauge.
+
+All implementations use GitHub Linguist colours consistently: Blood crimson `#dc1f3a`
+(`Blood · blxl`, `djxl`, `cjxl`, `jxltran`, `cjxl_tiny`), C++ pink `#f34b7d`
+(`C++ · libjxl`, `C++ · libjxl-tiny`, `C++ · fast_lossless`), Rust orange `#dea584`
+(`Rust · jxl-rs`, `Rust · jxl-oxide`), Java brown `#b07219` (`Java · jxlatte`) and C grey
+`#555555` (`C · j40`); winners keep one uniform Blood-red highlight.
 `site/main.blood` also copies all 219 corpus images (jxl, gb82, gb82-sc) and
 their LICENSE files into `site/dist/corpus/` and writes `site/dist/corpus.json` for the corpus
 browser.
