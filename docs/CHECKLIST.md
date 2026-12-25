@@ -24,10 +24,10 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-screenshot compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-25, trunk `8afdde8`; G2/G3 + encoder library options merged, all gates green):
+Last measured state (2026-12-25, trunk `efddcaa`; G2/G3 + encoder library options + wasm CMS + G18 merged, all gates green):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=611 executed=611 passed=611 failed=0 skipped=0 refused=0`
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=621 executed=621 passed=621 failed=0 skipped=0 refused=0`
 - `bandage` → `no findings in 167 files` (`0.8% duplicated, 29 suppressed`); `bandage complexity` → `no findings in 167 files` (`7 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
@@ -371,6 +371,23 @@ than `jxl_cli`'s.
       invalid colour prints `Invalid background color ...`)
 - [x] `djxl --output_extra_channels`, `--output_frames`, `--allow_partial_files`, `--print_read_bytes`
       (with libjxl-compatible messages, e.g. `Input file is truncated ...` and `Decoded bytes: N`)
+- [x] Wasm decoder CMS wiring — merged at `beee16d` (branch `fbfe7a7` / `sa-0-0c219df3`):
+      `blxl_decode_args` builds `jxl.DecodeOptions` with `render_spotcolors`, `num_threads`,
+      `downsampling_shift`, plus `output_color`/`use_output_color` when `--color_space` is set
+      (invalid descriptions return status 3 with `Failed to parse color space <x>.`) and
+      `desired_intensity_target` when `--display_nits > 0`. Parent Node check on
+      `bin/codec.wasm` (1,957,738 B): modular DisplayP3 default vs `--color_space=RGB_D65_SRG_Per_SRG`
+      `diff_default_vs_srgb=108`, `--color_space=bogus` status 3 message
+      `Failed to parse color space bogus.`, `hdr_pq_test.jxl` default vs `--display_nits=100`
+      `diff_default_vs_nits100=127`.
+- [x] G18 decoder library output options — merged at `efddcaa` (branch `38c9fee` /
+      `sa-1-a86585eb`): `DecodeOptions.keep_orientation` (skips orientation in
+      `interleave_frame`), `DecodedImage16` with `decoded_f32_to_u16`, `decode_codestream16`
+      and `decode_codestream16_with_options` (same rounding/dithering as the CLI 16-bit writer),
+      `decode_codestream_frames_f32` (one image per visible frame), and `File.has_box`.
+      Targeted tests: `blood test jxl/api/decoder_tests.blood jxl_wasm/main_tests.blood` →
+      `picked=46 executed=46 passed=46 failed=0`. Remaining G18 surface: image-out callbacks
+      and full JXL_DEC event/streaming semantics (G19 branch in progress).
 - [x] Encoder library options (G20 partial) — merged at `8afdde8` (branch `c076c88` /
       `sa-0-2400ca9a`): `EncodeOptions` gains `frame_name: Vec<u8>`, `extra_channel_name:
       Vec<u8>`, `alpha_associated: bool`, `codestream_level: i64`; public `write_bytes` mirrors
