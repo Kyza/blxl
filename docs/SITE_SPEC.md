@@ -92,10 +92,10 @@ Warm ink-black ground, one printed crimson accent, white type (Blood-style):
 | `--subtle` | `#8a857d` | captions, metadata |
 | `--accent` | `#dc1f3a` | primary action, active tab, blxl series, section labels |
 | `--accent-ink` | `#ff7a85` | errors and partial/unsupported warnings |
-| `--good` | `#3fb950` | pass / ok / lowest-RSS markers and bars (borders, bars) |
+| `--good` | `#3fb950` | pass / ok markers and bars (borders, bars) |
 | `--good-ink` | `#7ee787` | pass / ok / within-limit text |
 | `--warn` | `#d29922` | skipped / warn markers (borders, bars) |
-| `--warn-ink` | `#e3b341` | skipped / warn text |
+| `--warn-ink` | `#e3b341` | skipped / warn / size-ratio warning text |
 | `--bad` | `#f85149` | fail / over-limit markers (borders, bars) |
 | `--bad-ink` | `#ff7b72` | fail / over-limit text |
 | `--good-bg` / `--warn-bg` / `--bad-bg` | `rgba(63,185,80,.12)` / `rgba(210,153,34,.12)` / `rgba(248,81,73,.12)` | soft translucent status tints |
@@ -115,11 +115,21 @@ Warm ink-black ground, one printed crimson accent, white type (Blood-style):
 grain at 4% opacity; it causes no layout and no DOM mutations.
 
 - Semantic status tokens are always paired with words (PASS/FAIL/SKIP, ok/fail/skipped,
-  `▲` fastest, `▼` lowest RSS); colour is never the only signal.
-- Tool colours are consistent across hero chips, legend swatches, chart bars, tool column
-  headers, winner cells (`.win-blxl`, `.win-djxl`, `.win-jxlrs`, `.win-cjxl`, `.win-ref`),
-  RSS cells (`.rss-blxl`, `.rss-djxl`, `.rss-jxlrs`, `.rss-cjxl`, `.rss-ref`) and binary-size
-  rows (`.size-ours`, `.size-ref`).
+  `▲` fastest, `▼` lowest RSS); colour is never the only signal. Gates/outcomes: ok/passed
+  green, fail red, skipped/warn amber. Conformance: PASS green, FAIL red, SKIP amber pills +
+  row tints; over-limit peak error / rmse red, within-limit green.
+- Tool colours appear only in the hero tool chips (`.hero-tool.tool-*`), legend swatches
+  and chart bars (`.bar-blxl`, `.bar-djxl`, `.bar-jxlrs`, `.bar-cjxl`, `.bar-ref`). Table
+  column headers and ordinary cells are NOT coloured by tool (identity comes from text
+  labels); no `.tool-*` header/cell rules exist.
+- Winner highlight is ONE uniform Blood red style on every benchmark table
+  (`.data-table td.win`, `.data-table td.rss-win`): `rgba(220, 31, 58, .16)` background,
+  `inset 2px 0 0 var(--accent)` bar, bold, with `▲` (speed) or `▼` (lowest RSS). Only the
+  winning cell per row is highlighted. There are no `.win-blxl`, `.win-djxl`, `.win-jxlrs`,
+  `.win-cjxl` or `.win-ref` classes and no per-tool RSS cell colours.
+- Binary-size coding keeps ours crimson (`.size-ours`) vs references muted (`.size-ref`);
+  ratios are shown only where a counterpart exists (`.size-ratio-bad` warning amber above 1,
+  `.size-ratio-good` green below 1).
 
 - Catppuccin colours (`#1e1e2e`, `#181825`, `#f38ba8`, …) are forbidden.
 - Radii: 4 / 6 / 9 / 14 px; content max 1120 px; rail 220 px at ≥1000 px; gap 32 px.
@@ -165,15 +175,18 @@ provenance → limits → footer.
   tiles: three tiles computed at runtime from `./bench.json` (never hardcoded; `…` while it
   loads, `benchmark data unavailable` when the fetch fails):
   - `speed wins` — full 184-file corpus decode wins per tool from `corpus.rows[].winner`
-    (current data: `blxl 56 · djxl 1 · jxl_cli 127`) plus the featured decode total and
-    per-tool wins across threads 1 + max (`featured 20 · blxl 0 · djxl 0 · jxl_cli 20`).
+    (current data: `blxl 58 · djxl 1 · jxl_cli 125`) plus the featured decode total and
+    per-tool wins across threads 1 + max (`featured 20 · blxl 2 · djxl 2 · jxl_cli 16`).
   - `memory wins` — lowest `rss_mean_mib` per featured decode row across threads 1 + max
     (`blxl 2 · djxl 0 · jxl_cli 18`), the encode low-RSS counts (`blxl 2 · cjxl 6` of 8)
     and whether ours is lowest on tiny/transcode RSS (`tiny/transcode: ours lower`).
-  - `binary size wins` — count of our binaries with `ratio < 1` (`0 of 5 smaller`) and the
-    totals read from `sizes.totals` (`ours 6: 8,899,001 B / 8,690.43 KiB · refs 4:
-    1,866,328 B / 1,822.59 KiB = 4.77x`), with the ratio in the bad/red colour while it is
-    above 1 and the count in good/green only when a binary is smaller.
+  - `binary size wins` — count of comparable our binaries (`ratio < 1`, excluding the
+    combined `blxl` and `codec.wasm`, which have no reference counterpart):
+    `0 of 4 smaller` (current comparables: djxl, cjxl, jxltran, cjxl_tiny; blxl is the
+    combined CLI and no reference implements everything it does). The totals read from
+    `sizes.totals` (`ours (including combined blxl + codec.wasm) 6 binaries:
+    9,161,618 B / 8,946.89 KiB · references 4: 1,866,328 B / 1,822.59 KiB = 4.91x`), with
+    the ratio in warning amber while it is above 1 and green only when a binary is smaller.
 - Build panel `build and run` with `Copy Commands` (changes to `Copied` for 1.5 s) for the
   `blxl` binary (the main deliverable):
   ```
@@ -204,14 +217,44 @@ provenance → limits → footer.
   - **Empty state:** the card itself is the dropzone: `.dropzone-icon`, `.dropzone-title`
     `drop .jxl / png / jpeg / webp`, `.dropzone-sub` `local wasm · no upload`, primary
     button `Choose File` (clicks `#file`), and `.preview-empty-meta` with
-    `Image preview` + `choose a file to preview it here.` inside `div.preview-frame`.
+    `Image preview` + `choose a file to preview it here.` and the `.render-badge`
+    (`render: native JXL` or `render: canvas`) inside `div.preview-frame`.
   - **Loaded state:** an integrated `.preview-toolbar` (`Image preview`, the dimensions
-    from `ui.previewDims`, and a `Choose File` replace button) above `div.preview-frame`.
-    The preview frame has `padding: 0`; the revealer stage or single `#preview` image spans
-    100% of the card's content width edge-to-edge, clipped by the card's `overflow: hidden`
-    and border radius. `.preview-img` stays `width: 100%; max-width: 100%; height: auto;
-    object-fit: contain; image-rendering: pixelated` and the revealer stage stays
-    `width: 100%` with `aspect-ratio: width / height`.
+    from `ui.previewDims`, the `.render-badge`, and a `Choose File` replace button) above
+    `div.preview-frame`.
+    The preview frame has `padding: 0`; the revealer stage, single `#preview` `<img>` or
+    single `#preview` `<canvas>` spans 100% of the card's content width edge-to-edge,
+    clipped by the card's `overflow: hidden` and border radius. `.preview-img` stays
+    `width: 100%; max-width: 100%; height: auto; object-fit: contain;
+    image-rendering: pixelated`, `.preview-canvas` is `width: 100%; height: auto;
+    image-rendering: pixelated`, and the revealer stage stays `width: 100%` with
+    `aspect-ratio: width / height`.
+  - **Loading state (normative):** `ui.loading` and `ui.loadingStage`
+    (`reading` / `codec` / `rendering`) are set in `beginJob`, `handleFile`, `runSample` and
+    `acceptReply`. While `ui.loading.val` is true `converterBand` renders `loadingCard()`
+    instead of the empty upload prompt (even though `clearOutput` reset `previewUrl`). The
+    card shows `.preview-loading` inside `.preview-frame.preview-frame-loading`:
+    `.preview-spinner` (`@keyframes preview-spin`), a label (`reading file…`,
+    `decoding…` or `encoding…`, `rendering preview…`), an indeterminate
+    `.preview-progress` / `.preview-progress-bar` (`@keyframes preview-sweep`) and a phase
+    stepper `.preview-phases` (`reading file`, `decoding`/`encoding`, `rendering preview`)
+    with the active phase `.preview-phase.active`. No fake percentages are shown: the wasm
+    codec is one synchronous call, so the UI shows phase progress plus the indeterminate bar.
+    `prefers-reduced-motion: reduce` disables the animations. The status line still says
+    `converting…`.
+  - **Native JXL detection and canvas fallback (normative):** `probeJxlSupport()` runs once
+    at mount: `new Image()` with `JXL_PROBE_DATA_URL` (the 52-byte
+    `orientation2_flip_horizontal.jxl` as `data:image/jxl;base64,…`); `onload` sets
+    `ui.jxlNative = true`, `onerror` sets it false. The detected mode is shown as the
+    `.render-badge` (`render: native JXL` / `render: canvas`) and as
+    `data-jxl-native="true|false"` on `#dropzone` and `<html>`. When native JXL is
+    supported, the JXL bytes are rendered directly with `<img id="preview">` (uploaded
+    `.jxl` blob, sample `./samples/<name>.jxl`, or encode output blob of type `image/jxl`).
+    When not supported (the common Chromium/Helium case) the decoded worker samples are
+    drawn with `putImageData` into `<canvas id="preview">` via `samplesToCanvas()` /
+    `fillSamples()` (handling 1, 2, 3 and 4 channels), with `width`/`height` attributes;
+    the revealer's after side uses the same canvas inside `.reveal-after`; the download
+    button still produces the PNG blob for decode and the `.jxl` blob for encode.
   - Hidden `<input id="file" type="file">` still accepts
     `.jxl,.png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp`.
   - Window-level `dragenter`/`dragleave`/`drop` listeners still call `handleFile(files[0])`
@@ -235,26 +278,28 @@ provenance → limits → footer.
 
 #### Revealer (normative)
 
-`createRevealer({before, after, beforeLabel, afterLabel, width, height})` is a reusable
-two-image comparison built with plain DOM + CSS (no library):
+`createRevealer({before, after, afterCanvas, beforeLabel, afterLabel, width, height})` is a
+reusable two-way comparison built with plain DOM + CSS (no library):
 
-- Stacked `<img>` layers in `.reveal-stage`; the top (`after`) layer uses
-  `clip-path: inset(0 0 0 N%)` (CSS also declares the 50% default `inset(0 0 0 50%)`).
+- Stacked layers in `.reveal-stage`: the before layer is an `<img>`; the top (`after`) layer
+  is an `<img>` (native JXL or PNG) or a `<canvas>` (`afterCanvas` in canvas fallback mode),
+  and it uses `clip-path: inset(0 0 0 N%)` (CSS also declares the 50% default
+  `inset(0 0 0 50%)`).
 - A 2 px vertical `.reveal-divider` and a pill `.reveal-handle` at the same left position.
 - The handle is `role="slider"` with `tabindex="0"`, `aria-label="Reveal position"`,
   `aria-valuemin="0"`, `aria-valuemax="100"`, `aria-valuenow` and `aria-valuetext`
   (`"N percent revealed"`), and a visible numeric percentage `.reveal-pct` (`N%`).
-- A native `<input type="range" class="reveal-range" min="0" max="100" step="1">` below the
-  image is kept in sync with the handle.
+- There is **no** bottom `<input type="range">` / `.reveal-range` / `.reveal-controls`;
+  clicking/dragging the preview and the keyboard-accessible handle are the only controls.
 - Pointer dragging anywhere on the stage (`pointerdown` / `pointermove` / `pointerup` /
   `pointercancel`, pointer capture, `touch-action: none`) sets the percentage from
   `(clientX - stage.left) / stage.width`.
 - Keyboard on the handle: `ArrowLeft`/`ArrowDown` −1, `ArrowRight`/`ArrowUp` +1,
-  `PageDown` −10, `PageUp` +10, `Home` 0, `End` 100. The range input also updates it.
+  `PageDown` −10, `PageUp` +10, `Home` 0, `End` 100.
 - Side labels `.reveal-tag-before` / `.reveal-tag-after` sit over the image.
 - Stage width is `100%` of the `.preview-frame` content area (`width: 100%` in CSS, no
   inline width cap) with `aspect-ratio: width / height`; the stage and the single
-  `#preview` image span the full width of the combined converter card at desktop and
+  `#preview` image/canvas span the full width of the combined converter card at desktop and
   mobile widths. There is no 420 × 300 display cap: `.preview-img`
   is `width: 100%; height: auto; max-width: 100%` with no `max-height: 300px`, no
   `.preview-img.small` 192 px rule and no `.reveal-controls` max-width. Images keep their
@@ -262,14 +307,14 @@ two-image comparison built with plain DOM + CSS (no library):
   preview) and use `image-rendering: pixelated`.
 - **When shown:**
   - Uploaded raster (PNG/JPEG/WebP): left `Original` = object URL of the uploaded file;
-    right `Decoded .jxl` = PNG from the worker's round-trip decode of the produced `.jxl`
-    codestream (the worker decodes its own output **after** timing; reported `Time` is still
-    only the encode call).
+    right `Decoded .jxl` = canvas from the worker's round-trip decode of the produced
+    `.jxl` codestream (native JXL `<img>` when supported; the worker decodes its own output
+    **after** timing; reported `Time` is still only the encode call).
   - Bundled sample `.jxl`: left `Native Reference` = `./samples/<base>.png`, decoded at
-    build time by the native Blood codec; right `Wasm Decode` = PNG from the browser wasm
-    decode.
-  - Arbitrary uploaded `.jxl`: no second reference exists, so the single `#preview` image
-    is shown (same as before).
+    build time by the native Blood codec; right `Wasm Decode` = canvas from the browser
+    wasm decode (or `<img src="./samples/<name>.jxl">` when native JXL is supported).
+  - Arbitrary uploaded `.jxl`: no second reference exists, so the single `#preview` canvas
+    (or native JXL `<img>`) is shown.
 - Each new result resets the slider to 50%. Old object URLs are revoked.
 
 ### 4.3 Results
@@ -294,12 +339,12 @@ two-image comparison built with plain DOM + CSS (no library):
 - Recorded outcomes (`statusPanel('recorded outcomes', GATES_OUTCOMES)` — exact strings
   kept, tokens wrapped in `.tok.tok-good` / `.tok.tok-bad` / `.tok.tok-warn`):
   - `blood check → ok: check` (`ok: check` good/green)
-  - `blood test → picked=464 executed=464 passed=464 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
-    (`picked=464`, `executed=464`, `passed=464`, `failed=0` good/green; a non-zero
+  - `blood test → picked=471 executed=471 passed=471 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
+    (`picked=471`, `executed=471`, `passed=471`, `failed=0` good/green; a non-zero
     `failed=` is bad/red)
-  - `bandage → no findings in 147 files` (good/green) — current full output: `no findings in
-    147 files` / `1.2% duplicated, 29 suppressed`; `bandage complexity` → `no findings in
-    147 files` / `7 suppressed`
+  - `bandage → no findings in 148 files` (good/green) — current full output: `no findings in
+    148 files` / `1.2% duplicated, 30 suppressed`; `bandage complexity` → `no findings in
+    148 files` / `7 suppressed`
   - `blood lint jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings`
     (good/green)
 - Code panel with the `jxl_wasm/main.blood (blxl_decode)` snippet (unchanged ABI).
@@ -331,44 +376,65 @@ in `site.js`. If the fetch fails, every benchmark block shows the short note
   table. Per file and per thread mode (`"1"`, `"max"`) the JSON carries width, height,
   bytes, the exact per-tool commands and for `blxl`, `djxl`, `jxl_cli`: `mean_ms`,
   `stddev_ms`, `min_ms`, `max_ms`, `median_ms`, `mps`, `ratio` (vs blxl), `rss_mean_mib`,
-  `rss_max_mib`, plus `winner`. The page shows a thread-toggled bar chart
-  (shorter = faster, global linear scale per mode) and both thread tables.
+  `rss_max_mib`, plus `winner`. The page shows a thread-toggled speed bar chart
+  (shorter = faster, global linear scale per mode), separate **speed** tables for threads 1
+  and max (`file`, `blxl (Blood)`, `libjxl (djxl)`, `jxl-rs (jxl_cli)`), a separate
+  `peak memory (RSS, MiB) · shorter = less memory` chart, and separate **memory** tables
+  for threads 1 and max (`file`, `blxl RSS (MiB)`, `djxl RSS (MiB)`, `jxl_cli RSS (MiB)`).
+  Speed, memory and binary/output size are never mixed in one table.
 - **Full corpus decode** (`corpus`): **all 184 `.jxl` files under `testdata/corpus/jxl/`**
   measured at threads 1 with `runs=3`, `warmup=1` (hyperfine per file, blxl vs djxl vs
   jxl_cli; metadata recorded in `corpus.runs` / `corpus.warmup`). Each row has `suite`,
   `name` (relative to the jxl suite), `path`, `width`, `height`, `bytes`, `blxl`, `djxl`,
   `jxl_cli` (`mean_ms`, `mps`) and `winner`. The page shows totals/averages and the full
-  184-row table inside a closed `<details>`.
+  184-row **speed** table inside a closed `<details>`; the input size column is labelled
+  `input bytes` (never `size`, so it cannot be mistaken for binary or output size).
 - **Encode** (`encode`): 4 real PNG images from `testdata/corpus/gb82/` and
   `testdata/corpus/gb82-sc/` (`gb82/flowers-lossless.png`, `gb82/night-lossless.png`,
   `gb82-sc/codec_wiki.png`, `gb82-sc/gui.png`) at threads 1 and max, `blxl` (our `cjxl`)
   vs `libjxl` (`cjxl`) with `mean_ms`, `stddev_ms`, `min_ms`, `max_ms`, `median_ms`,
   `mps`, `ratio`, `rss_mean_mib`, `rss_max_mib`, `output_bytes`, `bpp`, `size_ratio` and
-  `winner`. The page renders both thread tables inside a closed `<details>`.
+  `winner`. The page renders separate encode **speed** tables (`file`, `blxl (Blood)`,
+  `libjxl (cjxl)`), **memory** tables (`file`, `blxl RSS (MiB)`, `cjxl RSS (MiB)`) and
+  **output size** tables (`file`, `blxl size`, `cjxl size`) for both thread modes inside a
+  closed `<details>`.
 - **Tiny / transcode** (`tiny`, `transcode`): `cjxl_tiny` vs reference `cjxl_tiny`
   (256×192 PFM sample, `-d 1.0`) and `jxltran` vs reference `jxltran`
   (`--container=no` on a real corpus `.jxl`), both with the same statistics, output size,
-  commands and `winner`, rendered as tables.
+  commands and `winner`. Each is rendered as separate **speed** (`input`, `ours`,
+  `reference`; `.pair-table`), **memory** (`input`, `ours RSS (MiB)`,
+  `reference RSS (MiB)`) and **output size** (`input`, `ours size`, `reference size`)
+  tables.
 - **Sizes** (`sizes`): `bench --sizes` rows (`name`, `kind`, `path`, `bytes`, `kib`,
   `reference`, `ratio`) and `totals` (`ours_bytes`, `ours_count`, `reference_bytes`,
-  `reference_count`, `jxl_cli_bytes`, `ratio`). Current measured sizes: blxl 3,233,512 B
-  (3,157.73 KiB, 8.91x), djxl 1,653,032 B (1,614.29 KiB, 4.56x), cjxl 826,984 B
-  (807.60 KiB, 3.99x), jxltran 1,402,728 B (1,369.85 KiB, 1.42x), cjxl_tiny 582,056 B
-  (568.41 KiB, 1.88x), codec.wasm 1,200,689 B (1,172.55 KiB, no reference); references:
-  ref djxl 362,768 B, ref cjxl 207,104 B, ref jxltran 986,664 B, ref cjxl_tiny 309,792 B;
-  jxl_cli 80,877,936 B. Totals: ours 6 binaries 8,899,001 B / 8,690.43 KiB vs references
-  4 binaries 1,866,328 B / 1,822.59 KiB = 4.77x.
-  - **Visible binary sizes block** (`benchSizesBlock()`, `#bench-sizes`, top level of the
-    benchmarks band — not inside a closed `<details>`): a `.sizes-table` with one row per
-    binary (the 6 ours + the 4 reference counterparts; `jxl_cli` is shown separately as
-    `.size-other` and excluded from bar scaling), columns `binary`, `bytes`, `KiB`,
-    `ratio vs reference`, `size` (coloured bars scaled to the largest of those 10 rows).
-    Ours rows use `.size-ours-row`/`.size-ours` and crimson bars (`.size-bar-ours`),
-    references use `.size-ref-row`/`.size-ref` and muted bars (`.size-bar-ref`). Ratios
-    above 1 get `.size-ratio-bad` (red) and below 1 `.size-ratio-good` (green); the
-    `.size-totals` line is `ours 6 binaries 8,899,001 B / 8,690.43 KiB vs references 4
-    binaries 1,866,328 B / 1,822.59 KiB = 4.77x · Blood binaries are currently larger than
-    the C++ references.` All numbers come from `sizes` in `bench.json`. The raw
+  `reference_count`, `jxl_cli_bytes`, `ratio`). The combined `blxl` entry has no reference
+  counterpart: `reference` is `""` and `ratio` is `null` in the export (the UI also treats
+  `blxl` as no-reference when an older export still has a `ref djxl` link). Current measured
+  sizes: blxl 3,376,680 B, djxl 1,657,768 B, cjxl 931,240 B, jxltran 1,402,728 B,
+  cjxl_tiny 582,056 B, codec.wasm 1,211,146 B (no reference); references: ref djxl
+  362,768 B, ref cjxl 207,104 B, ref jxltran 986,664 B, ref cjxl_tiny 309,792 B; jxl_cli
+  80,877,936 B. Totals: ours (including combined blxl + codec.wasm) 6 binaries 9,161,618 B
+  / 8,946.89 KiB vs references 4 binaries 1,866,328 B / 1,822.59 KiB = 4.91x.
+  - **Visible binary sizes matrix** (`benchSizesBlock()`, `#bench-sizes`, top level of the
+    benchmarks band — not inside a closed `<details>`): a `.sizes-table.size-matrix` with
+    the 5 implementations/producers as columns (`Blood (BLXL)`, `libjxl (C++)`,
+    `jxl-rs (Rust)`, `libjxl-tiny (C++)`, `jxltran (C++)`) and the 7 binary kinds as rows
+    (`blxl`, `djxl`, `cjxl`, `jxltran`, `cjxl_tiny`, `codec.wasm`, `jxl_cli`). Each
+    populated cell shows the byte count (`.size-ours` crimson for Blood, `.size-ref` muted
+    for references) with KiB as a secondary line (`.size-kib`) and the export path in
+    `title`; a binary whose export name differs from the row (e.g. `ref cjxl_tiny` in the
+    `cjxl` row) shows its `.size-bin-name`. Cells for anything an implementation does not
+    produce are literally empty `<td class="num size-blank">` cells — no `n/a`, `—` or `-`.
+    Captions: `blank = this implementation does not produce that binary.`, `blxl is the
+    combined CLI; no reference implements everything it does.`, `jxl-rs is decoder-only —
+    only jxl_cli; it also has jxltran/jxlinspect source but no built reference binary.`,
+    `libjxl-tiny produces cjxl_tiny: it appears in the cjxl column as the tiny encoder and
+    in its own cjxl_tiny row.` Ratios are shown only where a counterpart exists
+    (`.size-ratio` with `.size-ratio-bad` warning amber above 1 and `.size-ratio-good`
+    green below 1); `blxl` and `codec.wasm` have no ratio. The `.size-totals` line is
+    `ours (including combined blxl + codec.wasm) 6 binaries 9,161,618 B / 8,946.89 KiB vs
+    references 4 binaries 1,866,328 B / 1,822.59 KiB = 4.91x · Blood binaries are currently
+    larger than the C++ references.` All numbers come from `sizes` in `bench.json`. The raw
     `codePanel('binary sizes', sizesLines())` copy stays at the end of the band.
 - **Conformance** (`conformance`): `status`, `summary` (`passed`, `failed`, `skipped`,
   `total`) and `cases` (the libjxl/bench-compatible rows). Current run: 10 passed, 10
@@ -382,15 +448,15 @@ in `site.js`. If the fetch fails, every benchmark block shows the short note
     `actual_rmse > rmse_limit`; `peak_error` falls back to `rmse_limit` when absent) and
     `.conf-ok` (green) when within; skipped rows with no comparison show `n/a`.
     Current run: 17 over-limit cells and 23 within-limit cells.
-- **Win highlighting:** every benchmark table (featured decode, full corpus, encode,
-  tiny, transcode) marks the fastest cell per row (lowest `mean_ms`; all ties are
+- **Win highlighting:** every benchmark speed table (featured decode, full corpus,
+  encode, tiny, transcode) marks the fastest cell per row (lowest `mean_ms`; all ties are
   marked) with `td.win` **and** a visible `▲` mark (`span.win-mark`) plus
   `title="fastest (lowest mean ms)"` — never colour alone. The pure JS helpers
   `winIndex(values)` and `winFlags(values)` compute the winners; `toolWinFlags(tools)`
-  maps them to the tool cells. `winCell(text, isWin, label, tool)` adds the tool classes:
-  winners get `.win-blxl`, `.win-djxl`, `.win-jxlrs`, `.win-cjxl` or `.win-ref` (coloured
-  background, left bar and `▲`); all tool cells get `.tool-<tool>` and tool column headers
-  are coloured too. The `BENCH_TABLE_PROBLEMS []` / `BENCH_COUNTS`
+  maps them to the tool cells. `winCell(text, isWin, label)` applies the ONE uniform Blood
+  red winner style (`rgba(220, 31, 58, .16)` background, inset 2px left bar, bold) to the
+  winner only; there are no per-tool winner classes and table headers/cells are not
+  coloured by tool. The `BENCH_TABLE_PROBLEMS []` / `BENCH_COUNTS`
   (`decode [10,10]`, `corpus 184`, `encode [4,4]`, `pairs [1,1]`, `winCells 214`)
   contract is unchanged.
 - **Memory usage:** the featured decode chart block shows, right after the speed chart,
@@ -398,15 +464,16 @@ in `site.js`. If the fetch fails, every benchmark block shows the short note
   10 real corpus images and the same thread-mode tab, 3 bars per image
   (`blxl`/`djxl`/`jxl_cli`) scaled to the max `rss_mean_mib` in that mode, values
   `mean (max N)` MiB, coloured with the same tool colours (`.mem-list`, `.mem-item`,
-  `.mem-bar`). Tables colour RSS cells by tool (`.rss-blxl`/`.rss-djxl`/`.rss-jxlrs`/
-  `.rss-cjxl`/`.rss-ref`); the lowest mean RSS per row gets `.rss-win` (green tint, green
-  left bar, bold) plus a visible `▼` (`span.rss-mark`) and
-  `title="lowest memory (lowest mean RSS)"`. In the verification run 80 RSS cells have
-  30 `.rss-win` cells/marks (one per row across the decode, encode, tiny and transcode
-  tables).
+  `.mem-bar`). Separate memory tables follow for threads 1 and max (`benchMemoryTable`,
+  encode `encodeMemoryTable`, pair `pairMemoryTable`). RSS cells are not tool-coloured;
+  the lowest mean RSS per row gets `.rss-win` with the same Blood red background/left bar
+  as `.win`, bold, plus a visible `▼` (`span.rss-mark`) and
+  `title="lowest memory (lowest mean RSS)"`. There are 80 RSS cells and 30 `.rss-win`
+  cells/marks (one per row across the decode, encode, tiny and transcode tables).
 - **Legend:** `blxl (Blood)` (crimson), `libjxl (djxl)` (amber/gold), `jxl-rs
   (jxl_cli)` (teal), `libjxl (cjxl)` (amber), `reference` (muted),
-  `shorter = faster · ▲ = fastest`; thread tabs `threads: 1`, `threads: max`.
+  `shorter = faster · ▲ = fastest · ▼ = lowest RSS`; thread tabs `threads: 1`,
+  `threads: max`. Distinct tool colours stay in the legend swatches and chart bars only.
 - **Bench modes code panel** (`statusPanel('bench modes', modesLines())`) is derived from
   `bench.json` and colour-coded via the same status tokens: `--sizes` values, `--all`
   section statuses (`decode=ok corpus=ok encode=ok sizes=ok conformance=fail tiny=ok
@@ -756,7 +823,7 @@ When `testdata/corpus` is absent, `corpus/**` is omitted and `corpus.json` conta
 blood check
 BLOOD_NO_VERDICT_CACHE=1 blood test
 bandage
-blood lint jxl blxl djxl cjxl tools jxl_wasm site bench
+blood lint jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench
 BLOOD_WASM_LD=/usr/bin/wasm-ld blood build jxl_wasm.root --target wasm32-unknown-unknown --emit cdylib -o ./bin/codec.wasm
 blood run site.main -- --codec ./bin/codec.wasm --out site/dist
 cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
@@ -779,36 +846,54 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   `--tool-jxlrs: #39c5cf`, `--tool-cjxl: #d29922`, `--tool-ref: #8a857d` and the other
   tool colours); `.tok-good`/`.tok-bad`/`.tok-warn`/`.tok-muted`/`.tok-cmd`;
   `.status-pill`/`.pill-pass`/`.pill-fail`/`.pill-skip`/`.conf-pass`/`.conf-fail`/
-  `.conf-skip`/`.conf-over`/`.conf-ok`; `.win-blxl`/`.win-djxl`/`.win-jxlrs`/`.win-cjxl`/
-  `.win-ref`; `.bar-cjxl`/`.bar-ref`; `.mem-list`/`.mem-bar`/`.rss-cell`/`.rss-win`/
-  `.rss-mark`; `.bench-sizes`/`.sizes-table`/`.size-ours`/`.size-ref`/`.size-ratio-bad`/
-  `.size-ratio-good`/`.size-totals`.
+  `.conf-skip`/`.conf-over`/`.conf-ok`; absence of `.win-blxl`/`.win-djxl`/`.win-jxlrs`/
+  `.win-cjxl`/`.win-ref` and of `th.tool-*` / `.rss-blxl`… rules; `.bar-blxl`/`.bar-djxl`/
+  `.bar-jxlrs`/`.bar-cjxl`/`.bar-ref`; `.mem-list`/`.mem-bar`/`.rss-cell`/`.rss-win`/
+  `.rss-mark`; `.bench-sizes`/`.sizes-table`/`.size-kind`/`.size-ours`/`.size-ref`/
+  `.size-kib`/`.size-bin-name`/`.size-ratio`/`.size-ratio-bad`/`.size-ratio-good`/
+  `.size-totals`; absence of `.size-bar`/`.size-other`; loading/native classes
+  (`.preview-frame-loading`, `.preview-loading`, `.preview-spinner`, `preview-spin`,
+  `.preview-loading-label`, `.preview-progress`, `.preview-progress-bar`, `preview-sweep`,
+  `.preview-phases`, `.preview-phase.active`, `.render-badge`, `.render-badge.native`,
+  `.render-badge.canvas`, `.preview-canvas`).
 - `page uses VanJS state and keeps codec calls in the worker`: import, state/derive, worker
   creation/message, exact status strings, preview strings, fetches `./bench.json` and
   `./corpus.json`, `benchmark data unavailable`, `winIndex`/`winFlags`/`winCell`,
   corpus browser ids/classes, the combined converter helpers/classes (`emptyPreview`,
-  `previewCard`, `preview-toolbar`, `preview-dims`, no `converter-top`/`converter-left`),
-  the hero helpers (`heroToolChips`, `heroWinsRow`, `heroSpeedTile`, `heroMemoryTile`,
-  `heroSizeTile`, `heroWinsPlaceholder`, `corpusWinnerCounts`, `countToolWins`,
-  `toolRssFlags`), the colour helpers/classes (`toneLine`, `tokenTone`, `statusPanel`,
-  `conformanceStatus`, `pill-pass`/`pill-fail`/`pill-skip`, `conf-over`/`conf-ok`), the
-  memory/sizes helpers (`benchMemoryChart`, `benchSizesBlock`, `fmtKib`,
-  `peak memory (RSS, MiB)`, `rss-win`, `rss-mark`, `size-ours`, `size-ref`,
-  `size-ratio-bad`, `size-ratio-good`), no old hardcoded benchmark numbers (`33.54 ms`,
-  `28.849 MP/s`, `const BENCHMARKS`, `picked=402`, `no findings in 111 files`,
-  `pool uses BLOOD_THREADS`), no codec identifiers in `site.js`, no setInterval/rAF, no
-  size-limit strings.
+  `previewCard`, `loadingCard`, `loadingLabel`, `loadingPhase`, `preview-toolbar`,
+  `preview-dims`, `preview-loading`, `preview-progress`, `preview-phase`, `reading file…`,
+  `decoding…`, `encoding…`, `rendering preview…`, no `converter-top`/`converter-left`),
+  native-JXL detection/canvas helpers (`probeJxlSupport`, `JXL_PROBE_DATA_URL`,
+  `data:image/jxl;base64,`, `render: native JXL`, `render: canvas`, `data-jxl-native`,
+  `samplesToCanvas`, `fillSamples`, `preview-canvas`, 1/2/3/4 channels), the hero helpers
+  (`heroToolChips`, `heroWinsRow`, `heroSpeedTile`, `heroMemoryTile`, `heroSizeTile`,
+  `heroWinsPlaceholder`, `corpusWinnerCounts`, `countToolWins`, `toolRssFlags`), the colour
+  helpers/classes (`toneLine`, `tokenTone`, `statusPanel`, `conformanceStatus`,
+  `pill-pass`/`pill-fail`/`pill-skip`, `conf-over`/`conf-ok`), the metric-separated table
+  helpers (`benchTable`, `benchMemoryTable`, `corpusTable`, `encodeTable`,
+  `encodeMemoryTable`, `encodeSizeTable`, `pairSpeedTable`, `pairMemoryTable`,
+  `pairSizeTable`, `input bytes`, no `pairTable`), the sizes matrix (`SIZE_PRODUCERS`,
+  `SIZE_MATRIX`, `sizeMatrixCell`, the 5 producer labels, blank caption, blxl combined-CLI
+  caption, jxl-rs decoder-only caption, totals label), the memory/sizes helpers
+  (`benchMemoryChart`, `benchSizesBlock`, `fmtKib`, `peak memory (RSS, MiB)`, `rss-win`,
+  `rss-mark`, `size-ours`, `size-ref`, `size-ratio-bad`, `size-ratio-good`), no
+  `win-blxl`/`win-djxl`/`win-jxlrs`/`win-cjxl`/`win-ref`, no old hardcoded benchmark
+  numbers (`33.54 ms`, `28.849 MP/s`, `const BENCHMARKS`, `picked=402`, `no findings in
+  111 files`, `pool uses BLOOD_THREADS`), no codec identifiers in `site.js`, no
+  setInterval/rAF, no size-limit strings.
 - `page has the draggable before/after revealer and motion hooks`: revealer function,
-  slider role/ARIA, clipPath updates, pointer and keyboard handling, range input, motion
-  hooks, labels, full-width aspect-ratio stage with no `dispW` / `previewSmall`.
+  slider role/ARIA, clipPath updates, pointer and keyboard handling, **no** range input
+  (`type: 'range'`, `reveal-range`, `reveal-controls` absent), `return div({ class:
+  'revealer' }, stage)`, motion hooks, labels, full-width aspect-ratio stage with no
+  `dispW` / `previewSmall`.
 - `codec worker measures around the codec call, round-trips and sets no size limits`:
   exact timing snippets, round-trip decode fields, error strings, no 1024/too large.
 - `vendored VanJS is the single-file MIT ES module`.
 - `every cjxl and djxl help option is present in the site option data`: the option
   completeness contract in Section 5.1 (50 cjxl + 28 djxl captured lines; 89 records).
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
-  absence of the old benchmark numbers in `site.js`, current gates (`picked=464`, `no
-  findings in 147 files`, `ok: 0 lint findings`, lint list with `jxltran cjxl_tiny`),
+  absence of the old benchmark numbers in `site.js`, current gates (`picked=471`, `no
+  findings in 148 files`, `ok: 0 lint findings`, lint list with `jxltran cjxl_tiny`),
   `--num_threads is honored by djxl and cjxl`, and sa-4 features.
 - `tracked bench.json carries every benchmark section and real images only`: schema,
   metadata, `tools`, `decode`, `corpus`, `encode`, `tiny`, `transcode`, `sizes`,
@@ -848,11 +933,11 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 ### Build/artifacts
 
 - A1. `blood check` → `ok: check`.
-- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `picked=464 executed=464
-  passed=464 failed=0 skipped=0 refused=0` at trunk aabd54f (includes the new site/bench
-  tests).
-- A3. `bandage` → `no findings in 147 files` / `1.2% duplicated, 29 suppressed`;
-  `bandage complexity` → `no findings in 147 files` / `7 suppressed`;
+- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `picked=471 executed=471
+  passed=471 failed=0 skipped=0 refused=0` at trunk 7bbc62a (includes the site/bench
+  tests and the merged downsampling tests).
+- A3. `bandage` → `no findings in 148 files` / `1.2% duplicated, 30 suppressed`;
+  `bandage complexity` → `no findings in 148 files` / `7 suppressed`;
   `blood lint jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` →
   `ok: 0 lint findings`.
 - A4. `blood run site.main -- --codec ./bin/codec.wasm --out site/dist` creates the files
@@ -874,22 +959,23 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 - B2. Initial resource entries contain only `style.css`, `site.js`, `vendor/van-1.5.2.js`,
   `bench.json` and `corpus.json`; `codec.wasm` is absent until a conversion.
 - B3. All four sample buttons decode; statuses, dims, stats and download labels match;
-  each shows the revealer with both images loaded (`naturalWidth`/`naturalHeight` match
-  decoded dims), labels `Native Reference` / `Wasm Decode`, `role="slider"`,
-  `aria-valuenow="50"` initially, and the divider/clip-path.
+  each shows the revealer with both sides loaded (canvas `width`/`height` attributes or
+  native `<img>` `naturalWidth`/`naturalHeight` match decoded dims), labels `Native
+  Reference` / `Wasm Decode`, `role="slider"`, `aria-valuenow="50"` initially, and the
+  divider/clip-path. No `<input type="range">` / `.reveal-range` exists in the revealer.
 - B3a. Full-width combined preview: at 1280×900, 1920×1080, 900×1200 and 420×900,
   `.reveal-stage` width / `.preview-frame` content width == 1.0 and `#preview` width /
-  stage width == 1.0 (the stage and image are 818 px at 1280×900 / 1920×1080, 835 px at
-  900×1200 and 371 px at 420×900, each equal to the `#dropzone` card's content width);
-  `.reveal-controls` width == stage width, stage aspect matches the image's natural
-  aspect, and the single `#preview` image on an arbitrary uploaded `.jxl` also spans the
-  card content width (818 / 818 px measured at 1280×900). No horizontal page overflow at
-  any of the four sizes. The card itself spans the `.body` column (card content 818 px vs
-  body 820 px at 1280×900, the 2 px being the card's left+right border).
+  stage width == 1.0 (the stage and image/canvas are 818 px at 1280×900 / 1920×1080,
+  835 px at 900×1200 and 371 px at 420×900, each equal to the `#dropzone` card's content
+  width); stage aspect matches the image's natural aspect, and the single `#preview`
+  canvas/image on an arbitrary uploaded `.jxl` also spans the card content width. No
+  horizontal page overflow at any of the four sizes. The card itself spans the `.body`
+  column (card content 818 px vs body 820 px at 1280×900, the 2 px being the card's
+  left+right border).
 - B4. Dragging with the mouse changes the percentage/clip-path (`50` → `75` in the
   verification run); keyboard `Home`/`ArrowRight`/`End` yields `0`/`1`/`100`.
 - B5. Uploading a PNG encodes; status `encoded W × H lossless`; revealer labels `Original`
-  / `Decoded .jxl`, both images load, and the download is `.jxl`.
+  / `Decoded .jxl`, both sides load, and the download is `.jxl`.
 - B6. Both option suites are closed initially; opening shows all rows (61 cjxl, 28 djxl),
   filter works, and toggling options updates the builder command (e.g.
   `./cjxl photo.png photo.jxl --distance=1.0`; `./djxl in.jxl out.png --alpha_blend
@@ -907,34 +993,58 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   222 hrefs return HTTP 200; every row's suite/name/dimensions/bytes and href matches
   `site/dist/corpus.json`; counts per suite are 184 jxl / 25 gb82 / 10 gb82-sc and the
   `imazen/codec-corpus v1.1.0` credit is shown.
-- B12. Benchmark tables (decoded from `site/bench.json`): featured decode = 10 real
-  corpus images only (both modes), full corpus = 184 rows, encode = 4 rows per mode,
-  tiny/transcode = 1 row each, conformance = 24 rows; every row has a `td.win` cell on
-  the lowest `mean_ms` (ties all marked) with a `▲` mark; every shown ms/MP/s/ratio string
-  matches the JSON values; 214 win cells total in the verification run.
+- B12. Benchmark tables (decoded from `site/bench.json`): featured decode speed = 10 real
+  corpus images only (both modes), memory = 10 rows per mode, full corpus = 184 rows
+  (input column `input bytes`), encode speed/memory/output size = 4 rows per mode each,
+  tiny/transcode = 1 row each (speed/memory/size), conformance = 24 rows; every speed row
+  has exactly one `td.win` cell on the lowest `mean_ms` with a `▲` mark; every memory row
+  has exactly one `.rss-win` cell with a `▼` mark; every shown ms/MP/s/MiB/ratio string
+  matches the JSON values; 214 speed win cells total in the verification run.
 - B13. If `bench.json` fetch fails, the benchmark blocks show `benchmark data unavailable`
   and the page does not throw (the hero wins tiles also show `benchmark data unavailable`).
 - B14. Combined converter card: at initial load `#dropzone` is the only converter card
   (no `.converter-top` / `.converter-left`), it contains `drop .jxl / png / jpeg / webp`,
   `local wasm · no upload`, `Choose File`, `Image preview`, `choose a file to preview it
-  here.` and `.preview-frame`; dropping a file on the window still decodes it; dragenter
-  puts `dragging` on the whole card with the accent border and dragleave removes it.
+  here.`, `.preview-frame` and the render badge (`render: canvas` on Helium, `render:
+  native JXL` when the probe succeeds); dropping a file on the window still decodes it;
+  dragenter puts `dragging` on the whole card with the accent border and dragleave removes
+  it.
 - B15. Colour coding in the DOM: recorded-outcomes tokens `.tok-good` for `ok: check`,
-  `picked=464`, `executed=464`, `passed=464`, `failed=0`, `no findings in 147 files`,
+  `picked=471`, `executed=471`, `passed=471`, `failed=0`, `no findings in 148 files`,
   `ok: 0 lint findings`; `.tok-bad` for `conformance=fail` and `10 failed`; `.tok-warn`
   for `4 skipped`; conformance pills 10 PASS / 10 FAIL / 4 SKIP with 17 `.conf-over` and
-  23 `.conf-ok` cells; per-tool winner classes present (`.win-blxl`, `.win-djxl`,
-  `.win-jxlrs`, `.win-cjxl`), 30 `.rss-win` cells with `▼` marks, and the binary sizes
-  block with 10 rows, 10 bars and `.size-ratio-bad` ratios.
-- B16. Memory and binary size prominence: `#featured-benchmarks` (when open) contains
-  the speed chart followed by `peak memory (RSS, MiB) · shorter = less memory` with 10
-  `.mem-item` rows / 30 `.mem-bar` bars; `#bench-sizes` is top-level (not inside a
-  `<details>`), shows the 10-row sizes table, totals `ours 6 binaries 8,899,001 B /
-  8,690.43 KiB vs references 4 binaries 1,866,328 B / 1,822.59 KiB = 4.77x`, and the
-  separate `jxl_cli` note.
+  23 `.conf-ok` cells; no per-tool winner classes exist; all 214 `.win` cells and all 30
+  `.rss-win` cells share the same uniform Blood red highlight (`rgba(220, 31, 58, .16)`
+  background, `inset 2px 0 0 rgb(220, 31, 58)`, bold); `#bench-sizes` is a 7-row × 5
+  implementation-column matrix with the 11 produced binary values, a literally empty
+  `jxl-rs (Rust)` × `cjxl` cell, no `n/a`/`—`/`-`, no ratio on `blxl`, empty blank cells,
+  and `.size-ratio-bad` only on the 4 comparables.
+- B16. Metric separation and prominence: `#featured-benchmarks` (when open) contains the
+  speed chart, two speed-only tables, then `peak memory (RSS, MiB) · shorter = less
+  memory`, the memory chart and two memory-only tables; `#bench-sizes` is top-level (not
+  inside a `<details>`), shows the sizes matrix, the `blank = this implementation does not
+  produce that binary.` / `blxl is the combined CLI; no reference implements everything it
+  does.` / `jxl-rs is decoder-only` captions, and totals `ours (including combined blxl +
+  codec.wasm) 6 binaries 9,161,618 B / 8,946.89 KiB vs references 4 binaries 1,866,328 B
+  / 1,822.59 KiB = 4.91x · Blood binaries are currently larger than the C++ references.`
 - B17. Hero: `.hero-tools` shows all 8 chips (`blxl`, `djxl`, `cjxl`, `jxltran`,
   `cjxl_tiny`, `jxl`, `jxl_wasm`, `bench`) with their tool colours, all inside the
   viewport at 1280×900, 900×1200 and 420×900; `#hero-wins` shows `speed wins`
-  (`blxl 56 · djxl 1 · jxl_cli 127`), `memory wins` (`blxl 2 · djxl 0 · jxl_cli 18`) and
-  `binary size wins` (`0 of 5 smaller`, `ours 6: 8,899,001 B / 8,690.43 KiB · refs 4:
-  1,866,328 B / 1,822.59 KiB = 4.77x`); the build panel shows the six `blxl` commands.
+  (`blxl 58 · djxl 1 · jxl_cli 125` plus featured wins), `memory wins` (`blxl 2 · djxl 0 ·
+  jxl_cli 18`) and `binary size wins` (`0 of 4 smaller`, our total `9,161,618 B /
+  8,946.89 KiB` including the combined blxl + codec.wasm); the build panel shows the six
+  `blxl` commands.
+- B18. Loading state: clicking a sample (e.g. `has_permutation.jxl`) shows
+  `.preview-loading` inside `.preview-frame` while the job is in flight (label
+  `decoding…`/`rendering preview…`, `.preview-progress`, phase stepper with one
+  `.preview-phase.active`), the empty upload prompt is not shown during loading, and the
+  overlay disappears after both success and an error (bad `.jxl` upload shows the decoder
+  error and returns to the empty prompt); zero console errors.
+- B19. Native JXL detection / canvas fallback: on Helium (`render: canvas`,
+  `data-jxl-native="false"`) a sample/upload renders `#preview` as a `<canvas>` with the
+  decoded width/height attributes, no `img#preview`, full card display width, revealer
+  after side is the canvas, and PNG encode still round-trips through a canvas + `.jxl`
+  download; injecting a probe override that fires `onload` for `data:image/jxl` yields
+  `render: native JXL`, `data-jxl-native="true"` and `#preview` as an `<img>` whose src is
+  the `.jxl` bytes for samples, uploaded `.jxl` and encode output; both paths keep the
+  revealer drag/keyboard working with zero console errors.
