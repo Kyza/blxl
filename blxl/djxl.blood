@@ -625,11 +625,16 @@ pub fn strip_exif_offset(exif: Vec<u8>) -> Vec<u8> needs { std.sys.Stdio } {
     out
 }
 
+/// Copies over an image's metadata with new pixel data and channel count.
+priv fn with_pixels(move img: jxl.DecodedImageF32, channels: u64, move data: Vec<f32>) -> jxl.DecodedImageF32 {
+    jxl.DecodedImageF32 { channels, data, ..img }
+}
+
 /// Blends the first alpha extra channel onto `background` and drops it, matching libjxl
 /// `AlphaBlend` (lib/extras/alpha_blend.cc): `c * a + bg * (1 - a)`. When `clamp_color` is
 /// set (integer output formats), colour samples are clamped to [0, 1] before blending like
 /// libjxl's 16-bit PackedImage path; float outputs (`npy`, `pfm`) keep the unclamped values.
-pub fn alpha_blend_image(img: jxl.DecodedImageF32, color_channels: u64, alpha_ch: u64, background: [f32; 3], clamp_color: bool) -> jxl.DecodedImageF32 {
+pub fn alpha_blend_image(move img: jxl.DecodedImageF32, color_channels: u64, alpha_ch: u64, background: [f32; 3], clamp_color: bool) -> jxl.DecodedImageF32 {
     let out_channels: u64 = img.channels - 1
     let total_out: u64 = 0
     for f in 0..img.num_frames { total_out += jxl.frame_pixel_count(img, f) * out_channels }
@@ -659,19 +664,7 @@ pub fn alpha_blend_image(img: jxl.DecodedImageF32, color_channels: u64, alpha_ch
         }
         dst_frame += pixels * out_channels
     }
-    jxl.DecodedImageF32 {
-        width: img.width,
-        height: img.height,
-        channels: out_channels,
-        num_frames: img.num_frames,
-        bit_depth: img.bit_depth,
-        data: out,
-        icc: img.icc.clone(),
-        orig_icc: img.orig_icc.clone(),
-        frames: img.frames.clone(),
-        alpha_premultiplied: img.alpha_premultiplied,
-        bytes_read: img.bytes_read,
-    }
+    with_pixels(move img, out_channels, move out)
 }
 
 /// Selects the channels that libjxl puts in the main output image: the color channels,
@@ -707,19 +700,7 @@ pub fn select_channels(move img: jxl.DecodedImageF32, color_channels: u64, alpha
             }
         }
     }
-    jxl.DecodedImageF32 {
-        width: img.width,
-        height: img.height,
-        channels: order.len(),
-        num_frames: img.num_frames,
-        bit_depth: img.bit_depth,
-        data: out,
-        icc: img.icc.clone(),
-        orig_icc: img.orig_icc.clone(),
-        frames: img.frames.clone(),
-        alpha_premultiplied: img.alpha_premultiplied,
-        bytes_read: img.bytes_read,
-    }
+    with_pixels(move img, order.len(), move out)
 }
 
 /// Extra channel list without `idx`.
@@ -809,7 +790,6 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         print_djxl_help(options)
         return 0
     }
-    // bandage-ignore-next-line code-duplication -- cjxl and djxl share the --num_threads error output
     if blxl_cli.validate_num_threads(options.num_threads) is .Some(message) {
         std.sys.Stdio.eprintln(message)
         std.sys.Stdio.eprintln("Use '${argv0}' -h for more information")
@@ -944,7 +924,7 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
             }
             if alpha_idx >= 0 {
                 let float_out: bool = extension == ".npy" || extension == ".pfm"
-                img = alpha_blend_image(img, color_channels, color_channels + alpha_idx.to_u64(), background, !float_out)
+                img = alpha_blend_image(move img, color_channels, color_channels + alpha_idx.to_u64(), background, !float_out)
                 ecs = extra_channels_without(ecs, alpha_idx.to_u64())
             }
         }

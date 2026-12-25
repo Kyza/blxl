@@ -172,37 +172,12 @@ priv fn png_icc_chunk(mut out: std.bytes.Bytes, icc: [u8]) {
 }
 
 priv fn png_cicp_for(c: jxl.ColorEncoding, mut out: std.bytes.Bytes) {
-    if !(c.color_space is .RGB) { return }
-    let primaries: u8 = 0
-    if c.primaries is .P3 {
-        if c.white_point is .D65 {
-            primaries = 12
-        } else if c.white_point is .DCI {
-            primaries = 11
-        } else {
-            return
-        }
-    } else if !(c.primaries is .Custom) && c.white_point is .D65 {
-        primaries = match c.primaries {
-            .SRGB => 1u8,
-            .BT2100 => 9u8,
-            _ => 0u8,
-        }
-    } else {
-        return
+    if c.tf.have_gamma { return }
+    let codes: Option<(u8, u8)> = jxl.cicp_codes(c)
+    if codes is .Some(v) {
+        let data: [u8; 4] = [v.0, v.1, 0, 1]
+        png_chunk(mut out, "cICP", data)
     }
-    if c.tf.have_gamma || c.tf.transfer_function is .Unknown { return }
-    let tf: u8 = match c.tf.transfer_function {
-        .BT709 => 1u8,
-        .Linear => 8u8,
-        .SRGB => 13u8,
-        .PQ => 16u8,
-        .DCI => 17u8,
-        .HLG => 18u8,
-        _ => return,
-    }
-    let data: [u8; 4] = [primaries, tf, 0, 1]
-    png_chunk(mut out, "cICP", data)
 }
 
 priv fn png_clli_for(c: jxl.ColorEncoding, intensity_target: f32, mut out: std.bytes.Bytes) {
@@ -263,7 +238,7 @@ priv fn png_exif_for_text(exif: [u8]) -> Vec<u8> {
 
 /// Writes the PNG signature, IHDR and ancillary chunks (colour profile, cLLI, text) up to
 /// the point where animation chunks / IDAT follow.
-priv fn png_write_headers(
+pub fn png_write_headers(
     mut out: std.bytes.Bytes,
     width: u64,
     height: u64,
