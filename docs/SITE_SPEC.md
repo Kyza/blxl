@@ -517,9 +517,9 @@ reusable two-way comparison built with plain DOM + CSS (no library):
 - Recorded outcomes (`statusPanel('recorded outcomes', GATES_OUTCOMES)` — exact strings
   kept, tokens wrapped in `.tok.tok-good` / `.tok.tok-bad` / `.tok.tok-warn`):
   - `blood check → ok: check` (`ok: check` good/green)
-  - `blood test → picked=641 executed=641 passed=641 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
-    (`picked=641`, `executed=641`, `passed=641`, `failed=0` good/green; a non-zero
-    `failed=` is bad/red). Full output: `ok listed=0 picked=641 executed=641 passed=641
+  - `blood test → picked=642 executed=642 passed=642 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
+    (`picked=642`, `executed=642`, `passed=642`, `failed=0` good/green; a non-zero
+    `failed=` is bad/red). Full output: `ok listed=0 picked=642 executed=642 passed=642
     failed=0 skipped=0 refused=0`.
   - `bandage → no findings in 170 files · 1.5% duplicated, 37 suppressed` (good/green) —
     current full output: `no findings in 170 files` / `1.5% duplicated, 37 suppressed`;
@@ -1301,7 +1301,7 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 - `every cjxl and djxl help option is present in the site option data`: the option
   completeness contract in Section 5.1 (50 cjxl + 28 djxl captured lines; 89 records).
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
-  absence of the old benchmark numbers in `site.js`, current gates (`picked=641`, `no
+  absence of the old benchmark numbers in `site.js`, current gates (`picked=642`, `no
   findings in 170 files`, `1.5% duplicated, 37 suppressed`, `bandage complexity → no findings
   in 170 files · 7 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
   cjxl_tiny`), `--num_threads is honored by djxl and cjxl`, and sa-4 features. It also
@@ -1383,8 +1383,8 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 ### Build/artifacts
 
 - A1. `blood check` → `ok: check`.
-- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=641
-  executed=641 passed=641 failed=0 skipped=0 refused=0` (includes the
+- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=642
+  executed=642 passed=642 failed=0 skipped=0 refused=0` (includes the
   site/bench tests and the merged VarDCT/parity/CMS/G18/G4/G19/G20/JPEG-output tests).
 - A3. `bandage` → `no findings in 170 files` / `1.5% duplicated, 37 suppressed`;
   `bandage complexity` → `no findings in 170 files` / `7 suppressed`;
@@ -1466,7 +1466,7 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   dragenter puts `dragging` on the whole card with the accent border and dragleave removes
   it.
 - B15. Colour coding in the DOM: recorded-outcomes tokens `.tok-good` for `ok: check`,
-  `picked=641`, `executed=641`, `passed=641`, `failed=0`, `no findings in 170 files`,
+  `picked=642`, `executed=642`, `passed=642`, `failed=0`, `no findings in 170 files`,
   `1.5% duplicated, 37 suppressed`, `bandage complexity → no findings in 170 files · 7
   suppressed`, `ok: 0 lint findings`;
   `.tok-bad` for `conformance=fail` and `10 failed`; `.tok-warn`
