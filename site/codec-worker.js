@@ -4,7 +4,7 @@
 //
 // Request:   { id, op: 'decode'|'encode', fileName, bytes, args }  bytes transferred
 // decode ok: { id, ok: true, kind: 1, width, height, channels, samples, elapsedMs }
-// encode ok: { id, ok: true, kind: 2, width, height, channels, decodedWidth, decodedHeight, decodedChannels, output, decoded, elapsedMs }
+// encode ok: { id, ok: true, kind: 2, width, height, channels, source, decodedWidth, decodedHeight, decodedChannels, output, decoded, elapsedMs }
 // error:      { id, ok: false, kind: 0, error, cliError? }   cliError = status-3 CLI parser message
 //
 // Every encode/decode goes through `blxl_encode_args` / `blxl_decode_args` with the UTF-8 CLI
@@ -130,18 +130,70 @@ function decode(ex, bytes, args = '') {
   return { width, height, channels, samples, elapsedMs }
 }
 
+function sniffImageType(bytes) {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png'
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
+  if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+      bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp'
+  if (bytes.length >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return 'image/gif'
+  return ''
+}
+
+// WebCodecs ImageDecoder + VideoFrame.copyTo returns the source pixels without the canvas
+// color-management rounding that createImageBitmap/drawImage can introduce.
+async function readPixelsExact(bytes) {
+  if (typeof ImageDecoder !== 'function') return null
+  const type = sniffImageType(bytes)
+  if (!type) return null
+  let decoder = null
+  let frame = null
+  try {
+    decoder = new ImageDecoder({ data: bytes, type })
+    const result = await decoder.decode()
+    frame = result.image
+    const width = frame.displayWidth || frame.codedWidth
+    const height = frame.displayHeight || frame.codedHeight
+    const pixels = new Uint8Array(width * height * 4)
+    await frame.copyTo(pixels, { format: 'RGBA' })
+    return { width, height, pixels }
+  } catch {
+    return null
+  } finally {
+    if (frame && typeof frame.close === 'function') frame.close()
+    if (decoder && typeof decoder.close === 'function') decoder.close()
+  }
+}
+
 async function readPixels(bytes) {
+  const exact = await readPixelsExact(bytes)
+  if (exact) return exact
+  const blob = new Blob([bytes])
   let bitmap
   try {
-    bitmap = await createImageBitmap(new Blob([bytes]))
+    try {
+      bitmap = await createImageBitmap(blob, { colorSpaceConversion: 'none' })
+    } catch {
+      bitmap = await createImageBitmap(blob)
+    }
   } catch {
     return { error: STATUS_IMAGE_DECODE_FAILED }
   }
   try {
     const width = bitmap.width
     const height = bitmap.height
-    const canvas = new OffscreenCanvas(width, height)
-    const ctx = canvas.getContext('2d')
+    let canvas
+    try {
+      canvas = new OffscreenCanvas(width, height, { colorSpace: 'srgb' })
+    } catch {
+      canvas = new OffscreenCanvas(width, height)
+    }
+    let ctx = null
+    try {
+      ctx = canvas.getContext('2d', { colorSpace: 'srgb', willReadFrequently: true })
+    } catch {
+      ctx = null
+    }
+    if (!ctx) ctx = canvas.getContext('2d')
     ctx.drawImage(bitmap, 0, 0)
     const imageData = ctx.getImageData(0, 0, width, height)
     const pixels = new Uint8Array(imageData.data.buffer, imageData.data.byteOffset, imageData.data.byteLength).slice()
@@ -240,6 +292,7 @@ async function encode(ex, bytes, args = '') {
   if (roundtrip.error) return { error: STATUS_ENCODE_FAILED }
   return {
     width, height, channels, output, elapsedMs,
+    source: rgba,
     decodedWidth: roundtrip.width, decodedHeight: roundtrip.height,
     decodedChannels: roundtrip.channels, decoded: roundtrip.samples,
   }
@@ -281,8 +334,8 @@ async function handleJob(job) {
         width: r.width, height: r.height, channels: r.channels,
         decodedWidth: r.decodedWidth, decodedHeight: r.decodedHeight,
         decodedChannels: r.decodedChannels,
-        output: r.output.buffer, decoded: r.decoded.buffer, elapsedMs: r.elapsedMs,
-      }, [r.output.buffer, r.decoded.buffer])
+        output: r.output.buffer, decoded: r.decoded.buffer, source: r.source.buffer, elapsedMs: r.elapsedMs,
+      }, [r.output.buffer, r.decoded.buffer, r.source.buffer])
     }
   } catch {
     self.postMessage({ id, ok: false, kind: 0, error: STATUS_UNKNOWN })
