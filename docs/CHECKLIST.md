@@ -24,10 +24,10 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-screenshot compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-25, trunk `544bc6f`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 merged, all gates green):
+Last measured state (2026-12-25, trunk `7d70f24`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + site refresh + JPEG pixel output merged, all gates green):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=627 executed=627 passed=627 failed=0 skipped=0 refused=0`
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=629 executed=629 passed=629 failed=0 skipped=0 refused=0`
 - `bandage` → `no findings in 168 files` (`0.8% duplicated, 29 suppressed`); `bandage complexity` → `no findings in 168 files` (`7 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
@@ -137,9 +137,10 @@ than `jxl_cli`'s.
       `total=120 decoded=120 ref_failed=0 compared=120 shape_mismatch=0 within_6.1e-5=120
       differ=0`. Residual: CMYK/LUT ICC profiles are not converted; synthetic modular PQ → sRGB
       extreme values peak at `0.0014839` from skcms approximate transfer evaluation.
-- [ ] JPEG reconstruction / lossless JPEG transcode (`jbrd` / `--output_format=jpg`)
+- [ ] JPEG reconstruction / lossless JPEG transcode (`jbrd` / `--output_format=jpg`) — pixel JPEG output
+      implemented in `7d70f24` (see below); lossless JPEG reconstruction from `jbrd` remains open
 - [ ] Output downsampling (`djxl --downsampling`, decoder `downsampling_shift`)
-- [ ] Incremental / progressive decoder API
+- [x] Incremental / progressive decoder API — implemented in `544bc6f` (see the G4/G19 entry below)
 - [x] Official conformance suite (`libjxl/conformance` testcases) run and recorded —
       `./bin/bench --conformance` over `main_level5.txt` (24 cases): 10 PASS, 10 FAIL,
       4 SKIP (no `ref.png`), exit 1; full table and per-case numbers in `docs/BENCH.md`
@@ -380,6 +381,31 @@ than `jxl_cli`'s.
       `diff_default_vs_srgb=108`, `--color_space=bogus` status 3 message
       `Failed to parse color space bogus.`, `hdr_pq_test.jxl` default vs `--display_nits=100`
       `diff_default_vs_nits100=127`.
+- [x] JPEG pixel output and JPEG option semantics (G1 partial) — merged at `7d70f24`
+      (branch `60721c3` / `sa-1-e14328fc`). `blxl/djxl.blood` now accepts `.jpg`/`.jpeg`/`--output_format=jpg|jpeg`,
+      encodes 8-bit RGB pixels with `pkg/image.jpeg_encode` (baseline 4:4:4, matching the
+      reference SOF0 sampling `[(1,1,1),(2,1,1),(3,1,1)]`), and implements the reference option rules:
+      default JPEG tries reconstruction, prints `Warning: could not decode losslessly to JPEG. Retrying with --pixels_to_jpeg...`
+      unless quiet, then falls back to pixel encoding at quality 95; `-j`/`--pixels_to_jpeg` skips the
+      warning; `-q N`/`--jpeg_quality=N` implies pixels and uses quality N (1..100); `--use_sjpeg` is
+      accepted (no sjpeg encoder in `pkg/image`); `-J`/`--reconstruct_jpeg` errors exactly with
+      `Error: --reconstruct_jpeg requires output format to be JPEG.`,
+      `Error: --pixels_to_jpeg and --jpeg_quality cannot be used with --reconstruct_jpeg.`, and
+      `Error: could not decode losslessly to JPEG.` (rc 1) because `jbrd` reconstruction is not
+      implemented. Parent-verified against `/usr/sbin/djxl` on `testdata/gradient_lossless.jxl`:
+      default `.jpg` stderr `Warning: could not decode losslessly to JPEG. Retrying with --pixels_to_jpeg...` /
+      `Decoded to pixels.`; Pillow decodes both as 64×48 RGB; ours 1,845 B vs ref 1,889 B;
+      ours vs ref maxdiff 12, meandiff 1.2165798611111112, PSNR 43.34798267759409; ours vs source
+      maxdiff 21 / mean 1.2758246527777777, ref vs source maxdiff 22 / mean 0.818359375.
+      `-j`, `--output_format=jpg`, and `--quiet` produce identical 1,845 B; `-q 50` produces 988 B;
+      `--quiet` suppresses the warning; `-J` on non-jbrd produces the exact error and rc 1; `-J` with
+      `.png`, `-j -J` and `-q 90 -J` produce the exact contract errors. Alpha input produces a valid
+      1024×1024 RGB JPEG; grayscale input produces a valid RGB JPEG (`pkg/image.jpeg_encode` has no
+      grayscale mode, while the reference writes a single-component L JPEG).
+- [x] Showcase site copy refresh — merged at `5ccc59b` (branch `6ad8d36` / `sa-0-faef5ac0`):
+      updated `site/site.js`, `site/site_tests.blood` and `docs/SITE_SPEC.md` for CMS/`--display_nits`,
+      wasm wiring, G18, G4/G19, G20 and 627-test gate counts; `site/dist` rebuilt. Follow-up
+      still needed to record the 629-test count and JPEG pixel output status after `7d70f24`.
 - [x] G4 partial progressive decode + G19 incremental streaming decoder API — merged at
       `544bc6f` (branch `e8a1e9f` / `sa-2-23f529d2`). `DecodeOptions.allow_partial_files:
       bool = false`; `read_frame_sections_impl(..., allow_partial)` tolerates missing TOC
