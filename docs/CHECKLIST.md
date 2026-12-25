@@ -4,16 +4,17 @@ Definition of done for the Blood JPEG XL implementation. The deliverable is comp
 when every box below is checked, backed by `blood check`, `blood test`, `bandage`, and the
 measured decoder corpus results.
 
-Last measured state (2026-12-25, trunk `5d16e90`; site follow-up merge):
+Last measured state (2026-12-25, trunk `669f463`; 7-file parity merge):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=500 executed=500 passed=500 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 155 files` (`1.2% duplicated, 30 suppressed`); `bandage complexity` → `no findings in 155 files` (`7 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=506 executed=506 passed=506 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 157 files` (`1.0% duplicated, 27 suppressed`); `bandage complexity` → `no findings in 157 files` (`7 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
-  decode, **0** shape mismatches; **113 / 120** match `djxl` within 6.1e-5 max abs error.
-- conformance images (`conformance_test_images/`, 38 files): **38 / 38** decode, **34 / 38**
-  within 6.1e-5 of `djxl`.
+  decode, **0** shape mismatches; **119 / 120** match `djxl` within 6.1e-5 max abs error
+  (`tirr_photo.jxl` remains over: max=9.62184e-05, 5 samples).
+- conformance images (`conformance_test_images/`, 38 files): **38 / 38** decode, all within
+  6.1e-5 of `djxl` after the spline/PQ/XYB/IDCT fixes.
 - libjxl/conformance official testcases (`~/Projects/.reference/conformance/testcases`,
   40 `input.jxl`): **40 / 40** decode with `./bin/blxl`.
 - Decode benchmark (fair hyperfine, 20 runs, 3 warmup) on the 4 sample files: blxl is faster
@@ -24,16 +25,21 @@ Last measured state (2026-12-25, trunk `5d16e90`; site follow-up merge):
   decoder source reference and the second benchmark target; libjxl-tiny `cjxl_tiny` and
   `jxltran` are the references for those tools.
 
-The 7 decoded files that still differ from `djxl` (all shapes match):
+The 1 decoded file that still differs from `djxl` beyond 6.1e-5 (all shapes match):
 
 ```
-DIFF max=0.00128174 over=602 candle.jxl
-DIFF max=0.00042462 over=18314 tirr_photo.jxl
-DIFF max=0.000348091 over=4458 multiple_layers_noise_spline.jxl
-DIFF max=0.000248387 over=3 conformance_test_images/bike.jxl
-DIFF max=0.000248387 over=3 conformance_test_images/bike_5.jxl
-DIFF max=7.7337e-05 over=29 conformance_test_images/animation_spline.jxl
-DIFF max=7.7337e-05 over=29 conformance_test_images/animation_spline_5.jxl
+DIFF max=9.62184e-05 over=5 tirr_photo.jxl
+```
+
+Fixed in the 7-file parity pass (trunk merge `669f463`, branch commit `7b719e8`):
+
+```
+DIFF max=1.33514e-05 over=0 candle.jxl
+DIFF max=2.6226e-06 over=0 multiple_layers_noise_spline.jxl
+DIFF max=1.39475e-05 over=0 conformance_test_images/bike.jxl
+DIFF max=1.39475e-05 over=0 conformance_test_images/bike_5.jxl
+DIFF max=1.19209e-06 over=0 conformance_test_images/animation_spline.jxl
+DIFF max=1.19209e-06 over=0 conformance_test_images/animation_spline_5.jxl
 ```
 
 `jxl_cli` differs from `djxl` too on these files (e.g. `candle.jxl` 0.00128, `tirr_photo.jxl`
@@ -112,7 +118,9 @@ than `jxl_cli`'s.
       quantization/dithering: libjxl `djxl` gives the same `max_abs`/`rmse` to 6 decimals on
       every compared case, and `mul_no_extra_channels` matches its `reference_image.npy`
       exactly (max abs error 0.0)
-- [ ] Remaining 7 files outside 6.1e-5 (see table above; all decode with correct shape)
+- [ ] Remaining 1 file outside 6.1e-5: `tirr_photo.jxl` (max=9.62184e-05, over=5; all 5
+      samples in channel 2 near zero). Also replace the 2,048-entry AVX2 RCPS table with the
+      verified closed-form equivalent before merging the follow-up.
 
 ### Decoder bugs found against `djxl` — fixed
 
@@ -131,6 +139,14 @@ than `jxl_cli`'s.
       are emitted after colour)
 - [x] `grayscale.jxl`, `grayscale_5.jxl`, `lossy_with_icc.jxl`: `want_icc` XYB output was
       sRGB-encoded; libjxl `djxl` outputs linear sRGB. Fixed in `jxl/render/xyb.blood`
+- [x] 7-file parity pass (`7b719e8`, merged `669f463`): spline sampling
+      (`equally_spaced_points` no longer emits an extra DrawPoint; `Splines.add_segment` uses
+      libjxl’s `max_color = max(0.01f, |color| * intensity)` clamp), PQ transfer curve
+      (libjxl 4/4 rational polynomial with the 1e-4 low branch), XYB/IDCT math order (recursive
+      libjxl IDCT with FMA contract), `quant_weights` (log2/pow parity), adaptive LF smoothing,
+      color correlation, LF, and the x86 AVX2 `AdjustQuantBias` approximate-reciprocal parity
+      shim (`jxl/vardct/approx_rcp.blood`). Result: 6 of 7 files now within 6.1e-5;
+      `tirr_photo.jxl` remains `max=9.62184e-05 over=5`.
 
 ## Encoder
 
