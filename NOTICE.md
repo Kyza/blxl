@@ -37,4 +37,4 @@ blood test                      # run all tests
 blood build blxl.main -o ./blxl
 ```
 
-The workspace pins `toolchain: "0.0.22"` in `workspace.blood`.
+The workspace pins `toolchain: "0.0.23"` in `workspace.blood`.

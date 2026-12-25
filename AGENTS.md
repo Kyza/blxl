@@ -1,6 +1,6 @@
 # blxl agent notes
 
-Blood 0.0.22 workspace implementing JPEG XL (ISO/IEC 18181).
+Blood 0.0.23 workspace implementing JPEG XL (ISO/IEC 18181).
 
 ## Layout
 

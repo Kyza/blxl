@@ -1,7 +1,7 @@
 # blxl showcase site specification
 
 Status: normative implementation spec for the blxl showcase site in `/home/kyza/Projects/blxl`.
-Target: Blood 0.0.22 generator + plain HTML/CSS/JS with vendored **VanJS 1.5.2**.
+Target: Blood 0.0.23 generator + plain HTML/CSS/JS with vendored **VanJS 1.5.2**.
 
 ## 0. Sources and provenance
 
@@ -188,7 +188,7 @@ provenance → limits → footer.
 - Eyebrow `ISO/IEC 18181 · JPEG XL` with accent dot; wordmark `blxl`; pitch
   `a JPEG XL codec written in Blood.`
 - Badges: `pre-alpha`, `decoder: modular + VarDCT`, `encoder: modular + VarDCT`,
-  `Blood 0.0.22`; caveat `VarDCT lossy: libjxl-tiny-derived; alpha requires modular
+  `Blood 0.0.23`; caveat `VarDCT lossy: libjxl-tiny-derived; alpha requires modular
   lossless.`
 - Pipeline card `JPEG XL` / `codec pipeline`: `.jxl` (`input`) → `codec.wasm` (`worker`,
   accent, pulsing) → `.png · .jxl` (`output`); foot `no upload · no server · no size limit`.
@@ -950,7 +950,7 @@ reconstruction.
 - Exact statement: `a Blood implementation of JPEG XL (ISO/IEC 18181), drawing on jxl-rs,
   libjxl, libjxl-tiny and jxltran.`
 - Facts: `ISO/IEC 18181-1:2024 · -2:2026 · -3:2025 · -4:2022`;
-  `Blood 0.0.22 · workspace.blood`;
+  `Blood 0.0.23 · workspace.blood`;
   `jxl-rs · libjxl · libjxl-tiny · jxltran · BSD-3-Clause · JPEG XL Project Authors ·
   licenses/ · NOTICE.md`;
   `pure Blood: no unsafe · no FFI · UI: HTML/CSS/JS + VanJS 1.5.2 MIT + codec wasm worker`.
@@ -991,7 +991,7 @@ reconstruction.
 
 ### 6.4 Footer
 
-`blxl 0.1.0 · Blood 0.0.22 · BSD-3-Clause (JPEG XL Project Authors)`, the same five links,
+`blxl 0.1.0 · Blood 0.0.23 · BSD-3-Clause (JPEG XL Project Authors)`, the same five links,
 and `Back To Top` (smooth scroll unless `prefers-reduced-motion: reduce`).
 
 ## 7. Motion and accessibility

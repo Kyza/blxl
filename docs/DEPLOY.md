@@ -122,7 +122,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 - **Triggers:** pushes to `trunk` touching `site/**`, `jxl/**`, `jxl_wasm/**`,
   `testdata/**`, `workspace.blood`, `package.lock` or `.github/workflows/site.yml`, plus
   `workflow_dispatch`.
-- **build job:** installs Blood 0.0.22 with `tools/install/install.sh --version 0.0.22`,
+- **build job:** installs Blood 0.0.23 with `tools/install/install.sh --version 0.0.23`,
   installs `clang` + `lld`, sets `BLOOD_WASM_LD=/usr/bin/wasm-ld`, builds
   `./bin/codec.wasm` (`blood build jxl_wasm.root ...`), runs
   `blood run site.main -- --codec ./bin/codec.wasm --out site/dist`, then uploads:

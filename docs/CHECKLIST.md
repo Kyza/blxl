@@ -30,6 +30,8 @@ Last measured state (2026-12-25, trunk `9f76bb6`; G2/G3 + encoder options + wasm
 - `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=641 executed=641 passed=641 failed=0 skipped=0 refused=0`
 - `bandage` → `no findings in 170 files` (`1.5% duplicated, 37 suppressed`); `bandage complexity` → `no findings in 170 files` (`7 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
+- Blood toolchain: `workspace.blood` pins `toolchain: "0.0.23"`, CI (`.github/workflows/site.yml`)
+  installs Blood 0.0.23, and `package.lock` pins `brotli`, `image` and `verify` at `v0.0.23`.
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
   decode, **0** shape mismatches; **120 / 120** match `djxl` within 6.1e-5 max abs error
   (`total=120 decoded=120 ref_failed=0 compared=120 shape_mismatch=0 within_6.1e-5=120 differ=0`).
@@ -286,7 +288,7 @@ than `jxl_cli`'s.
       restoration_filter, codestream, toc_encode, transforms, undo, info, help, cli_parse,
       cli_options, cli, util, tests), `blxl/jxltran.blood`, `blxl/main.blood` dispatch + help,
       `jxltran/` wrapper package, `docs/reference/jxltran-help.txt` (379 lines, byte-identical
-      to reference help after argv0), `jxl/package.blood` `brotli` dep (`pkg/brotli` v0.0.22).
+      to reference help after argv0), `jxl/package.blood` `brotli` dep (`pkg/brotli` v0.0.23).
       Implemented and verified against the reference binary: `--info`, `--info-structure`,
       `--extract-icc/exif/xmp/jumbf`, `--container`, `--jxlp keep|sort|merge`, `--strip`,
       `--box-order`, `--brob=keep|decompress`, `--set-exif/xmp/jumbf`, `--set-orientation`,
@@ -340,7 +342,7 @@ than `jxl_cli`'s.
       `bench_oriented_brg.jxl` 597.9 µs ± 20.9 µs / 3.4 MiB vs 1085.3 µs ± 158.6 µs / 5.0 MiB;
       `zoltan_tasi_unsplash.jxl` 857.1 µs ± 103.6 µs / 3.7 MiB vs 1489.5 µs ± 347.5 µs / 5.5 MiB;
       `modular_predictor_0.jxl` 5.0 ms ± 0.4 ms / 12.6 MiB vs 7.2 ms ± 0.5 ms / 18.8 MiB.
-- [ ] jxltran `--brob=compress` — blocked: Blood `pkg/brotli` v0.0.22 exposes only
+- [ ] jxltran `--brob=compress` — blocked: Blood `pkg/brotli` v0.0.23 exposes only
       `decompress`/`decompress_into` (no encoder); the exact existing error
       `jxltran: brotli compression is not available in this build; --brob=compress is not
       supported` is preserved and exits non-zero
@@ -979,12 +981,12 @@ with `BLOOD_THREADS=1`, perf 7.3.7-1, `perf_event_paranoid=2` → `--all-user --
   6.7%, `jxl.AnsCodes.read` 6.7%, `jxl.WeightedPredictorState.predict_and_property` 6.7%.
 - 15 `LoopTrap` findings (71 objects), including `build_classes` 72, `compute_table` 65,
   `epf_scalar_row` 51.
-- Blood 0.0.22 provides both `std.tasks` (`par_for_chunks_mut`, `par_map`, `par_map_dynamic`) and
+- Blood 0.0.23 provides both `std.tasks` (`par_for_chunks_mut`, `par_map`, `par_map_dynamic`) and
   `std.simd.*` (`load_slice`/`store_slice`, `f32x8`, `i32x8`, …).
 
 ### Platform / per-architecture compiling (tracked)
 
-- [ ] Track Blood per-architecture conditional compilation support. Blood 0.0.22 has no
+- [ ] Track Blood per-architecture conditional compilation support. Blood 0.0.23 has no
       `@cfg`/`target_arch` in the language or package manifest, so target-specific code compiles
       into every target (wasm32, x86_64, arm64, ...).
 - [x] Current consequence: `jxl/vardct/approx_rcp.blood` implements x86 AVX2
@@ -1027,7 +1029,7 @@ injection into all tests. crip turns Blood's services against the code one call 
 (`refuse`, `lie`, `twist`, `repeat`, `outage`, `crash`, `cut`, `meanwhile`), with rivals for
 Blood's own services (`FsRival`, `EnvRival`, `ProcessRival`, `StdioRival`, `ClockRival`,
 `RandomRival`, `NetRival`, `SqlRival`, `HttpRival`, ...). It needs no capabilities, supports
-Blood 0.0.22, and runs only on the native engine (not `--engine vm`/`--fuzz`).
+Blood 0.0.23, and runs only on the native engine (not `--engine vm`/`--fuzz`).
 Reference clone and docs: `~/Projects/.reference/crip` (`README.md`, `examples/checkout`,
 `examples/orders`, `tests/`). Dependency line for `test_deps`:
 `Dep { name: "crip", source: .Git { url: "https://github.com/drj613/crip.git", tag: "v0.6.0" }, caps: [.Fs] }`

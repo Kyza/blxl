@@ -5,14 +5,14 @@
 A Blood implementation of JPEG XL (ISO/IEC 18181): the codec library, drop-in command line tools, a WebAssembly converter and a showcase site.
 
 [![showcase](https://img.shields.io/badge/showcase-kyza.github.io%2Fblxl-dc1f3a?style=for-the-badge&labelColor=1e1e2e)](https://kyza.github.io/blxl/)
-[![Blood](https://img.shields.io/badge/Blood-0.0.22-dc1f3a?style=for-the-badge&labelColor=1e1e2e)](https://github.com/anomalyco/blood)
+[![Blood](https://img.shields.io/badge/Blood-0.0.23-dc1f3a?style=for-the-badge&labelColor=1e1e2e)](https://github.com/anomalyco/blood)
 [![JPEG XL](https://img.shields.io/badge/JPEG_XL-ISO%2FIEC_18181-89b4fa?style=for-the-badge&labelColor=1e1e2e)](https://www.iso.org/standard/85066.html)
 [![decoder](https://img.shields.io/badge/decoder-modular_%2B_VarDCT-94e2d5?style=for-the-badge&labelColor=1e1e2e)](#what-it-does)
 [![encoder](https://img.shields.io/badge/encoder-lossless_%2B_VarDCT-cba6f7?style=for-the-badge&labelColor=1e1e2e)](#what-it-does) [![wasm](https://img.shields.io/badge/wasm-converter-f9e2af?style=for-the-badge&labelColor=1e1e2e)](#tools) [![license](https://img.shields.io/badge/license-BSD--3--Clause-a6e3a1?style=for-the-badge&labelColor=1e1e2e)](#license-and-provenance) [![status](https://img.shields.io/badge/status-pre--alpha-fab387?style=for-the-badge&labelColor=1e1e2e)](#known-gaps-and-roadmap)
 
 ## Quick start
 
-Build `./bin/blxl` and the drop-in binaries from this checkout (Blood 0.0.22):
+Build `./bin/blxl` and the drop-in binaries from this checkout (Blood 0.0.23):
 
 ```sh
 blood check
@@ -243,7 +243,7 @@ pub fn encode_tiny(width: u64, height: u64, rgb: [f32], distance: f32) -> Vec<u8
 
 ### Requirements
 
-- Blood 0.0.22 (`workspace.blood` pins `toolchain: "0.0.22"`).
+- Blood 0.0.23 (`workspace.blood` pins `toolchain: "0.0.23"`).
 - Clang 16 or newer.
 - `wasm-ld` for the WebAssembly build (export `BLOOD_WASM_LD`).
 - [hyperfine](https://github.com/sharkdp/hyperfine) for benchmarks. Optional reference tools (`djxl`, `cjxl`, `jxl_cli`, `jxl-oxide`, `jxlatte`, `j40`, `fast_lossless`, reference `jxltran` and `cjxl_tiny`) are resolved from default paths or `PATH` and skipped with a note when absent.
@@ -291,7 +291,7 @@ Defaults, flags, output shapes and JSON schemas are in [docs/BENCH.md](docs/BENC
 - `jxltran --brob=compress`: unsupported because the Blood brotli package has no encoder; prints the reference-compatible error and exits non-zero.
 - General CMS/ICC colour transforms and `--display_nits` tone mapping are implemented (matrix/TRC ICC profiles are converted; CMYK/LUT ICC profiles are not). JPEG pixel output (`-j`/`--pixels_to_jpeg`, `-q`/`--jpeg_quality`, `.jpg`/`.jpeg`, `--output_format=jpg|jpeg`) is implemented, while lossless JPEG reconstruction from `jbrd` is not. The incremental/streaming decoder API is implemented with a documented event subset, and the remaining parsed-only `djxl` flags and JPEG reconstruction are listed in [docs/CHECKLIST.md](docs/CHECKLIST.md).
 - `bench --conformance` compares against 8-bit `ref.png` references, and libjxl `djxl` gets the same failures.
-- Blood 0.0.22 has no per-architecture conditional compilation (`@cfg`/`target_arch`), so the x86-AVX2 libjxl reciprocal parity shim (`jxl/vardct/approx_rcp.blood`) compiles into every target, including wasm32, until Blood supports target conditions.
+- Blood 0.0.23 has no per-architecture conditional compilation (`@cfg`/`target_arch`), so the x86-AVX2 libjxl reciprocal parity shim (`jxl/vardct/approx_rcp.blood`) compiles into every target, including wasm32, until Blood supports target conditions.
 - The full list is in [docs/CHECKLIST.md](docs/CHECKLIST.md).
 
 ### License and provenance
