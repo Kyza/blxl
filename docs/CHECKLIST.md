@@ -4,12 +4,12 @@ Definition of done for the Blood JPEG XL implementation. The deliverable is comp
 when every box below is checked, backed by `blood check`, `blood test`, `bandage`, and the
 measured decoder corpus results.
 
-Last measured state (2026-12-24, trunk `20ae84a`):
+Last measured state (2026-12-25, trunk `aabd54f`):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `picked=350 executed=350 passed=350 failed=0`
-- `bandage` → `no findings in 105 files` (`1.7% duplicated, 24 suppressed`)
-- `blood lint jxl blxl djxl cjxl tools jxl_wasm site bench` → `ok: 0 lint findings`
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=464 executed=464 passed=464 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 147 files` (`1.2% duplicated, 29 suppressed`); `bandage complexity` → `no findings in 147 files` (`7 suppressed`)
+- `blood lint jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
   decode, **0** shape mismatches; **113 / 120** match `djxl` within 6.1e-5 max abs error.
 - conformance images (`conformance_test_images/`, 38 files): **38 / 38** decode, **34 / 38**
@@ -250,13 +250,31 @@ than `jxl_cli`'s.
       copies in `append_bits_range`, removed redundant `Box.raw` and `BoxFile.codestream`,
       pre-reserved reassembly/output buffers, moved buffers in `cli.blood`, direct
       open/write_all without extra copy
-- [ ] jxltran remaining reference options (currently print a clear "not supported in this Blood
-      port" error and exit non-zero instead of ignoring): `--extract-splines`, `--set-splines-from`,
-      `--brob=compress` (Blood brotli package has no encoder), opsin adjustments
-      (`--opsin-exposure/temperature/tint/hue/inverse`), photon noise
-      (`--set-photon-noise-iso/weights`), `--set-frame-types`, `--lf-dc-quant-mul`,
-      `--lf-global-scale`, `--lf-global-chunk0-tail-trim-bytes`, `--check_reversible`
-      verification, and the full bit-level `-v` parse/rewrite trace
+- [x] jxltran remaining reference options — implemented at `d06240c` (commit `0a609f5`) with
+      bandage cleanup at `aabd54f` (commit `ff9225a`): `--extract-splines`, `--set-splines-from`,
+      `--clear-splines-frames`, `--lf-dc-quant-mul`, `--lf-global-scale`,
+      `--lf-global-chunk0-tail-trim-bytes`, opsin adjustments
+      (`--opsin-exposure/temperature/tint/hue/inverse/bias-x/bias-y/bias-b/quant-bias-0..3`),
+      photon noise (`--set-photon-noise-iso/weights`, remove/replace), `--set-frame-types`,
+      `--check_reversible` verification (`reversible_check: ok|not_reversible|mismatch`) and
+      the full bit-level `-v` parse/rewrite trace. New files `jxl/jxltran/opsin_adjust.blood`,
+      `photon_noise.blood`, `spline_io.blood`, `lfglobal.blood`, `frame_types.blood`,
+      `check_reversible.blood`; parity verified: 58/58 cases (rc + normalized stdout + stderr +
+      output sha256), 184/184 corpus outputs identical, `--help` 379 lines identical, verbose
+      traces identical (`info -v` 31 lines, transform `-v` 53, check `-v` 292). Parent
+      verification on `aabd54f`: `--opsin-exposure=1` sha `24d03edf61f4`,
+      `--set-photon-noise-iso=400` sha `2641bca2ca04`, `--lf-global-scale=1000` sha
+      `8f990739ebcc`, `--set-frame-types=0:skip_prog` sha `75792ae919ff` all equal the
+      reference with identical stderr; speed still faster than reference with lower RSS
+      (hyperfine `-w 2 -r 5 -N`, output sha equal, merged trunk `aabd54f`):
+      `gradient_lossless.jxl` 482.1 µs ± 71.0 µs / 3.4 MiB vs 851.7 µs ± 93.7 µs / 4.7 MiB;
+      `bench_oriented_brg.jxl` 597.9 µs ± 20.9 µs / 3.4 MiB vs 1085.3 µs ± 158.6 µs / 5.0 MiB;
+      `zoltan_tasi_unsplash.jxl` 857.1 µs ± 103.6 µs / 3.7 MiB vs 1489.5 µs ± 347.5 µs / 5.5 MiB;
+      `modular_predictor_0.jxl` 5.0 ms ± 0.4 ms / 12.6 MiB vs 7.2 ms ± 0.5 ms / 18.8 MiB.
+- [ ] jxltran `--brob=compress` — blocked: Blood `pkg/brotli` v0.0.22 exposes only
+      `decompress`/`decompress_into` (no encoder); the exact existing error
+      `jxltran: brotli compression is not available in this build; --brob=compress is not
+      supported` is preserved and exits non-zero
 - [x] `djxl` / `cjxl` help text matches libjxl 0.13.0 at all verbosity levels (line 1 is the
       blxl version string)
 - [x] `--version` format and error messages (`SelectFormat failed`, `DecompressJxlToPackedPixelFile failed`, …)
@@ -321,14 +339,39 @@ than `jxl_cli`'s.
       page, animated hero backdrop, scroll reveals, animated benchmark bars, option-builder
       feedback, micro-interactions; static VanJS 1.5.2 site with no transpiler and local assets
       only; respects `prefers-reduced-motion`; 0 idle DOM mutations
-- [x] Site copy cut way down: measured in headless Helium at `eb3d319` (same innerText method):
-      1,340 visible words / 899 prose words (excluding pre/code/svg) vs Blood's live site
-      (https://blood-lang.org/) 1,580 visible / 893 prose; was 1,677 / 1,355 before this pass
+- [x] Site copy cut way down: measured in headless Helium at `aabd54f` (same innerText method):
+      1,477 visible words / 793 prose words (excluding pre/code/svg) vs Blood's live site
+      (https://blood-lang.org/) 1,580 visible / 893 prose; was 1,677 / 1,355 before the reduction pass
 - [x] Audit every site claim against current trunk: provenance band (`#provenance`,
       `PROVENANCE`) states blxl is a Blood implementation of JPEG XL (ISO/IEC 18181) drawing on
-      jxl-rs, libjxl, libjxl-tiny and jxltran; benchmark numbers updated to the current README
-      tables (blxl faster than both references on all four bench images at 1 and max threads),
-      current gates/features/limits updated (gates 402 tests at `eb3d319`)
+      jxl-rs, libjxl, libjxl-tiny and jxltran; no hardcoded benchmark numbers remain in
+      `site/site.js` (all benchmark tables/charts/code panels render from `./bench.json`, fetched
+      at runtime; `bench.json` regenerated at `aabd54f`); current gates/features/limits updated
+      (gates 464 tests and `no findings in 147 files` at `aabd54f`)
+- [x] Preview images fill the full width of the right-hand column: `site/style.css`
+      `.preview-img { width: 100%; max-width: 100%; height: auto; object-fit: contain }`,
+      `.reveal-stage { width: 100% }`, removed the 420x300 `dispW` cap in `createRevealer`.
+      Verified in headless Helium over CDP on merged trunk `aabd54f`: stage/frame-content width
+      358.84/359 at 1280x900, 366.89/367 at 900x1200, 351/351 at 420x900; single preview
+      358.84/359; no horizontal overflow at any size
+- [x] Benchmark tables emphasize real images, the whole corpus is on the site, and winning cells
+      are highlighted: `./bin/bench --site-json OUT` (`bench/site_export.blood`, 809 lines; also
+      in `bench --help`) writes schema `blxl-site-bench-v1` with 10 real corpus decode rows
+      (all 4 photographic `.jxl` plus 6 corpus feature/edge files) at threads 1 and max, all 184
+      corpus rows, encode on 4 real gb82/gb82-sc PNGs, tiny, transcode, sizes and conformance;
+      synthetic gradients remain converter samples only. `site/bench.json` is the tracked export;
+      `site/site.js` fetches it at runtime and marks the fastest cell per row (`.win` style,
+      `▲`, title/aria-label). Verified: `BENCH_COUNTS {"decode":[10,10],"corpus":184,
+      "encode":[4,4],"pairs":[1,1],"winCells":214}`, `BENCH_TABLE_PROBLEMS []`. Corpus browser
+      (`#corpus-browser`) lists all 219 images (184 jxl, 25 gb82, 10 gb82-sc) with dimensions,
+      bytes and download links: `site/main.blood` copies 219 images + 3 LICENSE files into
+      `site/dist/corpus/`, writes `site/dist/corpus.json`; 222/222 links returned HTTP 200
+- [x] Benchmark export regenerated on merged trunk `aabd54f`:
+      `./bin/bench --site-json site/bench.json --runs 20 --warmup 3 --threads both` (7m25s,
+      exit 0; conformance summary recorded as 10 passed, 10 failed, 4 skipped of 24) →
+      `wrote site export: site/bench.json` (117,951 B); site resolved the export and the
+      updated `site.js` (picked=464, no findings in 147 files) with 16/16 site tests passing and
+      zero console errors in headless Helium
 
 ## Benchmarks
 
@@ -351,11 +394,11 @@ than `jxl_cli`'s.
       max_abs/rmse to 6 decimals on every compared case; `mul_no_extra_channels` matches its
       `reference_image.npy` exactly); 4 animation/grayscale_jpeg cases have no `ref.png`
 - [x] Binary size benchmarks (`./bin/bench --sizes`, bytes/KiB/ratios/totals, `--json`) —
-      measured on merged trunk `9082081` after the multi-threaded modular encoder merge: blxl
-      2,966,504 B, djxl 1,653,032 B, cjxl 826,984 B, jxltran 1,117,032 B, cjxl_tiny 582,056 B,
+      measured on merged trunk `aabd54f` after the jxltran options and site merges: blxl
+      3,233,512 B, djxl 1,653,032 B, cjxl 826,984 B, jxltran 1,402,728 B, cjxl_tiny 582,056 B,
       codec.wasm 1,200,689 B vs ref djxl 362,768 B, ref cjxl 207,104 B, ref jxltran 986,664 B,
-      ref cjxl_tiny 309,792 B, jxl_cli 80,877,936 B. Totals: ours 6 binaries 8,346,297 B
-      (8,150.68 KiB) vs references 4 binaries 1,866,328 B (1,822.59 KiB) = 4.47x. Blood
+      ref cjxl_tiny 309,792 B, jxl_cli 80,877,936 B. Totals: ours 6 binaries 8,899,001 B
+      (8,690.43 KiB) vs references 4 binaries 1,866,328 B (1,822.59 KiB) = 4.77x. Blood
       binaries are currently larger than the C++ references, as measured
 - [x] `bench --help` / `-h` / `help` prints the full usage block and exits 0 without needing
       hyperfine/jxl_cli/djxl (verified from `/tmp` with `env -i HOME=... PATH=/nonexistent`);
@@ -533,12 +576,14 @@ because crip's `FsRival` calls `std.sys.Fs` internally).
       (`bench_crip_tests.blood` 10 crip tests), site (`site_crip_tests.blood` 2 crip tests),
       blxl (`blxl_crip_tests.blood` 4 crip tests)
 - [x] All crip tests pass under `BLOOD_NO_VERDICT_CACHE=1 blood test` (paste counts), with
-      `blood check`, `bandage` and `blood lint` green — at `9082081` (after crip + site + tiny
-      + jxltran + djxl --num_threads + modular threads merges): `ok listed=0 picked=455
-      executed=455 passed=455 failed=0 skipped=0 refused=0`; `blood check` → `ok: check`;
-      `bandage` → `no findings in 140 files`, `1.3% duplicated, 29 suppressed`; `blood lint
-      jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`.
-      `jxl_wasm` needs no crip tests: it has no `std.sys` service boundaries (`test_caps: []`)
+      `blood check`, `bandage` and `blood lint` green — at `aabd54f` (after crip + site + tiny
+      + jxltran + djxl --num_threads + modular threads + jxltran options + bandage cleanup
+      merges): `ok listed=0 picked=464 executed=464 passed=464 failed=0 skipped=0 refused=0`;
+      `blood check` → `ok: check`; `bandage` → `no findings in 147 files`, `1.2% duplicated,
+      29 suppressed`; `bandage complexity` → `no findings in 147 files`, `7 suppressed`;
+      `blood lint jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint
+      findings`. `jxl_wasm` needs no crip tests: it has no `std.sys` service boundaries
+      (`test_caps: []`)
 
 crip usage rules for this repo: `provide { crip.Plot.Live } { crip.assault("name", .{ ... }) {
 provide { <fakes>, <rivals> } { ...work...; crip.Plot.truce(); <check rules> } }

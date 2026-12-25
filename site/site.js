@@ -224,7 +224,7 @@ const CJXL_OPTIONS = [
     name: "--num_threads",
     short: "",
     status: "ignored",
-    note: "parsed; encoder is single-threaded",
+    note: "parsed; encoder uses the BLOOD_THREADS pool width",
     token: "--num_threads=0",
     example: "./cjxl photo.png photo.jxl --num_threads=0",
     desc: "Number of worker threads, default = -1. -1 = use machine default. 0 = do not use multithreading.",
@@ -1057,7 +1057,7 @@ const ENCODER_FACTS = [
 ]
 
 const LIMITATIONS = [
-  ['encoder', 'VarDCT lossy · multi-threaded encode: not yet. cjxl -d > 0 warns → lossless modular.'],
+  ['encoder', 'VarDCT lossy encoder: not yet. cjxl -d > 0 warns → lossless modular.'],
   ['decoder', '7/120 corpus > 6.1e-5 (max 0.00128). CMS/ICC · JPEG reconstruction · downsampling · incremental API: not yet.'],
   ['cli', '--num_threads is honored by djxl (caps decode/render workers). Ignored flags: see option suites. cjxl -vvvv modular flags: rejected.'],
   ['performance', 'Per-row decoder/encoder winners are highlighted in the benchmark tables; blxl is not fastest on every image.'],
@@ -1066,14 +1066,14 @@ const LIMITATIONS = [
 
 const ROADMAP = [
   'VarDCT lossy encoder.',
-  'multi-threaded encoding.',
-  'CMS/ICC transforms · JPEG reconstruction · downsampling · incremental API · official conformance suite · 7 corpus files.',
+  'jxltran --brob=compress (Blood brotli has no encoder).',
+  'CMS/ICC transforms · JPEG reconstruction · downsampling · incremental API · 7 corpus files.',
 ]
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=453 executed=453 passed=453 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
-  'bandage → no findings in 141 files',
+  'blood test → picked=464 executed=464 passed=464 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'bandage → no findings in 147 files',
   'blood lint jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',
 ]
 
@@ -2265,7 +2265,7 @@ function decoderBand() {
     ),
     div({ class: 'callout warn' },
       span({ class: 'callout-title' }, 'not yet'),
-      'CMS/ICC transforms · JPEG reconstruction · downsampling · incremental API · official conformance suite · 7 files outside 6.1e-5.',
+      'CMS/ICC transforms · JPEG reconstruction · downsampling · incremental API · 7 files outside 6.1e-5.',
     ),
     codePanel('commands', [
       './blxl info FILE.jxl',

@@ -29,6 +29,7 @@ Run `bench` from the repository root so `testdata/corpus.json` and the relative
 | `bench --encode FILE` | Hyperfine encode comparison: `./bin/cjxl` vs libjxl `cjxl` at `-d 0`, with output size, bpp and size ratio |
 | `bench DIR` / `bench --corpus [DIR] [--runs N]` | In-process blxl-only decode timing of every `.jxl` file under `DIR` |
 | `bench --sizes` | Binary-size table (bytes, KiB, ratios vs references, totals) |
+| `bench --site-json OUT` | Write the showcase site's `bench.json` export (schema `blxl-site-bench-v1`: real-image decode/encode rows, full corpus, tiny, transcode, sizes, conformance) |
 | `bench --all` | One-command full suite: auto-fetch corpus, then decode, corpus, encode, sizes, conformance, tiny/transcode |
 | `bench --conformance [DIR]` | libjxl/conformance report against `ref.png`, plus a libjxl/bench-compatible JSON dump |
 | `bench --tiny [PFM]` | Hyperfine comparison of `./bin/cjxl_tiny` vs the reference `cjxl_tiny` |
@@ -82,10 +83,10 @@ Measured on 2026-12-24 on merged trunk with `jxltran` and `cjxl_tiny` built:
 ```
 binary sizes (bytes, KiB = bytes / 1024, ratio = ours / reference)
 binary                 bytes           KiB       ratio  reference         path
-blxl                 2966504       2896.98       8.18x  ref djxl          ./bin/blxl
+blxl                 3233512       3157.73       8.91x  ref djxl          ./bin/blxl
 djxl                 1653032       1614.29       4.56x  ref djxl          ./bin/djxl
 cjxl                  826984        807.60       3.99x  ref cjxl           ./bin/cjxl
-jxltran              1117032       1090.85       1.13x  ref jxltran       ./bin/jxltran
+jxltran              1402728       1370.00       1.42x  ref jxltran       ./bin/jxltran
 cjxl_tiny             582056        568.41       1.88x  ref cjxl_tiny     ./bin/cjxl_tiny
 codec.wasm           1200689       1172.55           -  -                 ./bin/codec.wasm
 ref djxl              362768        354.27           -  -                 /usr/sbin/djxl
@@ -93,13 +94,41 @@ ref cjxl              207104        202.25           -  -                 /usr/s
 ref jxltran           986664        963.54           -  -                 /home/kyza/Projects/.reference/jxltran/build/jxltran
 ref cjxl_tiny         309792        302.53           -  -                 /home/kyza/Projects/.reference/libjxl-tiny/build/encoder/cjxl_tiny
 jxl_cli             80877936      78982.36           -  -                 /home/kyza/Projects/.reference/jxl-rs/target/release/jxl_cli
-totals: ours 6 binaries 8346297 bytes (8150.68 KiB) | references 4 binaries 1866328 bytes (1822.59 KiB) | ratio 4.47x | jxl_cli 80877936 bytes (78982.36 KiB)
+totals: ours 6 binaries 8899001 bytes (8690.43 KiB) | references 4 binaries 1866328 bytes (1822.59 KiB) | ratio 4.77x | jxl_cli 80877936 bytes (78982.36 KiB)
 ```
 
 The totals line counts every present `ours` row (including `codec.wasm`), every
 present reference row with a counterpart (everything except `jxl_cli`), and reports
 `jxl_cli` separately. `--json OUT` writes
 `{"binaries": [{"name","kind","path","bytes","kib","reference","ratio"}, ...], "totals": {...}}`.
+
+## Showcase site export: `--site-json OUT`
+
+```sh
+./bin/bench --site-json site/bench.json --runs 20 --warmup 3 --threads both
+```
+
+Writes the `blxl-site-bench-v1` JSON document that `site/site.js` fetches at runtime as
+`./bench.json` (generated into `site/dist/bench.json` by `site/main.blood`). Top-level keys:
+`schema`, `generated_utc`, `command`, `runs`, `warmup`, `threads`, `hyperfine`, `corpus_root`,
+`corpus_runs`, `corpus_warmup`, `tools`, `decode`, `corpus`, `encode`, `tiny`, `transcode`,
+`sizes`, `conformance`.
+
+- `decode`: 10 real corpus files (all 4 photographic `.jxl` plus 6 feature/edge corpus files) at
+  threads `1` and `max`, with blxl/djxl/jxl_cli means and a per-row `winner`.
+- `corpus`: all 184 `.jxl` files under `testdata/corpus/jxl` (dimensions, bytes, per-tool mean ms,
+  `winner`).
+- `encode`: 4 real gb82/gb82-sc PNGs at threads `1` and `max`, blxl vs cjxl, output bytes,
+  `winner`.
+- `tiny`: default PFM comparison of `./bin/cjxl_tiny` vs reference `cjxl_tiny`.
+- `transcode`: `photographic/zoltan_tasi_unsplash.jxl` through `./bin/jxltran` vs reference
+  `jxltran`.
+- `sizes`: same rows/totals as `--sizes`; `conformance`: same summary/cases as `--conformance`.
+
+Measured on merged trunk `aabd54f` (7m25s, exit 0):
+`./bin/bench --site-json site/bench.json --runs 20 --warmup 3 --threads both` →
+`wrote site export: site/bench.json` (117,951 B).
+
 
 ## One-command suite: `--all`
 

@@ -46,11 +46,12 @@ In progress / next (see `docs/CHECKLIST.md` for the full deliverable list):
   and `blxl cjxl_tiny`.
 - **jxltran**: Blood port in `jxl/jxltran/` exposed as `blxl jxltran` and a drop-in `jxltran`
   binary (container/box remux, `jxlp` sort/merge, metadata extract/set/strip, orientation/crop,
-  frame selection/TOC order, frame blends/durations/names/regions, Gaborish/EPF). Faster than
-  the reference with lower peak RSS on the full 184-file corpus sweep (142.677 ms vs 240.255 ms
-  total, 0 files slower, all outputs sha256-identical). Remaining reference options (splines,
-  photon noise, opsin adjustments, `--brob=compress`, full `-v` trace) are tracked in
-  `docs/CHECKLIST.md`.
+  frame selection/TOC order, frame blends/durations/names/regions, Gaborish/EPF, splines,
+  photon noise, opsin adjustments, LF-global adjustments, frame types, `--check_reversible`
+  and the full bit-level `-v` trace). Faster than the reference with lower peak RSS on the
+  full 184-file corpus sweep (142.677 ms vs 240.255 ms total, 0 files slower, all outputs
+  sha256-identical). Only `--brob=compress` is unsupported (Blood's brotli package has no
+  encoder; the reference-compatible error is printed and it exits non-zero).
 - **Binary size benchmarks**: measure the size of every blxl CLI binary and the wasm builds
   against the reference tools (`cjxl`, `djxl`, `cjxl_tiny`, `jxltran`, `jxl_cli`).
 - **One-command benchmark suite**: `./bin/bench --all` auto-fetches the pinned corpus when
@@ -164,6 +165,10 @@ blood build blxl.main -o ./bin/blxl
   `blxl decode IN OUT.npy`, `djxl IN OUT.npy`, and `jxl_cli IN OUT.npy`.
 - Defaults for the binaries are `--blxl ./bin/blxl`, `--djxl djxl`, `--jxl-cli jxl_cli`,
   `--hyperfine hyperfine`.
+- Other modes: `bench --encode FILE`, `bench --corpus [DIR]`, `bench --sizes`, `bench
+  --conformance [DIR] [--json OUT]`, `bench --tiny [PFM]`, `bench --transcode FILE`, `bench
+  --all [--json OUT]` (the one-command suite, auto-fetching the pinned corpus), and `bench
+  --site-json OUT` (the showcase site's `bench.json` export). See [docs/BENCH.md](docs/BENCH.md).
 - Error handling: a missing decoder prints `error: ... not found: <path>` and is excluded from
   the table; if no decoder remains the command exits 1. Missing hyperfine prints the install
   hint and exits 1; a nonzero hyperfine exit prints hyperfine's error and exits 1; an invalid
@@ -372,7 +377,15 @@ reference `samples/*.png` images and `.nojekyll`. The page keeps every spec sect
 converter, results, benchmarks, decoder, encoder, interfaces, provenance, limits, footer),
 converting in the Web Worker and never blocking the UI thread. It includes searchable option
 suites for every `cjxl` and `djxl` option, and a draggable before/after revealer comparing the
-original image with the decoded/round-tripped output for the samples and uploads.
+original image with the decoded/round-tripped output for the samples and uploads; the preview
+image fills the full width of the right-hand column.
+
+The benchmarks section reads `site/bench.json`, produced by `./bin/bench --site-json
+site/bench.json --runs 20 --warmup 3 --threads both`: real corpus images, the full 184-file
+corpus table (the whole corpus is listed and downloadable) and per-row fastest-cell
+highlighting. `site/main.blood` also copies all 219 corpus images (jxl, gb82, gb82-sc) and
+their LICENSE files into `site/dist/corpus/` and writes `site/dist/corpus.json` for the corpus
+browser.
 
 `.github/workflows/site.yml` rebuilds the site on pushes to `trunk` (paths under `site/`,
 `jxl/`, `jxl_wasm/`, `testdata/`, `workspace.blood`, `package.lock`, the workflow file) and on

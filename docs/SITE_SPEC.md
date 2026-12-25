@@ -221,10 +221,10 @@ two-image comparison built with plain DOM + CSS (no library):
   `blood lint jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench`.
 - Recorded outcomes:
   - `blood check → ok: check`
-  - `blood test → picked=453 executed=453 passed=453 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
-  - `bandage → no findings in 141 files` (current full output: `no findings in 141 files` /
-    `1.3% duplicated, 29 suppressed`; trunk has 140 files, this branch adds
-    `bench/site_export.blood`)
+  - `blood test → picked=464 executed=464 passed=464 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
+  - `bandage → no findings in 147 files` (current full output: `no findings in 147 files` /
+    `1.2% duplicated, 29 suppressed`; `bandage complexity` → `no findings in 147 files` /
+    `7 suppressed`)
   - `blood lint jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings`
 - Code panel with the `jxl_wasm/main.blood (blxl_decode)` snippet (unchanged ABI).
 - Source caption: `source: docs/CHECKLIST.md · README.md · jxl_wasm/main.blood`.
@@ -335,7 +335,7 @@ credit and per-suite LICENSE links. If unavailable the page shows `corpus unavai
   - `channels`: alpha/spot channels, ICC parsing, float bit depths, frame name/duration, premultiplied alpha
   - `api`: decode_codestream, decode_codestream_f32, parse_jxl_file, metadata_out, preview_out, orig_icc_out
 - Remaining gap callout (`not yet`): `CMS/ICC transforms · JPEG reconstruction ·
-  downsampling · incremental API · official conformance suite · 7 files outside 6.1e-5.`
+  downsampling · incremental API · 7 files outside 6.1e-5.`
 - Commands code panel: `./blxl info FILE.jxl`, `./blxl debug FILE.jxl`, `blood test`.
 - ABI output layout code panel (unchanged 16-byte header: status, width/codestream length,
   height/0, channels/0, payload).
@@ -491,8 +491,7 @@ Statuses are rendered as badges in every option row and in the suite header coun
 
 ### 6.3 Limits
 
-- `encoder`: `VarDCT lossy · multi-threaded encode: not yet. cjxl -d > 0 warns → lossless
-  modular.`
+- `encoder`: `VarDCT lossy encoder: not yet. cjxl -d > 0 warns → lossless modular.`
 - `decoder`: `7/120 corpus > 6.1e-5 (max 0.00128). CMS/ICC · JPEG reconstruction ·
   downsampling · incremental API: not yet.`
 - `cli`: `--num_threads is honored by djxl (caps decode/render workers). Ignored flags:
@@ -500,9 +499,8 @@ Statuses are rendered as badges in every option row and in the suite header coun
 - `performance`: `Per-row decoder/encoder winners are highlighted in the benchmark tables;
   blxl is not fastest on every image.`
 - `site`: `no size cap; bounded by browser memory.`
-- Roadmap: `VarDCT lossy encoder.`; `multi-threaded encoding.`;
-  `CMS/ICC transforms · JPEG reconstruction · downsampling · incremental API · official
-  conformance suite · 7 corpus files.`
+- Roadmap: `VarDCT lossy encoder.`; `jxltran --brob=compress (Blood brotli has no encoder).`;
+  `CMS/ICC transforms · JPEG reconstruction · downsampling · incremental API · 7 corpus files.`
 
 ### 6.4 Footer
 
@@ -669,8 +667,8 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 - `every cjxl and djxl help option is present in the site option data`: the option
   completeness contract in Section 5.1 (50 cjxl + 28 djxl captured lines; 89 records).
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
-  absence of the old benchmark numbers in `site.js`, current gates (`picked=453`, `no
-  findings in 141 files`, `ok: 0 lint findings`, lint list with `jxltran cjxl_tiny`),
+  absence of the old benchmark numbers in `site.js`, current gates (`picked=464`, `no
+  findings in 147 files`, `ok: 0 lint findings`, lint list with `jxltran cjxl_tiny`),
   `--num_threads is honored by djxl`, and sa-4 features.
 - `tracked bench.json carries every benchmark section and real images only`: schema,
   metadata, `tools`, `decode`, `corpus`, `encode`, `tiny`, `transcode`, `sizes`,
@@ -710,11 +708,11 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 ### Build/artifacts
 
 - A1. `blood check` → `ok: check`.
-- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `picked=453 executed=453
-  passed=453 failed=0 skipped=0 refused=0` at trunk 4642034 (includes the new site/bench
+- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `picked=464 executed=464
+  passed=464 failed=0 skipped=0 refused=0` at trunk aabd54f (includes the new site/bench
   tests).
-- A3. `bandage` → `no findings in 141 files` / `1.3% duplicated, 29 suppressed` (140 at
-  trunk plus the new `bench/site_export.blood`);
+- A3. `bandage` → `no findings in 147 files` / `1.2% duplicated, 29 suppressed`;
+  `bandage complexity` → `no findings in 147 files` / `7 suppressed`;
   `blood lint jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` →
   `ok: 0 lint findings`.
 - A4. `blood run site.main -- --codec ./bin/codec.wasm --out site/dist` creates the files
