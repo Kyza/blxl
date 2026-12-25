@@ -8,7 +8,7 @@ measured decoder corpus results.
 
 > After that's complete, I want you to focus primarily on feature parity across the whole codebase. Then work on getting as many performance and memory wins as possible.
 
-1. **Finish in-flight work:** `tirr_photo.jxl` parity fix + closed-form reciprocal formula; site integration (new benchmark implementations, Linguist colours) + bench/site separation.
+1. **Finish in-flight work (done):** `tirr_photo.jxl` parity fix + closed-form reciprocal formula (`15a775a`); site integration (new benchmark implementations, Linguist colours) + bench/site separation (`ea259d1`).
 2. **Primary focus — feature parity across the whole codebase:** audit every decoder, encoder, CLI and library API feature against the references (libjxl 0.13.0 `djxl` / `cjxl` / `jxltran` / `cjxl_tiny`, libjxl library API, jxltran, libjxl-tiny) and close every gap. Start from the known gaps:
    - General CMS / ICC colour transforms for non-sRGB primaries, white points and arbitrary ICC profiles
    - JPEG reconstruction / lossless JPEG transcode (`jbrd` / `--output_format=jpg`)
@@ -21,44 +21,38 @@ measured decoder corpus results.
    - Library API: decoder options (downsampling, colour profile), streaming/incremental decode, encoder options and VarDCT encode
    - `blxl debug` multi-group modular-header parse
    - Cross-decoder compatibility edge cases in our encoder output (jxl-oxide/jxlatte/jxl_cli)
-   - Remaining corpus parity: `tirr_photo.jxl`
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-screenshot compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-25, trunk `752e472`; site bench export with jxl-oxide/jxlatte/j40/fast_lossless):
+Last measured state (2026-12-25, trunk `15a775a`; EPF/transform parity + closed-form reciprocal):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=514 executed=514 passed=514 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 157 files` (`1.0% duplicated, 27 suppressed`); `bandage complexity` → `no findings in 157 files` (`7 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=517 executed=517 passed=517 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 157 files` (`0.9% duplicated, 25 suppressed`); `bandage complexity` → `no findings in 157 files` (`7 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
-  decode, **0** shape mismatches; **119 / 120** match `djxl` within 6.1e-5 max abs error
-  (`tirr_photo.jxl` remains over: max=9.62184e-05, 5 samples).
+  decode, **0** shape mismatches; **120 / 120** match `djxl` within 6.1e-5 max abs error
+  (`total=120 decoded=120 ref_failed=0 compared=120 shape_mismatch=0 within_6.1e-5=120 differ=0`).
 - conformance images (`conformance_test_images/`, 38 files): **38 / 38** decode, all within
   6.1e-5 of `djxl` after the spline/PQ/XYB/IDCT fixes.
 - libjxl/conformance official testcases (`~/Projects/.reference/conformance/testcases`,
   40 `input.jxl`): **40 / 40** decode with `./bin/blxl`.
-- Decode benchmark (fair hyperfine, 20 runs, 3 warmup) on the 4 sample files: blxl is faster
-  than both `djxl` and `jxl_cli` at both `--threads 1` and `--threads max` in all 8 rows
-  (see the table below). Corpus sweep (184 files): parallel 5082.44 ms (69.579 MP/s), serial
-  14953.84 ms (23.648 MP/s).
+- Decode benchmark (fair hyperfine, 20 runs, 3 warmup, `site/bench.json`): `jxl_cli` is fastest
+  on most decode rows today; `blxl` wins `green_queen_vardct_e3.jxl` at max threads. See
+  `docs/BENCH.md` and the showcase site for the full per-file tables.
 - libjxl 0.13.0 `djxl` / `cjxl` are the output and CLI references; jxl-rs `jxl_cli` is the
   decoder source reference and the second benchmark target; libjxl-tiny `cjxl_tiny` and
   `jxltran` are the references for those tools.
 
-The 1 decoded file that still differs from `djxl` beyond 6.1e-5 (all shapes match):
-
-```
-DIFF max=9.62184e-05 over=5 tirr_photo.jxl
-```
-
-Fixed in the 7-file parity pass (trunk merge `669f463`, branch commit `7b719e8`):
+All 120 decoded corpus files are now within 6.1e-5 of `djxl` (all shapes match). Final parity
+pass (trunk merge `15a775a`, branch commit `5b06923`):
 
 ```
 DIFF max=1.33514e-05 over=0 candle.jxl
+DIFF max=5.9773e-05 over=0 tirr_photo.jxl
 DIFF max=2.6226e-06 over=0 multiple_layers_noise_spline.jxl
-DIFF max=1.39475e-05 over=0 conformance_test_images/bike.jxl
-DIFF max=1.39475e-05 over=0 conformance_test_images/bike_5.jxl
+DIFF max=1.37091e-05 over=0 conformance_test_images/bike.jxl
+DIFF max=1.37091e-05 over=0 conformance_test_images/bike_5.jxl
 DIFF max=1.19209e-06 over=0 conformance_test_images/animation_spline.jxl
 DIFF max=1.19209e-06 over=0 conformance_test_images/animation_spline_5.jxl
 ```
@@ -139,9 +133,11 @@ than `jxl_cli`'s.
       quantization/dithering: libjxl `djxl` gives the same `max_abs`/`rmse` to 6 decimals on
       every compared case, and `mul_no_extra_channels` matches its `reference_image.npy`
       exactly (max abs error 0.0)
-- [ ] Remaining 1 file outside 6.1e-5: `tirr_photo.jxl` (max=9.62184e-05, over=5; all 5
-      samples in channel 2 near zero). Also replace the 2,048-entry AVX2 RCPS table with the
-      verified closed-form equivalent before merging the follow-up.
+- [x] Remaining 1 file outside 6.1e-5: `tirr_photo.jxl` — FIXED in `15a775a` (branch `5b06923`):
+      EPF neighbor/SAD/pixel accumulation order, sigma scale, gaborish normalization, transform
+      order and LF factor order now match libjxl; `tirr_photo.jxl max=5.9773e-05 over=0`,
+      full corpus `120/120` within 6.1e-5. The 2,048-entry AVX2 RCPS table was replaced by the
+      verified closed-form integer formula (`jxl/vardct/approx_rcp.blood`, 796 B).
 
 ### Decoder bugs found against `djxl` — fixed
 
@@ -714,9 +710,9 @@ with `BLOOD_THREADS=1`, perf 7.3.7-1, `perf_event_paranoid=2` → `--all-user --
 - [x] Current consequence: `jxl/vardct/approx_rcp.blood` implements x86 AVX2
       `_mm256_rcp_ps` in pure Blood to match libjxl `AdjustQuantBias` on this machine; it is
       compiled into `codec.wasm` too. Other libjxl targets use scalar exact `1.0f / x`, AVX-512
-      `_mm512_rcp14_ps`, or NEON `vrecpe` (`/usr/include/hwy/ops/`). The 2,048-entry table is
-      35,729 B of source and 8,192 B in `bin/codec.wasm` (1,481,419 B total); it is being
-      replaced with the verified closed-form integer equivalent.
+      `_mm512_rcp14_ps`, or NEON `vrecpe` (`/usr/include/hwy/ops/`). The 2,048-entry table was
+      replaced in `15a775a` with a closed-form integer formula (`approx_rcp.blood` is now 796 B
+      of source and adds no table data to the binary).
 - [ ] When Blood gains target conditions/features, gate the libjxl-AVX2 reciprocal shim to
       x86_64 AVX2 native builds and exclude it from wasm32 and other architectures, or switch
       the parity reference to a scalar/exact libjxl build.
