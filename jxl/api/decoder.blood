@@ -1,9 +1,10 @@
 namespace jxl
 
-// One-shot JPEG XL codestream decoder.
+// JPEG XL codestream decoder.
 // Follows jxl-rs jxl/src/api/{decoder,codestream_parser}/*.rs
-// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors), simplified: no streaming, no
-// partial rendering.
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors). Supports partial decoding of a
+// truncated input (`allow_partial_files`) and is the decode backend for the incremental
+// streaming state machine in `streaming.blood`.
 
 /// Metadata of one decoded (visible) frame.
 pub struct FrameMetadata {
@@ -124,6 +125,10 @@ pub struct DecodeOptions {
     /// Desired display peak luminance in nits for tone mapping; 0 = use the file's target
     /// (`JxlDecoderSetDesiredIntensityTarget`).
     pub desired_intensity_target: f32 = 0.0,
+    /// Decode the available complete sections of a truncated input instead of failing when
+    /// the frame/TOC has enough data for at least DC/LF (libjxl `dparams.allow_partial_input`
+    /// + `JxlDecoderFlushImage`). Missing sections/passes stay zero.
+    pub allow_partial_files: bool = false,
 }
 
 /// Output colour configuration threaded through the decoder state.
@@ -305,11 +310,38 @@ pub fn frame_header_context(file: FileHeader, is_preview: bool) -> FrameHeaderCo
 pub struct SectionSpan {
     pub start: u64,
     pub len: u64,
+    /// False when the section's bytes extend past the available input (only produced by
+    /// `read_frame_sections_partial`).
+    pub present: bool = true,
+}
+
+/// True when every section in `spans` is fully present in the input.
+pub fn all_sections_present(spans: Vec<SectionSpan>) -> bool {
+    for s in spans {
+        if !s.present { return false }
+    }
+    true
+}
+
+/// True when section `idx` exists and is fully present.
+pub fn section_is_present(spans: Vec<SectionSpan>, idx: u64) -> bool {
+    idx < spans.len() && spans[idx].present
 }
 
 /// Reads the frame TOC and returns every logical section's byte span in logical order:
 /// LfGlobal, LF groups, HfGlobal, then HF groups (pass-major).
+/// Fails with `Error.SectionTooShort` when any section extends past `data`.
 pub fn read_frame_sections(data: [u8], mut br: BitReader, fh: FrameHeader) -> Vec<SectionSpan> fails { Error } {
+    read_frame_sections_impl(data, mut br, fh, false)?
+}
+
+/// Like `read_frame_sections`, but a truncated input marks the missing sections
+/// `present: false` instead of failing (libjxl partial input / streaming).
+pub fn read_frame_sections_partial(data: [u8], mut br: BitReader, fh: FrameHeader) -> Vec<SectionSpan> fails { Error } {
+    read_frame_sections_impl(data, mut br, fh, true)?
+}
+
+priv fn read_frame_sections_impl(data: [u8], mut br: BitReader, fh: FrameHeader, allow_partial: bool) -> Vec<SectionSpan> fails { Error } {
     let num_entries: u64 = fh.num_toc_entries()
     let toc: Toc = read_toc(mut br, num_entries)?
     let byte_offset: u64 = br.total_bits_read() / 8
@@ -317,9 +349,14 @@ pub fn read_frame_sections(data: [u8], mut br: BitReader, fh: FrameHeader) -> Ve
     let off: u64 = byte_offset
     for i in 0..num_entries {
         let len: u64 = toc.entries[i].to_u64()
-        if off + len > data.len() { fail Error.SectionTooShort }
-        spans.push(SectionSpan { start: off, len })
-        off += len
+        let fits: bool = off <= data.len() && len <= data.len() - off
+        if !fits {
+            if !allow_partial { fail Error.SectionTooShort }
+            spans.push(SectionSpan { start: 0, len: 0, present: false })
+        } else {
+            spans.push(SectionSpan { start: off, len, present: true })
+        }
+        off = off.saturating_add(len)
     }
     if !toc.permuted { return spans }
     let out: Vec<SectionSpan> = Vec.with_capacity(num_entries)
@@ -449,6 +486,12 @@ pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Ta
 
 /// Decodes every visible frame at 1/2^downsampling_shift resolution.
 priv fn decode_codestream_f32_shifted(data: [u8], downsampling_shift: u64, render_spotcolors: bool, coalescing: bool, color_settings: DecodeColorSettings) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+    decode_codestream_f32_shifted_ex(data, downsampling_shift, render_spotcolors, coalescing, color_settings, false)?
+}
+
+/// Like `decode_codestream_f32_shifted`, optionally decoding the complete sections of a
+/// truncated input instead of failing with `Error.SectionTooShort`.
+priv fn decode_codestream_f32_shifted_ex(data: [u8], downsampling_shift: u64, render_spotcolors: bool, coalescing: bool, color_settings: DecodeColorSettings, allow_partial: bool) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
     let br: BitReader = BitReader.new(data)
     let file: FileHeader = read_file_header(mut br)?
     let embedded_icc: Vec<u8> = if file.image_metadata.color_encoding.want_icc {
@@ -490,7 +533,12 @@ priv fn decode_codestream_f32_shifted(data: [u8], downsampling_shift: u64, rende
         let pctx: FrameHeaderContext = frame_header_context(file, true)
         let pfh: FrameHeader = read_frame_header(mut br, pctx)?
         postprocess_frame_header(mut pfh, pctx)
-        let pspans: Vec<SectionSpan> = read_frame_sections(data, mut br, pfh)?
+        let pspans: Vec<SectionSpan> = if allow_partial {
+            read_frame_sections_partial(data, mut br, pfh)?
+        } else {
+            read_frame_sections(data, mut br, pfh)?
+        }
+        if !all_sections_present(pspans) { fail Error.SectionTooShort }
         let ptotal: u64 = total_section_bytes(pspans)
         br.skip_bits(ptotal * 8)?
         if pfh.is_visible() { frame_counters = (frame_counters.0 + 1, 0) } else { frame_counters = (frame_counters.0, frame_counters.1 + 1) }
@@ -515,11 +563,18 @@ priv fn decode_codestream_f32_shifted(data: [u8], downsampling_shift: u64, rende
         color: settings,
     }
 
+    let saw_truncated: bool = false
     while true {
         let ctx: FrameHeaderContext = frame_header_context(file, false)
         let fh: FrameHeader = read_frame_header(mut br, ctx)?
         postprocess_frame_header(mut fh, ctx)
-        let spans: Vec<SectionSpan> = read_frame_sections(data, mut br, fh)?
+        let spans: Vec<SectionSpan> = if allow_partial {
+            read_frame_sections_partial(data, mut br, fh)?
+        } else {
+            read_frame_sections(data, mut br, fh)?
+        }
+        let truncated: bool = !all_sections_present(spans)
+        if truncated { saw_truncated = true }
         let cur_counters: (u32, u32) = if fh.is_visible() { (frame_counters.0 + 1, 0) } else { (frame_counters.0, frame_counters.1 + 1) }
         frame_counters = cur_counters
         let pf_refs: Vec<ReferenceFrameInfo> = if fh.has_patches() { patch_reference_infos(st.refs) } else { Vec.new() }
@@ -534,10 +589,13 @@ priv fn decode_codestream_f32_shifted(data: [u8], downsampling_shift: u64, rende
         finish_frame(file, fh, mut planes, mut st)?
         let total: u64 = total_section_bytes(spans)
         br.skip_bits(total * 8)?
-        if fh.is_last { break }
+        if truncated || fh.is_last { break }
     }
 
-    if st.num_frames == 0 { fail Error.Unsupported }
+    if st.num_frames == 0 {
+        if saw_truncated { fail Error.SectionTooShort }
+        fail Error.Unsupported
+    }
     DecodedImageF32 {
         width: st.width,
         height: st.height,
@@ -587,10 +645,10 @@ pub fn decode_codestream_f32_with_options(data: [u8], options: DecodeOptions) ->
         embedded_icc: Vec.new(),
     }
     let img: DecodedImageF32 = if options.num_threads < 0 {
-        decode_codestream_f32_shifted(data, options.downsampling_shift, options.render_spotcolors, options.coalescing, settings)?
+        decode_codestream_f32_shifted_ex(data, options.downsampling_shift, options.render_spotcolors, options.coalescing, settings, options.allow_partial_files)?
     } else {
         let limit: u64 = effective_worker_limit(options.num_threads, std.tasks.Tasks.width())
-        provide { LimitedTasks(limit) } { decode_codestream_f32_shifted(data, options.downsampling_shift, options.render_spotcolors, options.coalescing, settings)? }
+        provide { LimitedTasks(limit) } { decode_codestream_f32_shifted_ex(data, options.downsampling_shift, options.render_spotcolors, options.coalescing, settings, options.allow_partial_files)? }
     }
     if !options.unpremultiply_alpha || !img.alpha_premultiplied { return img }
     let br: BitReader = BitReader.new(data)
@@ -599,6 +657,15 @@ pub fn decode_codestream_f32_with_options(data: [u8], options: DecodeOptions) ->
     if alpha_idx < 0 { return img }
     let color_channels: u64 = if file.image_metadata.color_encoding.color_space is .Gray { 1 } else { 3 }
     unpremultiply_alpha_image(move img, color_channels, color_channels + alpha_idx.to_u64())
+}
+
+/// Decodes a bare JPEG XL codestream with partial-input support: a truncated input whose
+/// frame/TOC has complete data for at least DC/LF decodes the available complete sections
+/// and leaves missing progressive passes at zero. Fails when not even DC is available.
+pub fn decode_codestream_f32_partial(data: [u8], options: DecodeOptions) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+    let opts: DecodeOptions = options.clone()
+    opts.allow_partial_files = true
+    decode_codestream_f32_with_options(data, opts)?
 }
 
 /// Decodes only the preview frame of a codestream (fails when the file has no preview).
@@ -733,6 +800,7 @@ pub fn decode_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans:
     if fh.encoding is .Modular {
         return decode_modular_frame_planes(data, file, fh, spans, reference_frames, lf_frames, frame_counters, downsampling_shift)?
     }
+    if spans.len() == 0 || !spans[0].present { fail Error.SectionTooShort }
     if spans.len() == 1 {
         let section: [u8] = data[spans[0].start..spans[0].start + spans[0].len]
         let sbr: BitReader = BitReader.new(section)
@@ -1019,19 +1087,23 @@ priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes,
     }
 }
 
-/// Builds the bit reader for group `g` of a modular section range.
+/// Builds the bit reader for group `g` of a modular section range (empty when the section is
+/// missing from a truncated input).
 priv fn modular_group_reader(data: [u8], spans: Vec<SectionSpan>, span_base: u64, g: u64) -> BitReader {
     let span: SectionSpan = spans[span_base + g]
+    if !span.present { return BitReader.new(data[0..0]) }
     let sec: [u8] = data[span.start..span.start + span.len]
     BitReader.new(sec)
 }
 
 /// Decodes a range of modular group sections into `img`, in parallel batches when `parallel`
 /// is set. Section index = `span_base + g`, stream id = `stream_base + g`.
+/// Missing sections (partial input) are skipped, leaving their samples zero.
 priv fn decode_modular_groups(mut img: ModularImage, channel_ids: Vec<u64>, data: [u8], spans: Vec<SectionSpan>, count: u64, gx_count: u64, tile_dim: u64, span_base: u64, stream_base: u64, global_tree: Option<Tree>, parallel: bool) -> () needs { std.tasks.Tasks } fails { Error } {
     if count == 0 { return }
     if !parallel || count < 2 {
         for g in 0..count {
+            if !section_is_present(spans, span_base + g) { continue }
             let gx: u64 = g % gx_count
             let gy: u64 = g / gx_count
             let gbr: BitReader = modular_group_reader(data, spans, span_base, g)
@@ -1039,13 +1111,18 @@ priv fn decode_modular_groups(mut img: ModularImage, channel_ids: Vec<u64>, data
         }
         return
     }
+    let available: Vec<u64> = Vec.with_capacity(count)
+    for g in 0..count {
+        if section_is_present(spans, span_base + g) { available.push(g) }
+    }
+    if available.len() == 0 { return }
     let workers: u64 = std.tasks.Tasks.width()
     let batch: u64 = if workers * 4 > 4 { workers * 4 } else { 4 }
     let start: u64 = 0
-    while start < count {
-        let n: u64 = if count - start < batch { count - start } else { batch }
+    while start < available.len() {
+        let n: u64 = if available.len() - start < batch { available.len() - start } else { batch }
         let ids: Vec<u64> = Vec.with_capacity(n)
-        for i in 0..n { ids.push(start + i) }
+        for i in 0..n { ids.push(available[start + i]) }
         let results: Vec<ModularGroupStaging> = std.tasks.par_map_dynamic<u64, ModularGroupStaging>(ids.view_of(), 1u64, |g: u64| -> ModularGroupStaging {
             let gx: u64 = g % gx_count
             let gy: u64 = g / gx_count
@@ -1087,6 +1164,7 @@ pub fn decode_modular_sections(mut img: ModularImage, data: [u8], fh: FrameHeade
 /// Decodes a modular frame (single or multi group) to frame planes.
 pub fn decode_modular_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32), downsampling_shift: u64) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
 
+    if spans.len() == 0 || !spans[0].present { fail Error.SectionTooShort }
     let s0: [u8] = data[spans[0].start..spans[0].start + spans[0].len]
     let br: BitReader = BitReader.new(s0)
     let additional: u64 = additional_feature_shift(fh, file.image_metadata, downsampling_shift)
@@ -1445,10 +1523,11 @@ priv fn blit_vardct_plane(mut plane: [f32], results: Vec<VardctGroupStaging>, c:
 }
 
 /// Decodes the modular HF tiles of one VarDCT group from its pass bit readers.
-priv fn decode_vardct_modular_tiles(mut modular_img: ModularImage, modular_hf_ids: Vec<Vec<u64>>, g: u64, sgx: u64, fh: FrameHeader, num_lf_groups: u64, num_groups: u64, global_tree: Option<Tree>, mut pass_bits: Vec<BitReader>) -> () fails { Error } {
+/// `available_passes` is the number of leading pass sections present in the input.
+priv fn decode_vardct_modular_tiles(mut modular_img: ModularImage, modular_hf_ids: Vec<Vec<u64>>, g: u64, sgx: u64, fh: FrameHeader, num_lf_groups: u64, num_groups: u64, global_tree: Option<Tree>, mut pass_bits: Vec<BitReader>, available_passes: u64) -> () fails { Error } {
     let gx: u64 = g % sgx
     let gy: u64 = g / sgx
-    for p in 0..fh.passes.num_passes.to_u64() {
+    for p in 0..available_passes {
         let hf_ids: Vec<u64> = modular_hf_ids[p]
         if hf_ids.len() == 0 { continue }
         let stream_id: u64 = 1 + num_lf_groups * 3 + 17 + num_groups * p + g
@@ -1464,11 +1543,11 @@ pub struct VardctModularStaging {
 
 /// Decodes the modular HF tiles of one VarDCT group into staging buffers (does not touch
 /// `modular_img`), mirroring `decode_vardct_modular_tiles`.
-priv fn decode_vardct_modular_tiles_staged(modular_img: ModularImage, modular_hf_ids: Vec<Vec<u64>>, g: u64, sgx: u64, fh: FrameHeader, num_lf_groups: u64, num_groups: u64, global_tree: Option<Tree>, mut pass_bits: Vec<BitReader>) -> VardctModularStaging {
+priv fn decode_vardct_modular_tiles_staged(modular_img: ModularImage, modular_hf_ids: Vec<Vec<u64>>, g: u64, sgx: u64, fh: FrameHeader, num_lf_groups: u64, num_groups: u64, global_tree: Option<Tree>, mut pass_bits: Vec<BitReader>, available_passes: u64) -> VardctModularStaging {
     let gx: u64 = g % sgx
     let gy: u64 = g / sgx
     let stages: Vec<ModularGroupStaging> = Vec.new()
-    for p in 0..fh.passes.num_passes.to_u64() {
+    for p in 0..available_passes {
         let hf_ids: Vec<u64> = modular_hf_ids[p]
         if hf_ids.len() == 0 { continue }
         let stream_id: u64 = 1 + num_lf_groups * 3 + 17 + num_groups * p + g
@@ -1481,12 +1560,85 @@ priv fn decode_vardct_modular_tiles_staged(modular_img: ModularImage, modular_hf
     VardctModularStaging { stages, err: .None }
 }
 
+/// Number of leading passes with a complete section for VarDCT group `g` (libjxl's
+/// `decoded_passes_per_ac_group` / `desired_num_ac_passes`). Missing passes stay zero.
+pub fn available_vardct_passes(spans: Vec<SectionSpan>, num_lf_groups: u64, num_groups: u64, fh: FrameHeader, g: u64) -> u64 {
+    // HfGlobal carries the dequant matrices and pass histograms; without it no AC pass can
+    // be decoded and the frame renders DC-only (libjxl `Flush` with `dc_only` set).
+    if !section_is_present(spans, 1 + num_lf_groups) { return 0 }
+    let count: u64 = 0
+    for p in 0..fh.passes.num_passes.to_u64() {
+        if !section_is_present(spans, 2 + num_lf_groups + num_groups * p + g) { break }
+        count += 1
+    }
+    count
+}
+
+/// Bit readers for the available leading pass sections of VarDCT group `g`.
+priv fn vardct_group_pass_bits(data: [u8], spans: Vec<SectionSpan>, num_lf_groups: u64, num_groups: u64, fh: FrameHeader, g: u64) -> Vec<BitReader> {
+    let avail: u64 = available_vardct_passes(spans, num_lf_groups, num_groups, fh, g)
+    let out: Vec<BitReader> = Vec.with_capacity(avail)
+    for p in 0..avail {
+        let span: SectionSpan = spans[2 + num_lf_groups + num_groups * p + g]
+        out.push(BitReader.new(data[span.start..span.start + span.len]))
+    }
+    out
+}
+
+/// Like `decode_vardct_group_staged`, but decodes only the leading passes whose sections
+/// are present, so a truncated progressive frame renders the available passes.
+priv fn decode_vardct_group_staged_available(group: u64, data: [u8], spans: Vec<SectionSpan>, num_lf_groups: u64, num_groups: u64, fh: FrameHeader, quant_params: QuantizerParams, color_correlation: ColorCorrelationParams, bctx: BlockContextMap, hf_meta: HfMetadata, lf_image: Vec<ImageF32>, dequant_matrices: DequantMatrices, pass_data: Vec<PassDecodeData>, num_histograms: u64, quant_biases: [f32; 4]) -> VardctGroupStaging {
+    let pass_bits: Vec<BitReader> = vardct_group_pass_bits(data, spans, num_lf_groups, num_groups, fh, group)
+    let avail: u64 = pass_bits.len()
+    let used_data: Vec<PassDecodeData> = pass_data.slice(0, avail)
+    let (ox, oy, planes) = vardct_group_staging(fh, group)
+    let res: Result<(), Error> = try decode_vardct_group(group, mut pass_bits, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, used_data, num_histograms, quant_biases, mut planes, ox, oy)
+    let err: Option<Error> = res.err()
+    let pass_states: Vec<BitReaderState> = Vec.with_capacity(pass_bits.len())
+    for p in 0..pass_bits.len() { pass_states.push(pass_bits[p].state()) }
+    VardctGroupStaging { planes, pass_states, err, ox, oy }
+}
+
+/// Copies the upsampled DC pixels of one VarDCT group into `pixels`, matching libjxl's
+/// `DecodeGroup` special path for a group with zero decoded passes (`upsampler8x`).
+priv fn draw_vardct_dc_only_group(group: u64, fh: FrameHeader, dc_upsampled: Vec<ImageF32>, mut pixels: Vec<ImageF32>) {
+    let rect: Rect = fh.block_group_rect(group)
+    for c in 0..pixels.len() {
+        if c >= dc_upsampled.len() { continue }
+        let hs: u32 = if c < 3 { fh.hshift(c).to_u32() } else { 0 }
+        let vs: u32 = if c < 3 { fh.vshift(c).to_u32() } else { 0 }
+        let x0: u64 = (rect.origin_x * 8) >> hs
+        let y0: u64 = (rect.origin_y * 8) >> vs
+        let x1_raw: u64 = ((rect.origin_x + rect.width) * 8) >> hs
+        let y1_raw: u64 = ((rect.origin_y + rect.height) * 8) >> vs
+        let pw: u64 = pixels[c].width
+        let ph: u64 = pixels[c].height
+        let x1: u64 = if x1_raw < pw { x1_raw } else { pw }
+        let y1: u64 = if y1_raw < ph { y1_raw } else { ph }
+        if x0 >= x1 || y0 >= y1 { continue }
+        let row_len: u64 = x1 - x0
+        let src_w: u64 = dc_upsampled[c].width
+        for y in y0..y1 {
+            let dst_off: u64 = y * pw + x0
+            let src_off: u64 = y * src_w + x0
+            if dst_off + row_len <= pixels[c].data.len() && src_off + row_len <= dc_upsampled[c].data.len() {
+                let _ = std.slice.copy_from(mut pixels[c].data[dst_off..dst_off + row_len], dc_upsampled[c].data[src_off..src_off + row_len])
+            }
+        }
+    }
+}
+
 /// Decodes a multi-section VarDCT frame (single pass) to frame planes.
 pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32), downsampling_shift: u64) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
 
     let metadata: ImageMetadata = file.image_metadata
     let num_lf_groups: u64 = fh.num_lf_groups()
     let num_groups: u64 = fh.num_groups()
+    // LfGlobal and every LF group must be present for even a DC/LF render.
+    if !section_is_present(spans, 0) { fail Error.SectionTooShort }
+    for g in 0..num_lf_groups {
+        if !section_is_present(spans, 1 + g) { fail Error.SectionTooShort }
+    }
 
     // ── LfGlobal ──────────────────────────────────────────────────────────────────────────────
     let s0: [u8] = data[spans[0].start..spans[0].start + spans[0].len]
@@ -1543,29 +1695,37 @@ pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader,
     hf_meta.quant_lf = quant_lf
 
     // ── HfGlobal ──────────────────────────────────────────────────────────────────────────────
-    let hg: SectionSpan = spans[1 + num_lf_groups]
-    let hsec: [u8] = data[hg.start..hg.start + hg.len]
-    let hbr: BitReader = BitReader.new(hsec)
-    let dequant_matrices: DequantMatrices = DequantMatrices.decode(fh, quant_params, lf_quant, global_tree, mut hbr, quant_table_mask_for_transform_map(hf_meta.transform_map))?
+    // Absent HfGlobal means no AC pass can be decoded; render DC/LF only.
+    let hf_global_present: bool = section_is_present(spans, 1 + num_lf_groups)
     let num_histo_bits: u32 = ceil_log2_u64(num_groups).to_u32()
-    let num_histograms: u64 = hbr.read(num_histo_bits)? + 1
+    let num_histograms: u64 = 1
     let pass_data: Vec<PassDecodeData> = Vec.new()
-    for _ in 0..fh.passes.num_passes.to_u64() {
-        let sel: u64 = hbr.read(2)?
-        let used_orders: u64 = if sel == 0 {
-            0x5f
-        } else if sel == 1 {
-            0x13
-        } else if sel == 2 {
-            0
-        } else {
-            hbr.read(NUM_ORDERS.to_u32())?
+    let dequant_matrices: DequantMatrices = if hf_global_present {
+        let hg: SectionSpan = spans[1 + num_lf_groups]
+        let hsec: [u8] = data[hg.start..hg.start + hg.len]
+        let hbr: BitReader = BitReader.new(hsec)
+        let dm: DequantMatrices = DequantMatrices.decode(fh, quant_params, lf_quant, global_tree, mut hbr, quant_table_mask_for_transform_map(hf_meta.transform_map))?
+        num_histograms = hbr.read(num_histo_bits)? + 1
+        for _ in 0..fh.passes.num_passes.to_u64() {
+            let sel: u64 = hbr.read(2)?
+            let used_orders: u64 = if sel == 0 {
+                0x5f
+            } else if sel == 1 {
+                0x13
+            } else if sel == 2 {
+                0
+            } else {
+                hbr.read(NUM_ORDERS.to_u32())?
+            }
+            let coeff_orders: Vec<Permutation> = decode_coeff_orders(used_orders.to_u32(), mut hbr, mut lz77)?
+            let num_contexts: u64 = num_histograms * bctx.num_ac_contexts()
+            let histograms: Histograms = Histograms.decode(num_contexts, mut hbr, true, mut lz77)?
+            histograms.resize(num_contexts + (ZERO_DENSITY_CONTEXT_LIMIT - ZERO_DENSITY_CONTEXT_COUNT))
+            pass_data.push(PassDecodeData { histograms, coeff_orders })
         }
-        let coeff_orders: Vec<Permutation> = decode_coeff_orders(used_orders.to_u32(), mut hbr, mut lz77)?
-        let num_contexts: u64 = num_histograms * bctx.num_ac_contexts()
-        let histograms: Histograms = Histograms.decode(num_contexts, mut hbr, true, mut lz77)?
-        histograms.resize(num_contexts + (ZERO_DENSITY_CONTEXT_LIMIT - ZERO_DENSITY_CONTEXT_COUNT))
-        pass_data.push(PassDecodeData { histograms, coeff_orders })
+        dm
+    } else {
+        DequantMatrices { tables: Vec.new() }
     }
 
     if should_do_adaptive_lf_smoothing(fh) {
@@ -1583,6 +1743,9 @@ pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader,
     let quant_biases: [f32; 4] = file.transform_data.opsin_inverse_matrix.quant_biases
     fill_used_coeff_orders(mut pass_data, hf_meta.transform_map)
     let sgx: u64 = fh.size_groups().0
+    let has_zero_pass_group: bool = for g in 0..num_groups {
+        if available_vardct_passes(spans, num_lf_groups, num_groups, fh, g) == 0 { break true }
+    } else { false }
     if num_groups >= 2 && cw * ch_ >= PARALLEL_MIN_SAMPLES && std.tasks.Tasks.width() > 1 {
         let group_ids: Vec<u64> = Vec.with_capacity(num_groups)
         for g in 0..num_groups { group_ids.push(g) }
@@ -1597,7 +1760,7 @@ pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader,
         while start < num_groups {
             let n: u64 = if num_groups - start < batch { num_groups - start } else { batch }
             let results: Vec<VardctGroupStaging> = std.tasks.for_n_bounded<VardctGroupStaging>(n, group_workers, |i: u64| -> VardctGroupStaging {
-                decode_vardct_group_staged(start + i, data, spans, num_lf_groups, num_groups, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, pass_data, num_histograms, quant_biases)
+                decode_vardct_group_staged_available(start + i, data, spans, num_lf_groups, num_groups, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, pass_data, num_histograms, quant_biases)
             })
             for i in 0..n {
                 if results[i].err is .Some(e) { fail e }
@@ -1619,13 +1782,14 @@ pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader,
         }
         if has_modular_hf {
             let modular_results: Vec<VardctModularStaging> = std.tasks.par_map_dynamic<u64, VardctModularStaging>(group_ids.view_of(), 1u64, |g: u64| -> VardctModularStaging {
-                let pass_bits: Vec<BitReader> = Vec.with_capacity(fh.passes.num_passes.to_u64())
-                for p in 0..fh.passes.num_passes.to_u64() {
+                let avail: u64 = available_vardct_passes(spans, num_lf_groups, num_groups, fh, g)
+                let pass_bits: Vec<BitReader> = Vec.with_capacity(avail)
+                for p in 0..avail {
                     let span: SectionSpan = spans[2 + num_lf_groups + num_groups * p + g]
                     let sec: [u8] = data[span.start..span.start + span.len]
                     pass_bits.push(BitReader.from_state(sec, pass_states_all[g][p]))
                 }
-                decode_vardct_modular_tiles_staged(modular_img, modular_hf_ids, g, sgx, fh, num_lf_groups, num_groups, global_tree, mut pass_bits)
+                decode_vardct_modular_tiles_staged(modular_img, modular_hf_ids, g, sgx, fh, num_lf_groups, num_groups, global_tree, mut pass_bits, avail)
             })
             for g in 0..num_groups {
                 if modular_results[g].err is .Some(e) { fail e }
@@ -1636,14 +1800,25 @@ pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader,
         }
     } else {
         for g in 0..num_groups {
-            let pass_bits: Vec<BitReader> = Vec.with_capacity(fh.passes.num_passes.to_u64())
-            for p in 0..fh.passes.num_passes.to_u64() {
-                let span: SectionSpan = spans[2 + num_lf_groups + num_groups * p + g]
-                let sec: [u8] = data[span.start..span.start + span.len]
-                pass_bits.push(BitReader.new(sec))
+            let pass_bits: Vec<BitReader> = vardct_group_pass_bits(data, spans, num_lf_groups, num_groups, fh, g)
+            let avail: u64 = pass_bits.len()
+            let used_data: Vec<PassDecodeData> = pass_data.slice(0, avail)
+            decode_vardct_group(g, mut pass_bits, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, used_data, num_histograms, quant_biases, mut pixels, [0, 0, 0], [0, 0, 0])?
+            decode_vardct_modular_tiles(mut modular_img, modular_hf_ids, g, sgx, fh, num_lf_groups, num_groups, global_tree, mut pass_bits, avail)?
+        }
+    }
+
+    if has_zero_pass_group {
+        let dc_upsampled: Vec<ImageF32> = lf_image.clone()
+        for c in 0..3u64 {
+            if c < pixels.len() {
+                upsample_channel(mut dc_upsampled, c, 8, pixels[c].width, pixels[c].height, file.transform_data)?
             }
-            decode_vardct_group(g, mut pass_bits, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, pass_data, num_histograms, quant_biases, mut pixels, [0, 0, 0], [0, 0, 0])?
-            decode_vardct_modular_tiles(mut modular_img, modular_hf_ids, g, sgx, fh, num_lf_groups, num_groups, global_tree, mut pass_bits)?
+        }
+        for g in 0..num_groups {
+            if available_vardct_passes(spans, num_lf_groups, num_groups, fh, g) == 0 {
+                draw_vardct_dc_only_group(g, fh, dc_upsampled, mut pixels)
+            }
         }
     }
 

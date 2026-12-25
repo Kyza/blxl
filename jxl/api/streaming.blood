@@ -1,0 +1,401 @@
+namespace jxl
+
+// Incremental / streaming JPEG XL decoder API (G19).
+//
+// `Decoder` is a real input-buffer state machine: bytes are fed with `set_input` in as many
+// chunks as needed and `process_input` advances the decoder between chunks. It accumulates the
+// input (copies each chunk; no borrow is stored in the struct) and, once the codestream can be
+// decoded, runs the same decode path as the one-shot `decode_codestream_f32*` functions, so
+// chunked decoding produces bit-identical pixels.
+//
+// libjxl v0.13 decode.h has 16 JxlDecoderStatus values: the 3 base statuses
+// (SUCCESS/ERROR/NEED_MORE_INPUT) plus 13 event statuses. Coverage here:
+//   base implemented:
+//     JXL_DEC_SUCCESS            -> DecoderStatus.Success
+//     JXL_DEC_ERROR              -> DecoderStatus.Error
+//     JXL_DEC_NEED_MORE_INPUT    -> DecoderStatus.NeedMoreInput
+//   events implemented:
+//     JXL_DEC_BASIC_INFO         -> DecoderStatus.BasicInfo     (EVENT_BASIC_INFO)
+//     JXL_DEC_COLOR_ENCODING     -> DecoderStatus.ColorEncoding (EVENT_COLOR_ENCODING)
+//     JXL_DEC_PREVIEW_IMAGE      -> DecoderStatus.PreviewImage  (EVENT_PREVIEW_IMAGE)
+//     JXL_DEC_FRAME              -> DecoderStatus.Frame         (EVENT_FRAME, one per visible frame)
+//     JXL_DEC_FULL_IMAGE         -> DecoderStatus.FullImage     (EVENT_FULL_IMAGE)
+//   events NOT implemented (never emitted; subscriptions are accepted and ignored):
+//     JXL_DEC_NEED_PREVIEW_OUT_BUFFER, JXL_DEC_NEED_IMAGE_OUT_BUFFER,
+//     JXL_DEC_JPEG_NEED_MORE_OUTPUT, JXL_DEC_BOX_NEED_MORE_OUTPUT,
+//     JXL_DEC_JPEG_RECONSTRUCTION (no JPEG reconstruction), JXL_DEC_BOX /
+//     JXL_DEC_BOX_COMPLETE (boxes are parsed up front by parse_jxl_file_partial),
+//     JXL_DEC_FRAME_PROGRESSION (no progression events; partial progressive output is
+//     obtained explicitly with `flush_image`).
+//
+// Multi-frame files: the decoder uses the library's coalescing decoder, so `get_image`
+// returns one coalesced frame-major image (frame * height * width * channels) containing every
+// visible frame. One Frame event is queued per visible frame, followed by one FullImage event.
+//
+// `set_input` copies the chunk into the decoder's buffer (unlike libjxl's zero-copy
+// JxlDecoderSetInput). `close_input` marks end-of-input; without it an incomplete input yields
+// NeedMoreInput, while a complete input can still finish as soon as enough bytes arrived.
+
+/// Status returned by `Decoder.process_input` and `Decoder.flush_image` (libjxl
+/// `JxlDecoderStatus` informative subset).
+@derive(Copy, Eq)
+pub enum DecoderStatus {
+    NeedMoreInput,
+    BasicInfo,
+    ColorEncoding,
+    PreviewImage,
+    Frame,
+    FullImage,
+    Error,
+    Success,
+}
+
+/// Informative event bit for `Decoder.subscribe_events` (same values as JXL_DEC_*).
+pub const EVENT_BASIC_INFO: u64 = 0x40
+pub const EVENT_COLOR_ENCODING: u64 = 0x100
+pub const EVENT_PREVIEW_IMAGE: u64 = 0x200
+pub const EVENT_FRAME: u64 = 0x400
+pub const EVENT_FULL_IMAGE: u64 = 0x1000
+/// Accepted in masks but never emitted (no JPEG reconstruction / box events / progression).
+pub const EVENT_JPEG_RECONSTRUCTION: u64 = 0x2000
+pub const EVENT_BOX: u64 = 0x4000
+pub const EVENT_FRAME_PROGRESSION: u64 = 0x8000
+pub const EVENT_BOX_COMPLETE: u64 = 0x10000
+/// Default subscription: BASIC_INFO | COLOR_ENCODING | FRAME | FULL_IMAGE.
+pub const DEFAULT_EVENTS: u64 = 0x40 | 0x100 | 0x400 | 0x1000
+
+/// Incremental decoder state (all buffers owned; holds no input borrow).
+pub struct Decoder {
+    raw_input: Vec<u8>,
+    codestream: Vec<u8>,
+    format_known: bool,
+    is_container: bool,
+    synced_len: u64,
+    header: Option<FileHeader>,
+    announced_basic: bool,
+    announced_color: bool,
+    announced_preview: bool,
+    announced_frame: bool,
+    announced_full: bool,
+    preview: Option<DecodedImageF32>,
+    image: Option<DecodedImageF32>,
+    /// Stack of pending informative events (popped from the end, pushed in reverse order).
+    pending: Vec<DecoderStatus>,
+    error: Option<Error>,
+    allow_partial: bool,
+    closed_input: bool,
+    events: u64,
+    attempted_len: u64,
+    done: bool,
+}
+
+/// Creates a decoder with no input and the default event subscription.
+pub fn Decoder.new() -> Decoder {
+    Decoder {
+        raw_input: Vec.new(),
+        codestream: Vec.new(),
+        format_known: false,
+        is_container: false,
+        synced_len: 0,
+        header: .None,
+        announced_basic: false,
+        announced_color: false,
+        announced_preview: false,
+        announced_frame: false,
+        announced_full: false,
+        preview: .None,
+        image: .None,
+        pending: Vec.new(),
+        error: .None,
+        allow_partial: false,
+        closed_input: false,
+        events: DEFAULT_EVENTS,
+        attempted_len: 0,
+        done: false,
+    }
+}
+
+/// Replaces the subscribed informative event mask (see EVENT_* constants).
+pub fn Decoder.subscribe_events(mut d: Decoder, mask: u64) {
+    d.events = mask
+}
+
+/// Enables partial decoding of a truncated input (libjxl `allow_partial_input`). When true,
+/// `flush_image` (or `process_input` after `close_input`) decodes the available complete
+/// sections; missing progressive passes stay zero.
+pub fn Decoder.allow_partial_files(mut d: Decoder, allow: bool) {
+    d.allow_partial = allow
+}
+
+/// Appends an input chunk. Copies the bytes; ignored after `close_input`.
+pub fn Decoder.set_input(mut d: Decoder, data: [u8]) {
+    if d.closed_input { return }
+    d.raw_input.push_bytes(data)
+}
+
+/// Marks the end of input. After this, an incomplete input fails instead of asking for more.
+pub fn Decoder.close_input(mut d: Decoder) {
+    d.closed_input = true
+}
+
+/// The parsed file header, or None until BasicInfo is reached.
+pub fn Decoder.get_file_header(d: Decoder) -> Option<FileHeader> {
+    d.header.clone()
+}
+
+/// The decoded (coalesced) float image, or None until `flush_image` / FullImage succeeds.
+pub fn Decoder.get_image(d: Decoder) -> Option<DecodedImageF32> {
+    d.image.clone()
+}
+
+/// The decoded preview image, or None when the file has no preview or it was not decoded.
+pub fn Decoder.get_preview_image(d: Decoder) -> Option<DecodedImageF32> {
+    d.preview.clone()
+}
+
+/// The last terminal decode error, if any.
+pub fn Decoder.last_error(d: Decoder) -> Option<Error> {
+    d.error
+}
+
+/// True once the decoder reached Success.
+pub fn Decoder.is_done(d: Decoder) -> bool {
+    d.done
+}
+
+/// Pushes an event onto the pending stack (the first pushed is delivered last).
+priv fn Decoder.queue_event(mut d: Decoder, s: DecoderStatus) {
+    d.pending.push(s)
+}
+
+/// Queues BasicInfo/ColorEncoding for a newly parsed header.
+/// Pushes ColorEncoding first so the stack pops BasicInfo first.
+priv fn Decoder.announce_header(mut d: Decoder) {
+    if !d.announced_color && (d.events & EVENT_COLOR_ENCODING) != 0 {
+        d.announced_color = true
+        d.queue_event(DecoderStatus.ColorEncoding)
+    }
+    if !d.announced_basic && (d.events & EVENT_BASIC_INFO) != 0 {
+        d.announced_basic = true
+        d.queue_event(DecoderStatus.BasicInfo)
+    }
+}
+
+/// Queues the image events (preview, one Frame per visible frame, FullImage) in delivery order.
+priv fn Decoder.announce_image_events(mut d: Decoder) needs { std.tasks.Tasks } {
+    if !d.announced_full && (d.events & EVENT_FULL_IMAGE) != 0 {
+        d.announced_full = true
+        d.queue_event(DecoderStatus.FullImage)
+    }
+    if !d.announced_frame && (d.events & EVENT_FRAME) != 0 {
+        d.announced_frame = true
+        let count: u64 = match d.image {
+            .Some(img) => {
+                if img.num_frames == 0 { 1 } else { img.num_frames }
+            },
+            .None => 1,
+        }
+        for _ in 0..count { d.queue_event(DecoderStatus.Frame) }
+    }
+    if !d.announced_preview && (d.events & EVENT_PREVIEW_IMAGE) != 0 {
+        d.announced_preview = true
+        let has_preview: bool = match d.header {
+            .Some(h) => h.image_metadata.have_preview,
+            .None => false,
+        }
+        if has_preview {
+            let pres: Result<DecodedImageF32, Error> = try decode_preview_f32(d.codestream.view_of())
+            match pres {
+                .Ok(p) => {
+                    d.preview = .Some(p)
+                    d.queue_event(DecoderStatus.PreviewImage)
+                },
+                .Err(_) => {},
+            }
+        }
+    }
+}
+
+/// Stores a decoded image, queues its events and returns the next status.
+priv fn Decoder.finish_image(mut d: Decoder, move img: DecodedImageF32) -> DecoderStatus needs { std.tasks.Tasks } {
+    d.image = .Some(img)
+    d.announce_image_events()
+    d.done = true
+    if d.pending.len() > 0 {
+        return d.pending.pop() ?? DecoderStatus.Error
+    }
+    DecoderStatus.Success
+}
+
+/// Synchronizes the accumulated raw input into `codestream`. Returns false when more input is
+/// needed to identify or parse the container. Sets `d.error` on a fatal format/box error.
+priv fn Decoder.sync_codestream(mut d: Decoder) -> bool {
+    if !d.format_known {
+        if d.raw_input.len() < 2 {
+            if d.closed_input {
+                d.error = .Some(Error.InvalidSignature)
+            }
+            return false
+        }
+        if d.raw_input[0] == 0xff && d.raw_input[1] == 0x0a {
+            d.format_known = true
+            d.is_container = false
+            d.codestream.push_bytes(d.raw_input.view_of())
+            d.synced_len = d.raw_input.len()
+        } else if d.raw_input.len() >= 12 && is_container(d.raw_input.view_of()) {
+            d.format_known = true
+            d.is_container = true
+        } else if d.closed_input {
+            d.error = .Some(Error.InvalidSignature)
+            return false
+        } else {
+            return false
+        }
+    }
+    if !d.is_container {
+        if d.codestream.len() < d.raw_input.len() {
+            d.codestream.push_bytes(d.raw_input[d.codestream.len()..d.raw_input.len()])
+        }
+        d.synced_len = d.raw_input.len()
+        return true
+    }
+    if d.synced_len == d.raw_input.len() { return d.codestream.len() > 0 }
+    let parsed: Result<File, Error> = try parse_jxl_file_partial(d.raw_input.view_of())
+    match parsed {
+        .Ok(f) => {
+            if f.codestream.len() != d.codestream.len() {
+                d.codestream = f.codestream
+            }
+            d.synced_len = d.raw_input.len()
+            true
+        },
+        .Err(e) => {
+            if d.closed_input {
+                d.error = .Some(e)
+                return false
+            }
+            false
+        },
+    }
+}
+
+/// Parses the file header from the current codestream. Returns true when `d.header` is set.
+priv fn Decoder.ensure_header(mut d: Decoder) -> bool {
+    if d.header is .Some { return true }
+    if d.codestream.len() == 0 { return false }
+    let br: BitReader = BitReader.new(d.codestream.view_of())
+    let res: Result<FileHeader, Error> = try read_file_header(mut br)
+    match res {
+        .Ok(h) => {
+            d.header = .Some(h)
+            true
+        },
+        .Err(e) => {
+            if d.closed_input { d.error = .Some(e) }
+            false
+        },
+    }
+}
+
+/// Decodes the current codestream with the option set. Returns None on failure (the error is
+/// stored only when `fatal` is true).
+priv fn Decoder.try_decode(mut d: Decoder, allow_partial: bool, fatal: bool) -> Option<DecodedImageF32> needs { std.tasks.Tasks } {
+    if d.codestream.len() == 0 { return .None }
+    let opts: DecodeOptions = DecodeOptions.default()
+    opts.allow_partial_files = allow_partial
+    let res: Result<DecodedImageF32, Error> = try decode_codestream_f32_with_options(d.codestream.view_of(), opts)
+    match res {
+        .Ok(img) => .Some(img),
+        .Err(e) => {
+            if fatal { d.error = .Some(e) }
+            .None
+        },
+    }
+}
+
+/// Advances the decoder, returning the next status:
+/// - pending informative events in order (BasicInfo, ColorEncoding, PreviewImage, Frame(s),
+///   FullImage);
+/// - NeedMoreInput when the input so far is incomplete;
+/// - FullImage/events and then Success once the image was decoded;
+/// - Error after a fatal parse/decode failure.
+/// Call repeatedly until NeedMoreInput, Success or Error.
+pub fn Decoder.process_input(mut d: Decoder) -> DecoderStatus needs { std.tasks.Tasks } {
+    if d.pending.len() > 0 {
+        return d.pending.pop() ?? DecoderStatus.Error
+    }
+    if d.error is .Some {
+        return DecoderStatus.Error
+    }
+    if d.done {
+        return DecoderStatus.Success
+    }
+    if !d.sync_codestream() {
+        if d.error is .Some { return DecoderStatus.Error }
+        return DecoderStatus.NeedMoreInput
+    }
+    if d.header is .None {
+        let _ = d.ensure_header()
+    }
+    d.announce_header()
+    if d.pending.len() > 0 {
+        return d.pending.pop() ?? DecoderStatus.Error
+    }
+    if d.header is .None {
+        if d.error is .Some { return DecoderStatus.Error }
+        return DecoderStatus.NeedMoreInput
+    }
+    if d.raw_input.len() == d.attempted_len && d.attempted_len > 0 && !d.closed_input {
+        return DecoderStatus.NeedMoreInput
+    }
+    d.attempted_len = d.raw_input.len()
+    match d.try_decode(false, false) {
+        .Some(img) => { return d.finish_image(img) },
+        .None => {},
+    }
+    if !d.closed_input {
+        return DecoderStatus.NeedMoreInput
+    }
+    if d.allow_partial {
+        match d.try_decode(true, true) {
+            .Some(img) => { return d.finish_image(img) },
+            .None => {},
+        }
+        return DecoderStatus.Error
+    }
+    // Closed, complete decode failed: report the strict decoder error.
+    let _ = d.try_decode(false, true)
+    DecoderStatus.Error
+}
+
+/// Decodes whatever complete sections are available right now (libjxl `JxlDecoderFlushImage`),
+/// without closing the input. Requires `allow_partial_files(true)`. On success stores the
+/// partial image (`get_image`) and returns `.FullImage`; returns `.NeedMoreInput` when the
+/// input does not even hold a file signature, `.Error` when partial decoding is disabled or
+/// the available data is not enough to decode even DC/LF. Does not poison the decoder on
+/// failure, so more input can still be provided.
+pub fn Decoder.flush_image(mut d: Decoder) -> DecoderStatus needs { std.tasks.Tasks } {
+    if !d.allow_partial { return DecoderStatus.Error }
+    if d.error is .Some { return DecoderStatus.Error }
+    if d.image is .Some { return DecoderStatus.FullImage }
+    if !d.sync_codestream() {
+        if d.error is .Some { return DecoderStatus.Error }
+        return DecoderStatus.NeedMoreInput
+    }
+    if d.header is .None {
+        let _ = d.ensure_header()
+    }
+    if d.header is .None {
+        if d.error is .Some { return DecoderStatus.Error }
+        return DecoderStatus.NeedMoreInput
+    }
+    match d.try_decode(true, false) {
+        .Some(img) => {
+            d.image = .Some(img)
+            d.done = true
+            return DecoderStatus.FullImage
+        },
+        .None => {},
+    }
+    DecoderStatus.Error
+}

@@ -550,3 +550,192 @@ test "decode honors desired intensity target" {
         for i in 0..default_img.data.len() { assert default_img.data[i] == negative.data[i] }
     }
 }
+
+// ── Partial progressive decoding (G4) and incremental streaming API (G19) ─────────────────────
+
+/// Reads the reference conformance progressive fixture, or None when absent.
+priv fn progressive_fixture_opt() -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let path: str = "/home/kyza/Projects/.reference/conformance/testcases/progressive/input.jxl"
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Calls `process_input` until NeedMoreInput, Success or Error and returns that status.
+priv fn streaming_drain(mut d: Decoder) -> DecoderStatus needs { std.tasks.Tasks } {
+    let st: DecoderStatus = d.process_input()
+    while !(st is .NeedMoreInput) && !(st is .Success) && !(st is .Error) {
+        st = d.process_input()
+    }
+    st
+}
+
+/// Feeds `data` in chunks of `chunk` bytes, draining after each chunk, then closes input and
+/// drains to a terminal status. Returns every status observed, in order.
+priv fn streaming_feed_all(mut d: Decoder, data: [u8], chunk: u64) -> Vec<DecoderStatus> needs { std.tasks.Tasks } {
+    let statuses: Vec<DecoderStatus> = Vec.new()
+    let pos: u64 = 0
+    while pos < data.len() && !d.is_done() {
+        let end: u64 = if pos + chunk < data.len() { pos + chunk } else { data.len() }
+        d.set_input(data[pos..end])
+        let st: DecoderStatus = d.process_input()
+        statuses.push(st)
+        while !(st is .NeedMoreInput) && !(st is .Success) && !(st is .Error) {
+            st = d.process_input()
+            statuses.push(st)
+        }
+        pos = end
+    }
+    d.close_input()
+    let fin: DecoderStatus = d.process_input()
+    statuses.push(fin)
+    while !(fin is .Success) && !(fin is .Error) && !(fin is .NeedMoreInput) {
+        fin = d.process_input()
+        statuses.push(fin)
+    }
+    statuses
+}
+
+test "partial decode renders available progressive passes of a truncated file" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let prog_opt: Option<Vec<u8>> = progressive_fixture_opt()
+        if prog_opt is .None {
+            let _ = dbg("skipping partial progressive decode test: reference conformance fixture not found")
+            return
+        }
+        let prog: Vec<u8> = prog_opt ?? Vec.new()
+        if prog.len() < 187042 {
+            let _ = dbg("skipping partial progressive decode test: fixture is shorter than the 40% cut")
+            return
+        }
+        let trunc: Vec<u8> = prog.slice(0, 187042)
+        let with_option: DecodedImageF32 = decode_codestream_f32_with_options(trunc.view_of(), DecodeOptions {
+            allow_partial_files: true,
+        })?
+        assert with_option.width == 4064 && with_option.height == 2704 && with_option.channels == 3
+        assert with_option.num_frames == 1
+        assert with_option.data.len() == 4064 * 2704 * 3
+        let via_partial: DecodedImageF32 = decode_codestream_f32_partial(trunc.view_of(), DecodeOptions.default())?
+        assert via_partial.width == 4064 && via_partial.height == 2704 && via_partial.channels == 3
+        for i in 0..with_option.data.len() { assert with_option.data[i] == via_partial.data[i] }
+
+        // Partial decoding disabled still fails on the same truncated input.
+        let strict: Result<DecodedImageF32, Error> = try decode_codestream_f32_with_options(trunc.view_of(), DecodeOptions.default())
+        assert strict.is_err()
+
+        // A non-progressive modular file truncated mid-section still has no DC/LF.
+        let grad: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("gradient_lossless.jxl"))?
+        let half: Vec<u8> = grad.slice(0, grad.len() / 2)
+        let grad_res: Result<DecodedImageF32, Error> = try decode_codestream_f32_partial(half.view_of(), DecodeOptions.default())
+        assert grad_res.is_err()
+    }
+}
+
+test "streaming decoder matches one-shot decode across input chunks" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let data: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("gradient_lossless.jxl"))?
+        let expected: DecodedImageF32 = decode_codestream_f32(data.view_of())?
+        let dec: Decoder = Decoder.new()
+        let statuses: Vec<DecoderStatus> = streaming_feed_all(mut dec, data.view_of(), 17)
+        let saw_basic: bool = statuses.contains(DecoderStatus.BasicInfo)
+        let saw_color: bool = statuses.contains(DecoderStatus.ColorEncoding)
+        let saw_frame: bool = statuses.contains(DecoderStatus.Frame)
+        let saw_full: bool = statuses.contains(DecoderStatus.FullImage)
+        let saw_success: bool = statuses.contains(DecoderStatus.Success)
+        assert saw_basic && saw_color && saw_frame && saw_full && saw_success
+        let got_opt: Option<DecodedImageF32> = dec.get_image()
+        assert got_opt is .Some
+        let got: DecodedImageF32 = got_opt ?? expected
+        assert got.width == expected.width && got.height == expected.height && got.channels == expected.channels
+        assert got.data.len() == expected.data.len()
+        for i in 0..expected.data.len() { assert got.data[i] == expected.data[i] }
+        assert dec.get_file_header() is .Some
+    }
+}
+
+test "streaming decoder yields every frame of a multi-frame file" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let path: str = decoder_testdata_path("corpus/jxl/features/animation_distance_0_0.jxl")
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            let _ = dbg("skipping multi-frame streaming test: testdata/corpus not fetched")
+            return
+        }
+        let data: Vec<u8> = std.sys.Fs.read(path)?
+        let jf: File = parse_jxl_file(data.view_of())?
+        let expected: DecodedImageF32 = decode_codestream_f32(jf.codestream.view_of())?
+        let dec: Decoder = Decoder.new()
+        let statuses: Vec<DecoderStatus> = streaming_feed_all(mut dec, data.view_of(), 64)
+        let frame_events: u64 = 0
+        let full_events: u64 = 0
+        for s in statuses {
+            if s is .Frame { frame_events += 1 }
+            if s is .FullImage { full_events += 1 }
+        }
+        assert expected.num_frames == 4
+        assert frame_events == expected.num_frames
+        assert full_events == 1
+        let got_opt: Option<DecodedImageF32> = dec.get_image()
+        assert got_opt is .Some
+        let got: DecodedImageF32 = got_opt ?? expected
+        assert got.num_frames == expected.num_frames
+        assert got.width == expected.width && got.height == expected.height && got.channels == expected.channels
+        assert got.data.len() == expected.data.len()
+        for i in 0..expected.data.len() { assert got.data[i] == expected.data[i] }
+    }
+}
+
+test "streaming decoder accepts a container file in chunks" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let path: str = decoder_testdata_path("corpus/jxl/conformance/alpha_premultiplied.jxl")
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            let _ = dbg("skipping container streaming test: testdata/corpus not fetched")
+            return
+        }
+        let data: Vec<u8> = std.sys.Fs.read(path)?
+        assert is_container(data.view_of())
+        let jf: File = parse_jxl_file(data.view_of())?
+        let expected: DecodedImageF32 = decode_codestream_f32(jf.codestream.view_of())?
+        let dec: Decoder = Decoder.new()
+        let _statuses: Vec<DecoderStatus> = streaming_feed_all(mut dec, data.view_of(), 1024)
+        let got_opt: Option<DecodedImageF32> = dec.get_image()
+        assert got_opt is .Some
+        let got: DecodedImageF32 = got_opt ?? expected
+        assert got.width == expected.width && got.height == expected.height && got.channels == expected.channels
+        assert got.data.len() == expected.data.len()
+        for i in 0..expected.data.len() { assert got.data[i] == expected.data[i] }
+    }
+}
+
+test "streaming flush decodes a truncated progressive file when partial is enabled" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let prog_opt: Option<Vec<u8>> = progressive_fixture_opt()
+        if prog_opt is .None {
+            let _ = dbg("skipping streaming flush test: reference conformance fixture not found")
+            return
+        }
+        let prog: Vec<u8> = prog_opt ?? Vec.new()
+        if prog.len() < 187042 {
+            let _ = dbg("skipping streaming flush test: fixture is shorter than the 40% cut")
+            return
+        }
+        let trunc: Vec<u8> = prog.slice(0, 187042)
+        let dec: Decoder = Decoder.new()
+        dec.allow_partial_files(true)
+        let half: u64 = trunc.len() / 2
+        dec.set_input(trunc.view_of()[0..half])
+        assert streaming_drain(mut dec) is .NeedMoreInput
+        dec.set_input(trunc.view_of()[half..trunc.len()])
+        assert streaming_drain(mut dec) is .NeedMoreInput
+        assert dec.get_file_header() is .Some
+        assert dec.flush_image() is .FullImage
+        let got_opt: Option<DecodedImageF32> = dec.get_image()
+        assert got_opt is .Some
+        let expected: DecodedImageF32 = decode_codestream_f32_partial(trunc.view_of(), DecodeOptions.default())?
+        let got: DecodedImageF32 = got_opt ?? expected
+        assert got.width == 4064 && got.height == 2704 && got.channels == 3
+        assert got.data.len() == expected.data.len()
+        for i in 0..expected.data.len() { assert got.data[i] == expected.data[i] }
+    }
+}
