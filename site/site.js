@@ -1120,7 +1120,7 @@ const LIMITATIONS = [
   ['encoder', 'VarDCT lossy uses the libjxl-tiny-derived encoder; VarDCT rejects alpha (use -d 0 or --modular=1 for modular lossless). No JPEG/GIF metadata passthrough; APNG/GIF input uses the first frame only; JPEG input is a pixel re-encode, not lossless transcode. G20 remaining: frame settings, upsampling mode, progressive/group order, resampling, output streaming, debug/stats, JPEG transcode.'],
   ['decoder', '120/120 corpus within 6.1e-5 (max 5.9773e-05). CMS converts matrix/TRC ICC profiles and --display_nits applies the Rec.2408 tone map; CMYK/LUT ICC profiles are not converted. JPEG pixel output is implemented (-j/--pixels_to_jpeg, -q/--jpeg_quality, .jpg/.jpeg, --output_format=jpg|jpeg; grayscale input writes 3-component RGB). Still missing: lossless JPEG reconstruction from jbrd · image-out callbacks.'],
   ['cli', '--num_threads is honored by djxl and cjxl. --color_space, --display_nits and --allow_partial_files are wired in djxl (--allow_partial_files native only); --codestream_level and --premultiply are wired in cjxl (native only); --downsampling is wired in native djxl (libjxl progressive-pass hint, full output dimensions; ds8 DC pause) and mapped to downsampling_shift in the wasm converter. Ignored flags: see option suites; all 11 cjxl -vvvv modular flags are parsed and validated with no effect.'],
-  ['performance', 'Post-parity decode regression was recovered in the IDCT and dequant kernels (scratch reuse, straight-line 8/16/32-point IDCT kernels, f32 approx reciprocal correction, vector dequant fast path); wasm is still somewhat slower than pre-parity on some files because parity-required FMA lowers to software fmaf. Per-row decoder/encoder winners are highlighted in the benchmark tables and blxl is not fastest on every image.'],
+  ['performance', 'Two decode passes closed the post-parity gap: scratch reuse, straight-line 8/16/32-point IDCT kernels, f32 approx reciprocal correction and vector dequant fast path, then eight-column f32x8 IDCT for 64/128/256 blocks, vectorized RGB/RGBA interleave, zero-clone patch planes and streamed 8-bit XYB decode. Measured native single-thread has_permutation -16.2%, tirr_photo -20.8%, max-thread tirr_photo -27.2%; 8-bit PPM has_permutation -19.3% time / -18.3% RSS, zoltan -12.0% / -13.9%. wasm is still somewhat slower than pre-parity because parity-required FMA lowers to software fmaf. Per-row decoder/encoder winners are highlighted in the benchmark tables and blxl is not fastest on every image.'],
   ['site', 'no size cap; bounded by browser memory.'],
 ]
 
@@ -1131,9 +1131,9 @@ const ROADMAP = [
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=636 executed=636 passed=636 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
-  'bandage → no findings in 169 files · 1.5% duplicated, 37 suppressed',
-  'bandage complexity → no findings in 169 files · 7 suppressed',
+  'blood test → picked=641 executed=641 passed=641 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'bandage → no findings in 170 files · 1.5% duplicated, 37 suppressed',
+  'bandage complexity → no findings in 170 files · 7 suppressed',
   'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',
 ]
 

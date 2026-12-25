@@ -62,15 +62,17 @@ count for total visible words, and visible text excluding `<pre>`, `<code>`, `<s
   (featured decode, 184-row full corpus, encode, tiny, transcode, conformance) and the
   219-row corpus browser also live in collapsed `<details>`; the visible benchmark
   headline, summary rows and legend carry the key numbers.
-- Measured on 2026-12-25 in headless Helium 0.23.3.1 (Chromium 159) over CDP at 1280×900:
-  this version **2,497 total visible words / 1,648 visible prose words** (excluding `<pre>`,
-  `<code>`, `<svg>`, `<script>`, `<style>`, `.code-panel`, `.code` and closed `<details>`
-  content). For comparison, Blood's live site (`https://blood-lang.org/`) is 1,580 total /
-  893 prose words; the previous blxl site revision measured 2,297 total / 1,462 prose words
-  with the same visible-prose method (and 1,689 total / 1,006 prose before that). The increase
-  comes from the always-visible additions: the hero tool chips, the hero wins row and the
-  top-level binary-sizes block (the memory chart stays inside the featured `<details>`, closed
-  initially). (The detached-clone
+- Measured on 2026-12-25 in headless Helium 0.23.3.1 (Chromium 159) over CDP at 1280×900
+  with the full `corpus.json`: this version **2,495 total visible words / 1,648 visible
+  prose words** (excluding `<pre>`, `<code>`, `<svg>`, `<script>`, `<style>`, `.code-panel`,
+  `.code` and closed `<details>` content). For comparison, Blood's live site
+  (`https://blood-lang.org/`) is 1,580 total / 893 prose words; the previous blxl site
+  revision measured 2,461 total / 1,614 prose words with the same visible-prose method (the
+  34 added words are the second-pass decode performance text), and 2,297 total / 1,462 prose
+  words before that (1,689 total / 1,006 prose earlier). The rest of the increase over the
+  older revisions comes from the always-visible additions: the hero tool chips, the hero wins
+  row and the top-level binary-sizes block (the memory chart stays inside the featured
+  `<details>`, closed initially). (The detached-clone
   `count_prose.py` expression, because it calls `innerText` on a disconnected node, falls
   back to `textContent` and counts closed `<details>` content: it reports 1,689 total /
   6,589 prose for the earlier version and 1,340 / 3,010 for the one before.)
@@ -203,12 +205,14 @@ provenance → limits → footer.
   tiles: three tiles computed at runtime from `./bench.json` (never hardcoded; `…` while it
   loads, `benchmark data unavailable` when the fetch fails):
   - `speed wins` — full 184-file corpus decode wins per tool from `corpus.rows[].winner`
-    (current data: `Blood blxl 48 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 132 ·
-    Rust jxl-oxide 0 · Java jxlatte 0 · C j40 4`) plus the featured decode total and
-    per-tool wins across threads 1 + max (`featured 20 · Blood blxl 3 · C++ libjxl djxl 0 ·
-    Rust jxl-rs jxl_cli 17 · Rust jxl-oxide 0 · Java jxlatte 0 · C j40 0`).
+    (current data: `Blood blxl 45 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 137 ·
+    Rust jxl-oxide 0 · Java jxlatte 0 · C j40 2`) plus the featured decode total and
+    per-tool wins across threads 1 + max (`featured 20 · Blood blxl 4 · C++ libjxl djxl 0 ·
+    Rust jxl-rs jxl_cli 16 · Rust jxl-oxide 0 · Java jxlatte 0 · C j40 0`; blxl wins
+    `photographic/dice.jxl` max, `features/green_queen_vardct_e3.jxl` max and
+    `conformance/bike_5.jxl` threads 1 and max).
   - `memory wins` — lowest `rss_mean_mib` per featured decode row across threads 1 + max
-    (`Blood blxl 2 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 13 · Rust jxl-oxide 0 ·
+    (`Blood blxl 0 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 15 · Rust jxl-oxide 0 ·
     Java jxlatte 0 · C j40 5`), the encode low-RSS counts (`Blood blxl 1 · C++ libjxl cjxl 7`
     of 8) and whether Blood is lowest on tiny/transcode RSS (`tiny/transcode: Blood lower`).
   - `binary size wins` — count of comparable our binaries (`ratio < 1`, excluding the
@@ -216,7 +220,7 @@ provenance → limits → footer.
     `0 of 4 smaller` (current comparables: djxl, cjxl, jxltran, cjxl_tiny; blxl is the
     combined CLI and no reference implements everything it does). The totals read from
     `sizes.totals` (`Blood (including combined blxl + codec.wasm) 6 binaries:
-    14,042,307 B / 13,713.19 KiB · references 8: 13,820,355 B / 13,496.44 KiB = 1.02x`), with
+    14,265,007 B / 13,930.67 KiB · references 8: 13,820,355 B / 13,496.44 KiB = 1.03x`), with
     the ratio in warning amber while it is above 1 and green when below 1.
 - Build panel `build and run` with `Copy Commands` (changes to `Copied` for 1.5 s) for the
   `blxl` binary (the main deliverable):
@@ -484,14 +488,14 @@ reusable two-way comparison built with plain DOM + CSS (no library):
 - Recorded outcomes (`statusPanel('recorded outcomes', GATES_OUTCOMES)` — exact strings
   kept, tokens wrapped in `.tok.tok-good` / `.tok.tok-bad` / `.tok.tok-warn`):
   - `blood check → ok: check` (`ok: check` good/green)
-  - `blood test → picked=636 executed=636 passed=636 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
-    (`picked=636`, `executed=636`, `passed=636`, `failed=0` good/green; a non-zero
-    `failed=` is bad/red). Full output: `ok listed=0 picked=636 executed=636 passed=636
+  - `blood test → picked=641 executed=641 passed=641 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
+    (`picked=641`, `executed=641`, `passed=641`, `failed=0` good/green; a non-zero
+    `failed=` is bad/red). Full output: `ok listed=0 picked=641 executed=641 passed=641
     failed=0 skipped=0 refused=0`.
-  - `bandage → no findings in 169 files · 1.5% duplicated, 37 suppressed` (good/green) —
-    current full output: `no findings in 169 files` / `1.5% duplicated, 37 suppressed`;
-  - `bandage complexity → no findings in 169 files · 7 suppressed` (good/green) — current
-    full output: `no findings in 169 files` / `7 suppressed`
+  - `bandage → no findings in 170 files · 1.5% duplicated, 37 suppressed` (good/green) —
+    current full output: `no findings in 170 files` / `1.5% duplicated, 37 suppressed`;
+  - `bandage complexity → no findings in 170 files · 7 suppressed` (good/green) — current
+    full output: `no findings in 170 files` / `7 suppressed`
   - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings`
     (good/green)
 - Code panel with the `jxl_wasm/main.blood (blxl_decode)` snippet (unchanged ABI).
@@ -521,6 +525,11 @@ in `site.js`. If the fetch fails, every benchmark block shows the short note
 `{"schema":"blxl-site-bench-v1", ...}` with `generated_utc`, `command`, `runs`, `warmup`,
 `threads`, `hyperfine`, `corpus_root`, `corpus_runs`, `corpus_warmup`, `tools`,
 `decode`, `corpus`, `encode`, `tiny`, `transcode`, `sizes` and `conformance`.
+Current tracked export: 175,800 B, generated `2026-12-25T15:55:43.507624977Z`, runs 20,
+warmup 3, threads `1` and `max`. Decode winners across the 20 featured rows: `jxl_cli`
+16, `blxl` 4 (`photographic/dice.jxl` max, `features/green_queen_vardct_e3.jxl` max,
+`conformance/bike_5.jxl` threads 1 and max). Corpus winners across the 184 rows:
+`jxl_cli` 137, `blxl` 45, `j40` 2.
 
 - **Implementations legend** (`implLegend()`, `#impl-legend`, near the top of the band):
   eight groups:
@@ -603,14 +612,14 @@ in `site.js`. If the fetch fails, every benchmark block shows the short note
   reported separately. The combined `blxl` entry has no reference counterpart:
   `reference` is `""` and `ratio` is `null` in the export (the UI also treats `blxl` as
   no-reference when an older export still has a `ref djxl` link). Current measured sizes
-  (15 entries in `sizes.binaries`): Blood `blxl` 4,451,112 B, `djxl` 2,153,704 B,
-  `cjxl` 3,091,944 B, `jxltran` 1,403,368 B, `cjxl_tiny` 604,712 B, `codec.wasm`
-  2,337,467 B; C++ libjxl `ref djxl` 362,768 B, `ref cjxl` 207,104 B, `ref jxltran`
+  (15 entries in `sizes.binaries`): Blood `blxl` 4,522,152 B, `djxl` 2,212,712 B,
+  `cjxl` 3,116,328 B, `jxltran` 1,403,368 B, `cjxl_tiny` 604,712 B, `codec.wasm`
+  2,405,735 B; C++ libjxl `ref djxl` 362,768 B, `ref cjxl` 207,104 B, `ref jxltran`
   986,664 B; C++ libjxl-tiny `ref cjxl_tiny` 309,792 B; Rust jxl-rs `jxl_cli`
   80,877,936 B; Rust jxl-oxide `jxl-oxide` 7,912,472 B; Java jxlatte `jxlatte`
   1,472,107 B; C j40 `dj40` 340,360 B; C++ fast_lossless `fast_lossless` 2,229,088 B.
-  Totals: Blood (including combined blxl + codec.wasm) 6 binaries 14,042,307 B /
-  13,713.19 KiB vs references 8 binaries 13,820,355 B / 13,496.44 KiB = 1.02x, plus
+  Totals: Blood (including combined blxl + codec.wasm) 6 binaries 14,265,007 B /
+  13,930.67 KiB vs references 8 binaries 13,820,355 B / 13,496.44 KiB = 1.03x, plus
   `Rust · jxl-rs jxl_cli` 80,877,936 B / 78,982.36 KiB.
   - **Visible binary sizes matrix** (`benchSizesBlock()`, `#bench-sizes`, top level of the
     benchmarks band — not inside a closed `<details>`): a `.sizes-table.size-matrix` with
@@ -639,8 +648,8 @@ in `site.js`. If the fetch fails, every benchmark block shows the short note
     Ratios are shown only where a counterpart exists (`.size-ratio` with `.size-ratio-bad`
     warning amber above 1 and `.size-ratio-good` green below 1); `blxl` and `codec.wasm`
     have no reference and no ratio. The `.size-totals` line is `Blood (including combined
-    blxl + codec.wasm) 6 binaries 14,042,307 B / 13,713.19 KiB vs references 8 binaries
-    13,820,355 B / 13,496.44 KiB = 1.02x · Rust · jxl-rs jxl_cli 80,877,936 B / 78,982.36
+    blxl + codec.wasm) 6 binaries 14,265,007 B / 13,930.67 KiB vs references 8 binaries
+    13,820,355 B / 13,496.44 KiB = 1.03x · Rust · jxl-rs jxl_cli 80,877,936 B / 78,982.36
     KiB · Blood binaries are currently larger than the references.` All numbers come from
     `sizes` in `bench.json`. The raw `codePanel('binary sizes', sizesLines())` copy stays at
     the end of the band.
@@ -966,11 +975,15 @@ reconstruction.
   wired in native djxl (libjxl progressive-pass hint, full output dimensions; ds8 DC pause)
   and mapped to downsampling_shift in the wasm converter. Ignored flags: see option
   suites; all 11 cjxl -vvvv modular flags are parsed and validated with no effect.`
-- `performance`: `Post-parity decode regression was recovered in the IDCT and dequant
-  kernels (scratch reuse, straight-line 8/16/32-point IDCT kernels, f32 approx reciprocal
-  correction, vector dequant fast path); wasm is still somewhat slower than pre-parity on
-  some files because parity-required FMA lowers to software fmaf. Per-row decoder/encoder
-  winners are highlighted in the benchmark tables and blxl is not fastest on every image.`
+- `performance`: `Two decode passes closed the post-parity gap: scratch reuse,
+  straight-line 8/16/32-point IDCT kernels, f32 approx reciprocal correction and vector
+  dequant fast path, then eight-column f32x8 IDCT for 64/128/256 blocks, vectorized
+  RGB/RGBA interleave, zero-clone patch planes and streamed 8-bit XYB decode. Measured
+  native single-thread has_permutation -16.2%, tirr_photo -20.8%, max-thread tirr_photo
+  -27.2%; 8-bit PPM has_permutation -19.3% time / -18.3% RSS, zoltan -12.0% / -13.9%.
+  wasm is still somewhat slower than pre-parity because parity-required FMA lowers to
+  software fmaf. Per-row decoder/encoder winners are highlighted in the benchmark tables
+  and blxl is not fastest on every image.`
 - `site`: `no size cap; bounded by browser memory.`
 - Roadmap: `jxltran --brob=compress (Blood brotli has no encoder).`;
   `CMYK/LUT ICC profiles · lossless JPEG reconstruction from jbrd · image-out callbacks ·
@@ -1260,9 +1273,9 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 - `every cjxl and djxl help option is present in the site option data`: the option
   completeness contract in Section 5.1 (50 cjxl + 28 djxl captured lines; 89 records).
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
-  absence of the old benchmark numbers in `site.js`, current gates (`picked=636`, `no
-  findings in 169 files`, `1.5% duplicated, 37 suppressed`, `bandage complexity → no findings
-  in 169 files · 7 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
+  absence of the old benchmark numbers in `site.js`, current gates (`picked=641`, `no
+  findings in 170 files`, `1.5% duplicated, 37 suppressed`, `bandage complexity → no findings
+  in 170 files · 7 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
   cjxl_tiny`), `--num_threads is honored by djxl and cjxl`, and sa-4 features. It also
   asserts the current hero badges/caveat, both `within 6.1e-5` tiles as `120 / 120`, the
   VarDCT encoder facts/callout (`modular + VarDCT`, `libjxl-tiny-derived`, alpha requires
@@ -1323,11 +1336,11 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 
 - Initial load: `index.html` + `style.css` + `site.js` + `vendor/van-1.5.2.js`, then the
   two runtime data fetches `bench.json` and `corpus.json`. Measured: `index.html` 566 B,
-  `style.css` 46,020 B, `site.js` 156,774 B, `van-1.5.2.js` 4,864 B → 208,224 B
-  (~203.3 KiB) of code; `bench.json` 175,696 B (corpus.json 268 B when `testdata/corpus`
+  `style.css` 46,020 B, `site.js` 157,049 B, `van-1.5.2.js` 4,864 B → 208,499 B
+  (~203.6 KiB) of code; `bench.json` 175,800 B (corpus.json 268 B when `testdata/corpus`
   is absent, 31,331 B with the full corpus) fetched at mount. `codec.wasm` is fetched only
   inside the worker on first conversion.
-- `codec.wasm` is ~2.23 MB (2,337,467 B), lazy-loaded in the worker only; no codec call on
+- `codec.wasm` is ~2.29 MB (2,405,735 B), lazy-loaded in the worker only; no codec call on
   the main thread.
 - One worker and one wasm instance for the page lifetime; object URLs revoked; one
   conversion in flight at a time.
@@ -1339,11 +1352,11 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 ### Build/artifacts
 
 - A1. `blood check` → `ok: check`.
-- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=636
-  executed=636 passed=636 failed=0 skipped=0 refused=0` (includes the
+- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=641
+  executed=641 passed=641 failed=0 skipped=0 refused=0` (includes the
   site/bench tests and the merged VarDCT/parity/CMS/G18/G4/G19/G20/JPEG-output tests).
-- A3. `bandage` → `no findings in 169 files` / `1.5% duplicated, 37 suppressed`;
-  `bandage complexity` → `no findings in 169 files` / `7 suppressed`;
+- A3. `bandage` → `no findings in 170 files` / `1.5% duplicated, 37 suppressed`;
+  `bandage complexity` → `no findings in 170 files` / `7 suppressed`;
   `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` →
   `ok: 0 lint findings`.
 - A4. `blood run site.main -- --codec ./bin/codec.wasm --out site/dist` creates the files
@@ -1399,7 +1412,7 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 - B8. Idle DOM mutations over 1 s = 0 (MutationObserver) while CSS hero animation runs.
 - B9. `prefers-reduced-motion: reduce` disables non-essential motion and still reveals all
   content.
-- B10. Visible word count at 1280×900: 2,497 total and 1,648 visible prose (the ~1,580 /
+- B10. Visible word count at 1280×900: 2,495 total and 1,648 visible prose (the ~1,580 /
   ~900 budget is exceeded and documented in Section 2).
 - B11. Corpus browser renders 219 rows and 219 download links plus 3 LICENSE links; all
   222 hrefs return HTTP 200; every row's suite/name/dimensions/bytes and href matches
@@ -1422,8 +1435,8 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   dragenter puts `dragging` on the whole card with the accent border and dragleave removes
   it.
 - B15. Colour coding in the DOM: recorded-outcomes tokens `.tok-good` for `ok: check`,
-  `picked=636`, `executed=636`, `passed=636`, `failed=0`, `no findings in 169 files`,
-  `1.5% duplicated, 37 suppressed`, `bandage complexity → no findings in 169 files · 7
+  `picked=641`, `executed=641`, `passed=641`, `failed=0`, `no findings in 170 files`,
+  `1.5% duplicated, 37 suppressed`, `bandage complexity → no findings in 170 files · 7
   suppressed`, `ok: 0 lint findings`;
   `.tok-bad` for `conformance=fail` and `10 failed`; `.tok-warn`
   for `4 skipped`; conformance pills 10 PASS / 10 FAIL / 4 SKIP with 17 `.conf-over` and
@@ -1440,19 +1453,19 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   inside a `<details>`), shows the sizes matrix, the `blank = this implementation does not
   produce that binary.` / `blxl is the combined CLI; no reference implements everything it
   does.` captions, and totals `Blood (including combined blxl + codec.wasm) 6 binaries
-  14,042,307 B / 13,713.19 KiB vs references 8 binaries 13,820,355 B / 13,496.44 KiB = 1.02x ·
+  14,265,007 B / 13,930.67 KiB vs references 8 binaries 13,820,355 B / 13,496.44 KiB = 1.03x ·
   Rust · jxl-rs jxl_cli 80,877,936 B / 78,982.36 KiB · Blood binaries are currently larger
   than the references.`
 - B17. Hero: `.hero-tools` shows all 8 chips (`blxl`, `djxl`, `cjxl`, `jxltran`,
   `cjxl_tiny`, `jxl`, `jxl_wasm`, `bench`) in Blood crimson (they are Blood
   implementations; `.hero-tool.hero-blood`), all inside the
   viewport at 1280×900, 900×1200 and 420×900; `#hero-wins` shows `speed wins`
-  (`Blood blxl 48 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 132 · Rust jxl-oxide 0 ·
-  Java jxlatte 0 · C j40 4` plus featured `Blood blxl 3 · C++ libjxl djxl 0 ·
-  Rust jxl-rs jxl_cli 17 · Rust jxl-oxide 0 · Java jxlatte 0 · C j40 0`), `memory wins`
-  (`Blood blxl 2 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 13 · Rust jxl-oxide 0 ·
+  (`Blood blxl 45 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 137 · Rust jxl-oxide 0 ·
+  Java jxlatte 0 · C j40 2` plus featured `Blood blxl 4 · C++ libjxl djxl 0 ·
+  Rust jxl-rs jxl_cli 16 · Rust jxl-oxide 0 · Java jxlatte 0 · C j40 0`), `memory wins`
+  (`Blood blxl 0 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 15 · Rust jxl-oxide 0 ·
   Java jxlatte 0 · C j40 5`, encode `Blood blxl 1 · C++ libjxl cjxl 7`) and
-  `binary size wins` (`0 of 4 smaller`, Blood total `14,042,307 B / 13,713.19 KiB` including
+  `binary size wins` (`0 of 4 smaller`, Blood total `14,265,007 B / 13,930.67 KiB` including
   the combined blxl + codec.wasm); the build panel shows the six `blxl` commands.
 - B18. Loading state: clicking a sample (e.g. `has_permutation.jxl`) shows
   `.preview-loading` inside `.preview-frame` while the job is in flight (label
