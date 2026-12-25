@@ -1,0 +1,69 @@
+namespace jxl
+
+// Frame output interleaving tests.
+
+priv fn interleave_test_metadata() -> ImageMetadata {
+    ImageMetadata {
+        have_intrinsic_size: false,
+        intrinsic_size: SizeHeader { xsize: 0, ysize: 0 },
+        have_preview: false,
+        preview: SizeHeader { xsize: 0, ysize: 0 },
+        have_animation: false,
+        animation: AnimationHeader { tps_numerator: 100, tps_denominator: 1, num_loops: 0, have_timecodes: false },
+        bit_depth: BitDepth.default(),
+        modular_16bit_sufficient: true,
+        extra_channel_info: Vec.new(),
+        xyb_encoded: false,
+        color_encoding: ColorEncoding.default(),
+        orientation: Orientation.Identity,
+        tone_mapping: ToneMapping.default(),
+    }
+}
+
+test "interleave frame rgb and rgba identity paths match planes" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 17
+        let h: u64 = 5
+        let c0: ImageF32 = ImageF32.new(w, h)
+        let c1: ImageF32 = ImageF32.new(w, h)
+        let c2: ImageF32 = ImageF32.new(w, h)
+        let extra: ImageF32 = ImageF32.new(w, h)
+        for y in 0..h {
+            for x in 0..w {
+                let i: u64 = y * w + x
+                c0.data[i] = (x + y * 17).to_f32()
+                c1.data[i] = (x + y * 17 + 101).to_f32()
+                c2.data[i] = (x + y * 17 + 202).to_f32()
+                extra.data[i] = (x + y * 17 + 303).to_f32()
+            }
+        }
+        let rgb: Vec<ImageF32> = Vec.with_capacity(3)
+        rgb.push(c0.clone())
+        rgb.push(c1.clone())
+        rgb.push(c2.clone())
+        let out3: DecodedImageF32 = interleave_frame_in_space(rgb, Vec.new(), interleave_test_metadata(), ColorSpace.RGB, false)?
+        assert out3.width == w && out3.height == h && out3.channels == 3
+        let rgba: Vec<ImageF32> = Vec.with_capacity(3)
+        rgba.push(c0)
+        rgba.push(c1)
+        rgba.push(c2)
+        let extras: Vec<ImageF32> = Vec.with_capacity(1)
+        extras.push(extra)
+        let out4: DecodedImageF32 = interleave_frame_in_space(rgba, extras, interleave_test_metadata(), ColorSpace.RGB, false)?
+        assert out4.width == w && out4.height == h && out4.channels == 4
+        for y in 0..h {
+            for x in 0..w {
+                let i: u64 = y * w + x
+                let d3: u64 = i * 3
+                let d4: u64 = i * 4
+                assert out3.data[d3] == (x + y * 17).to_f32()
+                assert out3.data[d3 + 1] == (x + y * 17 + 101).to_f32()
+                assert out3.data[d3 + 2] == (x + y * 17 + 202).to_f32()
+                assert out4.data[d4] == out3.data[d3]
+                assert out4.data[d4 + 1] == out3.data[d3 + 1]
+                assert out4.data[d4 + 2] == out3.data[d3 + 2]
+                assert out4.data[d4 + 3] == (x + y * 17 + 303).to_f32()
+            }
+        }
+    }
+}

@@ -95,12 +95,15 @@ pub fn run_frame_pipeline_filters(mut color: Vec<ImageF32>, mut extra: Vec<Image
         if extra.len() == 0 {
             PatchesDictionary.draw(pd, mut color, reference_frames)?
         } else {
-            let channels: Vec<ImageF32> = Vec.with_capacity(3 + extra.len())
-            for c in 0..3u64 { channels.push(color[c].clone()) }
-            for e in extra { channels.push(e.clone()) }
+            // Move the planes into the combined channel list and back, instead of cloning
+            // every full-frame plane twice.
+            let ec_count: u64 = extra.len()
+            let channels: Vec<ImageF32> = Vec.with_capacity(3 + ec_count)
+            for c in 0..3u64 { channels.push(std.mem.replace(mut color[c], ImageF32.new(0, 0))) }
+            for i in 0..ec_count { channels.push(std.mem.replace(mut extra[i], ImageF32.new(0, 0))) }
             PatchesDictionary.draw(pd, mut channels, reference_frames)?
-            for c in 0..3u64 { color[c] = channels[c].clone() }
-            for i in 0..extra.len() { extra[i] = channels[3 + i].clone() }
+            for c in 0..3u64 { color[c] = std.mem.replace(mut channels[c], ImageF32.new(0, 0)) }
+            for i in 0..ec_count { extra[i] = std.mem.replace(mut channels[3 + i], ImageF32.new(0, 0)) }
         }
     }
 
@@ -191,6 +194,92 @@ pub fn interleave_frame(color: Vec<ImageF32>, extra: Vec<ImageF32>, metadata: Im
     interleave_frame_in_space(color, extra, metadata, metadata.color_encoding.color_space, keep_orientation)?
 }
 
+/// Interleaves three colour planes at identity orientation.
+@overflow(wrap)
+priv fn interleave_rgb_identity(mut data: [f32], c0: [f32], c1: [f32], c2: [f32], w: u64, h: u64) needs { std.tasks.Tasks } {
+    let row_len: u64 = w * 3
+    if row_len > 0 && h > 1 && row_len * h >= PARALLEL_MIN_SAMPLES {
+        std.tasks.par_for_chunks_mut<f32>(mut data, row_len, |y: u64, mut row: [f32]| {
+            interleave_rgb_row(mut row, c0, c1, c2, y * w, w)
+        })
+    } else {
+        for y in 0..h {
+            interleave_rgb_row(mut data[y * row_len..(y + 1) * row_len], c0, c1, c2, y * w, w)
+        }
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn interleave_rgb_row(mut row: [f32], c0: [f32], c1: [f32], c2: [f32], base: u64, w: u64) {
+    let x: u64 = 0
+    while x + 8 <= w {
+        let ra: [f32; 8] = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(c0, base + x))
+        let ga: [f32; 8] = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(c1, base + x))
+        let ba: [f32; 8] = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(c2, base + x))
+        let o0: simd<f32, 8> = std.simd.f32x8.from_array([ra[0], ga[0], ba[0], ra[1], ga[1], ba[1], ra[2], ga[2]])
+        let o1: simd<f32, 8> = std.simd.f32x8.from_array([ba[2], ra[3], ga[3], ba[3], ra[4], ga[4], ba[4], ra[5]])
+        let o2: simd<f32, 8> = std.simd.f32x8.from_array([ga[5], ba[5], ra[6], ga[6], ba[6], ra[7], ga[7], ba[7]])
+        let d: u64 = x * 3
+        std.simd.f32x8.store_slice(o0, mut row, d)
+        std.simd.f32x8.store_slice(o1, mut row, d + 8)
+        std.simd.f32x8.store_slice(o2, mut row, d + 16)
+        x += 8
+    }
+    for xs in x..w {
+        let d: u64 = xs * 3
+        let s: u64 = base + xs
+        row[d] = c0[s]
+        row[d + 1] = c1[s]
+        row[d + 2] = c2[s]
+    }
+}
+
+/// Interleaves three colour planes and one extra channel (RGBA) at identity orientation.
+@overflow(wrap)
+priv fn interleave_rgba_identity(mut data: [f32], c0: [f32], c1: [f32], c2: [f32], a: [f32], w: u64, h: u64) needs { std.tasks.Tasks } {
+    let row_len: u64 = w * 4
+    if row_len > 0 && h > 1 && row_len * h >= PARALLEL_MIN_SAMPLES {
+        std.tasks.par_for_chunks_mut<f32>(mut data, row_len, |y: u64, mut row: [f32]| {
+            interleave_rgba_row(mut row, c0, c1, c2, a, y * w, w)
+        })
+    } else {
+        for y in 0..h {
+            interleave_rgba_row(mut data[y * row_len..(y + 1) * row_len], c0, c1, c2, a, y * w, w)
+        }
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn interleave_rgba_row(mut row: [f32], c0: [f32], c1: [f32], c2: [f32], a: [f32], base: u64, w: u64) {
+    let x: u64 = 0
+    while x + 8 <= w {
+        let ra: [f32; 8] = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(c0, base + x))
+        let ga: [f32; 8] = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(c1, base + x))
+        let ba: [f32; 8] = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(c2, base + x))
+        let aa: [f32; 8] = std.simd.f32x8.to_array(std.simd.f32x8.load_slice(a, base + x))
+        let o0: simd<f32, 8> = std.simd.f32x8.from_array([ra[0], ga[0], ba[0], aa[0], ra[1], ga[1], ba[1], aa[1]])
+        let o1: simd<f32, 8> = std.simd.f32x8.from_array([ra[2], ga[2], ba[2], aa[2], ra[3], ga[3], ba[3], aa[3]])
+        let o2: simd<f32, 8> = std.simd.f32x8.from_array([ra[4], ga[4], ba[4], aa[4], ra[5], ga[5], ba[5], aa[5]])
+        let o3: simd<f32, 8> = std.simd.f32x8.from_array([ra[6], ga[6], ba[6], aa[6], ra[7], ga[7], ba[7], aa[7]])
+        let d: u64 = x * 4
+        std.simd.f32x8.store_slice(o0, mut row, d)
+        std.simd.f32x8.store_slice(o1, mut row, d + 8)
+        std.simd.f32x8.store_slice(o2, mut row, d + 16)
+        std.simd.f32x8.store_slice(o3, mut row, d + 24)
+        x += 8
+    }
+    for xs in x..w {
+        let d: u64 = xs * 4
+        let s: u64 = base + xs
+        row[d] = c0[s]
+        row[d + 1] = c1[s]
+        row[d + 2] = c2[s]
+        row[d + 3] = a[s]
+    }
+}
+
 /// Like `interleave_frame`, choosing how many colour channels to emit (gray = 1, otherwise 3)
 /// independently of the file's original colour encoding.
 @overflow(wrap)
@@ -215,32 +304,9 @@ pub fn interleave_frame_in_space(color: Vec<ImageF32>, extra: Vec<ImageF32>, met
     let out_h: u64 = if transposing { w } else { h }
     let data: Vec<f32> = Vec.filled(out_w * out_h * out_channels, 0.0)
     if orientation is .Identity && color_channels == 3 && ec_count == 0 {
-        let c0: [f32] = color[0].data
-        let c1: [f32] = color[1].data
-        let c2: [f32] = color[2].data
-        let row_len: u64 = w * 3
-        if row_len > 0 && h > 1 && row_len * h >= PARALLEL_MIN_SAMPLES {
-            {
-                let dst: [f32] = data.view_of_mut()
-                std.tasks.par_for_chunks_mut<f32>(mut dst, row_len, |y: u64, mut row: [f32]| {
-                    let base: u64 = y * w
-                    for x in 0..w {
-                        let d: u64 = x * 3
-                        row[d] = c0[base + x]
-                        row[d + 1] = c1[base + x]
-                        row[d + 2] = c2[base + x]
-                    }
-                })
-            }
-        } else {
-            let n: u64 = w * h
-            for i in 0..n {
-                let dst: u64 = i * 3
-                data[dst] = c0[i]
-                data[dst + 1] = c1[i]
-                data[dst + 2] = c2[i]
-            }
-        }
+        interleave_rgb_identity(mut data.view_of_mut(), color[0].data, color[1].data, color[2].data, w, h)
+    } else if orientation is .Identity && color_channels == 3 && ec_count == 1 {
+        interleave_rgba_identity(mut data.view_of_mut(), color[0].data, color[1].data, color[2].data, extra[0].data, w, h)
     } else {
         for y in 0..h {
             for x in 0..w {

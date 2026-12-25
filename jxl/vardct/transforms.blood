@@ -401,6 +401,86 @@ priv fn idct_1d_libjxl(mut data: [f32], off: u64, stride: u64, n: u64, mut scrat
     }
 }
 
+// Eight-column recursive 1D IDCT for blocks larger than 32: the scalar
+// `idct_1d_rec`/`idct_32_scalar` operation order, one `f32x8` lane per column.
+@overflow(wrap)
+priv fn idct_1d_rec_x8(mut data: [f32], data_off: u64, n: u64, mul_first: bool, mut tmp: [f32], tmp_off: u64) {
+    if n == 32 {
+        idct_32_x8(mut data, data_off, 8)
+        return
+    }
+    if n == 2 {
+        let a = std.simd.f32x8.load_slice(data, data_off)
+        let b = std.simd.f32x8.load_slice(data, data_off + 8)
+        if mul_first {
+            let s2 = std.simd.f32x8.splat(SQRT_2)
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(a, s2, b), mut data, data_off)
+            std.simd.f32x8.store_slice(std.simd.f32x8.fma(a, s2, -b), mut data, data_off + 8)
+        } else {
+            std.simd.f32x8.store_slice(a + b, mut data, data_off)
+            std.simd.f32x8.store_slice(a - b, mut data, data_off + 8)
+        }
+        return
+    }
+    let half: u64 = n / 2
+    for i in 0..half {
+        let ev = std.simd.f32x8.load_slice(data, data_off + 2 * i * 8)
+        let od = std.simd.f32x8.load_slice(data, data_off + (2 * i + 1) * 8)
+        std.simd.f32x8.store_slice(ev, mut tmp, tmp_off + i * 8)
+        std.simd.f32x8.store_slice(od, mut tmp, tmp_off + (half + i) * 8)
+    }
+    idct_1d_rec_x8(mut tmp, tmp_off, half, mul_first, mut data, data_off)
+    let i: u64 = half - 1
+    while i > 0 {
+        let cur = std.simd.f32x8.load_slice(tmp, tmp_off + (half + i) * 8)
+        let prev = std.simd.f32x8.load_slice(tmp, tmp_off + (half + i - 1) * 8)
+        std.simd.f32x8.store_slice(cur + prev, mut tmp, tmp_off + (half + i) * 8)
+        i -= 1
+    }
+    let fuse_sqrt2: bool = n <= 8
+    if !fuse_sqrt2 {
+        let mid = std.simd.f32x8.load_slice(tmp, tmp_off + half * 8)
+        std.simd.f32x8.store_slice(mid * std.simd.f32x8.splat(SQRT_2), mut tmp, tmp_off + half * 8)
+    }
+    idct_1d_rec_x8(mut tmp, tmp_off + half * 8, half, fuse_sqrt2, mut data, data_off)
+    for k in 0..half {
+        let mul: simd<f32, 8> = std.simd.f32x8.splat(wc_weight(n, k))
+        let even = std.simd.f32x8.load_slice(tmp, tmp_off + k * 8)
+        let odd = std.simd.f32x8.load_slice(tmp, tmp_off + (half + k) * 8)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(odd, mul, even), mut data, data_off + k * 8)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(-odd, mul, even), mut data, data_off + (n - 1 - k) * 8)
+    }
+}
+
+@overflow(wrap)
+priv fn idct_1d_x8(mut data: [f32], off: u64, stride: u64, n: u64, mut scratch_a: [f32], mut scratch_b: [f32]) {
+    let half: u64 = n / 2
+    for i in 0..half {
+        let ev = std.simd.f32x8.load_slice(data, off + 2 * i * stride)
+        let od = std.simd.f32x8.load_slice(data, off + (2 * i + 1) * stride)
+        std.simd.f32x8.store_slice(ev, mut scratch_a, i * 8)
+        std.simd.f32x8.store_slice(od, mut scratch_a, (half + i) * 8)
+    }
+    idct_1d_rec_x8(mut scratch_a, 0, half, false, mut scratch_b, 0)
+    let i: u64 = half - 1
+    while i > 0 {
+        let cur = std.simd.f32x8.load_slice(scratch_a, (half + i) * 8)
+        let prev = std.simd.f32x8.load_slice(scratch_a, (half + i - 1) * 8)
+        std.simd.f32x8.store_slice(cur + prev, mut scratch_a, (half + i) * 8)
+        i -= 1
+    }
+    let mid = std.simd.f32x8.load_slice(scratch_a, half * 8)
+    std.simd.f32x8.store_slice(mid * std.simd.f32x8.splat(SQRT_2), mut scratch_a, half * 8)
+    idct_1d_rec_x8(mut scratch_a, half * 8, half, false, mut scratch_b, 0)
+    for k in 0..half {
+        let mul: simd<f32, 8> = std.simd.f32x8.splat(wc_weight(n, k))
+        let even = std.simd.f32x8.load_slice(scratch_a, k * 8)
+        let odd = std.simd.f32x8.load_slice(scratch_a, (half + k) * 8)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(odd, mul, even), mut data, off + k * stride)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(-odd, mul, even), mut data, off + (n - 1 - k) * stride)
+    }
+}
+
 // ===== 2D IDCTs (idct2d.rs) =====
 
 @overflow(wrap)
@@ -422,12 +502,27 @@ priv fn idct2d_square(mut data: [f32], n: u64) {
         idct2d_square_pass_x8(mut data, n)
         transpose_square(mut data, n)
         idct2d_square_pass_x8(mut data, n)
+    } else if n == 64 || n == 128 || n == 256 {
+        idct2d_square_pass_x8_large(mut data, n)
+        transpose_square(mut data, n)
+        idct2d_square_pass_x8_large(mut data, n)
     } else {
         let scratch_a: [f32; 256] = [0.0; 256]
         let scratch_b: [f32; 256] = [0.0; 256]
         idct2d_square_pass(mut data, n, mut scratch_a, mut scratch_b)
         transpose_square(mut data, n)
         idct2d_square_pass(mut data, n, mut scratch_a, mut scratch_b)
+    }
+}
+
+@overflow(wrap)
+priv fn idct2d_square_pass_x8_large(mut data: [f32], n: u64) {
+    let scratch_a: [f32; 2048] = [0.0; 2048]
+    let scratch_b: [f32; 1024] = [0.0; 1024]
+    let c: u64 = 0
+    while c < n {
+        idct_1d_x8(mut data, c, n, n, mut scratch_a, mut scratch_b)
+        c += 8
     }
 }
 
@@ -1254,7 +1349,8 @@ pub fn transform_to_pixels(transform_type: HfTransformType, mut lf: [f32], mut t
 
 test "idct2d square simd matches scalar" {
     verify.property(name: "idct2d_square_simd_matches_scalar", seed: 0x4944_4354u64, trials: 16u64) { mut t =>
-        let n: u64 = if t.draw<bool>() { 8 } else { 32 }
+        let pick: u32 = t.draw<u32>() % 5
+        let n: u64 = if pick == 0 { 8 } else if pick == 1 { 32 } else if pick == 2 { 64 } else if pick == 3 { 128 } else { 256 }
         let count: u64 = n * n
         let input: Vec<f32> = Vec.with_capacity(count)
         for _ in 0..count {
