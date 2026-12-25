@@ -1,0 +1,156 @@
+namespace jxl
+
+// Tests for jxl/color/cms.blood: transfers between colour encodings, ICC matrix/TRC parsing
+// and libjxl's Rec.2408/HLG tone mapping.
+
+priv fn cms_close(actual: f32, expected: f32, tol: f32) {
+    assert (actual - expected).abs() <= tol
+}
+
+priv fn cms_close3(actual: [f32; 3], expected: [f32; 3], tol: f32) {
+    for i in 0..3 {
+        assert (actual[i] - expected[i]).abs() <= tol
+    }
+}
+
+priv fn cms_parse(description: str) -> ColorEncoding {
+    parse_color_space_description(description) ?? ColorEncoding.default()
+}
+
+test "cms same color encoding and color space compare fields" {
+    let p3: ColorEncoding = cms_parse("DisplayP3")
+    let srgb: ColorEncoding = cms_parse("sRGB")
+    let p3_lin: ColorEncoding = cms_parse("RGB_D65_DCI_Rel_Lin")
+    let srgb_again: ColorEncoding = cms_parse("RGB_D65_SRG_Per_SRG")
+    assert !same_color_encoding(p3, srgb)
+    assert !cms_same_color_space(p3, srgb)
+    assert cms_same_color_space(p3, p3_lin)
+    assert same_color_encoding(srgb, srgb_again)
+    // Rendering intent is ignored by SameColorEncoding.
+    let srgb_rel: ColorEncoding = cms_parse("RGB_D65_SRG_Rel_SRG")
+    assert same_color_encoding(srgb, srgb_rel)
+}
+
+test "encoding_luminances matches libjxl primaries" {
+    let bt2100: ColorEncoding = cms_parse("Rec2100PQ")
+    let lum: [f32; 3] = encoding_luminances(bt2100)?
+    cms_close(lum[0], 0.26270021f32, 1e-6f32)
+    cms_close(lum[1], 0.67799807f32, 1e-6f32)
+    cms_close(lum[2], 0.05930172f32, 1e-6f32)
+    let srgb: ColorEncoding = cms_parse("sRGB")
+    let l2: [f32; 3] = encoding_luminances(srgb)?
+    cms_close(l2[0], 0.2126f32, 1e-7f32)
+    cms_close(l2[1], 0.7152f32, 1e-7f32)
+    cms_close(l2[2], 0.0722f32, 1e-7f32)
+}
+
+test "CMS transforms DisplayP3 to linear sRGB" {
+    let src: ColorEncoding = cms_parse("DisplayP3")
+    let dst: ColorEncoding = cms_parse("RGB_D65_SRG_Rel_Lin")
+    let empty: Vec<u8> = Vec.new()
+    let t: CmsTransform = build_cms_transform(src, empty.view_of(), dst, 255.0f32, 0.0f32, true)?
+    assert t.enabled
+    // libjxl djxl --color_space=RGB_D65_SRG_Rel_Lin on DisplayP3 primaries.
+    cms_close3(t.transform_rgb(1.0f32, 0.0f32, 0.0f32), [1.2250015f32, -0.042095974f32, -0.019620234f32], 1e-5f32)
+    cms_close3(t.transform_rgb(0.0f32, 1.0f32, 0.0f32), [-0.22493976f32, 1.0420417f32, -0.078630224f32], 1e-5f32)
+    cms_close3(t.transform_rgb(0.0f32, 0.0f32, 1.0f32), [-3.7013568e-05f32, 2.504632e-05f32, 1.098254f32], 1e-5f32)
+}
+
+test "CMS transforms DisplayP3 to sRGB" {
+    let src: ColorEncoding = cms_parse("DisplayP3")
+    let dst: ColorEncoding = cms_parse("sRGB")
+    let empty: Vec<u8> = Vec.new()
+    let t: CmsTransform = build_cms_transform(src, empty.view_of(), dst, 255.0f32, 0.0f32, true)?
+    // libjxl djxl --color_space=RGB_D65_SRG_Per_SRG on a lossless modular DisplayP3 file.
+    cms_close3(t.transform_rgb(0.5019608f32, 0.0f32, 0.0f32), [0.55107117f32, -0.0938015f32, -0.053261757f32], 1e-5f32)
+    cms_close3(t.transform_rgb(1.0f32, 0.0f32, 0.0f32), [1.0931396f32, -0.22686768f32, -0.15008163f32], 1e-5f32)
+}
+
+test "CMS adapts ProPhoto D50 primaries to sRGB" {
+    let src: ColorEncoding = cms_parse("ProPhoto")
+    let dst: ColorEncoding = cms_parse("sRGB")
+    let empty: Vec<u8> = Vec.new()
+    let t: CmsTransform = build_cms_transform(src, empty.view_of(), dst, 255.0f32, 0.0f32, true)?
+    cms_close3(t.transform_rgb(0.5f32, 0.25f32, 0.125f32), [0.74643326f32, 0.20843506f32, 0.11454201f32], 1e-5f32)
+    let white: [f32; 3] = t.transform_rgb(1.0f32, 1.0f32, 1.0f32)
+    cms_close(white[0], 1.0000305f32, 1e-4f32)
+    cms_close(white[1], 0.99998474f32, 1e-4f32)
+    cms_close(white[2], 1.0f32, 1e-4f32)
+}
+
+test "CMS parses an embedded matrix/TRC ICC profile and transforms it" {
+    let p3: ColorEncoding = cms_parse("DisplayP3")
+    let lin: ColorEncoding = cms_parse("RGB_D65_SRG_Rel_Lin")
+    let icc: Vec<u8> = create_icc_profile(p3, 255.0f32)?
+    let profile: IccProfile = parse_icc_profile(icc.view_of())
+    assert profile.valid
+    assert !profile.is_gray
+    cms_close(profile.to_xyz_d50.m[0].to_f32(), 0.5151062f32, 1e-6f32)
+    cms_close(profile.to_xyz_d50.m[4].to_f32(), 0.6922302f32, 1e-6f32)
+    cms_close(profile.r_trc.g, 2.399994f32, 1e-6f32)
+    cms_close(profile.r_trc.a, 0.9478607f32, 1e-6f32)
+    cms_close(profile.r_trc.b, 0.052139282f32, 1e-6f32)
+    cms_close(profile.r_trc.c, 0.07739258f32, 1e-6f32)
+    cms_close(profile.r_trc.d, 0.04045105f32, 1e-6f32)
+    let t: CmsTransform = build_cms_transform(p3, icc.view_of(), lin, 255.0f32, 0.0f32, true)?
+    assert t.enabled
+    assert t.src_is_curve
+    cms_close3(t.transform_rgb(1.0f32, 0.0f32, 0.0f32), [1.2250015f32, -0.042095974f32, -0.019620234f32], 1e-5f32)
+    // Non-ICC profiles are rejected gracefully.
+    let bad: Vec<u8> = Vec.new()
+    bad.push(0u8)
+    assert !parse_icc_profile(bad.view_of()).valid
+}
+
+test "CMS gray and RGB channels mix by raw channel expansion" {
+    let gray: ColorEncoding = linear_srgb_encoding(true)
+    let rgb: ColorEncoding = cms_parse("sRGB")
+    let empty: Vec<u8> = Vec.new()
+    let t: CmsTransform = build_cms_transform(gray, empty.view_of(), rgb, 255.0f32, 0.0f32, true)?
+    assert t.src_channels == 1 && t.dst_channels == 3
+    let planes: Vec<ImageF32> = Vec.new()
+    let p: ImageF32 = ImageF32.new(2, 1)
+    p.data[0] = 0.25f32
+    p.data[1] = 0.5f32
+    planes.push(p)
+    t.apply_planes(mut planes)
+    assert planes.len() == 3
+    cms_close(planes[1].data[0], 0.25f32, 1e-7f32)
+    cms_close(planes[2].data[1], 0.5f32, 1e-7f32)
+}
+
+test "CMS Rec2408 tone mapping matches libjxl stage" {
+    let lum: [f32; 3] = [0.26270023f32, 0.67799807f32, 0.059301715f32]
+    let tm: ToneMap = build_tone_mapping(TransferFunction.PQ, TransferFunction.PQ, 10000.0f32, 100.0f32, lum)
+    assert tm.enabled
+    assert tm.mode == 1
+    cms_close(tm.to_intensity_target, 1.0f32, 1e-7f32)
+    cms_close(tm.from_desired_intensity_target, 0.01f32, 1e-7f32)
+    // libjxl djxl --display_nits=100 on hdr_pq_test.jxl, sample (400,400) after decoding its
+    // base PQ value: linear input 0.00917936 maps to this linear (relative 10000 nits) output.
+    let out: [f32; 3] = tm.apply([0.00917936f32, 0.00917936f32, 0.00917936f32])
+    cms_close3(out, [0.0045485124f32, 0.0045485124f32, 0.0045485124f32], 1e-5f32)
+    let out0: [f32; 3] = tm.apply([0.0f32, 0.0f32, 0.0f32])
+    cms_close(out0[0], 6.241221e-7f32, 1e-8f32)
+    // PQ -> sRGB destination still tone maps in linear space.
+    let tm_srgb: ToneMap = build_tone_mapping(TransferFunction.PQ, TransferFunction.SRGB, 10000.0f32, 100.0f32, lum)
+    assert tm_srgb.enabled
+    cms_close3(tm_srgb.apply([0.00917936f32, 0.00917936f32, 0.00917936f32]), [0.45485127f32, 0.45485127f32, 0.45485127f32], 1e-5f32)
+    // No tone mapping when the desired intensity equals the original, or for PQ brightening.
+    assert !build_tone_mapping(TransferFunction.PQ, TransferFunction.PQ, 10000.0f32, 10000.0f32, lum).enabled
+    assert !build_tone_mapping(TransferFunction.PQ, TransferFunction.PQ, 100.0f32, 1000.0f32, lum).enabled
+}
+
+test "CMS HLG OOTF tone mapping matches libjxl stage" {
+    let lum: [f32; 3] = [0.26270023f32, 0.67799807f32, 0.059301715f32]
+    let tm: ToneMap = build_tone_mapping(TransferFunction.HLG, TransferFunction.SRGB, 1000.0f32, 100.0f32, lum)
+    assert tm.enabled
+    assert tm.mode == 2
+    let out: [f32; 3] = tm.apply([0.00917936f32, 0.00917936f32, 0.00917936f32])
+    cms_close3(out, [0.03663878f32, 0.03663878f32, 0.03663878f32], 1e-5f32)
+}
+
+test "cms skcms approximate pow matches the skcms polynomial" {
+    // skcms powf_(0.5, 2.4) evaluated with its approximate log2/exp2.
+    cms_close(skcms_powf(0.5f32, 2.4f32), 0.18946436f32, 1e-5f32)
+}

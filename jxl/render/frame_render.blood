@@ -24,7 +24,8 @@ pub struct FramePipelineOptions {
 /// extra channel upsampling -> patches -> splines -> colour upsampling -> noise -> YCbCr/XYB.
 pub fn run_frame_pipeline(mut color: Vec<ImageF32>, mut extra: Vec<ImageF32>, file: FileHeader, fh: FrameHeader, sigma: SigmaSource, noise: Noise, options: FramePipelineOptions, mut splines: Splines, color_correlation: ColorCorrelationParams, frame_counters: (u32, u32), patches: PatchesDictionary, reference_frames: Vec<ReferenceFrameInfo>) -> () needs { std.tasks.Tasks } fails { Error } {
     run_frame_pipeline_filters(mut color, mut extra, file, fh, sigma, noise, options, mut splines, color_correlation, frame_counters, patches, reference_frames)?
-    apply_frame_color_transform(mut color, file, fh)?
+    let info: OutputColorInfo = output_color_info_from_header(file)?
+    apply_color_transform(mut color, file, fh, info, CmsTransform.default())?
 }
 
 /// Applies gaborish and EPF (3-channel) to `color`.
@@ -126,11 +127,20 @@ pub fn run_frame_pipeline_filters(mut color: Vec<ImageF32>, mut extra: Vec<Image
 
 /// Applies the YCbCr or XYB colour transform to the frame's colour planes.
 pub fn apply_frame_color_transform(mut color: Vec<ImageF32>, file: FileHeader, fh: FrameHeader) -> () needs { std.tasks.Tasks } fails { Error } {
+    let info: OutputColorInfo = output_color_info_from_header(file)?
+    apply_color_transform(mut color, file, fh, info, CmsTransform.default())?
+}
+
+/// Applies the frame colour transform with explicit output colour info and colour-management
+/// transform: YCbCr or XYB, or the encoded-domain CMS transform for modular frames.
+pub fn apply_color_transform(mut color: Vec<ImageF32>, file: FileHeader, fh: FrameHeader, info: OutputColorInfo, cms: CmsTransform) -> () needs { std.tasks.Tasks } fails { Error } {
     if fh.do_ycbcr {
         ycbcr_to_rgb(mut color)?
+        cms.apply_planes(mut color)
     } else if file.image_metadata.xyb_encoded {
-        let info: OutputColorInfo = output_color_info_from_header(file)?
         xyb_color_convert(mut color, info)?
+    } else {
+        cms.apply_planes(mut color)
     }
 }
 
@@ -177,11 +187,17 @@ pub fn apply_spot_colors(mut color: Vec<ImageF32>, extra: Vec<ImageF32>, metadat
 
 /// Interleaves f32 planes into a DecodedImageF32: color channels followed by all extra channels,
 /// applying the image orientation.
-@overflow(wrap)
 pub fn interleave_frame(color: Vec<ImageF32>, extra: Vec<ImageF32>, metadata: ImageMetadata) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+    interleave_frame_in_space(color, extra, metadata, metadata.color_encoding.color_space)?
+}
+
+/// Like `interleave_frame`, choosing how many colour channels to emit (gray = 1, otherwise 3)
+/// independently of the file's original colour encoding.
+@overflow(wrap)
+pub fn interleave_frame_in_space(color: Vec<ImageF32>, extra: Vec<ImageF32>, metadata: ImageMetadata, color_space: ColorSpace) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
     let w: u64 = color[0].width
     let h: u64 = color[0].height
-    let is_gray: bool = metadata.color_encoding.color_space is .Gray
+    let is_gray: bool = color_space is .Gray
     let color_channels: u64 = if is_gray { 1 } else { color.len() }
     let ec_count: u64 = extra.len()
     let out_channels: u64 = color_channels + ec_count
