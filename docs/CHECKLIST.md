@@ -257,9 +257,17 @@ than `jxl_cli`'s.
 - [ ] `djxl --downsampling` (parsed, ignored today)
 - [x] Parallel decode (`std.tasks.PoolTasks`; `BLOOD_THREADS=1` forces one thread; `blxl`/`djxl`
       parallelize VarDCT HF groups, modular HF tiles/groups and render stages)
-- [ ] `djxl --num_threads`: parsed and validated, but the value does not change the decode pool
-      width (the pool reads `BLOOD_THREADS` from the process environment at startup; `bench
-      --threads 1` sets `BLOOD_THREADS=1` for blxl)
+- [x] `djxl --num_threads`: parsed, validated and honored — merged at `7c87cd0` (commit
+      `b36728f`): `jxl.DecodeOptions.num_threads` (default -1),
+      `jxl.effective_worker_limit(num_threads, pool_width)` (-1 = pool width, 0 = 1 worker,
+      N = min(N, pool)), `jxl.reported_threads` and a scoped `jxl.LimitedTasks(limit)` layer
+      used by `decode_codestream_f32_with_options` and the preview decode; the status line now
+      prints the effective count (verified on `corpus/jxl/photographic/zoltan_tasi_unsplash.jxl`:
+      `--num_threads=1` → `896 x 1080, 30.944 MP/s, 1 threads.`, `=4` → `4 threads.`,
+      `=0` → `0 threads.`, default → `24 threads.`). `npy` output is byte-identical across
+      thread counts (sha256 `960edd6827b158a0...`); values < -1 still print
+      `Invalid flag value for --num_threads: must be -1, 0 or positive.`. Tests: 3 in
+      `jxl/api/decoder_tests.blood` + 1 in `blxl/cli_tests.blood`; full suite 453 pass
 - [x] `djxl --alpha_blend` / `--background` (background parsed as a named colour or `#rgb`/`#rgba`/`#rrggbb`/`#rrggbbaa`,
       invalid colour prints `Invalid background color ...`)
 - [x] `djxl --output_extra_channels`, `--output_frames`, `--allow_partial_files`, `--print_read_bytes`
@@ -513,12 +521,12 @@ because crip's `FsRival` calls `std.sys.Fs` internally).
       (`bench_crip_tests.blood` 10 crip tests), site (`site_crip_tests.blood` 2 crip tests),
       blxl (`blxl_crip_tests.blood` 4 crip tests)
 - [x] All crip tests pass under `BLOOD_NO_VERDICT_CACHE=1 blood test` (paste counts), with
-      `blood check`, `bandage` and `blood lint` green — at `4077ea4` (after crip + site + tiny
-      + jxltran merges): `ok listed=0 picked=437 executed=437 passed=437 failed=0 skipped=0
-      refused=0`; `blood check` → `ok: check`; `bandage` → `no findings in 135 files`,
-      `1.3% duplicated, 29 suppressed`; `blood lint jxl blxl djxl cjxl jxltran tools jxl_wasm
-      site bench` → `ok: 0 lint findings`. `jxl_wasm` needs no crip tests: it has no `std.sys`
-      service boundaries (`test_caps: []`)
+      `blood check`, `bandage` and `blood lint` green — at `7c87cd0` (after crip + site + tiny
+      + jxltran + djxl --num_threads merges): `ok listed=0 picked=453 executed=453 passed=453
+      failed=0 skipped=0 refused=0`; `blood check` → `ok: check`; `bandage` → `no findings in
+      140 files`, `1.3% duplicated, 29 suppressed`; `blood lint jxl blxl djxl cjxl jxltran
+      cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`. `jxl_wasm` needs no crip
+      tests: it has no `std.sys` service boundaries (`test_caps: []`)
 
 crip usage rules for this repo: `provide { crip.Plot.Live } { crip.assault("name", .{ ... }) {
 provide { <fakes>, <rivals> } { ...work...; crip.Plot.truce(); <check rules> } }
