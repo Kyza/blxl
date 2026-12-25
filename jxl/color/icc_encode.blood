@@ -96,42 +96,16 @@ priv fn icc_chad_tag(mut tags: Vec<u8>, chad: Matrix3x3) -> () fails { Error } {
     }
 }
 
-priv fn icc_cicp_tag(mut tags: Vec<u8>, c: ColorEncoding) -> () {
-    if !(c.color_space is .RGB) { return }
-    let primaries: u8 = 0
-    if c.primaries is .P3 {
-        if c.white_point is .D65 {
-            primaries = 12
-        } else if c.white_point is .DCI {
-            primaries = 11
-        } else {
-            return
-        }
-    } else if !(c.primaries is .Custom) && c.white_point is .D65 {
-        primaries = match c.primaries {
-            .SRGB => 1u8,
-            .BT2100 => 9u8,
-            _ => 0u8,
-        }
-    } else {
-        return
+priv fn icc_cicp_tag(mut tags: Vec<u8>, c: ColorEncoding) {
+    let codes: Option<(u8, u8)> = cicp_codes(c)
+    if codes is .Some(v) {
+        icc_tag_push(mut tags, "cicp")
+        icc_u32_push(mut tags, 0)
+        tags.push(v.0)
+        tags.push(v.1)
+        tags.push(0)
+        tags.push(1)
     }
-    if c.tf.transfer_function is .Unknown { return }
-    let tf: u8 = match c.tf.transfer_function {
-        .BT709 => 1u8,
-        .Linear => 8u8,
-        .SRGB => 13u8,
-        .PQ => 16u8,
-        .DCI => 17u8,
-        .HLG => 18u8,
-        _ => return,
-    }
-    icc_tag_push(mut tags, "cicp")
-    icc_u32_push(mut tags, 0)
-    tags.push(primaries)
-    tags.push(tf)
-    tags.push(0)
-    tags.push(1)
 }
 
 priv fn icc_para_tag(mut tags: Vec<u8>, params: [f32], curve_type: u64) -> () fails { Error } {
@@ -462,6 +436,25 @@ priv fn icc_lut_noop_btoa(mut tags: Vec<u8>) {
         icc_u16_push(mut tags, 0)
         icc_u32_push(mut tags, 0x00010000)
     }
+}
+
+/// Finalizes the A2B0 LUT tags and appends the no-op B2A0 inverse LUT.
+priv fn icc_add_ab_tags(
+    mut tags: Vec<u8>,
+    mut tagtable: Vec<u8>,
+    mut offsets: Vec<u64>,
+    mut tag_offset: u64,
+    mut tag_size: u64,
+) {
+    let fin = icc_finalize_tag(mut tags, tag_offset, tag_size)
+    tag_offset = fin.0
+    tag_size = fin.1
+    icc_add_tag(mut tagtable, mut offsets, "A2B0", tag_offset, tag_size)
+    icc_lut_noop_btoa(mut tags)
+    let fin = icc_finalize_tag(mut tags, tag_offset, tag_size)
+    tag_offset = fin.0
+    tag_size = fin.1
+    icc_add_tag(mut tagtable, mut offsets, "B2A0", tag_offset, tag_size)
 }
 
 priv fn icc_lut_hdr(mut tags: Vec<u8>, c: ColorEncoding) -> () fails { Error } {
@@ -837,26 +830,10 @@ pub fn create_icc_profile(c: ColorEncoding, intensity_target: f32) -> Vec<u8> fa
 
     if c.color_space is .XYB {
         icc_lut_xyb(mut tags)?
-        let fin = icc_finalize_tag(mut tags, tag_offset, tag_size)
-        tag_offset = fin.0
-        tag_size = fin.1
-        icc_add_tag(mut tagtable, mut offsets, "A2B0", tag_offset, tag_size)
-        icc_lut_noop_btoa(mut tags)
-        let fin = icc_finalize_tag(mut tags, tag_offset, tag_size)
-        tag_offset = fin.0
-        tag_size = fin.1
-        icc_add_tag(mut tagtable, mut offsets, "B2A0", tag_offset, tag_size)
+        icc_add_ab_tags(mut tags, mut tagtable, mut offsets, mut tag_offset, mut tag_size)
     } else if can_tone_map {
         icc_lut_hdr(mut tags, c)?
-        let fin = icc_finalize_tag(mut tags, tag_offset, tag_size)
-        tag_offset = fin.0
-        tag_size = fin.1
-        icc_add_tag(mut tagtable, mut offsets, "A2B0", tag_offset, tag_size)
-        icc_lut_noop_btoa(mut tags)
-        let fin = icc_finalize_tag(mut tags, tag_offset, tag_size)
-        tag_offset = fin.0
-        tag_size = fin.1
-        icc_add_tag(mut tagtable, mut offsets, "B2A0", tag_offset, tag_size)
+        icc_add_ab_tags(mut tags, mut tagtable, mut offsets, mut tag_offset, mut tag_size)
     } else {
         if c.tf.have_gamma {
             let gamma: f32 = 1.0f32 / c.tf.gamma_value()
