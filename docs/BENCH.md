@@ -300,6 +300,26 @@ dithering between two levels), not a blxl-only difference.
 - Example with the reference used for both sides just to exercise the path:
   `./bin/bench --tiny --cjxl-tiny ~/Projects/.reference/libjxl-tiny/build/encoder/cjxl_tiny --runs 1 --warmup 0`.
 
+### `--tiny` measured (`14caac4`)
+
+Default synthetic PFM (`./bin/bench --tiny --runs 1 --warmup 0`):
+
+```
+encoder              mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs blxl  rss mean (MiB)   rss max (MiB)  size (bytes)       bpp    size vs blxl
+cjxl_tiny (Blood)         2.59        0.00        2.59        2.59        2.59          18.999           1.00x            4.04            4.04          2843     0.463           1.00x
+libjxl (cjxl_tiny)        5.06        0.00        5.06        5.06        5.06           9.706           0.51x            5.51            5.51          2458     0.400           0.86x
+```
+
+Real photo PFM (`/usr/sbin/djxl testdata/corpus/jxl/photographic/zoltan_tasi_unsplash.jxl
+/tmp/zoltan.pfm`, 896x1080, 11,612,176 B PFM; `./bin/bench --tiny /tmp/zoltan.pfm --runs 3
+--warmup 1`):
+
+```
+encoder              mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs blxl  rss mean (MiB)   rss max (MiB)  size (bytes)       bpp    size vs blxl
+cjxl_tiny (Blood)        25.64        1.83       24.11       27.67       25.15          37.738           1.00x           24.76           25.16        323600     2.675           1.00x
+libjxl (cjxl_tiny)       41.23        0.69       40.50       41.86       41.32          23.472           0.62x           26.31           26.36        242408     2.004           0.75x
+```
+
 ## Transcode: `--transcode`
 
 ```sh
@@ -312,6 +332,22 @@ Runs `./bin/jxltran IN OUT.jxl --container=no` against the reference
 hyperfine, printing mean/stddev/min/max/median ms, MP/s, speed ratio vs ours, and peak
 RSS (mean/max MiB). If either binary is missing it prints
 `skipped: jxltran not found: <path>` (or `reference jxltran`) and exits 0.
+
+### `--transcode` measured (`4077ea4`, before the speed optimization pass)
+
+```
+$ ./bin/bench --transcode testdata/gradient_lossless.jxl --runs 5 --warmup 2
+mode: transcode (--container=no), runs: 5, warmup: 2, tool: hyperfine 2.0.0
+tool                 mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs ours  rss mean (MiB)   rss max (MiB)
+jxltran (Blood)           1.84        0.35        1.52        2.35        1.71           1.672           1.00x            3.90            4.02
+reference jxltran         1.03        0.17        0.80        1.21        0.98           2.978           1.78x            4.67            4.78
+
+$ ./bin/bench --transcode testdata/corpus/jxl/conformance/bench_oriented_brg.jxl --runs 5 --warmup 2
+mode: transcode (--container=no), runs: 5, warmup: 2, tool: hyperfine 2.0.0
+tool                 mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs ours  rss mean (MiB)   rss max (MiB)
+jxltran (Blood)           2.40        0.12        2.22        2.50        2.46         126.330           1.00x            3.94            4.03
+reference jxltran         1.45        0.35        1.14        2.04        1.38         209.455           1.66x            5.00            5.09
+```
 
 ## Tests
 

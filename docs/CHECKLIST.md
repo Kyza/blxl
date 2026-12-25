@@ -105,7 +105,13 @@ than `jxl_cli`'s.
 - [ ] JPEG reconstruction / lossless JPEG transcode (`jbrd` / `--output_format=jpg`)
 - [ ] Output downsampling (`djxl --downsampling`, decoder `downsampling_shift`)
 - [ ] Incremental / progressive decoder API
-- [ ] Official conformance suite (`libjxl/conformance` testcases) run and recorded
+- [x] Official conformance suite (`libjxl/conformance` testcases) run and recorded —
+      `./bin/bench --conformance` over `main_level5.txt` (24 cases): 10 PASS, 10 FAIL,
+      4 SKIP (no `ref.png`), exit 1; full table and per-case numbers in `docs/BENCH.md`
+      (`## Conformance report: --conformance`). All 10 FAILs are `ref.png` 8-bit
+      quantization/dithering: libjxl `djxl` gives the same `max_abs`/`rmse` to 6 decimals on
+      every compared case, and `mul_no_extra_channels` matches its `reference_image.npy`
+      exactly (max abs error 0.0)
 - [ ] Remaining 7 files outside 6.1e-5 (see table above; all decode with correct shape)
 
 ### Decoder bugs found against `djxl` — fixed
