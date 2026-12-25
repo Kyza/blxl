@@ -2,8 +2,9 @@
 
 `bench/` is the benchmark harness for the blxl workspace. It compares the Blood
 implementations (`./bin/blxl`, `./bin/cjxl`, `./bin/djxl`, `./bin/jxltran`,
-`./bin/cjxl_tiny`) with the C++ and Rust references and measures binary size,
-speed, peak RSS and conformance.
+`./bin/cjxl_tiny`) with the reference implementations (libjxl C++ `djxl`/`cjxl`,
+jxl-rs `jxl_cli`, jxl-oxide, jxlatte, j40 and libjxl `fast_lossless`) and measures
+binary size, speed, peak RSS and conformance.
 
 ## Build
 
@@ -25,8 +26,8 @@ Run `bench` from the repository root so `testdata/corpus.json` and the relative
 
 | Mode | Purpose |
 |---|---|
-| `bench FILE.jxl` | Hyperfine decode comparison: blxl vs djxl vs jxl_cli (threads 1 and/or max), with mean/stddev/min/max/median ms, MP/s, speed ratio vs blxl, peak RSS |
-| `bench --encode FILE` | Hyperfine encode comparison: `./bin/cjxl` vs libjxl `cjxl` at `-d 0`, with output size, bpp and size ratio |
+| `bench FILE.jxl` | Hyperfine decode comparison: blxl, djxl, jxl_cli, jxl-oxide, jxlatte and j40 (threads 1 and/or max), with mean/stddev/min/max/median ms, MP/s, speed ratio vs blxl, peak RSS |
+| `bench --encode FILE` | Hyperfine encode comparison: `./bin/cjxl`, libjxl `cjxl` and libjxl `fast_lossless` at lossless, with output size, bpp and size ratio |
 | `bench DIR` / `bench --corpus [DIR] [--runs N]` | In-process blxl-only decode timing of every `.jxl` file under `DIR` |
 | `bench --sizes` | Binary-size table (bytes, KiB, ratios vs references, totals) |
 | `bench --site-json OUT` | Write the showcase site's `bench.json` export (schema `blxl-site-bench-v1`: real-image decode/encode rows, full corpus, tiny, transcode, sizes, conformance) |
@@ -52,7 +53,12 @@ and the repository README.
 | `--our-djxl PATH` | `./bin/djxl` | Our decoder |
 | `--cjxl PATH` | `cjxl` (sizes: `/usr/sbin/cjxl`, then PATH) | libjxl encoder |
 | `--djxl PATH` | `djxl` (sizes: `/usr/sbin/djxl`, then PATH) | libjxl decoder |
-| `--jxl-cli PATH` | `jxl_cli` (sizes: `~/Projects/.reference/jxl-rs/target/release/jxl_cli`, then PATH) | jxl-rs CLI |
+| `--jxl-cli PATH` | `jxl_cli` (resolved default: `~/Projects/.reference/jxl-rs/target/release/jxl_cli`, then PATH; sizes: same path, then PATH) | jxl-rs CLI |
+| `--jxl-oxide PATH` | `~/Projects/.reference/jxl-oxide/bin/jxl-oxide`, then `jxl-oxide` on PATH | jxl-oxide (Rust) decoder |
+| `--jxlatte PATH` | `~/Projects/.reference/jxlatte/jxlatte.jar` | jxlatte (Java) decoder jar |
+| `--j40 PATH` | `~/Projects/.reference/j40/dj40`, then `dj40` on PATH | j40 (C) decoder (experimental) |
+| `--fast-lossless PATH` | `~/Projects/.reference/fast_lossless/fast_lossless`, then `fast_lossless` on PATH | libjxl `fast_lossless` encoder |
+| `--java PATH` | `/home/kyza/.local/opt/jdk-21.0.13.1+2/bin/java`, then `java` on PATH | Java runtime for jxlatte |
 | `--jxltran PATH` | `./bin/jxltran` | Our jxltran |
 | `--ref-jxltran PATH` | `~/Projects/.reference/jxltran/build/jxltran` | Reference jxltran |
 | `--cjxl-tiny PATH` | `./bin/cjxl_tiny` | Our cjxl_tiny |
@@ -62,6 +68,97 @@ and the repository README.
 | `--depth D` | `1.0` | cjxl_tiny `-d` value |
 | `--corpus DIR` | manifest `cache_dir` (`testdata/corpus`) | Corpus cache root used by `--all` |
 | `--all-cases` | off | `--conformance` iterates every testcase directory instead of `main_level5.txt` |
+
+## Extra reference implementations
+
+The decode matrix runs six decoders as whole processes; the extra ones are:
+
+| Row name | Label | Threads 1 command | Threads max command | Output |
+|---|---|---|---|---|
+| `jxl_oxide` | `jxl-oxide (Rust)` | `<jxl-oxide> -j 1 -f npy -o OUT.npy IN.jxl` | `<jxl-oxide> -f npy -o OUT.npy IN.jxl` | float32 `.npy` |
+| `jxlatte` | `jxlatte (Java)` | `<java> -jar <jxlatte.jar> --threads=1 --format=pfm IN.jxl OUT.pfm` | `<java> -jar <jxlatte.jar> --threads=0 --format=pfm IN.jxl OUT.pfm` | `.pfm` |
+| `j40` | `j40 (C)` | `<dj40> IN.jxl OUT.png` | `<dj40> IN.jxl OUT.png` (no thread flag) | RGBA `.png` |
+
+The encode matrix adds `fast_lossless` (label `libjxl (fast_lossless)`) with
+`<fast_lossless> IN.png OUT.jxl 2 1 1` for threads 1 and
+`<fast_lossless> IN.png OUT.jxl 2 1 0` for threads max (effort 2, 1 repetition,
+threads 1 or auto).
+
+Caveats:
+
+- **jxl-oxide** (0.12.6) writes float32 numpy output with `-f npy`; it is a pure Rust
+  decoder. Its `-j 1` is the matched single-thread switch; omitting `-j` uses its default
+  thread count.
+- **jxlatte** (0.1.0) is pure Java: timings include JVM startup and its PFM output. The
+  jar is not executed directly — `--java` selects the JVM (`--threads=1` matched,
+  `--threads=0` auto).
+- **j40** (`dj40`) is an experimental single-header C decoder from 2022. It has no
+  thread flag, writes RGBA PNG, and fails on many inputs (for example
+  `testdata/jxl-rs/with_preview.jxl` exits 1 with
+  `Error: Unimplemented feature encountered during j40_next_frame`). The harness uses
+  hyperfine's `--ignore-failure` and treats any non-zero exit code as a missing row, so a
+  j40 failure yields a null cell / skipped note instead of aborting the other decoders.
+- **fast_lossless** (`tools/fast_lossless` from libjxl) is lossless-only: input is PNG,
+  output is a `.jxl` codestream that blxl decodes. The extra args are effort, repetitions
+  and thread count (`2 1 1` / `2 1 0`).
+- Missing optional references print `note: <tool> not found: <path> (skipped)` and are
+  omitted; only a missing `blxl` makes the decode comparison fail.
+
+### Measured verification runs (2026-12-25, 24-thread machine, hyperfine 2.0.0)
+
+```text
+$ ./bin/bench testdata/gradient_lossless.jxl --runs 2 --warmup 1 --threads both
+file: testdata/gradient_lossless.jxl
+image: 64x48 (0.00 MP), runs: 2, warmup: 1, tool: hyperfine 2.0.0
+threads: 1 (matched)
+decoder              mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs blxl  rss mean (MiB)   rss max (MiB)
+blxl (Blood)              1.19        0.09        1.12        1.25        1.19           2.583           1.00x            5.06            5.06
+libjxl (djxl)             2.98        0.16        2.87        3.09        2.98           1.030           0.40x            9.11            9.20
+jxl-rs (jxl_cli)          1.45        0.04        1.41        1.48        1.45           2.125           0.82x            5.94            5.97
+jxl-oxide (Rust)          2.10        0.23        1.94        2.26        2.10           1.463           0.57x           12.33           12.55
+jxlatte (Java)          106.49        1.37      105.52      107.46      106.49           0.029           0.01x           66.05           66.35
+j40 (C)                   0.94        0.00        0.94        0.94        0.94           3.267           1.27x            3.87            3.89
+
+threads: max (machine default)
+decoder              mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs blxl  rss mean (MiB)   rss max (MiB)
+blxl (Blood)              1.13        0.01        1.12        1.13        1.13           2.725           1.00x            4.92            4.98
+libjxl (djxl)             4.08        0.40        3.80        4.37        4.08           0.752           0.28x            9.62            9.71
+jxl-rs (jxl_cli)          2.03        0.04        2.01        2.06        2.03           1.511           0.55x            6.07            6.10
+jxl-oxide (Rust)          3.18        0.23        3.01        3.34        3.18           0.967           0.35x           16.33           16.34
+jxlatte (Java)          106.67        0.52      106.30      107.04      106.67           0.029           0.01x           65.51           65.89
+j40 (C)                   1.06        0.04        1.04        1.09        1.06           2.891           1.06x            3.89            3.94
+```
+
+```text
+$ ./bin/bench testdata/jxl-rs/with_preview.jxl --runs 1 --warmup 0 --threads 1
+file: testdata/jxl-rs/with_preview.jxl
+image: 64x64 (0.00 MP), runs: 1, warmup: 0, tool: hyperfine 2.0.0
+threads: 1 (matched)
+decoder              mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs blxl  rss mean (MiB)   rss max (MiB)
+blxl (Blood)              1.02        0.00        1.02        1.02        1.02           4.013           1.00x            5.06            5.06
+libjxl (djxl)             3.07        0.00        3.07        3.07        3.07           1.333           0.33x            9.91            9.91
+jxl-rs (jxl_cli)          1.41        0.00        1.41        1.41        1.41           2.898           0.72x            6.65            6.65
+note: jxl-oxide (Rust) failed on this file (skipped)
+note: jxlatte (Java) failed on this file (skipped)
+note: j40 (C) failed on this file (skipped)
+```
+
+```text
+$ ./bin/bench --encode testdata/corpus/gb82/flowers-lossless.png --runs 2 --warmup 1 --threads both
+file: testdata/corpus/gb82/flowers-lossless.png
+mode: encode (modular lossless, -d 0), runs: 2, warmup: 1, tool: hyperfine 2.0.0
+threads: 1 (matched)
+encoder              mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs blxl  rss mean (MiB)   rss max (MiB)  size (bytes)       bpp    size vs blxl
+blxl (Blood)             72.85        0.23       72.69       73.01       72.85           4.554           1.00x           32.20           32.44        470913    11.355           1.00x
+libjxl (cjxl)           320.70        8.72      314.53      326.87      320.70           1.035           0.23x           27.06           27.12        445655    10.746           0.95x
+libjxl (fast_lossless)     11.28        0.20       11.14       11.42       11.28          29.403           6.46x            7.23            7.30        542763    13.087           1.15x
+
+threads: max (machine default)
+encoder              mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs blxl  rss mean (MiB)   rss max (MiB)  size (bytes)       bpp    size vs blxl
+blxl (Blood)             72.55        0.92       71.90       73.20       72.55           4.573           1.00x           32.87           33.27        470913    11.355           1.00x
+libjxl (cjxl)            94.71        1.50       93.65       95.77       94.71           3.503           0.77x           41.86           42.84        445655    10.746           0.95x
+libjxl (fast_lossless)      9.05        0.17        8.92        9.17        9.05          36.669           8.02x            6.87            6.87        542763    13.087           1.15x
+```
 
 ## Binary sizes: `--sizes`
 
@@ -78,28 +175,39 @@ known absolute path is missing. Missing binaries are listed with `-` and a
     --jxltran ./bin/jxltran --cjxl-tiny ./bin/cjxl_tiny --json sizes.json
 ```
 
-Measured on 2026-12-24 on merged trunk with `jxltran` and `cjxl_tiny` built:
+Measured on 2026-12-25 in the subagent worktree with `blxl` and `cjxl` built (the other
+`./bin` artifacts were not built there, so they show `-`):
 
-```
+```text
+$ ./bin/bench --sizes
 binary sizes (bytes, KiB = bytes / 1024, ratio = ours / reference)
 binary                 bytes           KiB       ratio  reference         path
-blxl                 3233512       3157.73       8.91x  ref djxl          ./bin/blxl
-djxl                 1653032       1614.29       4.56x  ref djxl          ./bin/djxl
-cjxl                  826984        807.60       3.99x  ref cjxl           ./bin/cjxl
-jxltran              1402728       1370.00       1.42x  ref jxltran       ./bin/jxltran
-cjxl_tiny             582056        568.41       1.88x  ref cjxl_tiny     ./bin/cjxl_tiny
-codec.wasm           1200689       1172.55           -  -                 ./bin/codec.wasm
+blxl                 3375464       3296.35           -  -                 ./bin/blxl
+djxl                       -             -           -  ref djxl          ./bin/djxl
+cjxl                  930344        908.54       4.49x  ref cjxl           ./bin/cjxl
+jxltran                    -             -           -  ref jxltran       ./bin/jxltran
+cjxl_tiny                  -             -           -  ref cjxl_tiny     ./bin/cjxl_tiny
+codec.wasm                 -             -           -  -                 ./bin/codec.wasm
 ref djxl              362768        354.27           -  -                 /usr/sbin/djxl
 ref cjxl              207104        202.25           -  -                 /usr/sbin/cjxl
 ref jxltran           986664        963.54           -  -                 /home/kyza/Projects/.reference/jxltran/build/jxltran
 ref cjxl_tiny         309792        302.53           -  -                 /home/kyza/Projects/.reference/libjxl-tiny/build/encoder/cjxl_tiny
 jxl_cli             80877936      78982.36           -  -                 /home/kyza/Projects/.reference/jxl-rs/target/release/jxl_cli
-totals: ours 6 binaries 8899001 bytes (8690.43 KiB) | references 4 binaries 1866328 bytes (1822.59 KiB) | ratio 4.77x | jxl_cli 80877936 bytes (78982.36 KiB)
+jxl-oxide            7912472       7727.02           -  -                 /home/kyza/Projects/.reference/jxl-oxide/bin/jxl-oxide
+jxlatte              1472107       1437.60           -  -                 /home/kyza/Projects/.reference/jxlatte/jxlatte.jar
+dj40                  340360        332.38           -  -                 /home/kyza/Projects/.reference/j40/dj40
+fast_lossless        2229088       2176.84           -  -                 /home/kyza/Projects/.reference/fast_lossless/fast_lossless
+totals: ours 2 binaries 4305808 bytes (4204.89 KiB) | references 8 binaries 13820355 bytes (13496.44 KiB) | ratio 0.31x | jxl_cli 80877936 bytes (78982.36 KiB)
+note: djxl not found: ./bin/djxl (skipped)
+note: jxltran not found: ./bin/jxltran (skipped)
+note: cjxl_tiny not found: ./bin/cjxl_tiny (skipped)
+note: codec.wasm not found: ./bin/codec.wasm (skipped)
 ```
 
 The totals line counts every present `ours` row (including `codec.wasm`), every
 present reference row with a counterpart (everything except `jxl_cli`), and reports
-`jxl_cli` separately. `--json OUT` writes
+`jxl_cli` separately. The four new reference entries are `jxl-oxide`, `jxlatte`, `dj40` and
+`fast_lossless` (all `kind: "reference"`), so they add to the reference totals. `--json OUT` writes
 `{"binaries": [{"name","kind","path","bytes","kib","reference","ratio"}, ...], "totals": {...}}`.
 
 ## Showcase site export: `--site-json OUT`
@@ -114,20 +222,48 @@ Writes the `blxl-site-bench-v1` JSON document that `site/site.js` fetches at run
 `corpus_runs`, `corpus_warmup`, `tools`, `decode`, `corpus`, `encode`, `tiny`, `transcode`,
 `sizes`, `conformance`.
 
+- `tools`: resolved paths for `blxl`, `djxl`, `jxl_cli`, `jxl_oxide`, `jxlatte`, `j40`, `cjxl`,
+  `cjxl_ref`, `fast_lossless`, `cjxl_tiny`, `cjxl_tiny_ref`, `jxltran`, `jxltran_ref`,
+  `codec_wasm`, `hyperfine` and `java`. Missing optional tools resolve to their default path and
+  produce null cells, never a failed export.
 - `decode`: 10 real corpus files (all 4 photographic `.jxl` plus 6 feature/edge corpus files) at
-  threads `1` and `max`, with blxl/djxl/jxl_cli means and a per-row `winner`.
-- `corpus`: all 184 `.jxl` files under `testdata/corpus/jxl` (dimensions, bytes, per-tool mean ms,
-  `winner`).
-- `encode`: 4 real gb82/gb82-sc PNGs at threads `1` and `max`, blxl vs cjxl, output bytes,
-  `winner`.
+  threads `1` and `max`, with `blxl`, `djxl`, `jxl_cli`, `jxl_oxide`, `jxlatte` and `j40` means,
+  `commands` for all six and a per-row `winner`. A tool that cannot decode a file (for example
+  `j40`) gets a `null` object for that tool while the other tools stay intact.
+- `corpus`: all 184 `.jxl` files under `testdata/corpus/jxl` (dimensions, bytes, per-tool mean ms
+  for all six decoders, `winner`).
+- `encode`: 4 real gb82/gb82-sc PNGs at threads `1` and `max`, `blxl` vs `cjxl` vs
+  `fast_lossless`, output bytes, `winner`.
 - `tiny`: default PFM comparison of `./bin/cjxl_tiny` vs reference `cjxl_tiny`.
 - `transcode`: `photographic/zoltan_tasi_unsplash.jxl` through `./bin/jxltran` vs reference
   `jxltran`.
-- `sizes`: same rows/totals as `--sizes`; `conformance`: same summary/cases as `--conformance`.
+- `sizes`: same rows/totals as `--sizes` (including the four new reference entries);
+  `conformance`: same summary/cases as `--conformance`.
 
-Measured on merged trunk `aabd54f` (7m25s, exit 0):
-`./bin/bench --site-json site/bench.json --runs 20 --warmup 3 --threads both` →
-`wrote site export: site/bench.json` (117,951 B).
+Measured on 2026-12-25 in the worktree (exit 0, 962,037 ms, file 139,472 B):
+
+```text
+$ ./bin/bench --site-json /home/kyza/.hermes/profiles/coder/cache/scratch/bench_extra.json --runs 1 --warmup 0 --threads 1
+exit 0
+elapsed_ms 962037
+wrote site export: /home/kyza/.hermes/profiles/coder/cache/scratch/bench_extra.json
+```
+
+Python shape verification of that file (all existing keys intact, new keys present):
+
+```text
+schema: blxl-site-bench-v1
+tools new: {'jxl_oxide': '/home/kyza/Projects/.reference/jxl-oxide/bin/jxl-oxide', 'jxlatte': '/home/kyza/Projects/.reference/jxlatte/jxlatte.jar', 'j40': '/home/kyza/Projects/.reference/j40/dj40', 'fast_lossless': '/home/kyza/Projects/.reference/fast_lossless/fast_lossless', 'java': '/home/kyza/.local/opt/jdk-21.0.13.1+2/bin/java'}
+decode rows: 10
+decode keys: ['blxl', 'commands', 'djxl', 'j40', 'jxl_cli', 'jxl_oxide', 'jxlatte', 'winner']
+corpus rows: 184
+corpus keys: ['blxl', 'bytes', 'djxl', 'height', 'j40', 'jxl_cli', 'jxl_oxide', 'jxlatte', 'name', 'path', 'suite', 'width', 'winner']
+corpus non-null counts: {'blxl': 184, 'djxl': 184, 'jxl_cli': 184, 'jxl_oxide': 183, 'jxlatte': 166, 'j40': 24}
+encode rows: 4
+encode keys: ['blxl', 'cjxl', 'commands', 'fast_lossless', 'winner']
+encode non-null: {'blxl': 4, 'cjxl': 4, 'fast_lossless': 4}
+sizes binaries: ['blxl', 'djxl', 'cjxl', 'jxltran', 'cjxl_tiny', 'codec.wasm', 'ref djxl', 'ref cjxl', 'ref jxltran', 'ref cjxl_tiny', 'jxl_cli', 'jxl-oxide', 'jxlatte', 'dj40', 'fast_lossless']
+```
 
 
 ## One-command suite: `--all`
@@ -385,14 +521,21 @@ reference jxltran         1.01        0.09        0.93        1.13        0.99  
 ## Tests
 
 ```sh
-blood test bench       # native engine; all 50 tests
+blood test bench       # native engine; all 62 tests
 ```
 
 - `bench/bench_tests.blood` covers the pure helpers: size formatting/ratios/totals,
-  sizes JSON, the combined `--all` JSON report, all argument parsing and error messages,
-  conformance case-list/limits/comparison (8-bit, 16-bit, clamping, extra channels,
-  channel mismatch, PASS/FAIL rows, dump JSON and summary), PFM header parsing and
-  sample generation, and tiny/transcode command lines.
+  sizes JSON (including the four new reference entries and totals), the combined `--all` JSON
+  report, all argument parsing and error messages (including `--jxl-oxide`, `--jxlatte`,
+  `--j40`, `--fast-lossless` and `--java`), conformance case-list/limits/comparison (8-bit,
+  16-bit, clamping, extra channels, channel mismatch, PASS/FAIL rows, dump JSON and summary),
+  PFM header parsing and sample generation, tiny/transcode command lines, the six-decoder and
+  three-encoder row builders (`build_rows`/`build_encode_rows`), the new command builders
+  (`jxl_oxide_command`, `jxlatte_command`, `j40_command`, `encode_fast_lossless_command`) and
+  the multi-tool `winner_of` selection.
+- Missing optional tools are skipped with a `note:` line (decode/encode) or a null cell
+  (site export); a tool that exits non-zero on a file is dropped by hyperfine's
+  `--ignore-failure` exit-code filtering, not by aborting the row.
 - `bench/bench_crip_tests.blood` uses [crip](https://github.com/drj613/crip) v0.6.0
   (`test_deps` in `bench/package.blood`) to fault-inject Blood's sys services on the
   harness's own calls: `benchmark_temp_dir` and `expand_home` under `EnvRival`,

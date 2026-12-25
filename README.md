@@ -140,13 +140,14 @@ for suites, licenses, checksums and CI caching.
 
 ## Benchmarks
 
-`bench/` compares the Blood decoder (`blxl`) with libjxl v0.13.0 (`djxl`) and jxl-rs
-(`jxl_cli`) through [hyperfine](https://github.com/sharkdp/hyperfine) (`sudo pacman -S hyperfine`).
-All three decoders run as whole processes (`hyperfine --shell=default`, warmup + repeated runs),
-reading the same input file and writing float32 `.npy` output, so process startup and file I/O
-are included for every tool.
+`bench/` compares the Blood decoder (`blxl`) with libjxl v0.13.0 (`djxl`), jxl-rs
+(`jxl_cli`), jxl-oxide 0.12.6 (`jxl_oxide`), jxlatte 0.1.0 (`jxlatte`) and j40 (`j40`)
+through [hyperfine](https://github.com/sharkdp/hyperfine) (`sudo pacman -S hyperfine`).
+Every decoder runs as a whole process (`hyperfine --shell=default`, warmup + repeated runs),
+reading the same input file and writing its own output (float32 `.npy` for blxl/djxl/jxl_cli/jxl-oxide,
+`.pfm` for jxlatte, `.png` for j40), so process startup and file I/O are included for every tool.
 
-The default comparison runs the same three decoders twice — once matched at one thread
+The default comparison runs the same decoders twice — once matched at one thread
 (`--threads 1`) and once with each tool's machine default (`--threads max`) — and prints one
 headed block per thread mode.
 
@@ -154,17 +155,30 @@ headed block per thread mode.
 blood build bench.main -o ./bin/bench
 blood build blxl.main -o ./bin/blxl
 ./bin/bench FILE.jxl [--runs N] [--warmup N] [--threads 1|max|both]
-                       [--blxl PATH] [--djxl PATH] [--jxl-cli PATH] [--hyperfine PATH]
+                       [--blxl PATH] [--djxl PATH] [--jxl-cli PATH] [--jxl-oxide PATH]
+                       [--jxlatte PATH] [--j40 PATH] [--java PATH] [--hyperfine PATH]
 ```
 
 - `--runs N` defaults to `10`; `--warmup N` defaults to `3`; `--reps N` is an alias for `--runs`.
 - `--threads both` (default) benchmarks both modes; `--threads 1` or `--threads max` runs one.
-- `--threads 1` matches all three decoders at one thread: `BLOOD_THREADS=1 blxl decode IN OUT.npy`,
-  `djxl --num_threads=1 IN OUT.npy`, and `jxl_cli --num-threads 1 IN OUT.npy`.
-- `--threads max` omits the thread overrides so each tool uses its machine default:
-  `blxl decode IN OUT.npy`, `djxl IN OUT.npy`, and `jxl_cli IN OUT.npy`.
-- Defaults for the binaries are `--blxl ./bin/blxl`, `--djxl djxl`, `--jxl-cli jxl_cli`,
+- `--threads 1` matches decoders at one thread: `BLOOD_THREADS=1 blxl decode IN OUT.npy`,
+  `djxl --num_threads=1 IN OUT.npy`, `jxl_cli --num-threads 1 IN OUT.npy`,
+  `jxl-oxide -j 1 -f npy -o OUT.npy IN`, `java -jar jxlatte.jar --threads=1 --format=pfm IN OUT.pfm`,
+  and `dj40 IN OUT.png` (j40 has no thread flag).
+- `--threads max` omits the thread overrides: `blxl decode IN OUT.npy`, `djxl IN OUT.npy`,
+  `jxl_cli IN OUT.npy`, `jxl-oxide -f npy -o OUT.npy IN`,
+  `java -jar jxlatte.jar --threads=0 --format=pfm IN OUT.pfm` and `dj40 IN OUT.png`.
+- Defaults: `--blxl ./bin/blxl`, `--djxl djxl`, `--jxl-cli` resolves
+  `~/Projects/.reference/jxl-rs/target/release/jxl_cli` then PATH,
+  `--jxl-oxide ~/Projects/.reference/jxl-oxide/bin/jxl-oxide`,
+  `--jxlatte ~/Projects/.reference/jxlatte/jxlatte.jar`,
+  `--j40 ~/Projects/.reference/j40/dj40`,
+  `--java /home/kyza/.local/opt/jdk-21.0.13.1+2/bin/java` (or `java` on PATH),
   `--hyperfine hyperfine`.
+- Missing optional references print `note: <tool> not found: <path> (skipped)` and are omitted;
+  only a missing `blxl` makes decode fail. A tool that exits non-zero on a file (for example j40
+  on `with_preview.jxl`) is dropped by hyperfine's `--ignore-failure` exit-code filtering while
+  the other decoders keep their rows.
 - Other modes: `bench --encode FILE`, `bench --corpus [DIR]`, `bench --sizes`, `bench
   --conformance [DIR] [--json OUT]`, `bench --tiny [PFM]`, `bench --transcode FILE`, `bench
   --all [--json OUT]` (the one-command suite, auto-fetching the pinned corpus), and `bench
@@ -177,6 +191,12 @@ blood build blxl.main -o ./bin/blxl
 - The table reports hyperfine's `summary.time_wall_clock` mean/stddev/min/max/median in ms,
   speed in MP/s (`width*height/1e6 / mean_seconds`), and ratio vs blxl (`tool speed / blxl
   speed` in the same thread block; greater than 1 means faster than blxl).
+- Measured on `testdata/gradient_lossless.jxl` (hyperfine 2.0.0, `--runs 2 --warmup 1
+  --threads both`): blxl 1.19 ms, djxl 2.98 ms, jxl_cli 1.45 ms, jxl-oxide 2.10 ms,
+  jxlatte 106.49 ms (JVM startup), j40 0.94 ms at `threads: 1`; blxl 1.13 ms, djxl 4.08 ms,
+  jxl_cli 2.03 ms, jxl-oxide 3.18 ms, jxlatte 106.67 ms, j40 1.06 ms at `threads: max`.
+  On `with_preview.jxl`, jxl-oxide/jxlatte/j40 fail and are reported as skipped while blxl,
+  djxl and jxl_cli keep their rows. Full outputs: [docs/BENCH.md](docs/BENCH.md).
 - Peak memory is reported from the same hyperfine run: hyperfine 2.0.0's
   `summary.memory_peak_resident` (unit byte) is parsed from the same JSON into `rss mean (MiB)`
   and `rss max (MiB)` columns, converted with `bytes / 1048576` and printed with two decimals.
@@ -196,12 +216,18 @@ decoder              mean (ms)      stddev         min         max      median  
 blxl (Blood)              ...
 libjxl (djxl)             ...
 jxl-rs (jxl_cli)          ...
+jxl-oxide (Rust)          ...
+jxlatte (Java)            ...
+j40 (C)                    ...
 
 threads: max (machine default)
 decoder              mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs blxl  rss mean (MiB)   rss max (MiB)
 blxl (Blood)              ...
 libjxl (djxl)             ...
 jxl-rs (jxl_cli)          ...
+jxl-oxide (Rust)          ...
+jxlatte (Java)            ...
+j40 (C)                    ...
 ```
 
 Measured with hyperfine 2.0.0 on 2026-12-24 on this 24-thread machine (`runs: 20, warmup: 3`,
@@ -240,30 +266,34 @@ Blood decoder only, in-process, and prints a per-file line plus a summary; on 18
 ### Encode benchmarks
 
 `./bin/bench --encode FILE` compares the Blood encoder (`./bin/cjxl`) against libjxl's `cjxl`
-v0.13.0 on the same PNG/PNM input, both whole processes writing `-d 0` (modular lossless)
-output:
+v0.13.0 and libjxl's `fast_lossless` on the same PNG/PNM input; all three run as whole
+processes writing lossless output (`-d 0` for blxl/cjxl, effort 2 / 1 repetition for
+`fast_lossless`):
 
 ```sh
 blood build cjxl.main -o ./bin/cjxl
 blood build bench.main -o ./bin/bench
 ./bin/bench --encode FILE [--runs N] [--warmup N] [--threads 1|max|both]
-                           [--blxl PATH] [--cjxl PATH] [--hyperfine PATH]
+                           [--blxl PATH] [--cjxl PATH] [--fast-lossless PATH] [--hyperfine PATH]
 ```
 
 - `--runs N` defaults to `10`; `--warmup N` defaults to `3`; `--reps N` is an alias for `--runs`.
 - `--threads both` (default) benchmarks both modes; `--threads 1` or `--threads max` runs one.
 - `--threads 1` (matched single thread): blxl `BLOOD_THREADS=1 ./bin/cjxl IN OUT.jxl -d 0`
   (the modular encoder is multi-threaded since `9082081`; `BLOOD_THREADS=1` forces one
-  worker) vs libjxl `cjxl --num_threads=0 IN OUT.jxl -d 0`.
+  worker) vs libjxl `cjxl --num_threads=0 IN OUT.jxl -d 0` vs
+  `fast_lossless IN OUT.jxl 2 1 1`.
 - `--threads max` (machine default): blxl `./bin/cjxl IN OUT.jxl -d 0` vs libjxl
-  `cjxl IN OUT.jxl -d 0` (no thread override).
-- Defaults for the binaries are `--blxl ./bin/cjxl`, `--cjxl cjxl`,
-  `--hyperfine hyperfine`. Each tool and thread mode writes its own output file
-  (`blxl_bench_<pid>_<1|max>_enc_<ours|cjxl>.jxl`) and hyperfine JSON
+  `cjxl IN OUT.jxl -d 0` (no thread override) vs `fast_lossless IN OUT.jxl 2 1 0`.
+- Defaults: `--blxl ./bin/cjxl`, `--cjxl cjxl`,
+  `--fast-lossless ~/Projects/.reference/fast_lossless/fast_lossless` (or `fast_lossless` on
+  PATH), `--hyperfine hyperfine`. Each tool and thread mode writes its own output file
+  (`blxl_bench_<pid>_<1|max>_enc_<ours|cjxl|fast_lossless>.jxl`) and hyperfine JSON
   (`blxl_bench_<pid>_<1|max>_enc.json`) in the temporary benchmark directory.
-- Error handling and the timing statistics match the decode mode: a missing encoder is
-  reported as `error: ... not found: <path>` and excluded; if neither remains the command
-  exits 1. Hyperfine errors and nonzero exits are printed and the command exits 1.
+- Missing `fast_lossless` prints `note: fast_lossless not found: <path> (skipped)` and is
+  skipped; a missing blxl/cjxl keeps the existing `error:` behavior.
+- Error handling and the timing statistics match the decode mode: missing encoders are
+  reported and excluded; if neither blxl nor cjxl remains the command exits 1.
 - The table reports hyperfine's `summary.time_wall_clock` mean/stddev/min/max/median in ms,
   speed in MP/s (`width*height/1e6 / mean_seconds`), speed ratio vs blxl (greater than 1
   means faster than blxl), peak RSS in MiB from `summary.memory_peak_resident` (mean and
@@ -283,6 +313,13 @@ libjxl (cjxl)             ...
 
 Measured with hyperfine 2.0.0 on 2026-12-24 on this 24-thread machine (`runs: 10,
 warmup: 3`, default `--threads both`, `--cjxl cjxl` at libjxl v0.13.0):
+
+Extra `fast_lossless` verification on 2026-12-25 with
+`./bin/bench --encode testdata/corpus/gb82/flowers-lossless.png --runs 2 --warmup 1 --threads both`
+(three encoder rows): threads 1 — blxl 72.85 ms / 470,913 B, cjxl 320.70 ms / 445,655 B,
+fast_lossless 11.28 ms / 542,763 B; threads max — blxl 72.55 ms / 470,913 B, cjxl
+94.71 ms / 445,655 B, fast_lossless 9.05 ms / 542,763 B. `fast_lossless` is lossless-only
+(attempt 2, 1 repetition, thread arg 1 or 0).
 
 Note: the modular encoder became multi-threaded in `9082081`; the `threads: max` blxl
 rows below were measured before that change. Outputs are byte-identical between
@@ -381,9 +418,11 @@ original image with the decoded/round-tripped output for the samples and uploads
 image fills the full width of the right-hand column.
 
 The benchmarks section reads `site/bench.json`, produced by `./bin/bench --site-json
-site/bench.json --runs 20 --warmup 3 --threads both`: real corpus images, the full 184-file
-corpus table (the whole corpus is listed and downloadable) and per-row fastest-cell
-highlighting. `site/main.blood` also copies all 219 corpus images (jxl, gb82, gb82-sc) and
+site/bench.json --runs 20 --warmup 3 --threads both`: real corpus images (all six decoders),
+the full 184-file corpus table (the whole corpus is listed and downloadable) and per-row
+fastest-cell highlighting. The export also includes the `fast_lossless` encoder row, the new
+reference tools in `tools`, and null cells for any tool that fails on a file.
+`site/main.blood` also copies all 219 corpus images (jxl, gb82, gb82-sc) and
 their LICENSE files into `site/dist/corpus/` and writes `site/dist/corpus.json` for the corpus
 browser.
 
