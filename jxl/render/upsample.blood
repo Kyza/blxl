@@ -45,42 +45,101 @@ pub fn build_upsample_kernels(factor: u32, weights: [f32]) -> Vec<f32> {
     kernels
 }
 
+/// Upsamples one source pixel column `x` into `band`, row-major.
+@overflow(wrap)
+@inline(always)
+priv fn upsample_pixel_into(mut band: [f32], src: [f32], src_w: u64, src_h: u64, x: u64, y: u64, f: u64, out_w: u64, rows: u64, kernels: [f32]) {
+    let neighborhood: [f32; 25] = [0.0; 25]
+    for ty in 0..5 {
+        let sy: u64 = mirror_index(y.to_i64() + ty.to_i64() - 2, src_h)
+        for tx in 0..5 {
+            let sx: u64 = mirror_index(x.to_i64() + tx.to_i64() - 2, src_w)
+            neighborhood[ty * 5 + tx] = src[sy * src_w + sx]
+        }
+    }
+    let first: f32 = neighborhood[0]
+    let minval: f32 = first
+    let maxval: f32 = first
+    for k in 1..25 {
+        let v: f32 = neighborhood[k]
+        minval = minval.min(v)
+        maxval = maxval.max(v)
+    }
+    for oy in 0..rows {
+        for ox in 0..f {
+            let dx: u64 = x * f + ox
+            if dx >= out_w { continue }
+            let acc: f32 = first * kernels[kernel_index(f, oy, 0, 0, ox)]
+            for ty in 0..5 {
+                for tx in 0..5 {
+                    if ty == 0 && tx == 0 { continue }
+                    acc = fma32(neighborhood[ty * 5 + tx], kernels[kernel_index(f, oy, ty, tx, ox)],  acc)
+                }
+            }
+            // Clamp like the Rust code: `acc.max(minval).min(maxval)`.
+            band[oy * out_w + dx] = acc.max(minval).min(maxval)
+        }
+    }
+}
+
 /// Upsamples one source row `y` into `band` (the output rows `y * f ..` clipped to `out_w` x
 /// `rows`), row-major.
 @overflow(wrap)
 priv fn upsample_row(mut band: [f32], src: [f32], src_w: u64, src_h: u64, y: u64, f: u64, out_w: u64, rows: u64, kernels: [f32]) {
-    for x in 0..src_w {
-        let neighborhood: [f32; 25] = [0.0; 25]
-        for ty in 0..5 {
-            let sy: u64 = mirror_index(y.to_i64() + ty.to_i64() - 2, src_h)
-            for tx in 0..5 {
-                let sx: u64 = mirror_index(x.to_i64() + tx.to_i64() - 2, src_w)
-                neighborhood[ty * 5 + tx] = src[sy * src_w + sx]
+    let x: u64 = 0
+    if src_w >= 10 {
+        upsample_pixel_into(mut band, src, src_w, src_h, 0, y, f, out_w, rows, kernels)
+        upsample_pixel_into(mut band, src, src_w, src_h, 1, y, f, out_w, rows, kernels)
+        x = 2
+        let zero = std.simd.f32x8.splat(0.0f32)
+        let kernel_vecs: Vec<simd<f32, 8>> = Vec.with_capacity(kernels.len())
+        for k in kernels { kernel_vecs.push(std.simd.f32x8.splat(k)) }
+        while x + 10 <= src_w {
+            // 8 input columns wide; the 5x5 neighborhood is fully inside the image.
+            let neighborhood: [simd<f32, 8>; 25] = [zero; 25]
+            for ty in 0..5 {
+                let sy: u64 = mirror_index(y.to_i64() + ty.to_i64() - 2, src_h)
+                for tx in 0..5 {
+                    neighborhood[ty * 5 + tx] = std.simd.f32x8.load_slice(src, sy * src_w + x + tx - 2)
+                }
             }
-        }
-        let first: f32 = neighborhood[0]
-        let minval: f32 = first
-        let maxval: f32 = first
-        for k in 1..25 {
-            let v: f32 = neighborhood[k]
-            minval = minval.min(v)
-            maxval = maxval.max(v)
-        }
-        for oy in 0..rows {
-            for ox in 0..f {
-                let dx: u64 = x * f + ox
-                if dx >= out_w { continue }
-                let acc: f32 = first * kernels[kernel_index(f, oy, 0, 0, ox)]
-                for ty in 0..5 {
-                    for tx in 0..5 {
-                        if ty == 0 && tx == 0 { continue }
-                        acc = fma32(neighborhood[ty * 5 + tx], kernels[kernel_index(f, oy, ty, tx, ox)],  acc)
+            let first = neighborhood[0]
+            let minv = first
+            let maxv = first
+            for k in 1..25 {
+                minv = std.simd.f32x8.min(minv, neighborhood[k])
+                maxv = std.simd.f32x8.max(maxv, neighborhood[k])
+            }
+            for oy in 0..rows {
+                for ox in 0..f {
+                    let k0 = kernel_vecs[kernel_index(f, oy, 0, 0, ox)]
+                    let acc = first * k0
+                    for ty in 0..5 {
+                        for tx in 0..5 {
+                            if ty == 0 && tx == 0 { continue }
+                            let kv = kernel_vecs[kernel_index(f, oy, ty, tx, ox)]
+                            acc = std.simd.f32x8.fma(neighborhood[ty * 5 + tx], kv, acc)
+                        }
+                    }
+                    let clamped = std.simd.f32x8.min(std.simd.f32x8.max(acc, minv), maxv)
+                    let arr: [f32; 8] = std.simd.f32x8.to_array(clamped)
+                    if x * f + ox + 7 * f < out_w {
+                        for j in 0..8u64 {
+                            band[oy * out_w + (x + j) * f + ox] = arr[j]
+                        }
+                    } else {
+                        for j in 0..8u64 {
+                            let dx: u64 = (x + j) * f + ox
+                            if dx < out_w { band[oy * out_w + dx] = arr[j] }
+                        }
                     }
                 }
-                // Clamp like the Rust code: `acc.max(minval).min(maxval)`.
-                band[oy * out_w + dx] = acc.max(minval).min(maxval)
             }
+            x += 8
         }
+    }
+    for xs in x..src_w {
+        upsample_pixel_into(mut band, src, src_w, src_h, xs, y, f, out_w, rows, kernels)
     }
 }
 

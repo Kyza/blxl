@@ -44,7 +44,11 @@ pub struct PrunedTree {
     /// Distinct dynamic split properties (0 and 1 resolved); empty for a single leaf.
     pub fast_props: Vec<u8>,
     /// For a single-property tree: leaf node index for values clamped to [-1024, 1023].
+    /// For `fast_kind` 1 or 2 it holds cluster ids instead.
     pub fast_lut: Vec<u32>,
+    /// 1 = WP-only LUT (property 15, all Weighted, offset 0, multiplier 1),
+    /// 2 = gradient-only LUT (property 9, all Gradient, offset 0, multiplier 1).
+    pub fast_kind: u64,
 }
 
 /// Builds the flattened BFS traversal arrays for `Tree.walk` (jxl-rs `flat_tree.rs`).
@@ -110,26 +114,7 @@ pub fn TreeNode.default() -> TreeNode {
 
 @inline(always)
 pub fn Tree.walk(t: Tree, properties: [i32]) -> TreeNode {
-    let props: [[u8; 3]] = t.flat_properties.view_of()
-    let vals: [[i32; 3]] = t.flat_splitvals.view_of()
-    let targets: [u32] = t.flat_targets.view_of()
-    let idx: u64 = 0
-    loop {
-        let target: u32 = targets[idx]
-        if (target & 0x8000_0000u32) != 0 {
-            return t.nodes[(target & 0x7fff_ffffu32).to_u64()]
-        }
-        let p: [u8; 3] = props[idx]
-        let sv: [i32; 3] = vals[idx]
-        let p0: bool = properties[p[0].to_u64()] > sv[0]
-        let p1: bool = properties[p[1].to_u64()] > sv[1]
-        let p2: bool = properties[p[2].to_u64()] > sv[2]
-        if p0 {
-            idx = (target + (if p1 { 0u32 } else { 1u32 })).to_u64()
-        } else {
-            idx = (target + 2u32 + (if p2 { 0u32 } else { 1u32 })).to_u64()
-        }
-    }
+    walk_flat(t.nodes.view_of(), t.flat_properties.view_of(), t.flat_splitvals.view_of(), t.flat_targets.view_of(), properties)
 }
 
 /// Validates that no split is on an empty property range.
@@ -281,8 +266,9 @@ pub fn read_tree(mut br: BitReader, size_limit: u64, level5_limits: bool, mut lz
     Tree { nodes: tree, histograms, num_properties, flat_properties, flat_splitvals, flat_targets }
 }
 
-pub fn tree_needs_weighted_predictor(t: Tree) -> bool {
-    for node in t.nodes {
+/// True if the tree splits on the weighted-predictor property or has a Weighted leaf.
+priv fn nodes_need_weighted_predictor(nodes: [TreeNode]) -> bool {
+    for node in nodes {
         match node {
             .Split { property, .. } => {
                 if property == 15u8 { return true }
@@ -293,6 +279,10 @@ pub fn tree_needs_weighted_predictor(t: Tree) -> bool {
         }
     }
     false
+}
+
+pub fn tree_needs_weighted_predictor(t: Tree) -> bool {
+    nodes_need_weighted_predictor(t.nodes)
 }
 
 /// Computes the tree properties for a pixel.
@@ -328,11 +318,9 @@ pub fn compute_properties(data: PredictionData, mut wp_state: WeightedPredictorS
     wp_pred
 }
 
-/// Predicts one pixel via the tree; returns guess/multiplier/context.
+/// Applies a walked leaf (or the default result for a Split) to produce the prediction.
 @inline(always)
-pub fn tree_predict(tree: Tree, data: PredictionData, mut wp_state: WeightedPredictorState, has_wp: bool, x: u64, y: u64, references: [i32], num_ref_props: u64, mut property_buffer: [i32; 256]) -> PredictionResult {
-    let wp_pred: i64 = compute_properties(data, mut wp_state, has_wp, x, y, references, num_ref_props, mut property_buffer)
-    let leaf: TreeNode = tree.walk(property_buffer[0..256])
+priv fn leaf_prediction(leaf: TreeNode, data: PredictionData, wp_pred: i64) -> PredictionResult {
     match leaf {
         .Leaf { predictor, offset, multiplier, id } => {
             let pred: i64 = predictor.predict_one(data, wp_pred)
@@ -340,6 +328,14 @@ pub fn tree_predict(tree: Tree, data: PredictionData, mut wp_state: WeightedPred
         },
         .Split { .. } => PredictionResult { guess: 0, multiplier: 1, context: 0 },
     }
+}
+
+/// Predicts one pixel via the tree; returns guess/multiplier/context.
+@inline(always)
+pub fn tree_predict(tree: Tree, data: PredictionData, mut wp_state: WeightedPredictorState, has_wp: bool, x: u64, y: u64, references: [i32], num_ref_props: u64, mut property_buffer: [i32; 256]) -> PredictionResult {
+    let wp_pred: i64 = compute_properties(data, mut wp_state, has_wp, x, y, references, num_ref_props, mut property_buffer)
+    let leaf: TreeNode = tree.walk(property_buffer[0..256])
+    leaf_prediction(leaf, data, wp_pred)
 }
 
 /// Follows splits on the static properties (0 = channel, 1 = stream).
@@ -439,21 +435,46 @@ pub fn prune_tree(tree: Tree, channel: u64, stream: u64) -> PrunedTree {
         }
     }
     let (flat_properties, flat_splitvals, flat_targets) = build_flat_tree(nodes.view_of())
-    PrunedTree { nodes, flat_properties, flat_splitvals, flat_targets, fast_props, fast_lut }
+    let fast_kind: u64 = 0
+    if fast_props.len() == 1 && fast_lut.len() == 2048 {
+        let prop: u8 = fast_props[0]
+        let candidate: u64 = if prop == 15u8 { 1u64 } else if prop == 9u8 { 2u64 } else { 0u64 }
+        if candidate != 0 {
+            let ok: bool = true
+            for node in nodes {
+                match node {
+                    .Split { property, .. } => if property != prop { ok = false },
+                    .Leaf { predictor, offset, multiplier, .. } => {
+                        if offset != 0 || multiplier != 1 { ok = false }
+                        if candidate == 1u64 && !(predictor is .Weighted) { ok = false }
+                        if candidate == 2u64 && !(predictor is .Gradient) { ok = false }
+                    },
+                }
+            }
+            if ok {
+                for i in 0..2048u64 {
+                    match nodes[fast_lut[i].to_u64()] {
+                        .Leaf { .. } => {},
+                        .Split { .. } => ok = false,
+                    }
+                }
+            }
+            if ok {
+                for i in 0..2048u64 {
+                    match nodes[fast_lut[i].to_u64()] {
+                        .Leaf { id, .. } => fast_lut[i] = id,
+                        .Split { .. } => {},
+                    }
+                }
+                fast_kind = candidate
+            }
+        }
+    }
+    PrunedTree { nodes, flat_properties, flat_splitvals, flat_targets, fast_props, fast_lut, fast_kind }
 }
 
 pub fn pruned_tree_needs_weighted_predictor(t: PrunedTree) -> bool {
-    for node in t.nodes {
-        match node {
-            .Split { property, .. } => {
-                if property == 15u8 { return true }
-            },
-            .Leaf { predictor, .. } => {
-                if predictor is .Weighted { return true }
-            },
-        }
-    }
-    false
+    nodes_need_weighted_predictor(t.nodes)
 }
 
 pub fn PrunedTree.uses_reference_properties(t: PrunedTree) -> bool {
@@ -494,16 +515,23 @@ pub fn walk_flat(nodes: [TreeNode], props: [[u8; 3]], vals: [[i32; 3]], targets:
 pub fn predict_pruned(t: PrunedTree, data: PredictionData, mut wp_state: WeightedPredictorState, needs_wp: bool, x: u64, y: u64, references: [i32], num_ref_props: u64, mut property_buffer: [i32; 256], mode: u64) -> PredictionResult {
     let wp_pred: i64 = 0
     let leaf_idx: u64 = 0
+    if mode == 3u64 {
+        let (pred, pv) = wp_state.predict_and_property(x, y, data)
+        let idx_raw: i64 = pv.to_i64() + 1024
+        let clamped: u64 = if idx_raw < 0 { 0 } else if idx_raw > 2047 { 2047 } else { idx_raw.to_u64() }
+        return PredictionResult { guess: pred, multiplier: 1u32, context: t.fast_lut[clamped] }
+    }
+    if mode == 4u64 {
+        let prop_val: i32 = data.left.wrapping_add(data.top).wrapping_sub(data.topleft)
+        let idx_raw: i64 = prop_val.to_i64() + 1024
+        let clamped: u64 = if idx_raw < 0 { 0 } else if idx_raw > 2047 { 2047 } else { idx_raw.to_u64() }
+        let pred: i64 = Predictor.Gradient.predict_one(data, 0)
+        return PredictionResult { guess: pred, multiplier: 1u32, context: t.fast_lut[clamped] }
+    }
     if mode == 2u64 {
         wp_pred = compute_properties(data, mut wp_state, needs_wp, x, y, references, num_ref_props, mut property_buffer)
         let leaf: TreeNode = walk_flat(t.nodes.view_of(), t.flat_properties.view_of(), t.flat_splitvals.view_of(), t.flat_targets.view_of(), property_buffer[0..256])
-        match leaf {
-            .Leaf { predictor, offset, multiplier, id } => {
-                let pred: i64 = predictor.predict_one(data, wp_pred)
-                return PredictionResult { guess: pred + offset.to_i64(), multiplier, context: id }
-            },
-            .Split { .. } => return PredictionResult { guess: 0, multiplier: 1, context: 0 },
-        }
+        return leaf_prediction(leaf, data, wp_pred)
     }
     if mode == 0u64 {
         if needs_wp {
@@ -532,13 +560,7 @@ pub fn predict_pruned(t: PrunedTree, data: PredictionData, mut wp_state: Weighte
         leaf_idx = t.fast_lut[clamped.to_u64()].to_u64()
     }
     let leaf: TreeNode = t.nodes[leaf_idx]
-    match leaf {
-        .Leaf { predictor, offset, multiplier, id } => {
-            let pred: i64 = predictor.predict_one(data, wp_pred)
-            PredictionResult { guess: pred + offset.to_i64(), multiplier, context: id }
-        },
-        .Split { .. } => PredictionResult { guess: 0, multiplier: 1, context: 0 },
-    }
+    leaf_prediction(leaf, data, wp_pred)
 }
 
 test "pruned tree fast matcher matches tree semantics" {
@@ -649,4 +671,50 @@ test "pruned tree multi-property walk matches expected bounds" {
     let pt1: PrunedTree = prune_tree(tree, 1u64, 0u64)
     let r3: PredictionResult = predict_pruned(pt1, data, mut wp_state, false, 1u64, 1u64, [], 0u64, mut property_buffer, 0u64)
     assert r3.guess == 103
+}
+
+test "pruned tree fast kind for wp-only and gradient-only LUTs" {
+    let hist: Histograms = Histograms {
+        lz77_params: Lz77Params { enabled: false, min_symbol: 0u32, min_length: 0u32 },
+        lz77_length_uint: .None,
+        context_map: [0u8, 1u8],
+        lz_dist_cluster: 0u8,
+        lz_dist_cluster_only: false,
+        log_alpha_size: 5u32,
+        uint_configs: [HybridUint { split_token: 1u32, split_exponent: 0u32, msb_in_token: 0u32, lsb_in_token: 0u32 }],
+        codes: Codes.Huffman(HuffmanCodes { tables: Vec.new(), alphabet_sizes: Vec.new() }),
+    }
+    let wp_nodes: Vec<TreeNode> = [
+        TreeNode.Split { property: 15u8, val: 0, left: 1u32, right: 2u32 },
+        TreeNode.Leaf { predictor: Predictor.Weighted, offset: 0, multiplier: 1u32, id: 0u32 },
+        TreeNode.Leaf { predictor: Predictor.Weighted, offset: 0, multiplier: 1u32, id: 1u32 },
+    ]
+    let (fp, fv, ft) = build_flat_tree(wp_nodes.view_of())
+    let wp_tree: Tree = Tree { nodes: wp_nodes, histograms: hist.clone(), num_properties: 16u64, flat_properties: fp, flat_splitvals: fv, flat_targets: ft }
+    let wp_pt: PrunedTree = prune_tree(wp_tree, 0u64, 0u64)
+    assert wp_pt.fast_kind == 1
+    assert wp_pt.fast_lut[1024] == 1
+    assert wp_pt.fast_lut[1025] == 0
+
+    let grad_nodes: Vec<TreeNode> = [
+        TreeNode.Split { property: 9u8, val: 0, left: 1u32, right: 2u32 },
+        TreeNode.Leaf { predictor: Predictor.Gradient, offset: 0, multiplier: 1u32, id: 0u32 },
+        TreeNode.Leaf { predictor: Predictor.Gradient, offset: 0, multiplier: 1u32, id: 1u32 },
+    ]
+    let (gfp, gfv, gft) = build_flat_tree(grad_nodes.view_of())
+    let grad_tree: Tree = Tree { nodes: grad_nodes, histograms: hist.clone(), num_properties: 16u64, flat_properties: gfp, flat_splitvals: gfv, flat_targets: gft }
+    let grad_pt: PrunedTree = prune_tree(grad_tree, 0u64, 0u64)
+    assert grad_pt.fast_kind == 2
+    assert grad_pt.fast_lut[1024] == 1
+    assert grad_pt.fast_lut[1025] == 0
+
+    let mismatch_nodes: Vec<TreeNode> = [
+        TreeNode.Split { property: 15u8, val: 0, left: 1u32, right: 2u32 },
+        TreeNode.Leaf { predictor: Predictor.Weighted, offset: 0, multiplier: 1u32, id: 0u32 },
+        TreeNode.Leaf { predictor: Predictor.Weighted, offset: 1, multiplier: 1u32, id: 1u32 },
+    ]
+    let (mfp, mfv, mft) = build_flat_tree(mismatch_nodes.view_of())
+    let mismatch_tree: Tree = Tree { nodes: mismatch_nodes, histograms: hist.clone(), num_properties: 16u64, flat_properties: mfp, flat_splitvals: mfv, flat_targets: mft }
+    let mismatch_pt: PrunedTree = prune_tree(mismatch_tree, 0u64, 0u64)
+    assert mismatch_pt.fast_kind == 0
 }

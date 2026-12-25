@@ -43,13 +43,9 @@ pub fn run_frame_pipeline_filters(mut color: Vec<ImageF32>, mut extra: Vec<Image
         }
         run_color_filters(mut color, rf, fh, sigma)?
     } else if color.len() == 1 && (rf.gab || rf.epf_iters > 0) {
-        // jxl-rs replicates a grayscale modular channel to all 3 colour channels for filtering.
-        let fc: Vec<ImageF32> = Vec.new()
-        fc.push(color[0].clone())
-        fc.push(color[0].clone())
-        fc.push(color[0].clone())
-        run_color_filters(mut fc, rf, fh, sigma)?
-        color[0] = fc[0].clone()
+        // Grayscale: the single channel feeds all three filter inputs; filtering one plane with
+        // channel 0's weights matches the replicated 3-channel result for the kept channel.
+        run_color_filters(mut color, rf, fh, sigma)?
     }
 
     let (upsampled_w, upsampled_h) = fh.size_upsampled()
@@ -68,14 +64,18 @@ pub fn run_frame_pipeline_filters(mut color: Vec<ImageF32>, mut extra: Vec<Image
             let h: u64 = color[0].height
             color.push(ImageF32.new(w, h))
         }
-        let channels: Vec<ImageF32> = Vec.with_capacity(3 + extra.len())
-        for c in 0..3u64 { channels.push(color[c].clone()) }
-        for e in extra { channels.push(e.clone()) }
         let pd: PatchesDictionary = patches.clone()
         pd.extra_channel_info = file.image_metadata.extra_channel_info.clone()
-        PatchesDictionary.draw(pd, mut channels, reference_frames)?
-        for c in 0..3u64 { color[c] = channels[c].clone() }
-        for i in 0..extra.len() { extra[i] = channels[3 + i].clone() }
+        if extra.len() == 0 {
+            PatchesDictionary.draw(pd, mut color, reference_frames)?
+        } else {
+            let channels: Vec<ImageF32> = Vec.with_capacity(3 + extra.len())
+            for c in 0..3u64 { channels.push(color[c].clone()) }
+            for e in extra { channels.push(e.clone()) }
+            PatchesDictionary.draw(pd, mut channels, reference_frames)?
+            for c in 0..3u64 { color[c] = channels[c].clone() }
+            for i in 0..extra.len() { extra[i] = channels[3 + i].clone() }
+        }
     }
 
     if color.len() == 3 && options.has_splines {

@@ -8,6 +8,26 @@ priv fn assert_close_f32(actual: f32, expected: f32, epsilon: f32) {
     assert((actual - expected).abs() <= epsilon)
 }
 
+@overflow(wrap)
+@inline(always)
+priv fn gaborish_pixel(src: [f32], row_up: u64, row_mid: u64, row_dn: u64, x: u64, width: u64, w0: f32, w1: f32, w2: f32) -> f32 {
+    let x_l: u64 = mirror_index(x.to_i64() - 1, width)
+    let x_r: u64 = mirror_index(x.to_i64() + 1, width)
+    let p00: f32 = src[row_up + x_l]
+    let p01: f32 = src[row_up + x]
+    let p02: f32 = src[row_up + x_r]
+    let p10: f32 = src[row_mid + x_l]
+    let p11: f32 = src[row_mid + x]
+    let p12: f32 = src[row_mid + x_r]
+    let p20: f32 = src[row_dn + x_l]
+    let p21: f32 = src[row_dn + x]
+    let p22: f32 = src[row_dn + x_r]
+    let sum: f32 = p11 * w0
+    let sum: f32 = fma32((p01 + p10 + p21 + p12), w1,  sum)
+    let sum: f32 = fma32((p00 + p02 + p20 + p22), w2,  sum)
+    sum
+}
+
 test "gaborish checkerboard" {
     let channels: Vec<ImageF32> = Vec.new()
     for _ in 0..3 {
@@ -101,4 +121,47 @@ test "render stages reject invalid channels" {
         e => fail e,
     }
     assert(failed)
+}
+
+test "gaborish simd matches scalar across widths" {
+    verify.property(name: "gaborish_simd_matches_scalar", seed: 0x4741_424fu64, trials: 24u64) { mut t =>
+        let w: u64 = t.uint_span(1u64, 24u64)
+        let h: u64 = t.uint_span(1u64, 6u64)
+        let weight1: [f32; 3] = [0.115169525, 0.115169525, 0.115169525]
+        let weight2: [f32; 3] = [0.061248592, 0.061248592, 0.061248592]
+        let input: Vec<ImageF32> = Vec.with_capacity(3)
+        for _ in 0..3 {
+            let plane: ImageF32 = ImageF32.new(w, h)
+            for i in 0..w * h {
+                let r: i32 = (t.draw<u32>() % 2001).to_i32() - 1000
+                plane.data[i] = r.to_f32() / 1000.0
+            }
+            input.push(plane)
+        }
+        let expected: Vec<ImageF32> = Vec.with_capacity(3)
+        for c in 0..3 {
+            let weight_total: f32 = 1.0 + weight1[c] * 4.0 + weight2[c] * 4.0
+            let w0: f32 = 1.0 / weight_total
+            let ww1: f32 = weight1[c] / weight_total
+            let ww2: f32 = weight2[c] / weight_total
+            let plane: ImageF32 = ImageF32.new(w, h)
+            for y in 0..h {
+                let y_up: u64 = mirror_index(y.to_i64() - 1, h)
+                let y_dn: u64 = mirror_index(y.to_i64() + 1, h)
+                for x in 0..w {
+                    plane.data[y * w + x] = gaborish_pixel(input[c].data, y_up * w, y * w, y_dn * w, x, w, w0, ww1, ww2)
+                }
+            }
+            expected.push(plane)
+        }
+        let actual: Vec<ImageF32> = Vec.with_capacity(3)
+        for c in 0..3 { actual.push(input[c].clone()) }
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } { gaborish(mut actual, weight1, weight2)? }
+        for c in 0..3 {
+            for i in 0..w * h {
+                if actual[c].data[i].to_bits() != expected[c].data[i].to_bits() { return false }
+            }
+        }
+        true
+    }
 }
