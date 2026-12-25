@@ -152,10 +152,21 @@ than `jxl_cli`'s.
       writes lossless modular
 - [ ] `cjxl` option semantics (`-e`, `--progressive_*`, `--resampling`, `--lossless_jpeg`,
       `--modular`, `--effort`, …) — currently parsed and ignored
+- [ ] libjxl-tiny equivalent VarDCT tiny encoder (`jxl/encode/tiny.blood`; cleanroom from
+      libjxl-tiny docs/spec; PFM linear-sRGB input, no alpha) producing valid VarDCT
+      codestreams that decode with `djxl`, `jxl_cli` and `blxl`, faster and with less memory
+      than the reference `cjxl_tiny`
+- [ ] `cjxl_tiny` drop-in CLI (`blxl cjxl_tiny` + standalone `cjxl_tiny` wrapper binary)
+      matching the reference `cjxl_tiny` usage/errors, with tests
 
 ## CLI / library API (libjxl drop-in)
 
 - [x] `blxl` combined binary: `info`, `decode`, `debug`, `djxl`, `cjxl`, `version`
+- [ ] `blxl jxltran ARGS...` subcommand + standalone `jxltran` drop-in binary (cleanroom
+      jxltran implementation: container/box remux, `jxlp` handling, metadata extract/set/strip,
+      orientation/crop, codestream frame edits, Gaborish/EPF/noise/spline parameters),
+      matching the reference jxltran behavior, with tests and faster/lower-memory benchmarks
+      than the reference
 - [x] `djxl` / `cjxl` help text matches libjxl 0.13.0 at all verbosity levels (line 1 is the
       blxl version string)
 - [x] `--version` format and error messages (`SelectFormat failed`, `DecompressJxlToPackedPixelFile failed`, …)
@@ -201,6 +212,14 @@ than `jxl_cli`'s.
       peak RSS, output size, bpp and size ratio; see README and below) — encode mode covers
       modular lossless `-d 0`; VarDCT lossy encoding is still open in the Encoder section
 - [ ] Conformance report script (decode every conformance testcase, diff against reference images)
+      — libjxl/conformance testcases at `~/Projects/.reference/conformance`; libjxl/bench
+      (https://github.com/libjxl/bench) JSON-dump + `docs/index.html` report reviewed
+- [ ] Binary size benchmarks for every blxl CLI binary and wasm build vs the reference tools
+      (`./bin/bench --sizes`; Blood is expected to produce smaller binaries)
+- [ ] One-command full benchmark suite (`./bin/bench --all`) that auto-fetches missing dependencies
+      (pinned corpus) and runs every benchmark section without manual downloads
+- [ ] Decode/encode/transcode benchmarks for `cjxl_tiny` and `jxltran` against the reference
+      binaries (time, peak RSS, output size), plus roadmap/docs updates
 
 ## Performance (SIMD / parallelism)
 

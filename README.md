@@ -34,6 +34,30 @@ blood run site.main                    # writes the showcase site to site/dist
   the showcase site runs the codec in a Web Worker (`worker.js` + `codec.wasm`) and draws its
   page with the Blood native UI (`pkg/ui` + `ui.web.Surface`).
 
+## Roadmap
+
+In progress / next (see `docs/CHECKLIST.md` for the full deliverable list):
+
+- **libjxl-tiny-style VarDCT encoder**: cleanroom Blood implementation of the simple
+  photographic encoder (PFM linear-sRGB input, no alpha; DCT8/8×16/16×8, gradient DC predictor,
+  default block context model, ANS), exposed as a `cjxl_tiny` drop-in binary and inside `blxl`,
+  with speed and peak-memory benchmarks against the reference `cjxl_tiny`.
+- **jxltran**: lossless JPEG XL container/codestream rewriting (ISOBMFF remux, `jxlp`
+  sort/merge, metadata box edit/strip/extract, orientation/crop, Gaborish/EPF/photon-noise
+  parameters, frame selection/TOC order, blends/durations/names/regions, LF-global splines)
+  as `blxl jxltran` and a drop-in `jxltran` binary, with speed and peak-memory benchmarks
+  against the reference `jxltran`.
+- **Binary size benchmarks**: measure the size of every blxl CLI binary and the wasm builds
+  against the reference tools (`cjxl`, `djxl`, `cjxl_tiny`, `jxltran`, `jxl_cli`).
+- **One-command benchmark suite**: `./bin/bench --all` auto-fetches the pinned corpus when
+  missing and runs decode, corpus, encode, binary-size, conformance and tiny/transcode
+  benchmarks without any manual dependency downloads.
+- **Conformance report** over the official libjxl/conformance testcases, in the spirit of
+  [libjxl/bench](https://github.com/libjxl/bench).
+- Full VarDCT lossy `cjxl` encoder and `cjxl` option semantics, multi-threaded encoding,
+  container metadata boxes, remaining `djxl` flags, remaining corpus decode differences and
+  decoder performance gaps.
+
 ## Repository layout
 
 | Path | What it is |
