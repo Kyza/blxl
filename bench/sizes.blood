@@ -1,0 +1,294 @@
+namespace bench
+
+// Binary size benchmark: file sizes of every Blood binary next to its reference implementation.
+
+pub const DEFAULT_BLXL: str = "./bin/blxl"
+pub const DEFAULT_OUR_DJXL: str = "./bin/djxl"
+pub const DEFAULT_OUR_CJXL: str = "./bin/cjxl"
+pub const DEFAULT_JXLTRAN: str = "./bin/jxltran"
+pub const DEFAULT_CJXL_TINY: str = "./bin/cjxl_tiny"
+pub const DEFAULT_CODEC_WASM: str = "./bin/codec.wasm"
+pub const DEFAULT_SURFACE_WASM: str = "./bin/surface.wasm"
+pub const DEFAULT_REF_DJXL: str = "/usr/sbin/djxl"
+pub const DEFAULT_REF_CJXL: str = "/usr/sbin/cjxl"
+pub const DEFAULT_REF_JXLTRAN: str = "~/Projects/.reference/jxltran/build/jxltran"
+pub const DEFAULT_REF_CJXL_TINY: str = "~/Projects/.reference/libjxl-tiny/build/encoder/cjxl_tiny"
+pub const DEFAULT_REF_JXL_CLI: str = "~/Projects/.reference/jxl-rs/target/release/jxl_cli"
+
+pub struct SizeEntry {
+    pub name: str,
+    /// "ours" or "reference".
+    pub kind: str,
+    pub path: str,
+    pub bytes: Option<u64>,
+    /// Row name this binary is compared with ("" when there is no counterpart).
+    pub reference: str,
+    pub reference_bytes: Option<u64>,
+}
+
+@derive(Copy)
+pub struct SizeTotals {
+    pub ours_bytes: u64,
+    pub ours_count: u64,
+    pub reference_bytes: u64,
+    pub reference_count: u64,
+    pub extra_bytes: u64,
+    pub extra_count: u64,
+}
+
+pub fn expand_home(path: str) -> str needs { std.sys.Env } {
+    if path == "~" { return std.sys.Env.var("HOME") ?? "~" }
+    if path.starts_with("~/") {
+        let home: str = std.sys.Env.var("HOME") ?? ""
+        if home.len() == 0 { return path.clone() }
+        return "${home}${path[1..]}"
+    }
+    path.clone()
+}
+
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// An explicit path wins; otherwise the default path if it exists, then `which(bare_name)`,
+/// then the default path so the missing-file note names it.
+pub fn resolve_binary(explicit: str, default_path: str, bare_name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if explicit.len() > 0 { return expand_home(explicit) }
+    let candidate: str = expand_home(default_path)
+    if path_exists(candidate) { return candidate }
+    match std.sys.which(bare_name, std.sys.WhichMode.BinaryOnly) {
+        .Some(found) => found,
+        .None => candidate,
+    }
+}
+
+/// Blood build outputs live in ./bin; only an explicit override or that path is used (the
+/// PATH is never searched for them so a system `djxl`/`cjxl`/`jxltran` is not mistaken for ours).
+pub fn resolve_ours(explicit: str, default_path: str) -> str needs { std.sys.Env } {
+    if explicit.len() > 0 { return expand_home(explicit) }
+    expand_home(default_path)
+}
+
+/// Non-executable artifacts (wasm) only expand `~`; they are not looked up on PATH.
+pub fn resolve_file(explicit: str, default_path: str) -> str needs { std.sys.Env } {
+    if explicit.len() > 0 { return expand_home(explicit) }
+    expand_home(default_path)
+}
+
+pub fn collect_size_entries(config: Options) -> Vec<SizeEntry> needs { std.sys.Fs, std.sys.Env } {
+    let p_blxl: str = resolve_ours(config.blxl, DEFAULT_BLXL)
+    let p_djxl: str = resolve_ours(config.our_djxl, DEFAULT_OUR_DJXL)
+    let p_cjxl: str = resolve_ours(config.our_cjxl, DEFAULT_OUR_CJXL)
+    let p_jxltran: str = resolve_ours(config.jxltran, DEFAULT_JXLTRAN)
+    let p_cjxl_tiny: str = resolve_ours(config.cjxl_tiny, DEFAULT_CJXL_TINY)
+    let p_codec: str = resolve_file(config.codec_wasm, DEFAULT_CODEC_WASM)
+    let p_surface: str = resolve_file(config.surface_wasm, DEFAULT_SURFACE_WASM)
+    let p_ref_djxl: str = resolve_binary(config.djxl, DEFAULT_REF_DJXL, "djxl")
+    let p_ref_cjxl: str = resolve_binary(config.cjxl, DEFAULT_REF_CJXL, "cjxl")
+    let p_ref_jxltran: str = resolve_binary(config.ref_jxltran, DEFAULT_REF_JXLTRAN, "jxltran")
+    let p_ref_cjxl_tiny: str = resolve_binary(config.ref_cjxl_tiny, DEFAULT_REF_CJXL_TINY, "cjxl_tiny")
+    let p_jxl_cli: str = resolve_binary(config.jxl_cli, DEFAULT_REF_JXL_CLI, "jxl_cli")
+
+    let s_blxl: Option<u64> = file_size(p_blxl)
+    let s_djxl: Option<u64> = file_size(p_djxl)
+    let s_cjxl: Option<u64> = file_size(p_cjxl)
+    let s_jxltran: Option<u64> = file_size(p_jxltran)
+    let s_cjxl_tiny: Option<u64> = file_size(p_cjxl_tiny)
+    let s_codec: Option<u64> = file_size(p_codec)
+    let s_surface: Option<u64> = file_size(p_surface)
+    let s_ref_djxl: Option<u64> = file_size(p_ref_djxl)
+    let s_ref_cjxl: Option<u64> = file_size(p_ref_cjxl)
+    let s_ref_jxltran: Option<u64> = file_size(p_ref_jxltran)
+    let s_ref_cjxl_tiny: Option<u64> = file_size(p_ref_cjxl_tiny)
+    let s_jxl_cli: Option<u64> = file_size(p_jxl_cli)
+
+    let entries: Vec<SizeEntry> = Vec.new()
+    entries.push(SizeEntry { name: "blxl", kind: "ours", path: p_blxl, bytes: s_blxl, reference: "ref djxl", reference_bytes: s_ref_djxl })
+    entries.push(SizeEntry { name: "djxl", kind: "ours", path: p_djxl, bytes: s_djxl, reference: "ref djxl", reference_bytes: s_ref_djxl })
+    entries.push(SizeEntry { name: "cjxl", kind: "ours", path: p_cjxl, bytes: s_cjxl, reference: "ref cjxl", reference_bytes: s_ref_cjxl })
+    entries.push(SizeEntry { name: "jxltran", kind: "ours", path: p_jxltran, bytes: s_jxltran, reference: "ref jxltran", reference_bytes: s_ref_jxltran })
+    entries.push(SizeEntry { name: "cjxl_tiny", kind: "ours", path: p_cjxl_tiny, bytes: s_cjxl_tiny, reference: "ref cjxl_tiny", reference_bytes: s_ref_cjxl_tiny })
+    entries.push(SizeEntry { name: "codec.wasm", kind: "ours", path: p_codec, bytes: s_codec, reference: "", reference_bytes: .None })
+    entries.push(SizeEntry { name: "surface.wasm", kind: "ours", path: p_surface, bytes: s_surface, reference: "", reference_bytes: .None })
+    entries.push(SizeEntry { name: "ref djxl", kind: "reference", path: p_ref_djxl, bytes: s_ref_djxl, reference: "", reference_bytes: .None })
+    entries.push(SizeEntry { name: "ref cjxl", kind: "reference", path: p_ref_cjxl, bytes: s_ref_cjxl, reference: "", reference_bytes: .None })
+    entries.push(SizeEntry { name: "ref jxltran", kind: "reference", path: p_ref_jxltran, bytes: s_ref_jxltran, reference: "", reference_bytes: .None })
+    entries.push(SizeEntry { name: "ref cjxl_tiny", kind: "reference", path: p_ref_cjxl_tiny, bytes: s_ref_cjxl_tiny, reference: "", reference_bytes: .None })
+    entries.push(SizeEntry { name: "jxl_cli", kind: "reference", path: p_jxl_cli, bytes: s_jxl_cli, reference: "", reference_bytes: .None })
+    entries
+}
+
+pub fn bytes_to_kib(bytes: f64) -> f64 {
+    bytes / 1024.0
+}
+
+pub fn fmt_kib(bytes: u64) -> str {
+    fmt_f2(bytes_to_kib(bytes.to_f64()))
+}
+
+pub fn format_sizes_header() -> str {
+    "${pad_right("binary", 16)}${pad_left("bytes", 12)}  ${pad_left("KiB", 12)}  ${pad_left("ratio", 10)}  ${pad_right("reference", 16)}  path"
+}
+
+pub fn format_size_entry(e: SizeEntry) -> str {
+    let bytes_str: str = match e.bytes {
+        .Some(v) => std.text.show(v),
+        .None => "-",
+    }
+    let kib_str: str = match e.bytes {
+        .Some(v) => fmt_kib(v),
+        .None => "-",
+    }
+    let ratio_str: str = if e.reference.len() > 0 {
+        match e.bytes {
+            .Some(b) => match e.reference_bytes {
+                .Some(rb) => fmt_ratio(size_ratio(b, rb), rb > 0),
+                .None => "-",
+            },
+            .None => "-",
+        }
+    } else {
+        "-"
+    }
+    let ref_str: str = if e.reference.len() > 0 { e.reference.clone() } else { "-" }
+    "${pad_right(e.name, 16)}${pad_left(bytes_str, 12)}  ${pad_left(kib_str, 12)}  ${pad_left(ratio_str, 10)}  ${pad_right(ref_str, 16)}  ${e.path}"
+}
+
+/// Totals of the "ours" rows, the reference rows that have a counterpart (every reference
+/// except `jxl_cli`), and `jxl_cli` separately (it is a Rust build with no Blood counterpart).
+pub fn compute_size_totals(entries: [SizeEntry]) -> SizeTotals {
+    let ours_bytes: u64 = 0
+    let ours_count: u64 = 0
+    let reference_bytes: u64 = 0
+    let reference_count: u64 = 0
+    let extra_bytes: u64 = 0
+    let extra_count: u64 = 0
+    for i in 0..entries.len() {
+        let e: SizeEntry = entries[i].clone()
+        if e.bytes is .None { continue }
+        let b: u64 = e.bytes ?? 0
+        if e.kind == "ours" {
+            ours_bytes += b
+            ours_count += 1
+        } else if e.name == "jxl_cli" {
+            extra_bytes += b
+            extra_count += 1
+        } else {
+            reference_bytes += b
+            reference_count += 1
+        }
+    }
+    SizeTotals { ours_bytes, ours_count, reference_bytes, reference_count, extra_bytes, extra_count }
+}
+
+pub fn format_size_totals(entries: [SizeEntry]) -> str {
+    let t: SizeTotals = compute_size_totals(entries)
+    let ratio: str = if t.ours_bytes > 0 && t.reference_bytes > 0 {
+        fmt_ratio(size_ratio(t.ours_bytes, t.reference_bytes), true)
+    } else {
+        "-"
+    }
+    let base: str = "totals: ours ${t.ours_count} binaries ${t.ours_bytes} bytes (${fmt_f2(bytes_to_kib(t.ours_bytes.to_f64()))} KiB) | references ${t.reference_count} binaries ${t.reference_bytes} bytes (${fmt_f2(bytes_to_kib(t.reference_bytes.to_f64()))} KiB) | ratio ${ratio}"
+    if t.extra_count > 0 {
+        "${base} | jxl_cli ${t.extra_bytes} bytes (${fmt_f2(bytes_to_kib(t.extra_bytes.to_f64()))} KiB)"
+    } else {
+        base
+    }
+}
+
+pub fn count_present(entries: [SizeEntry]) -> u64 {
+    let n: u64 = 0
+    for e in entries {
+        if e.bytes is .Some(_) { n += 1 }
+    }
+    n
+}
+
+pub fn print_sizes(entries: [SizeEntry]) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("binary sizes (bytes, KiB = bytes / 1024, ratio = ours / reference)")
+    std.sys.Stdio.eprintln(format_sizes_header())
+    for i in 0..entries.len() {
+        std.sys.Stdio.eprintln(format_size_entry(entries[i]))
+    }
+    std.sys.Stdio.eprintln(format_size_totals(entries))
+    for i in 0..entries.len() {
+        let e: SizeEntry = entries[i].clone()
+        if e.bytes is .None {
+            std.sys.Stdio.eprintln("note: ${e.name} not found: ${e.path} (skipped)")
+        }
+    }
+}
+
+pub fn sizes_json(entries: [SizeEntry]) -> str {
+    let out: str = ""
+    out.push("{\"binaries\":[")
+    for i in 0..entries.len() {
+        let e: SizeEntry = entries[i].clone()
+        if i > 0 { out.push(",") }
+        out.push("{\"name\":")
+        out.push(std.json.encode(e.name))
+        out.push(",\"kind\":")
+        out.push(std.json.encode(e.kind))
+        out.push(",\"path\":")
+        out.push(std.json.encode(e.path))
+        out.push(",\"bytes\":")
+        match e.bytes {
+            .Some(v) => out.push(std.text.show(v)),
+            .None => out.push("null"),
+        }
+        out.push(",\"kib\":")
+        match e.bytes {
+            .Some(v) => {
+                let kib: f64 = bytes_to_kib(v.to_f64())
+                out.push(std.json.encode(kib))
+            }
+            .None => out.push("null"),
+        }
+        out.push(",\"reference\":")
+        out.push(std.json.encode(e.reference))
+        out.push(",\"ratio\":")
+        if e.reference.len() > 0 && e.bytes is .Some(_) && e.reference_bytes is .Some(_) {
+            let b: u64 = e.bytes ?? 0
+            let rb: u64 = e.reference_bytes ?? 0
+            if rb > 0 {
+                let r: f64 = size_ratio(b, rb)
+                out.push(std.json.encode(r))
+            } else {
+                out.push("null")
+            }
+        } else {
+            out.push("null")
+        }
+        out.push("}")
+    }
+    out.push("],\"totals\":")
+    let t: SizeTotals = compute_size_totals(entries)
+    out.push("{\"ours_bytes\":${t.ours_bytes},\"ours_count\":${t.ours_count},\"reference_bytes\":${t.reference_bytes},\"reference_count\":${t.reference_count},\"jxl_cli_bytes\":${t.extra_bytes},")
+    out.push("\"ratio\":")
+    if t.ours_bytes > 0 && t.reference_bytes > 0 {
+        let r: f64 = size_ratio(t.ours_bytes, t.reference_bytes)
+        out.push(std.json.encode(r))
+    } else {
+        out.push("null")
+    }
+    out.push("}}")
+    out
+}
+
+pub fn run_sizes_cli(config: Options, json_out: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let entries: Vec<SizeEntry> = collect_size_entries(config)
+    print_sizes(entries.view_of())
+    if count_present(entries.view_of()) == 0 {
+        std.sys.Stdio.eprintln("error: no binaries found for the size benchmark")
+        return 1
+    }
+    if json_out.len() > 0 {
+        let text: str = sizes_json(entries.view_of())
+        try { std.sys.write_text(json_out, text)? } catch { std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error: cannot write ${json_out}: ${std.sys.IoKind.message(kind)}")
+            return 1
+        } }
+        std.sys.Stdio.eprintln("wrote size report: ${json_out}")
+    }
+    0
+}

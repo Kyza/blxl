@@ -1,0 +1,478 @@
+namespace bench
+
+// Conformance report over the libjxl/conformance testcases (input.jxl + ref.png + test.json),
+// emitting a PIXEL report and a libjxl/bench-compatible JSON dump (docs/index.html schema:
+// an array of {test_id, cmd, num_frames, frame0_compare_npy, success}).
+
+pub const CONFORMANCE_DEFAULT_DIR: str = "~/Projects/.reference/conformance/testcases"
+pub const CONFORMANCE_LIST_NAME: str = "main_level5.txt"
+
+@derive(Copy)
+pub struct ConformanceLimits {
+    pub peak: f64,
+    pub rms: f64,
+}
+
+pub struct PixelCompare {
+    pub max_abs_error: f64,
+    pub rmse: f64,
+    pub rmses: Vec<f64>,
+    pub mismatch_count: u64,
+    pub total_samples: u64,
+    pub channel_mismatch: bool,
+    pub ref_channels: u64,
+    pub ref_bits: u32,
+    pub clamped: u64,
+}
+
+pub struct ConformanceCase {
+    pub test_id: str,
+    /// "PASS", "FAIL" or "SKIP".
+    pub status: str,
+    pub message: str,
+    pub compared: bool,
+    pub skipped: bool,
+    pub num_frames: u64,
+    pub width: u64,
+    pub height: u64,
+    pub channels: u64,
+    pub ref_channels: u64,
+    pub ref_bits: u32,
+    pub max_abs_error: f64,
+    pub rmse: f64,
+    pub rmses: Vec<f64>,
+    pub peak_limit: f64,
+    pub rms_limit: f64,
+    pub mismatch_count: u64,
+    pub total_samples: u64,
+    pub clamped: u64,
+}
+
+pub struct ConformanceOutcome {
+    pub passed: u64,
+    pub failed: u64,
+    pub skipped: u64,
+    pub cases: Vec<ConformanceCase>,
+}
+
+/// Splits a corpus descriptor text file into test ids, skipping blank lines and `#` comments.
+pub fn parse_case_list(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for line in text.lines() {
+        let trimmed: str = line.trim()
+        if trimmed.len() > 0 && !trimmed.starts_with("#") {
+            out.push(trimmed.clone())
+        }
+    }
+    out
+}
+
+/// Reads `frames[0].peak_error` and `frames[0].rms_error` from a test.json value.
+pub fn conformance_limits(root: std.json.Value) -> ConformanceLimits {
+    let .Some(frames) = root.get_view("frames") else {
+        return ConformanceLimits { peak: 0.0, rms: 0.0 }
+    }
+    let .Some(frame) = frames.at_view(0) else {
+        return ConformanceLimits { peak: 0.0, rms: 0.0 }
+    }
+    ConformanceLimits {
+        peak: json_f64_field(frame, "peak_error") ?? 0.0,
+        rms: json_f64_field(frame, "rms_error") ?? 0.0,
+    }
+}
+
+pub fn load_conformance_limits(path: str) -> ConformanceLimits needs { std.sys.Fs } {
+    let none: ConformanceLimits = ConformanceLimits { peak: 0.0, rms: 0.0 }
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return none,
+        std.Malformed { .. } => return none,
+    }
+    let root: std.json.Value = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => {
+        return none
+    } }
+    conformance_limits(root)
+}
+
+/// Compares frame 0 of a decoded float image with a reference PNG.
+/// Channels beyond the reference's channel count (for example spot-colour extra channels)
+/// are ignored; missing channels (decoded < reference) set `channel_mismatch`.
+/// `ref` values are normalised to 0..1 by the PNG bit depth.
+pub fn compare_ref_image(data: [f32], width: u64, height: u64, our_channels: u64, ref: blxl.InputImage, peak_limit: f64) -> PixelCompare {
+    let ref_channels: u64 = ref.channels
+    let channel_mismatch: bool = our_channels != ref_channels
+    let n_channels: u64 = if our_channels < ref_channels { our_channels } else { ref_channels }
+    let n_pixels: u64 = width * height
+    let sums: Vec<f64> = Vec.with_capacity(n_channels)
+    for _ in 0..n_channels { sums.push(0.0) }
+    let max_abs_error: f64 = 0.0
+    let mismatch_count: u64 = 0
+    let clamped: u64 = 0
+    for p in 0..n_pixels {
+        for c in 0..n_channels {
+            let ref_index: u64 = p * ref_channels + c
+            let ref_value: f64 = if ref.bits == 16 {
+                ref.samples16[ref_index].to_f64() / 65535.0
+            } else {
+                ref.samples[ref_index].to_f64() / 255.0
+            }
+            let raw_value: f64 = data[p * our_channels + c].to_f64()
+            // PNG can only hold 0..1, so clamp like libjxl/bench's `--lax` before comparing.
+            let our_value: f64 = if raw_value < 0.0 {
+                clamped += 1
+                0.0
+            } else if raw_value > 1.0 {
+                clamped += 1
+                1.0
+            } else {
+                raw_value
+            }
+            let diff: f64 = (our_value - ref_value).abs()
+            if diff > max_abs_error { max_abs_error = diff }
+            sums[c] += diff * diff
+            if diff > peak_limit { mismatch_count += 1 }
+        }
+    }
+    let rmses: Vec<f64> = Vec.with_capacity(n_channels)
+    let rmse: f64 = 0.0
+    for c in 0..n_channels {
+        let v: f64 = if n_pixels > 0 { (sums[c] / n_pixels.to_f64()).sqrt() } else { 0.0 }
+        rmses.push(v)
+        if v > rmse { rmse = v }
+    }
+    PixelCompare {
+        max_abs_error,
+        rmse,
+        rmses,
+        mismatch_count,
+        total_samples: n_pixels * n_channels,
+        channel_mismatch,
+        ref_channels,
+        ref_bits: ref.bits,
+        clamped,
+    }
+}
+
+pub fn fmt_f6(v: f64) -> str {
+    let av: f64 = v.abs()
+    let scaled: u64 = (av * 1000000.0 + 0.5).to_u64()
+    let ip: u64 = scaled / 1000000
+    let frac: u64 = scaled % 1000000
+    let fs: str = std.text.show(frac)
+    let pad: str = ""
+    if frac < 10 {
+        pad = "00000"
+    } else if frac < 100 {
+        pad = "0000"
+    } else if frac < 1000 {
+        pad = "000"
+    } else if frac < 10000 {
+        pad = "00"
+    } else if frac < 100000 {
+        pad = "0"
+    }
+    "${ip}.${pad}${fs}"
+}
+
+priv fn blank_case(test_id: str) -> ConformanceCase {
+    ConformanceCase {
+        test_id: test_id.clone(),
+        status: "SKIP",
+        message: "",
+        compared: false,
+        skipped: false,
+        num_frames: 0,
+        width: 0,
+        height: 0,
+        channels: 0,
+        ref_channels: 0,
+        ref_bits: 0,
+        max_abs_error: 0.0,
+        rmse: 0.0,
+        rmses: Vec.new(),
+        peak_limit: 0.0,
+        rms_limit: 0.0,
+        mismatch_count: 0,
+        total_samples: 0,
+        clamped: 0,
+    }
+}
+
+pub fn skipped_case(test_id: str, message: str) -> ConformanceCase {
+    let c: ConformanceCase = blank_case(test_id)
+    c.status = "SKIP"
+    c.skipped = true
+    c.message = message.clone()
+    c
+}
+
+pub fn failed_case(test_id: str, message: str) -> ConformanceCase {
+    let c: ConformanceCase = blank_case(test_id)
+    c.status = "FAIL"
+    c.message = message.clone()
+    c
+}
+
+priv fn compare_case(test_id: str, img: jxl.DecodedImageF32, limits: ConformanceLimits, cmp: PixelCompare) -> ConformanceCase {
+    let c: ConformanceCase = blank_case(test_id)
+    c.compared = true
+    c.num_frames = img.num_frames
+    c.width = img.width
+    c.height = img.height
+    c.channels = img.channels
+    c.ref_channels = cmp.ref_channels
+    c.ref_bits = cmp.ref_bits
+    c.max_abs_error = cmp.max_abs_error
+    c.rmse = cmp.rmse
+    c.rmses = cmp.rmses.clone()
+    c.peak_limit = limits.peak
+    c.rms_limit = limits.rms
+    c.mismatch_count = cmp.mismatch_count
+    c.total_samples = cmp.total_samples
+    c.clamped = cmp.clamped
+    if img.channels < cmp.ref_channels {
+        c.status = "FAIL"
+        c.message = "channel count mismatch: decoded ${img.channels}, ref.png ${cmp.ref_channels}"
+        return c
+    }
+    if cmp.max_abs_error > limits.peak {
+        c.status = "FAIL"
+        c.message = "Peak error too large: ${fmt_f6(cmp.max_abs_error)} > ${fmt_f6(limits.peak)}"
+    } else if cmp.rmse > limits.rms {
+        c.status = "FAIL"
+        c.message = "RMSE too large: ${fmt_f6(cmp.rmse)} > ${fmt_f6(limits.rms)}"
+    } else {
+        c.status = "PASS"
+    }
+    c
+}
+
+pub fn run_conformance_case(corpus_dir: str, test_id: str) -> ConformanceCase needs { std.sys.Fs, std.tasks.Tasks } {
+    let case_dir: str = std.path.join(corpus_dir, test_id)
+    let input_path: str = std.path.join(case_dir, "input.jxl")
+    let ref_path: str = std.path.join(case_dir, "ref.png")
+    if !path_exists(input_path) { return skipped_case(test_id, "missing input.jxl") }
+    if !path_exists(ref_path) { return skipped_case(test_id, "no ref.png") }
+    let limits: ConformanceLimits = load_conformance_limits(std.path.join(case_dir, "test.json"))
+    let input_bytes: Vec<u8> = try { std.sys.Fs.read(input_path)? } catch { std.sys.IoError { kind, .. } => {
+        return failed_case(test_id, "cannot read input.jxl: ${std.sys.IoKind.message(kind)}")
+    } }
+    let jf: jxl.File = try { jxl.parse_jxl_file(input_bytes.view_of())? } catch { e => {
+        return failed_case(test_id, "parse error: ${jxl.Error.message(e)}")
+    } }
+    let img: jxl.DecodedImageF32 = try { jxl.decode_codestream_f32(jf.codestream.view_of())? } catch { e => {
+        return failed_case(test_id, "decode error: ${jxl.Error.message(e)}")
+    } }
+    let ref_bytes: Vec<u8> = try { std.sys.Fs.read(ref_path)? } catch { std.sys.IoError { kind, .. } => {
+        return failed_case(test_id, "cannot read ref.png: ${std.sys.IoKind.message(kind)}")
+    } }
+    let ref: blxl.InputImage = try { blxl.read_png(ref_bytes.view_of())? } catch { e => {
+        return failed_case(test_id, "cannot read ref.png: ${jxl.Error.message(e)}")
+    } }
+    if img.width != ref.width || img.height != ref.height {
+        return failed_case(test_id, "size mismatch: decoded ${img.width}x${img.height}, ref.png ${ref.width}x${ref.height}")
+    }
+    if img.data.len() < img.width * img.height * img.channels {
+        return failed_case(test_id, "decoded frame has fewer samples than ${img.width}x${img.height}x${img.channels}")
+    }
+    let cmp: PixelCompare = compare_ref_image(img.data.view_of(), img.width, img.height, img.channels, ref, limits.peak)
+    compare_case(test_id, img, limits, cmp)
+}
+
+pub fn format_conformance_row(c: ConformanceCase) -> str {
+    if !c.compared {
+        return "${pad_right(c.status, 4)} ${pad_right(c.test_id, 32)} ${c.message}"
+    }
+    let details: str = "max_abs=${fmt_f6(c.max_abs_error)} rmse=${fmt_f6(c.rmse)} peak_limit=${fmt_f6(c.peak_limit)} rmse_limit=${fmt_f6(c.rms_limit)} mismatches=${c.mismatch_count}/${c.total_samples} clamped=${c.clamped} size=${c.width}x${c.height} channels=${c.channels}/${c.ref_channels} ref_bits=${c.ref_bits}"
+    if c.message.len() > 0 {
+        "${pad_right(c.status, 4)} ${pad_right(c.test_id, 32)} ${details}  ${c.message}"
+    } else {
+        "${pad_right(c.status, 4)} ${pad_right(c.test_id, 32)} ${details}"
+    }
+}
+
+pub fn format_conformance_summary(outcome: ConformanceOutcome) -> str {
+    let total: u64 = outcome.passed + outcome.failed + outcome.skipped
+    "conformance summary: ${outcome.passed} passed, ${outcome.failed} failed, ${outcome.skipped} skipped (${total} cases)"
+}
+
+pub fn conformance_case_json(c: ConformanceCase) -> str {
+    let out: str = "{\"test_id\":"
+    out.push(std.json.encode(c.test_id))
+    if !c.compared {
+        out.push(",\"message\":")
+        out.push(std.json.encode(c.message))
+        out.push(",\"success\":false")
+        if c.skipped { out.push(",\"skipped\":true") }
+        out.push("}")
+        return out
+    }
+    out.push(",\"cmd\":[\"blxl\",\"decode\",")
+    out.push(std.json.encode(std.path.join(std.path.join("testcases", c.test_id), "input.jxl")))
+    out.push(",\"<in-memory f32>\"]")
+    out.push(",\"num_frames\":${c.num_frames}")
+    out.push(",\"frame0_compare_npy\":{\"success\":")
+    out.push(if c.status == "PASS" { "true" } else { "false" })
+    out.push(",\"actual_peak_error\":")
+    out.push(std.json.encode(c.max_abs_error))
+    out.push(",\"actual_rmses\":[")
+    for i in 0..c.rmses.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(c.rmses[i]))
+    }
+    out.push("]")
+    out.push(",\"actual_rmse\":")
+    out.push(std.json.encode(c.rmse))
+    out.push(",\"rmse_limit\":")
+    out.push(std.json.encode(c.rms_limit))
+    out.push(",\"peak_error\":")
+    out.push(std.json.encode(c.peak_limit))
+    if c.message.len() > 0 {
+        out.push(",\"message\":")
+        out.push(std.json.encode(c.message))
+    }
+    out.push("},\"success\":")
+    out.push(if c.status == "PASS" { "true" } else { "false" })
+    out.push("}")
+    out
+}
+
+pub fn conformance_json(cases: [ConformanceCase]) -> str {
+    let out: str = "["
+    for i in 0..cases.len() {
+        if i > 0 { out.push(",") }
+        out.push(conformance_case_json(cases[i]))
+    }
+    out.push("]")
+    out
+}
+
+pub fn run_conformance_cases(corpus_dir: str, cases: [str]) -> ConformanceOutcome needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let results: Vec<ConformanceCase> = Vec.with_capacity(cases.len())
+    let passed: u64 = 0
+    let failed: u64 = 0
+    let skipped: u64 = 0
+    for i in 0..cases.len() {
+        let c: ConformanceCase = run_conformance_case(corpus_dir, cases[i])
+        if c.status == "PASS" {
+            passed += 1
+        } else if c.status == "SKIP" {
+            skipped += 1
+        } else {
+            failed += 1
+        }
+        std.sys.Stdio.eprintln(format_conformance_row(c))
+        results.push(c)
+    }
+    let outcome: ConformanceOutcome = ConformanceOutcome { passed, failed, skipped, cases: results }
+    std.sys.Stdio.eprintln(format_conformance_summary(outcome))
+    outcome
+}
+
+/// Resolves the testcases directory (default `~/Projects/.reference/conformance/testcases`,
+/// expanding `~`), attempts the repo's curl download script when it is missing, and returns
+/// `(corpus_dir, test_ids)`.
+pub fn prepare_conformance_cases(dir_arg: str, all_cases: bool) -> Option<(str, Vec<str>)> needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let target: str = if dir_arg.len() > 0 { expand_home(dir_arg) } else { expand_home(CONFORMANCE_DEFAULT_DIR) }
+    if !path_exists(target) {
+        if !fetch_conformance_data(target) {
+            std.sys.Stdio.eprintln("error: conformance testcases not found: ${target}")
+            std.sys.Stdio.eprintln("hint: git clone https://github.com/libjxl/conformance ~/Projects/.reference/conformance && (cd ~/Projects/.reference/conformance && ./scripts/download_and_symlink_using_curl.sh)")
+            return .None
+        }
+    }
+    if target.ends_with(".txt") {
+        let text: str = try { std.sys.Fs.read_text(target)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: cannot read conformance list ${target}")
+                return .None
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("error: conformance list is not valid UTF-8: ${target}")
+                return .None
+            },
+        }
+        let parent: str = std.path.parent(target) catch { std.NotFound { .. } => "." }
+        return .Some((parent, parse_case_list(text)))
+    }
+    if !is_directory(target) {
+        std.sys.Stdio.eprintln("error: conformance testcases is not a directory: ${target}")
+        return .None
+    }
+    let list_path: str = std.path.join(target, CONFORMANCE_LIST_NAME)
+    if !all_cases && path_exists(list_path) {
+        let text: str = try { std.sys.Fs.read_text(list_path)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("error: cannot read conformance list ${list_path}")
+                return .None
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("error: conformance list is not valid UTF-8: ${list_path}")
+                return .None
+            },
+        }
+        return .Some((target, parse_case_list(text)))
+    }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(target)? } catch { std.sys.IoError { kind, .. } => {
+        std.sys.Stdio.eprintln("error: cannot list ${target}: ${std.sys.IoKind.message(kind)}")
+        return .None
+    } }
+    let cases: Vec<str> = Vec.new()
+    for e in entries {
+        if e.kind is .Dir {
+            let input: str = std.path.join(std.path.join(target, e.name), "input.jxl")
+            if path_exists(input) { cases.push(e.name.clone()) }
+        }
+    }
+    cases.sort()
+    if cases.len() == 0 {
+        std.sys.Stdio.eprintln("error: no testcase directories with input.jxl in ${target}")
+        return .None
+    }
+    .Some((target, cases))
+}
+
+/// Runs the conformance repo's download script when the testcases directory is missing.
+/// Returns whether `target` exists afterwards.
+priv fn fetch_conformance_data(target: str) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let repo: str = std.path.parent(target) catch { std.NotFound { .. } => {
+        std.sys.Stdio.eprintln("error: conformance testcases path has no parent directory: ${target}")
+        return false
+    } }
+    let script: str = std.path.join(repo, "scripts/download_and_symlink_using_curl.sh")
+    if !path_exists(script) {
+        std.sys.Stdio.eprintln("note: no conformance download script at ${script}")
+        return false
+    }
+    std.sys.Stdio.eprintln("conformance testcases missing; running ${script}")
+    let cmd: std.sys.Command = std.sys.command("bash")
+    std.sys.arg(mut cmd, script)
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("error: cannot run ${script}")
+        return false
+    } }
+    let code: u64 = exit_code(out.status)
+    if code != 0 {
+        std.sys.Stdio.eprintln("error: ${script} failed with exit code ${code}")
+        if out.stderr.len() > 0 { std.sys.Stdio.eprintln(out.stderr.trim()) }
+        return false
+    }
+    path_exists(target)
+}
+
+pub fn run_conformance_cli(dir_arg: str, json_out: str, all_cases: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let prepared: Option<(str, Vec<str>)> = prepare_conformance_cases(dir_arg, all_cases)
+    if prepared is .None { return 1 }
+    let (corpus_dir, cases) = prepared ?? ("", Vec.new())
+    std.sys.Stdio.eprintln("conformance testcases: ${corpus_dir} (${cases.len()} cases)")
+    let outcome: ConformanceOutcome = run_conformance_cases(corpus_dir, cases.view_of())
+    if json_out.len() > 0 {
+        let text: str = conformance_json(outcome.cases.view_of())
+        try { std.sys.write_text(json_out, text)? } catch { std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error: cannot write ${json_out}: ${std.sys.IoKind.message(kind)}")
+            return 1
+        } }
+        std.sys.Stdio.eprintln("wrote conformance dump: ${json_out}")
+    }
+    if outcome.failed > 0 { return 1 }
+    0
+}
