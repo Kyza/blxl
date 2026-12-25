@@ -1,0 +1,204 @@
+namespace jxl
+
+// Output downsampling: renders the decoded frame at 1/2^shift resolution.
+// Follows jxl-rs `jxl/src/image/downsample.rs` (`box_average`), `frame/render.rs`
+// (`feature_rendering_shift`, `output_shift`, `intermediate_shift`, `can_render_noise`)
+// and `headers/frame_header.rs` (`feature_rendering_shift`, `needs_full_resolution_save`,
+// `needs_full_resolution_blending`) (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+/// Base-2 log of `fh.upsampling` (0..=3).
+pub fn upsampling_shift(fh: FrameHeader) -> u64 {
+    ceil_log2_u32(fh.upsampling).to_u64()
+}
+
+/// True when the frame's pre-colour-transform data must stay at full resolution:
+/// LF frames and reference frames saved before the colour transform.
+pub fn needs_full_resolution_save(fh: FrameHeader) -> bool {
+    fh.lf_level != 0 || (fh.can_be_referenced && fh.save_before_ct)
+}
+
+/// Port of jxl-rs `FrameHeader::needs_full_resolution_blending`: alpha-weighted blending
+/// over non-associated alpha must happen at full resolution.
+pub fn needs_full_resolution_blending(fh: FrameHeader, metadata: ImageMetadata) -> bool {
+    if fh.num_extra_channels == 0 || !fh.needs_blending() { return false }
+    if mixing_blend_needs_full_resolution(fh.blending_info, metadata) { return true }
+    for i in 0..fh.ec_blending_info.len() {
+        let info: BlendingInfo = fh.ec_blending_info[i]
+        if i == info.alpha_channel.to_u64() { continue }
+        if mixing_blend_needs_full_resolution(info, metadata) { return true }
+    }
+    false
+}
+
+/// True for blend modes that require alpha-weighted downsampling when the alpha channel is
+/// not premultiplied (jxl-rs `frame/render.rs` `add_downsampling_stage` alpha predicate).
+priv fn mixing_blend_needs_full_resolution(info: BlendingInfo, metadata: ImageMetadata) -> bool {
+    if info.mode is .AlphaWeightedAdd { return true }
+    if info.mode is .Blend {
+        let a: u64 = info.alpha_channel.to_u64()
+        if a >= metadata.extra_channel_info.len() { return true }
+        return !metadata.extra_channel_info[a].alpha_associated
+    }
+    false
+}
+
+/// Downsampling level at which frame features (gaborish/EPF) are rendered:
+/// `max(requested_shift, upsampling_shift)`, or `upsampling_shift` when the frame needs
+/// full-resolution save/blending. Port of jxl-rs `FrameHeader::feature_rendering_shift`.
+pub fn feature_rendering_shift(fh: FrameHeader, metadata: ImageMetadata, requested: u64) -> u64 {
+    let up: u64 = upsampling_shift(fh)
+    if needs_full_resolution_save(fh) || needs_full_resolution_blending(fh, metadata) { return up }
+    if requested > up { requested } else { up }
+}
+
+/// Additional downsampling applied before frame features: `feature_rendering_shift -
+/// upsampling_shift` (jxl-rs `additional_feature_shift`).
+pub fn additional_feature_shift(fh: FrameHeader, metadata: ImageMetadata, requested: u64) -> u64 {
+    feature_rendering_shift(fh, metadata, requested) - upsampling_shift(fh)
+}
+
+/// Downsampling level of the frame output (0 for a hidden pre-CT frame).
+/// Port of jxl-rs `frame/render.rs` `output_shift`.
+pub fn output_shift_for_frame(fh: FrameHeader, requested: u64) -> u64 {
+    if needs_full_resolution_save(fh) && !fh.is_visible() { 0 } else { requested }
+}
+
+/// Downsampling level of the frame after the feature stages and before the colour transform.
+/// Port of jxl-rs `frame/render.rs` `intermediate_shift`.
+pub fn intermediate_shift_for_frame(fh: FrameHeader, metadata: ImageMetadata, requested: u64) -> u64 {
+    if needs_full_resolution_save(fh) || needs_full_resolution_blending(fh, metadata) { 0 } else { output_shift_for_frame(fh, requested) }
+}
+
+/// Nearest-grid alignment, with ties towards positive infinity.
+/// Port of jxl-rs `image/downsample.rs` `align_origin` for signed origins.
+pub fn align_origin_i64(origin: i64, shift: u64) -> i64 {
+    if shift == 0 { origin } else { (origin + (1i64 << (shift - 1).to_i64())) >> shift.to_i64() }
+}
+
+/// Box-averages a plane by 2^shift, clipping the last block to the image bounds and dividing
+/// by the number of contributing samples. Mirrors jxl-rs `box_average` accumulation order
+/// (rows outer, columns inner, f32 sum and f32 weight).
+pub fn box_downsample_plane(p: ImageF32, shift: u64) -> ImageF32 {
+    box_downsample_weighted(p, ImageF32.new(0, 0), shift, false)
+}
+
+/// Box-averages a plane by 2^shift weighting each sample by `alpha` (clamped to [0, 1] when
+/// `clamp`, otherwise floored at 0), matching jxl-rs `box_average` with alpha. Samples with
+/// zero total alpha average to 0.
+pub fn box_downsample_plane_with_alpha(p: ImageF32, alpha: ImageF32, shift: u64, clamp: bool) -> ImageF32 {
+    box_downsample_weighted(p, alpha, shift, clamp)
+}
+
+priv fn box_downsample_weighted(p: ImageF32, alpha: ImageF32, shift: u64, clamp: bool) -> ImageF32 {
+    if shift == 0 || p.width == 0 || p.height == 0 {
+        return ImageF32 { width: p.width, height: p.height, data: p.data.clone() }
+    }
+    let out_w: u64 = shrc(p.width, shift)
+    let out_h: u64 = shrc(p.height, shift)
+    let out: ImageF32 = ImageF32.new(out_w, out_h)
+    let block: u64 = 1u64 << shift.to_u32()
+    let use_alpha: bool = alpha.width > 0 && alpha.height > 0
+    let aw: u64 = alpha.width
+    for y in 0..out_h {
+        let y0: u64 = y * block
+        let y1: u64 = if y0 + block < p.height { y0 + block } else { p.height }
+        for x in 0..out_w {
+            let x0: u64 = x * block
+            let x1: u64 = if x0 + block < p.width { x0 + block } else { p.width }
+            let sum: f32 = 0.0
+            let weight: f32 = 0.0
+            for sy in y0..y1 {
+                let row: u64 = sy * p.width
+                if use_alpha {
+                    let arow: u64 = sy * aw
+                    for sx in x0..x1 {
+                        let a0: f32 = alpha.data[arow + sx]
+                        let a: f32 = if clamp { a0.max(0.0).min(1.0) } else { a0.max(0.0) }
+                        sum += p.data[row + sx] * a
+                        weight += a
+                    }
+                } else {
+                    for sx in x0..x1 {
+                        sum += p.data[row + sx]
+                        weight += 1.0
+                    }
+                }
+            }
+            out.data[y * out_w + x] = if weight > 0.0 { sum / weight } else { 0.0 }
+        }
+    }
+    out
+}
+
+/// Box-averages every plane by 2^shift.
+pub fn box_downsample_planes(planes: Vec<ImageF32>, shift: u64) -> Vec<ImageF32> {
+    let out: Vec<ImageF32> = Vec.with_capacity(planes.len())
+    for p in planes { out.push(box_downsample_plane(p, shift)) }
+    out
+}
+
+/// Box-averages an integer modular plane by 2^shift, truncating each average towards zero like
+/// jxl-rs `box_average` on `I16`/`I32` storage (which runs before conversion to f32).
+pub fn box_downsample_i32(data: Vec<i32>, width: u64, height: u64, shift: u64) -> Vec<i32> {
+    if width == 0 || height == 0 { return Vec.new() }
+    let out_w: u64 = shrc(width, shift)
+    let out_h: u64 = shrc(height, shift)
+    let out: Vec<i32> = Vec.filled(out_w * out_h, 0)
+    let block: u64 = 1u64 << shift.to_u32()
+    for y in 0..out_h {
+        let y0: u64 = y * block
+        let y1: u64 = if y0 + block < height { y0 + block } else { height }
+        for x in 0..out_w {
+            let x0: u64 = x * block
+            let x1: u64 = if x0 + block < width { x0 + block } else { width }
+            let sum: f32 = 0.0
+            let weight: f32 = 0.0
+            for sy in y0..y1 {
+                let row: u64 = sy * width
+                for sx in x0..x1 {
+                    sum += data[row + sx].to_f32()
+                    weight += 1.0
+                }
+            }
+            let avg: f32 = if weight > 0.0 { sum / weight } else { 0.0 }
+            out[y * out_w + x] = avg.to_i32()
+        }
+    }
+    out
+}
+
+/// Alpha channel for a channel in the late downsampling stage, mirroring jxl-rs
+/// `frame/render.rs` `add_downsampling_stage`: `(extra channel index, clamp)`.
+priv fn late_downsample_alpha(info: BlendingInfo, is_alpha_channel: bool, extra: Vec<ImageF32>, metadata: ImageMetadata) -> Option<(u64, bool)> {
+    if extra.len() == 0 || is_alpha_channel { return .None }
+    let ec_alpha: u64 = info.alpha_channel.to_u64()
+    if ec_alpha >= extra.len() { return .None }
+    if !(info.mode is .Blend || info.mode is .AlphaWeightedAdd) { return .None }
+    if info.mode is .Blend && metadata.extra_channel_info[ec_alpha].alpha_associated { return .None }
+    .Some((ec_alpha, info.clamp))
+}
+
+/// Downsamples a frame's colour and extra channel planes by 2^shift before the colour transform
+/// and blending, applying alpha-weighted averaging where jxl-rs `add_downsampling_stage` does.
+pub fn box_downsample_frame_planes(color: Vec<ImageF32>, extra: Vec<ImageF32>, fh: FrameHeader, metadata: ImageMetadata, shift: u64) -> (Vec<ImageF32>, Vec<ImageF32>) {
+    let out_color: Vec<ImageF32> = Vec.with_capacity(color.len())
+    for c in 0..color.len() {
+        let spec: Option<(u64, bool)> = late_downsample_alpha(fh.blending_info, false, extra, metadata)
+        if spec is .Some(sp) {
+            out_color.push(box_downsample_plane_with_alpha(color[c], extra[sp.0], shift, sp.1))
+        } else {
+            out_color.push(box_downsample_plane(color[c], shift))
+        }
+    }
+    let out_extra: Vec<ImageF32> = Vec.with_capacity(extra.len())
+    for e in 0..extra.len() {
+        let info: BlendingInfo = if e < fh.ec_blending_info.len() { fh.ec_blending_info[e] } else { BlendingInfo.default() }
+        let spec: Option<(u64, bool)> = late_downsample_alpha(info, e == info.alpha_channel.to_u64(), extra, metadata)
+        if spec is .Some(sp) {
+            out_extra.push(box_downsample_plane_with_alpha(extra[e], extra[sp.0], shift, sp.1))
+        } else {
+            out_extra.push(box_downsample_plane(extra[e], shift))
+        }
+    }
+    (out_color, out_extra)
+}
