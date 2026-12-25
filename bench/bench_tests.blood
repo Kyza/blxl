@@ -315,3 +315,86 @@ test "matrix rows skip missing decoders and use distinct output paths per thread
     assert benchmark_json_path("/tmp", "tag", .One) == "/tmp/blxl_bench_tag_1.json"
     assert benchmark_json_path("/tmp", "tag", .Max) == "/tmp/blxl_bench_tag_max.json"
 }
+
+priv fn sample_encode_config() -> EncodeConfig {
+    EncodeConfig {
+        file: "/tmp/in.png",
+        ours_path: "./bin/cjxl",
+        cjxl_path: "cjxl",
+        hyperfine_path: "hyperfine",
+        runs: 10,
+        warmup: 3,
+        threads: .Both,
+    }
+}
+
+test "encode commands match thread modes" {
+    let input: str = "/tmp/in.png"
+    let out_ours: str = "/tmp/out_ours.jxl"
+    let out_ref: str = "/tmp/out_ref.jxl"
+    assert encode_ours_command("./bin/cjxl", input, out_ours) == "'./bin/cjxl' '/tmp/in.png' '/tmp/out_ours.jxl' -d 0"
+    assert encode_cjxl_command("cjxl", input, out_ref, .One) == "'cjxl' --num_threads=0 '/tmp/in.png' '/tmp/out_ref.jxl' -d 0"
+    assert encode_cjxl_command("cjxl", input, out_ref, .Max) == "'cjxl' '/tmp/in.png' '/tmp/out_ref.jxl' -d 0"
+}
+
+test "encode output and json paths are distinct per mode and tool" {
+    assert encode_output_path("/tmp", "tag", .One, "ours") == "/tmp/blxl_bench_tag_1_enc_ours.jxl"
+    assert encode_output_path("/tmp", "tag", .One, "cjxl") == "/tmp/blxl_bench_tag_1_enc_cjxl.jxl"
+    assert encode_output_path("/tmp", "tag", .Max, "ours") == "/tmp/blxl_bench_tag_max_enc_ours.jxl"
+    assert encode_json_path("/tmp", "tag", .One) == "/tmp/blxl_bench_tag_1_enc.json"
+    assert encode_json_path("/tmp", "tag", .Max) == "/tmp/blxl_bench_tag_max_enc.json"
+    assert encode_output_path("/tmp", "tag", .One, "ours") != encode_output_path("/tmp", "tag", .One, "cjxl")
+    assert encode_output_path("/tmp", "tag", .One, "ours") != encode_output_path("/tmp", "tag", .Max, "ours")
+}
+
+test "encode size, bpp and ratio helpers" {
+    assert bits_per_pixel(470913, 576, 576) > 11.354 && bits_per_pixel(470913, 576, 576) < 11.356
+    assert fmt_f3(bits_per_pixel(470913, 576, 576)) == "11.355"
+    assert bits_per_pixel(0, 576, 576) == 0.0
+    assert bits_per_pixel(100, 0, 0) == 0.0
+    assert size_ratio(470913, 445655) > 1.05 && size_ratio(470913, 445655) < 1.06
+    assert fmt_f2(size_ratio(470913, 445655)) == "1.06"
+    assert size_ratio(10, 0) == 0.0
+    assert size_ratio(10, 10) == 1.0
+}
+
+test "encode row formatting matches header width and prints dashes for missing size" {
+    let stats: Stats = Stats { mean: 0.20252, stddev: 0.00474, min: 0.198, max: 0.20746, median: 0.20208 }
+    let memory: Stats = Stats { mean: 40645427.2, stddev: 143780.7, min: 40423424.0, max: 40812544.0, median: 40636416.0 }
+    let header: str = format_encode_header()
+    let row: str = format_encode_row("blxl (Blood)", stats, .Some(memory), 0.331776, 0.0, false, .Some(470913), 576, 576, .None)
+    assert row.len() == header.len()
+    assert row.contains("202.52")
+    assert row.contains("470913")
+    assert row.contains("11.355")
+    assert row.contains("38.76")
+    assert header.contains("size (bytes)")
+    assert header.contains("bpp")
+    assert header.contains("size vs blxl")
+    let ref_row: str = format_encode_row("libjxl (cjxl)", stats, .Some(memory), 0.331776, 1.0, true, .Some(445655), 576, 576, .Some(470913))
+    assert ref_row.len() == header.len()
+    assert ref_row.contains("0.95x")
+    let missing: str = format_encode_row("libjxl (cjxl)", stats, .None, 0.331776, 0.0, false, .None, 576, 576, .None)
+    assert missing.len() == header.len()
+    assert missing.ends_with("${pad_left("-", 12)}  ${pad_left("-", 8)}  ${pad_left("-", 14)}")
+}
+
+test "encode rows build both encoders and skip missing binaries" {
+    let cfg: EncodeConfig = sample_encode_config()
+    let rows: Vec<Row> = build_encode_rows(cfg, .One, "/tmp", "tag", true, true)
+    assert rows.len() == 2
+    assert rows[0].name == "ours"
+    assert rows[0].label == "blxl (Blood)"
+    assert rows[0].command == "'./bin/cjxl' '/tmp/in.png' '/tmp/blxl_bench_tag_1_enc_ours.jxl' -d 0"
+    assert rows[1].name == "cjxl"
+    assert rows[1].label == "libjxl (cjxl)"
+    assert rows[1].command == "'cjxl' --num_threads=0 '/tmp/in.png' '/tmp/blxl_bench_tag_1_enc_cjxl.jxl' -d 0"
+    let max_rows: Vec<Row> = build_encode_rows(cfg, .Max, "/tmp", "tag", true, true)
+    assert max_rows[1].command == "'cjxl' '/tmp/in.png' '/tmp/blxl_bench_tag_max_enc_cjxl.jxl' -d 0"
+    let ours_only: Vec<Row> = build_encode_rows(cfg, .One, "/tmp", "tag", true, false)
+    assert ours_only.len() == 1
+    assert ours_only[0].name == "ours"
+    let ref_only: Vec<Row> = build_encode_rows(cfg, .One, "/tmp", "tag", false, true)
+    assert ref_only.len() == 1
+    assert ref_only[0].name == "cjxl"
+}

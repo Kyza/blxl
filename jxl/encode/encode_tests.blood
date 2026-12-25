@@ -103,124 +103,18 @@ priv struct TestImage {
     data: Vec<f32>,
 }
 
-/// Decodes a multi-group modular frame by assembling the per-group bitstreams with the
-/// decoder's modular primitives (`decode_modular_subbitstream`). The one-shot
-/// `decode_codestream_f32` path only accepts single-section modular frames.
-priv fn decode_multigroup_modular(codestream: [u8]) -> TestImage fails { Error } {
-    let br: BitReader = BitReader.new(codestream)
-    let file: FileHeader = read_file_header(mut br)?
-    if file.image_metadata.have_preview { fail Error.Unsupported }
-    let ctx: FrameHeaderContext = frame_header_context(file, false)
-    let fh: FrameHeader = read_frame_header(mut br, ctx)?
-    postprocess_frame_header(mut fh, ctx)
-    if !(fh.encoding is .Modular) { fail Error.Unsupported }
-
-    let spans: Vec<SectionSpan> = read_frame_sections(codestream, mut br, fh)?
-    let s0: [u8] = codestream[spans[0].start..spans[0].start + spans[0].len]
-    let b0: BitReader = BitReader.new(s0)
-    // Frames emitted by the encoder have no patches/splines/noise, so read_frame_features
-    // reads nothing; skip it to only depend on the modular decoder API.
-    let _lf_quant: LfQuantFactors = read_lf_quant_factors(mut b0)?
-    let is_gray: bool = file.image_metadata.color_encoding.color_space is .Gray
-    let color_channels: u64 = if is_gray { 1 } else { 3 }
-    let global_tree: Option<Tree> = if b0.read(1)? == 1 {
-        let channels: u64 = color_channels + file.image_metadata.extra_channel_info.len()
-        let area: u64 = fh.width.to_u64() * fh.height.to_u64()
-        let lim: u64 = 1024 + area * channels / 16
-        let size_limit: u64 = if lim < (1u64 << 22) { lim } else { 1u64 << 22 }
-        let lz77: Vec<u32> = Vec.new()
-        .Some(read_tree(mut b0, size_limit, true, mut lz77)?)
-    } else {
-        .None
-    }
-
-    let img: ModularImage = read_modular_image(mut b0, fh, file.image_metadata, color_channels)?
-    build_modular_image(mut img)?
-    decode_modular_section0(mut img, global_tree, mut b0)?
-
-    let (groups_x, groups_y) = fh.size_groups()
-    let group_dim: u64 = fh.group_dim()
-    let num_lf_groups: u64 = fh.num_lf_groups()
-    let num_channels: u64 = img.slots.len()
-    // HF groups only carry non-meta channels (the palette channel is in section 0).
-    let coded: Vec<u64> = Vec.new()
-    for c in 0..num_channels {
-        if !img.slots[c].is_meta { coded.push(c) }
-    }
-    let num_coded: u64 = coded.len()
-    for y in 0..groups_y {
-        for x in 0..groups_x {
-            let g: u64 = y * groups_x + x
-            let ox: u64 = x * group_dim
-            let oy: u64 = y * group_dim
-            let rem_w: u64 = fh.width.to_u64() - ox
-            let rem_h: u64 = fh.height.to_u64() - oy
-            let w: u64 = if rem_w < group_dim { rem_w } else { group_dim }
-            let h: u64 = if rem_h < group_dim { rem_h } else { group_dim }
-            let span: SectionSpan = spans[2 + num_lf_groups + g]
-            let sec: [u8] = codestream[span.start..span.start + span.len]
-            let gbr: BitReader = BitReader.new(sec)
-            let tmp: Vec<ModularChannel> = Vec.with_capacity(num_coded)
-            let ids: Vec<u64> = Vec.with_capacity(num_coded)
-            for c in 0..num_coded {
-                tmp.push(ModularChannel.new(w, h))
-                ids.push(c)
-            }
-            let stream_id: u64 = 1 + num_lf_groups * 3 + NUM_QUANT_TABLES + g
-            let tmp_slice: [ModularChannel] = tmp.items.slice_mut(0, num_coded)
-            decode_modular_subbitstream(mut tmp_slice, ids.view_of(), stream_id, GroupHeader.default(), false, global_tree, mut gbr)?
-            for c in 0..num_coded {
-                let bid: u64 = img.slots[coded[c]].buffer_id
-                for yy in 0..h {
-                    for xx in 0..w {
-                        img.buffers[bid].data[(oy + yy) * fh.width.to_u64() + ox + xx] = tmp[c].data[yy * w + xx]
-                    }
-                }
-            }
-        }
-    }
-    finish_modular_image(mut img)
-
-    // Convert the output channels to interleaved floats like the decoder's render path
-    // (no upsampling, noise, splines or colour transform for these frames).
-    let metadata: ImageMetadata = file.image_metadata
-    let extra: u64 = metadata.extra_channel_info.len()
-    let width: u64 = fh.width.to_u64()
-    let height: u64 = fh.height.to_u64()
-    let bits: u32 = metadata.bit_depth.bits_per_sample
-    let color_scale: f32 = 1.0 / ((1u64 << bits) - 1).to_f32()
-    let data: Vec<f32> = Vec.with_capacity(width * height * (color_channels + extra))
-    for y in 0..height {
-        for x in 0..width {
-            for c in 0..color_channels {
-                let bid: u64 = img.output_buffers[c]
-                data.push(img.buffers[bid].data[y * width + x].to_f32() * color_scale)
-            }
-            for e in 0..extra {
-                let bid: u64 = img.output_buffers[3 + e]
-                let bd: u32 = metadata.extra_channel_info[e].bit_depth.bits_per_sample
-                let scale: f32 = 1.0 / ((1u64 << bd) - 1).to_f32()
-                data.push(img.buffers[bid].data[y * width + x].to_f32() * scale)
-            }
-        }
-    }
-    TestImage { width, height, channels: color_channels + extra, bit_depth: bits, data }
-}
-
 /// Decodes any encoder output: single-group frames through the one-shot decoder, frames
 /// above 1024x1024 through the per-group assembler.
 priv fn decode_test_image(codestream: [u8], width: u64, height: u64) -> TestImage needs { std.tasks.Tasks } fails { Error } {
-    let maxdim: u64 = if width > height { width } else { height }
-    if maxdim <= 1024 {
-        let img: DecodedImageF32 = decode_codestream_f32(codestream)?
-        TestImage { width: img.width, height: img.height, channels: img.channels, bit_depth: img.bit_depth, data: img.data }
-    } else {
-        decode_multigroup_modular(codestream)?
-    }
+    let _ = width
+    let _ = height
+    let img: DecodedImageF32 = decode_codestream_f32(codestream)?
+    TestImage { width: img.width, height: img.height, channels: img.channels, bit_depth: img.bit_depth, data: img.data }
 }
 
-/// Reads the predictor of the single leaf in the global MA tree of a single-section frame.
-priv fn tree_predictor(codestream: [u8]) -> Predictor fails { Error } {
+/// Reads the predictor of the leaf reached for `channel` (property 0) in the global MA
+/// tree of a single-section frame.
+priv fn tree_predictor(codestream: [u8], channel: u32) -> Predictor fails { Error } {
     let br: BitReader = BitReader.new(codestream)
     let file: FileHeader = read_file_header(mut br)?
     let ctx: FrameHeaderContext = frame_header_context(file, false)
@@ -239,7 +133,9 @@ priv fn tree_predictor(codestream: [u8]) -> Predictor fails { Error } {
         let size_limit: u64 = if lim < (1u64 << 22) { lim } else { 1u64 << 22 }
         let lz77: Vec<u32> = Vec.new()
         let tree: Tree = read_tree(mut sbr, size_limit, true, mut lz77)?
-        let node: TreeNode = tree.nodes[0]
+        let props: Vec<i32> = Vec.filled(256, 0)
+        props[0] = channel.to_i32()
+        let node: TreeNode = tree.walk(props.view_of())
         match node {
             .Leaf { predictor, .. } => return predictor,
             .Split { .. } => fail Error.Unsupported,
@@ -328,6 +224,19 @@ test "encode 16x16 rgba round-trips" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks } { check_roundtrip(w, h, 4, samples)? }
 }
 
+test "encode 16x16 gray+alpha round-trips" {
+    let w: u64 = 16
+    let h: u64 = 16
+    let samples: Vec<u8> = Vec.with_capacity(w * h * 2)
+    for y in 0..h {
+        for x in 0..w {
+            samples.push(((x * 7 + y * 13) % 256).to_u8())
+            samples.push(((x * 3 + y * 5 + 91) % 256).to_u8())
+        }
+    }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } { check_roundtrip(w, h, 2, samples)? }
+}
+
 test "encode 64x48 rgb matches f32 samples" {
     let width: u64 = 64
     let height: u64 = 48
@@ -378,15 +287,41 @@ test "encode 1-bit gray round-trips" {
     assert samples_match_data(img.data.view_of(), samples.view_of(), 1)
 }
 
-test "encode writes rct type 6 for color" {
+test "encode writes rct for color" {
     let samples: Vec<u8> = rgb_gradient(8, 8)
     let encoded: Vec<u8> = encode_modular_lossless(8, 8, 3, samples.view_of())?
     let desc: str = describe_modular_header(encoded.view_of())?
     assert desc.contains("transforms=1")
-    assert desc.contains("Rct begin=0 rct_type=6")
+    assert desc.contains("Rct begin=0")
     let gray: Vec<u8> = encode_modular_lossless(8, 8, 1, samples.view_of())?
     let gray_desc: str = describe_modular_header(gray.view_of())?
     assert gray_desc.contains("transforms=0")
+}
+
+test "forward rct is the inverse of decoder rct_pixel" {
+    let vals: [i32; 7] = [0i32, 1, -1, 17, 128, 255, -300]
+    for op in 0..7u32 {
+        for a in vals {
+            for b in vals {
+                for c in vals {
+                    let (x, y, z) = forward_rct(op, a, b, c)
+                    let (r, g, bl) = rct_pixel(op, 0, x, y, z)
+                    assert r == a && g == b && bl == c
+                }
+            }
+        }
+    }
+}
+
+test "squeeze option round-trips" {
+    let width: u64 = 37
+    let height: u64 = 29
+    let samples: Vec<u32> = pattern_samples(width, height, 3, 8, 3)
+    let encoded: Vec<u8> = encode_modular_lossless_options(width, height, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: true })?
+    let desc: str = describe_modular_header(encoded.view_of())?
+    assert desc.contains("Squeeze")
+    let img: DecodedImageF32 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_codestream_f32(encoded.view_of())? }
+    assert samples_match_data(img.data.view_of(), samples.view_of(), 8)
 }
 
 test "encode multi-group rgb round-trips" {
@@ -394,7 +329,7 @@ test "encode multi-group rgb round-trips" {
     let height: u64 = 1200
     let samples: Vec<u8> = rgb_gradient(width, height)
     let encoded: Vec<u8> = encode_modular_lossless(width, height, 3, samples.view_of())?
-    let img: TestImage = decode_multigroup_modular(encoded.view_of())?
+    let img: TestImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_test_image(encoded.view_of(), width, height)? }
     assert img.width == width && img.height == height
     assert img.channels == 3
     assert img.bit_depth == 8
@@ -408,7 +343,7 @@ test "encode multi-group 16-bit gray round-trips" {
     let height: u64 = 1030
     let samples: Vec<u32> = pattern_samples(width, height, 1, 16, 11)
     let encoded: Vec<u8> = encode_modular_lossless_samples(width, height, 1, samples.view_of(), 16)?
-    let img: TestImage = decode_multigroup_modular(encoded.view_of())?
+    let img: TestImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_test_image(encoded.view_of(), width, height)? }
     assert img.width == width && img.height == height
     assert img.channels == 1
     assert img.bit_depth == 16
@@ -420,7 +355,7 @@ test "encode multi-group 16-bit rgb round-trips" {
     let height: u64 = 3
     let samples: Vec<u32> = pattern_samples(width, height, 3, 16, 13)
     let encoded: Vec<u8> = encode_modular_lossless_samples(width, height, 3, samples.view_of(), 16)?
-    let img: TestImage = decode_multigroup_modular(encoded.view_of())?
+    let img: TestImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_test_image(encoded.view_of(), width, height)? }
     assert img.width == width && img.height == height
     assert img.channels == 3
     assert img.bit_depth == 16
@@ -432,7 +367,7 @@ test "encode accepts sizes over 1024" {
     let height: u64 = 3
     let samples: Vec<u32> = pattern_samples(width, height, 3, 8, 5)
     let encoded: Vec<u8> = encode_modular_lossless_samples(width, height, 3, samples.view_of(), 8)?
-    let img: TestImage = decode_multigroup_modular(encoded.view_of())?
+    let img: TestImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_test_image(encoded.view_of(), width, height)? }
     assert img.width == width && img.height == height
     assert samples_match_data(img.data.view_of(), samples.view_of(), 8)
 }
@@ -539,7 +474,7 @@ test "encode selects best predictor for constant rows" {
         for _ in 0..width { samples.push(v) }
     }
     let encoded: Vec<u8> = encode_modular_lossless(width, height, 1, samples.view_of())?
-    let pred: Predictor = tree_predictor(encoded.view_of())?
+    let pred: Predictor = tree_predictor(encoded.view_of(), 0)?
     assert pred is .West
     provide { std.tasks.Tasks = std.tasks.PoolTasks } { check_roundtrip(width, height, 1, samples)? }
 }
@@ -551,7 +486,7 @@ test "encode uses palette for few-color image" {
     let encoded: Vec<u8> = encode_modular_lossless(width, height, 3, samples.view_of())?
     let desc: str = describe_modular_header(encoded.view_of())?
     assert desc.contains("transforms=1")
-    assert desc.contains("Palette begin=0")
+    assert desc.contains("transform 0: Palette begin=0")
     assert desc.contains("num_channels=3")
     assert desc.contains("num_colors=4")
     let img: DecodedImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_codestream(encoded.view_of())? }
@@ -609,7 +544,7 @@ test "encode multi-group palette round-trips" {
         }
     }
     let encoded: Vec<u8> = encode_modular_lossless(width, height, 3, samples.view_of())?
-    let img: TestImage = decode_multigroup_modular(encoded.view_of())?
+    let img: TestImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_test_image(encoded.view_of(), width, height)? }
     assert img.width == width && img.height == height && img.channels == 3
     let wide: Vec<u32> = Vec.with_capacity(samples.len())
     for s in samples { wide.push(s.to_u32()) }
@@ -642,4 +577,152 @@ test "encode round-trips random palette images" {
         }
         samples_match_data(img.data.view_of(), samples.view_of(), bits)
     }
+}
+
+// ── ANS writer ────────────────────────────────────────────────────────────────────────────────
+
+/// Writes the `Histograms.decode` header for ANS-only histograms with log_alpha_size 8.
+priv fn write_ans_histograms(mut w: BitWriter, dists: Vec<AnsDistribution>) {
+    w.write(0, 1) // lz77 disabled
+    if dists.len() > 1 {
+        let cm: Vec<u8> = Vec.with_capacity(dists.len())
+        for i in 0..dists.len() { cm.push(i.to_u8()) }
+        write_context_map(mut w, cm.view_of())
+    }
+    w.write(0, 1) // use_prefix_code = 0 -> ANS
+    w.write(3, 2) // log_alpha_size = 5 + 3 = 8
+    for _ in 0..dists.len() {
+        write_hybrid_uint(mut w, 8, 4, 2, 0)
+    }
+    for d in dists {
+        write_ans_histogram(mut w, d)
+    }
+}
+
+/// An unsigned value whose HybridUint token is `token` with the given extra bits.
+priv fn uu_for_token(token: u32, extra: u32) -> u32 {
+    if token < 16 { return token }
+    let nbits: u32 = ans_token_extra_bits(token)
+    let hi: u32 = 4 + ((token - 16) % 4)
+    (hi << nbits) | extra
+}
+
+test "ans frequency normalization sums to 4096" {
+    let counts: [u32] = [0, 5, 0, 100, 1]
+    let dist: AnsDistribution = normalize_ans_frequencies(counts)
+    assert dist.alphabet_size == 5
+    let sum: u64 = 0
+    for f in dist.frequencies { sum += f.to_u64() }
+    assert sum == 4096
+    assert dist.frequencies[0] == 0
+    assert dist.frequencies[1] > 0 && dist.frequencies[3] > dist.frequencies[1]
+    assert dist.frequencies[4] >= 1
+    let single: [u32] = [0, 0, 7]
+    let sdist: AnsDistribution = normalize_ans_frequencies(single)
+    assert sdist.alphabet_size == 3
+    assert sdist.frequencies[2] == 4096
+    let empty: [u32] = [0, 0]
+    let edist: AnsDistribution = normalize_ans_frequencies(empty)
+    assert edist.alphabet_size == 1 && edist.frequencies[0] == 4096
+    let even: [u32] = [10, 10, 10]
+    let evend: AnsDistribution = normalize_ans_frequencies(even)
+    assert ans_is_evenly_distributed(evend)
+    let skewed: [u32] = [10, 20, 30]
+    let skewd: AnsDistribution = normalize_ans_frequencies(skewed)
+    assert !ans_is_evenly_distributed(skewd)
+}
+
+test "hybrid uint token and extra bits invert" {
+    let vals: [u32; 8] = [0u32, 1, 15, 16, 31, 32, 1000, 131070]
+    for uu in vals {
+        let token: u32 = ans_token(uu)
+        let nbits: u32 = ans_token_extra_bits(token)
+        let extra: u32 = ans_token_extra(uu, token)
+        assert uu_for_token(token, extra) == uu
+        assert if nbits == 0 { true } else { extra < (1u32 << nbits) }
+    }
+}
+
+test "ans writer round-trips through the decoder" {
+    let counts: Vec<u32> = Vec.with_capacity(128)
+    for _ in 0..128 { counts.push(0) }
+    counts[0] = 1000
+    counts[3] = 50
+    counts[17] = 7
+    counts[50] = 2
+    counts[100] = 1
+    let dist: AnsDistribution = normalize_ans_frequencies(counts.view_of())
+    let codec: AnsCodec = ans_codec(dist)
+    let tokens: [u32; 5] = [0u32, 3, 17, 50, 100]
+    let expected: Vec<u32> = Vec.with_capacity(200)
+    for i in 0..200u64 {
+        let token: u32 = tokens[i % 5]
+        expected.push(uu_for_token(token, 0))
+    }
+    let w: BitWriter = BitWriter.new()
+    write_ans_histograms(mut w, [codec.dist.clone()])
+    let leaves: Vec<u8> = Vec.with_capacity(expected.len())
+    for _ in 0..expected.len() { leaves.push(0) }
+    let stream: AnsTokenStream = AnsTokenStream { uu: expected.clone(), leaves: leaves.clone() }
+    let codecs: Vec<AnsCodec> = Vec.new()
+    codecs.push(codec)
+    let plan: AnsStreamPlan = plan_ans_stream(codecs.view_of(), stream)
+    let out_stream: AnsTokenStream = AnsTokenStream { uu: expected.clone(), leaves }
+    write_ans_symbols(mut w, plan, out_stream)
+    let data: Vec<u8> = w.bytes()
+    let br: BitReader = BitReader.new(data.view_of())
+    let lz77: Vec<u32> = Vec.new()
+    let hist: Histograms = Histograms.decode(1, mut br, false, mut lz77)?
+    let reader: SymbolReader = SymbolReader.new(hist, mut br, .None, mut lz77)?
+    for i in 0..expected.len() {
+        let got: u32 = reader.read_unsigned(hist, mut br, 0)?
+        assert got == expected[i]
+    }
+    reader.check_final_state(hist, mut br)?
+}
+
+test "ans writer round-trips with multiple segments and histograms" {
+    let counts0: Vec<u32> = Vec.with_capacity(128)
+    let counts1: Vec<u32> = Vec.with_capacity(128)
+    for _ in 0..128 {
+        counts0.push(0)
+        counts1.push(0)
+    }
+    counts0[0] = 300
+    counts0[1] = 20
+    counts1[5] = 100
+    counts1[77] = 9
+    let d0: AnsDistribution = normalize_ans_frequencies(counts0.view_of())
+    let d1: AnsDistribution = normalize_ans_frequencies(counts1.view_of())
+    let c0: AnsCodec = ans_codec(d0)
+    let c1: AnsCodec = ans_codec(d1)
+    let u0: Vec<u32> = Vec.with_capacity(60)
+    let u1: Vec<u32> = Vec.with_capacity(40)
+    for i in 0..60u64 { u0.push(uu_for_token([0u32, 1, 0, 0][i % 4], 0)) }
+    for i in 0..40u64 { u1.push(uu_for_token(if i % 5 == 0 { 77u32 } else { 5 }, 0)) }
+    let w: BitWriter = BitWriter.new()
+    write_ans_histograms(mut w, [c0.dist.clone(), c1.dist.clone()])
+    let all_uu: Vec<u32> = Vec.with_capacity(u0.len() + u1.len())
+    let all_leaves: Vec<u8> = Vec.with_capacity(u0.len() + u1.len())
+    for v in u0 { all_uu.push(v); all_leaves.push(0) }
+    for v in u1 { all_uu.push(v); all_leaves.push(1) }
+    let stream: AnsTokenStream = AnsTokenStream { uu: all_uu.clone(), leaves: all_leaves.clone() }
+    let codecs: Vec<AnsCodec> = Vec.new()
+    codecs.push(c0)
+    codecs.push(c1)
+    let plan: AnsStreamPlan = plan_ans_stream(codecs.view_of(), stream)
+    let out_stream: AnsTokenStream = AnsTokenStream { uu: all_uu, leaves: all_leaves }
+    write_ans_symbols(mut w, plan, out_stream)
+    let data: Vec<u8> = w.bytes()
+    let br: BitReader = BitReader.new(data.view_of())
+    let lz77: Vec<u32> = Vec.new()
+    let hist: Histograms = Histograms.decode(2, mut br, false, mut lz77)?
+    let reader: SymbolReader = SymbolReader.new(hist, mut br, .None, mut lz77)?
+    for v in u0 {
+        assert reader.read_unsigned(hist, mut br, 0)? == v
+    }
+    for v in u1 {
+        assert reader.read_unsigned(hist, mut br, 1)? == v
+    }
+    reader.check_final_state(hist, mut br)?
 }

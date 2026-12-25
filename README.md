@@ -21,9 +21,13 @@ blood run site.main                    # writes the showcase site to site/dist
   gaborish, EPF, noise synthesis, splines, patches, upsampling, chroma upsampling (4:2:0,
   4:2:2, 4:4:0), YCbCr, XYB colour conversion, multi-group modular, multi-pass frames,
   float bit depths, extra channels (alpha, spot colour), orientation.
-- **Encodes JPEG XL** (lossless modular): integer bit depths 1–16, 1/3/4 channels,
-  multi-group tiling, YCoCg RCT and optional ISOBMFF container wrapping; round-trips through
-  the Blood decoder, `jxl_cli` and `djxl`.
+- **Encodes JPEG XL** (lossless modular): integer bit depths 1–16, 1/2/3/4 channels,
+  multi-group tiling, ANS entropy coding with the `(4, 2, 0)` hybrid uint prefix code,
+  per-leaf histograms and MA-tree context modelling over local-gradient properties,
+  per-class predictor selection from 14 predictors, per-image RCT operation selection,
+  palette transform, opt-in squeeze transform and optional ISOBMFF container wrapping;
+  deterministic output that round-trips pixel-exactly through the Blood decoder, `jxl_cli`
+  and `djxl`.
 - **Drop-in CLIs**: `blxl`, `djxl`, `cjxl` reproduce libjxl v0.13.0's help text, option
   parsing, output formats and messages for the supported feature set.
 - **Self-contained WebAssembly converter**: `jxl_wasm` exports `blxl_decode` / `blxl_encode`;
@@ -189,6 +193,97 @@ blxl's peak RSS rises with it (39.23 → 55.78 MiB mean on zoltan, 10.95 → 15.
 queen). For the whole test corpus, `./bin/bench --corpus [DIR]` (default `testdata/corpus/jxl`) times
 every `.jxl` file with the Blood decoder only, in-process, and prints a per-file line plus a
 summary; see [docs/CORPUS.md](docs/CORPUS.md#benchmarks).
+
+### Encode benchmarks
+
+`./bin/bench --encode FILE` compares the Blood encoder (`./bin/cjxl`) against libjxl's `cjxl`
+v0.13.0 on the same PNG/PNM input, both whole processes writing `-d 0` (modular lossless)
+output:
+
+```sh
+blood build cjxl.main -o ./bin/cjxl
+blood build bench.main -o ./bin/bench
+./bin/bench --encode FILE [--runs N] [--warmup N] [--threads 1|max|both]
+                           [--blxl PATH] [--cjxl PATH] [--hyperfine PATH]
+```
+
+- `--runs N` defaults to `10`; `--warmup N` defaults to `3`; `--reps N` is an alias for `--runs`.
+- `--threads both` (default) benchmarks both modes; `--threads 1` or `--threads max` runs one.
+- `--threads 1` (matched single thread): blxl `./bin/cjxl IN OUT.jxl -d 0` (the encoder is
+  single-threaded) vs libjxl `cjxl --num_threads=0 IN OUT.jxl -d 0`.
+- `--threads max` (machine default): blxl `./bin/cjxl IN OUT.jxl -d 0` vs libjxl
+  `cjxl IN OUT.jxl -d 0` (no thread override).
+- Defaults for the binaries are `--blxl ./bin/cjxl`, `--cjxl cjxl`,
+  `--hyperfine hyperfine`. Each tool and thread mode writes its own output file
+  (`blxl_bench_<pid>_<1|max>_enc_<ours|cjxl>.jxl`) and hyperfine JSON
+  (`blxl_bench_<pid>_<1|max>_enc.json`) in the temporary benchmark directory.
+- Error handling and the timing statistics match the decode mode: a missing encoder is
+  reported as `error: ... not found: <path>` and excluded; if neither remains the command
+  exits 1. Hyperfine errors and nonzero exits are printed and the command exits 1.
+- The table reports hyperfine's `summary.time_wall_clock` mean/stddev/min/max/median in ms,
+  speed in MP/s (`width*height/1e6 / mean_seconds`), speed ratio vs blxl (greater than 1
+  means faster than blxl), peak RSS in MiB from `summary.memory_peak_resident` (mean and
+  max), the encoded output size in bytes, bpp (`size_bytes * 8 / (width * height)`), and the
+  size ratio vs blxl (less than 1 means libjxl's output is smaller; blxl is the baseline).
+
+Output shape:
+
+```
+file: <path>
+mode: encode (modular lossless, -d 0), runs: 10, warmup: 3, tool: hyperfine 2.0.0
+threads: 1 (matched)
+encoder              mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs blxl  rss mean (MiB)   rss max (MiB)  size (bytes)       bpp    size vs blxl
+blxl (Blood)              ...
+libjxl (cjxl)             ...
+```
+
+Measured with hyperfine 2.0.0 on 2026-12-24 on this 24-thread machine (`runs: 10,
+warmup: 3`, default `--threads both`, `--cjxl cjxl` at libjxl v0.13.0):
+
+```
+$ ./bin/bench --encode testdata/corpus/gb82/flowers-lossless.png --cjxl cjxl
+file: testdata/corpus/gb82/flowers-lossless.png
+mode: encode (modular lossless, -d 0), runs: 10, warmup: 3, tool: hyperfine 2.0.0
+threads: 1 (matched)
+encoder              mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs blxl  rss mean (MiB)   rss max (MiB)  size (bytes)       bpp    size vs blxl
+blxl (Blood)            203.88        3.85      199.25      209.89      203.72           1.627           1.00x           19.80           19.85        470913    11.355           1.00x
+libjxl (cjxl)           318.30        6.68      306.46      325.89      319.68           1.042           0.64x           26.95           27.04        445655    10.746           0.95x
+
+threads: max (machine default)
+encoder              mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs blxl  rss mean (MiB)   rss max (MiB)  size (bytes)       bpp    size vs blxl
+blxl (Blood)            203.01        2.69      199.44      207.24      202.97           1.634           1.00x           19.79           19.85        470913    11.355           1.00x
+libjxl (cjxl)            91.82        1.92       88.42       93.58       92.39           3.613           2.21x           41.60           43.22        445655    10.746           0.95x
+
+$ ./bin/bench --encode testdata/corpus/gb82-sc/codec_wiki.png --cjxl cjxl
+file: testdata/corpus/gb82-sc/codec_wiki.png
+mode: encode (modular lossless, -d 0), runs: 10, warmup: 3, tool: hyperfine 2.0.0
+threads: 1 (matched)
+encoder              mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs blxl  rss mean (MiB)   rss max (MiB)  size (bytes)       bpp    size vs blxl
+blxl (Blood)           1004.42       12.82      985.08     1023.19     1002.73           4.241           1.00x          165.48          165.54        236933     0.445           1.00x
+libjxl (cjxl)           796.04       29.63      751.98      851.97      794.53           5.351           1.26x          132.10          132.20        199164     0.374           0.84x
+
+threads: max (machine default)
+encoder              mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs blxl  rss mean (MiB)   rss max (MiB)  size (bytes)       bpp    size vs blxl
+blxl (Blood)           1029.26       14.37     1014.35     1061.58     1026.33           4.139           1.00x          165.48          165.54        236933     0.445           1.00x
+libjxl (cjxl)           130.20        6.49      121.60      141.20      128.86          32.718           7.91x          163.37          165.08        199164     0.374           0.84x
+```
+
+The 35-file gb82 (25 photos) + gb82-sc (10 screen images) corpus at `-d 0`, one run per
+file (encoder single-threaded, libjxl `cjxl --num_threads=0`):
+
+| Set | blxl (Blood) | libjxl (cjxl `--num_threads=0`) | Size ratio | Previous encoder |
+|---|---:|---:|---:|---:|
+| Photos (25) | 7,642,471 B | 7,174,315 B | 1.065x | 16,270,587 B |
+| Screen content (10) | 3,088,673 B | 2,285,329 B | 1.352x | 64,828,607 B (9 files) |
+| Total (35) | 10,731,144 B in 15.97 s | 9,459,644 B in 12.26 s | 1.134x | 81,099,194 B in 4.45 s (34/35 files) |
+
+Per-file ratios now range from 0.866x (`graph.png`) and 0.923x (`night-lossless.png`) to
+1.542x (`imessage.png`); the largest screen-content file, `imac_dark.png`, went from
+12,102,577 B to 879,775 B (libjxl 613,570 B, 1.434x) and `windows95.png` (4-bit palette
+PNG, previously rejected) encodes to 16,267 B (libjxl 11,173 B, 1.456x). On
+`testdata/gradient.ppm` (64×48) blxl writes 218 B vs libjxl 159 B (was 6,218 B); on a
+576×576 16-bit grayscale PNG, 306,957 B vs libjxl 204,060 B. Every output decodes
+pixel-exactly with `djxl`, `jxl_cli` and `blxl`.
 
 ## Output parity
 
