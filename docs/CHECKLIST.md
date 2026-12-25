@@ -24,11 +24,11 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-screenshot compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-25, trunk `efddcaa`; G2/G3 + encoder library options + wasm CMS + G18 merged, all gates green):
+Last measured state (2026-12-25, trunk `544bc6f`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 merged, all gates green):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=621 executed=621 passed=621 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 167 files` (`0.8% duplicated, 29 suppressed`); `bandage complexity` → `no findings in 167 files` (`7 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=627 executed=627 passed=627 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 168 files` (`0.8% duplicated, 29 suppressed`); `bandage complexity` → `no findings in 168 files` (`7 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
   decode, **0** shape mismatches; **120 / 120** match `djxl` within 6.1e-5 max abs error
@@ -380,14 +380,42 @@ than `jxl_cli`'s.
       `diff_default_vs_srgb=108`, `--color_space=bogus` status 3 message
       `Failed to parse color space bogus.`, `hdr_pq_test.jxl` default vs `--display_nits=100`
       `diff_default_vs_nits100=127`.
+- [x] G4 partial progressive decode + G19 incremental streaming decoder API — merged at
+      `544bc6f` (branch `e8a1e9f` / `sa-2-23f529d2`). `DecodeOptions.allow_partial_files:
+      bool = false`; `read_frame_sections_impl(..., allow_partial)` tolerates missing TOC
+      sections; `decode_codestream_f32_shifted_ex(data, downsampling_shift, render_spotcolors,
+      coalescing, keep_orientation, color_settings, allow_partial)` combines G4 and G18;
+      `decode_codestream_f32_partial(data, options)` forces partial; `blxl/djxl.blood`
+      `--allow_partial_files` calls the partial path. Missing sections/passes stay zero; if DC
+      is not available it still fails with `Error.SectionTooShort` / the existing truncation
+      message. New `jxl/api/streaming.blood`: `DecoderStatus { NeedMoreInput, BasicInfo,
+      ColorEncoding, PreviewImage, Frame, FullImage, Error, Success }`, event constants
+      (`EVENT_BASIC_INFO`, `EVENT_COLOR_ENCODING`, `EVENT_PREVIEW_IMAGE`, `EVENT_FRAME`,
+      `EVENT_FULL_IMAGE`, accepted-but-unemitted `EVENT_JPEG_RECONSTRUCTION`, `EVENT_BOX`,
+      `EVENT_FRAME_PROGRESSION`, `EVENT_BOX_COMPLETE`), `DEFAULT_EVENTS`, and `Decoder.new()`,
+      `subscribe_events(mask)`, `allow_partial_files(bool)`, `set_input(data)`, `close_input()`,
+      `get_file_header()`, `get_image()`, `get_preview_image()`, `last_error()`, `is_done()`,
+      `process_input()`, `flush_image()`. Documented limits: no JPEG reconstruction, box events
+      or progression events; `set_input` copies chunks (libjxl is zero-copy); multi-frame
+      process_input queues one Frame event per visible frame then one FullImage event and
+      `get_image` returns the coalesced image. Parent-verified on `progressive/input.jxl`
+      truncated to 40% / 60% / 80%: `./bin/blxl djxl --allow_partial_files` exits 0 and writes
+      4064×2704 RGB PNGs; versus `/usr/sbin/djxl --allow_partial_files` PNGs:
+      maxdiff 1, differing pixels 547 / 493 / 512 of 32,967,168, mean diff
+      1.659226537141437e-05 / 1.495427208063489e-05 / 1.553060305331656e-05. Without the
+      flag: `Input file is truncated (total bytes: 187042, processed bytes: 187042) and
+      --allow_partial_files is not present.` / `DecompressJxlToPackedPixelFile failed` rc 1.
+      Truncated `gradient_lossless.jxl` with the flag still exits 1 with `Input file is
+      truncated and there is no preview available yet.` (reference same); complete gradient with
+      the flag is byte-identical to default output. `--downsampling` remains open.
 - [x] G18 decoder library output options — merged at `efddcaa` (branch `38c9fee` /
       `sa-1-a86585eb`): `DecodeOptions.keep_orientation` (skips orientation in
       `interleave_frame`), `DecodedImage16` with `decoded_f32_to_u16`, `decode_codestream16`
       and `decode_codestream16_with_options` (same rounding/dithering as the CLI 16-bit writer),
       `decode_codestream_frames_f32` (one image per visible frame), and `File.has_box`.
       Targeted tests: `blood test jxl/api/decoder_tests.blood jxl_wasm/main_tests.blood` →
-      `picked=46 executed=46 passed=46 failed=0`. Remaining G18 surface: image-out callbacks
-      and full JXL_DEC event/streaming semantics (G19 branch in progress).
+      `picked=46 executed=46 passed=46 failed=0`. Remaining G18 surface: image-out callbacks;
+      the JXL_DEC event subset is now implemented by G19 below.
 - [x] Encoder library options (G20 partial) — merged at `8afdde8` (branch `c076c88` /
       `sa-0-2400ca9a`): `EncodeOptions` gains `frame_name: Vec<u8>`, `extra_channel_name:
       Vec<u8>`, `alpha_associated: bool`, `codestream_level: i64`; public `write_bytes` mirrors
