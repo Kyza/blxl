@@ -46,9 +46,11 @@ In progress / next (see `docs/CHECKLIST.md` for the full deliverable list):
   and `blxl cjxl_tiny`.
 - **jxltran**: Blood port in `jxl/jxltran/` exposed as `blxl jxltran` and a drop-in `jxltran`
   binary (container/box remux, `jxlp` sort/merge, metadata extract/set/strip, orientation/crop,
-  frame selection/TOC order, frame blends/durations/names/regions, Gaborish/EPF). Remaining
-  reference options (splines, photon noise, opsin adjustments, `--brob=compress`, full `-v`
-  trace) are tracked in `docs/CHECKLIST.md`.
+  frame selection/TOC order, frame blends/durations/names/regions, Gaborish/EPF). Faster than
+  the reference with lower peak RSS on the full 184-file corpus sweep (142.677 ms vs 240.255 ms
+  total, 0 files slower, all outputs sha256-identical). Remaining reference options (splines,
+  photon noise, opsin adjustments, `--brob=compress`, full `-v` trace) are tracked in
+  `docs/CHECKLIST.md`.
 - **Binary size benchmarks**: measure the size of every blxl CLI binary and the wasm builds
   against the reference tools (`cjxl`, `djxl`, `cjxl_tiny`, `jxltran`, `jxl_cli`).
 - **One-command benchmark suite**: `./bin/bench --all` auto-fetches the pinned corpus when

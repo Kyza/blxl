@@ -82,10 +82,10 @@ Measured on 2026-12-24 on merged trunk with `jxltran` and `cjxl_tiny` built:
 ```
 binary sizes (bytes, KiB = bytes / 1024, ratio = ours / reference)
 binary                 bytes           KiB       ratio  reference         path
-blxl                 2762600       2697.85       7.62x  ref djxl          ./bin/blxl
+blxl                 2758568       2693.91       7.60x  ref djxl          ./bin/blxl
 djxl                 1519656       1484.04       4.19x  ref djxl          ./bin/djxl
 cjxl                  458152        447.41       2.21x  ref cjxl           ./bin/cjxl
-jxltran              1144104       1117.29       1.16x  ref jxltran       ./bin/jxltran
+jxltran              1117032       1090.85       1.13x  ref jxltran       ./bin/jxltran
 cjxl_tiny             582056        568.41       1.88x  ref cjxl_tiny     ./bin/cjxl_tiny
 codec.wasm           1133825       1107.25           -  -                 ./bin/codec.wasm
 ref djxl              362768        354.27           -  -                 /usr/sbin/djxl
@@ -93,7 +93,7 @@ ref cjxl              207104        202.25           -  -                 /usr/s
 ref jxltran           986664        963.54           -  -                 /home/kyza/Projects/.reference/jxltran/build/jxltran
 ref cjxl_tiny         309792        302.53           -  -                 /home/kyza/Projects/.reference/libjxl-tiny/build/encoder/cjxl_tiny
 jxl_cli             80877936      78982.36           -  -                 /home/kyza/Projects/.reference/jxl-rs/target/release/jxl_cli
-totals: ours 6 binaries 7600393 bytes (7422.26 KiB) | references 4 binaries 1866328 bytes (1822.59 KiB) | ratio 4.07x | jxl_cli 80877936 bytes (78982.36 KiB)
+totals: ours 6 binaries 7569289 bytes (7391.88 KiB) | references 4 binaries 1866328 bytes (1822.59 KiB) | ratio 4.06x | jxl_cli 80877936 bytes (78982.36 KiB)
 ```
 
 The totals line counts every present `ours` row (including `codec.wasm`), every
@@ -333,20 +333,24 @@ hyperfine, printing mean/stddev/min/max/median ms, MP/s, speed ratio vs ours, an
 RSS (mean/max MiB). If either binary is missing it prints
 `skipped: jxltran not found: <path>` (or `reference jxltran`) and exits 0.
 
-### `--transcode` measured (`4077ea4`, before the speed optimization pass)
+### `--transcode` measured (`974f204`, after the speed optimization pass)
+
+Before the optimization (`4077ea4`): `gradient_lossless.jxl` ours 1.84 ± 0.35 ms /
+3.90 MiB vs ref 1.03 ± 0.17 ms / 4.67 MiB; `bench_oriented_brg.jxl` ours 2.40 ± 0.12 ms /
+3.94 MiB vs ref 1.45 ± 0.35 ms / 5.00 MiB.
 
 ```
 $ ./bin/bench --transcode testdata/gradient_lossless.jxl --runs 5 --warmup 2
 mode: transcode (--container=no), runs: 5, warmup: 2, tool: hyperfine 2.0.0
 tool                 mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs ours  rss mean (MiB)   rss max (MiB)
-jxltran (Blood)           1.84        0.35        1.52        2.35        1.71           1.672           1.00x            3.90            4.02
-reference jxltran         1.03        0.17        0.80        1.21        0.98           2.978           1.78x            4.67            4.78
+jxltran (Blood)           0.42        0.05        0.36        0.47        0.45           7.274           1.00x            3.88            3.95
+reference jxltran         0.86        0.11        0.69        0.96        0.86           3.588           0.49x            4.72            4.79
 
 $ ./bin/bench --transcode testdata/corpus/jxl/conformance/bench_oriented_brg.jxl --runs 5 --warmup 2
 mode: transcode (--container=no), runs: 5, warmup: 2, tool: hyperfine 2.0.0
 tool                 mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs ours  rss mean (MiB)   rss max (MiB)
-jxltran (Blood)           2.40        0.12        2.22        2.50        2.46         126.330           1.00x            3.94            4.03
-reference jxltran         1.45        0.35        1.14        2.04        1.38         209.455           1.66x            5.00            5.09
+jxltran (Blood)           0.47        0.03        0.45        0.53        0.47         638.239           1.00x            3.90            4.04
+reference jxltran         1.01        0.09        0.93        1.13        0.99         299.525           0.47x            4.98            5.02
 ```
 
 ## Tests
