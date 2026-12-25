@@ -1,0 +1,809 @@
+namespace bench
+
+// One-command site export: measures the featured real-image decode set, the whole
+// `.jxl` corpus, real PNG encode, cjxl_tiny, jxltran, binary sizes and conformance,
+// and writes one self-contained JSON document consumed by the showcase site.
+//
+// usage: bench --site-json OUT [--runs N] [--warmup N] [--threads 1|max|both]
+//                 [--corpus DIR] [--blxl PATH] [--djxl PATH] [--jxl-cli PATH]
+//                 [--our-cjxl PATH] [--cjxl PATH] [--cjxl-tiny PATH]
+//                 [--ref-cjxl-tiny PATH] [--jxltran PATH] [--ref-jxltran PATH]
+
+pub const SITE_CORPUS_RUNS: u64 = 3
+pub const SITE_CORPUS_WARMUP: u64 = 1
+
+/// Real corpus images shown in the featured decode chart and table.
+pub const SITE_FEATURED_JXL: [str; 10] = [
+    "photographic/zoltan_tasi_unsplash.jxl",
+    "photographic/candle.jxl",
+    "photographic/dice.jxl",
+    "photographic/efb.jxl",
+    "features/green_queen_vardct_e3.jxl",
+    "features/green_queen_modular_e3.jxl",
+    "features/bitdepth_16.jxl",
+    "conformance/bike_5.jxl",
+    "conformance/alpha_nonpremultiplied.jxl",
+    "conformance/patches_lossless.jxl",
+]
+
+/// Real gb82 / gb82-sc PNG photos and screenshots for the encode benchmark.
+pub const SITE_ENCODE_PNGS: [str; 4] = [
+    "gb82/flowers-lossless.png",
+    "gb82/night-lossless.png",
+    "gb82-sc/codec_wiki.png",
+    "gb82-sc/gui.png",
+]
+
+/// A resolved tool path recorded in the export's `tools` block.
+pub struct SiteTools {
+    pub blxl: str,
+    pub djxl: str,
+    pub jxl_cli: str,
+    pub cjxl: str,
+    pub cjxl_ref: str,
+    pub cjxl_tiny: str,
+    pub cjxl_tiny_ref: str,
+    pub jxltran: str,
+    pub jxltran_ref: str,
+    pub codec_wasm: str,
+    pub hyperfine: str,
+}
+
+/// Fastest tool name among the three decoder rows (`""` when all are missing).
+pub fn winner3(blxl: Option<Stats>, djxl: Option<Stats>, jxl_cli: Option<Stats>) -> str {
+    let best: str = ""
+    let best_mean: f64 = 1e300
+    if blxl is .Some(s) {
+        if s.mean < best_mean { best_mean = s.mean; best = "blxl" }
+    }
+    if djxl is .Some(s) {
+        if s.mean < best_mean { best_mean = s.mean; best = "djxl" }
+    }
+    if jxl_cli is .Some(s) {
+        if s.mean < best_mean { best_mean = s.mean; best = "jxl_cli" }
+    }
+    best
+}
+
+/// Fastest tool name among two rows (`""` when both are missing).
+pub fn winner2(a: Option<Stats>, b: Option<Stats>, a_name: str, b_name: str) -> str {
+    if a is .None && b is .None { return "" }
+    if a is .None { return b_name.clone() }
+    if b is .None { return a_name.clone() }
+    let sa: Stats = a ?? Stats { mean: 0.0, stddev: 0.0, min: 0.0, max: 0.0, median: 0.0 }
+    let sb: Stats = b ?? Stats { mean: 0.0, stddev: 0.0, min: 0.0, max: 0.0, median: 0.0 }
+    if sb.mean < sa.mean { b_name.clone() } else { a_name.clone() }
+}
+
+pub fn stats_of(run: HyperfineRun, rows: [Row], name: str) -> Option<Stats> {
+    for i in 0..rows.len() {
+        if rows[i].name == name { return run.stats[i] }
+    }
+    .None
+}
+
+pub fn memory_of(run: HyperfineRun, rows: [Row], name: str) -> Option<Stats> {
+    for i in 0..rows.len() {
+        if rows[i].name == name { return run.memory[i] }
+    }
+    .None
+}
+
+pub fn command_of(rows: [Row], name: str) -> str {
+    for i in 0..rows.len() {
+        if rows[i].name == name { return rows[i].command.clone() }
+    }
+    ""
+}
+
+pub fn speed_of(stats: Option<Stats>, megapixels: f64) -> f64 {
+    match stats {
+        .Some(s) => speed_mps(megapixels, s.mean),
+        .None => 0.0,
+    }
+}
+
+/// Writes one tool row for decode/encode/tiny/transcode. `stats == None` becomes `null`.
+pub fn tool_json(label: str, stats: Option<Stats>, memory: Option<Stats>, megapixels: f64, baseline_speed: f64, has_baseline: bool, output_bytes: Option<u64>, width: u64, height: u64, baseline_size: Option<u64>) -> str {
+    if stats is .None { return "null" }
+    let s: Stats = stats ?? Stats { mean: 0.0, stddev: 0.0, min: 0.0, max: 0.0, median: 0.0 }
+    let out: str = "{"
+    out.push("\"label\":")
+    out.push(std.json.encode(label))
+    out.push(",\"mean_ms\":")
+    out.push(std.json.encode(s.mean * 1000.0))
+    out.push(",\"stddev_ms\":")
+    out.push(std.json.encode(s.stddev * 1000.0))
+    out.push(",\"min_ms\":")
+    out.push(std.json.encode(s.min * 1000.0))
+    out.push(",\"max_ms\":")
+    out.push(std.json.encode(s.max * 1000.0))
+    out.push(",\"median_ms\":")
+    out.push(std.json.encode(s.median * 1000.0))
+    let speed: f64 = speed_mps(megapixels, s.mean)
+    out.push(",\"mps\":")
+    out.push(std.json.encode(speed))
+    let ratio: f64 = if has_baseline { speed_ratio(speed, baseline_speed) } else { 0.0 }
+    out.push(",\"ratio\":")
+    out.push(std.json.encode(ratio))
+    out.push(",\"rss_mean_mib\":")
+    if memory is .Some(m) {
+        out.push(std.json.encode(bytes_to_mib(m.mean)))
+        out.push(",\"rss_max_mib\":")
+        out.push(std.json.encode(bytes_to_mib(m.max)))
+    } else {
+        out.push("null,\"rss_max_mib\":null")
+    }
+    if output_bytes is .Some(sz) {
+        out.push(",\"output_bytes\":")
+        out.push(std.text.show(sz))
+        out.push(",\"bpp\":")
+        out.push(std.json.encode(bits_per_pixel(sz, width, height)))
+        out.push(",\"size_ratio\":")
+        let size_r: f64 = match baseline_size {
+            .Some(bs) => size_ratio(sz, bs),
+            .None => 0.0,
+        }
+        out.push(std.json.encode(size_r))
+    }
+    out.push("}")
+    out
+}
+
+/// Writes one full-corpus tool cell: mean ms and MP/s only (`null` when unavailable).
+pub fn corpus_tool_json(stats: Option<Stats>, megapixels: f64) -> str {
+    if stats is .None { return "null" }
+    let s: Stats = stats ?? Stats { mean: 0.0, stddev: 0.0, min: 0.0, max: 0.0, median: 0.0 }
+    let out: str = "{\"mean_ms\":"
+    out.push(std.json.encode(s.mean * 1000.0))
+    out.push(",\"mps\":")
+    out.push(std.json.encode(speed_mps(megapixels, s.mean)))
+    out.push("}")
+    out
+}
+
+/// The `tools` object of the site export.
+pub fn tools_json(t: SiteTools) -> str {
+    let out: str = "{"
+    out.push("\"blxl\":")
+    out.push(std.json.encode(t.blxl))
+    out.push(",\"djxl\":")
+    out.push(std.json.encode(t.djxl))
+    out.push(",\"jxl_cli\":")
+    out.push(std.json.encode(t.jxl_cli))
+    out.push(",\"cjxl\":")
+    out.push(std.json.encode(t.cjxl))
+    out.push(",\"cjxl_ref\":")
+    out.push(std.json.encode(t.cjxl_ref))
+    out.push(",\"cjxl_tiny\":")
+    out.push(std.json.encode(t.cjxl_tiny))
+    out.push(",\"cjxl_tiny_ref\":")
+    out.push(std.json.encode(t.cjxl_tiny_ref))
+    out.push(",\"jxltran\":")
+    out.push(std.json.encode(t.jxltran))
+    out.push(",\"jxltran_ref\":")
+    out.push(std.json.encode(t.jxltran_ref))
+    out.push(",\"codec_wasm\":")
+    out.push(std.json.encode(t.codec_wasm))
+    out.push(",\"hyperfine\":")
+    out.push(std.json.encode(t.hyperfine))
+    out.push("}")
+    out
+}
+
+/// Mode key used in the site export (`"1"` / `"max"`).
+pub fn site_mode_key(mode: ThreadMode) -> str {
+    match mode {
+        .One => "1",
+        .Max => "max",
+    }
+}
+
+/// The relative name of a corpus file under its suite root.
+pub fn corpus_relative(root: str, path: str) -> str {
+    let prefix: str = "${root}/"
+    if path.starts_with(prefix) && path.len() > prefix.len() {
+        return path[prefix.len()..].clone()
+    }
+    path.clone()
+}
+
+pub fn resolve_site_tools(options: Options) -> SiteTools needs { std.sys.Fs, std.sys.Env } {
+    SiteTools {
+        blxl: if options.blxl.len() > 0 { expand_home(options.blxl) } else { "./bin/blxl" },
+        djxl: resolve_binary(options.djxl, DEFAULT_REF_DJXL, "djxl"),
+        jxl_cli: resolve_binary(options.jxl_cli, DEFAULT_REF_JXL_CLI, "jxl_cli"),
+        cjxl: if options.our_cjxl.len() > 0 { expand_home(options.our_cjxl) } else { "./bin/cjxl" },
+        cjxl_ref: resolve_binary(options.cjxl, DEFAULT_REF_CJXL, "cjxl"),
+        cjxl_tiny: if options.cjxl_tiny.len() > 0 { expand_home(options.cjxl_tiny) } else { expand_home(DEFAULT_CJXL_TINY) },
+        cjxl_tiny_ref: if options.ref_cjxl_tiny.len() > 0 { expand_home(options.ref_cjxl_tiny) } else { expand_home(DEFAULT_REF_CJXL_TINY) },
+        jxltran: if options.jxltran.len() > 0 { expand_home(options.jxltran) } else { expand_home(DEFAULT_JXLTRAN) },
+        jxltran_ref: if options.ref_jxltran.len() > 0 { expand_home(options.ref_jxltran) } else { expand_home(DEFAULT_REF_JXLTRAN) },
+        codec_wasm: resolve_file(options.codec_wasm, DEFAULT_CODEC_WASM),
+        hyperfine: match std.sys.which(options.hyperfine, std.sys.WhichMode.BinaryOnly) {
+            .Some(found) => found,
+            .None => options.hyperfine.clone(),
+        },
+    }
+}
+
+priv fn commands_json(rows: [Row], names: [str]) -> str {
+    let out: str = "{"
+    for i in 0..names.len() {
+        if i > 0 { out.push(",") }
+        out.push("\"${names[i]}\":")
+        out.push(std.json.encode(command_of(rows, names[i])))
+    }
+    out.push("}")
+    out
+}
+
+priv fn site_command_line() -> str needs { std.sys.Env, std.sys.Process } {
+    let args: Vec<str> = std.os.args()
+    let out: str = self_binary()
+    for i in 0..args.len() {
+        out.push(" ")
+        out.push(args[i])
+    }
+    out
+}
+
+/// The complete `bench --site-json` document, kept as a pure function so tests can
+/// validate the shape without running the benchmarks.
+pub struct SiteExportDocument {
+    pub command: str,
+    pub generated_utc: str,
+    pub runs: u64,
+    pub warmup: u64,
+    pub modes: Vec<str>,
+    pub hyperfine: str,
+    pub corpus_root: str,
+    pub tools: SiteTools,
+    pub decode_rows: Vec<str>,
+    pub corpus_rows: Vec<str>,
+    pub encode_rows: Vec<str>,
+    pub tiny_json: str,
+    pub transcode_json: str,
+    pub sizes_text: str,
+    pub conformance_status: str,
+    pub conformance_passed: u64,
+    pub conformance_failed: u64,
+    pub conformance_skipped: u64,
+    pub conformance_cases_json: str,
+}
+
+pub fn site_document_json(doc: SiteExportDocument) -> str {
+    let conformance_total: u64 = doc.conformance_passed + doc.conformance_failed + doc.conformance_skipped
+    let out: str = "{"
+    out.push("\"schema\":\"blxl-site-bench-v1\"")
+    out.push(",\"generated_utc\":")
+    out.push(std.json.encode(doc.generated_utc))
+    out.push(",\"command\":")
+    out.push(std.json.encode(doc.command))
+    out.push(",\"runs\":${doc.runs},\"warmup\":${doc.warmup}")
+    out.push(",\"threads\":[")
+    for i in 0..doc.modes.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(doc.modes[i]))
+    }
+    out.push("]")
+    out.push(",\"hyperfine\":")
+    out.push(std.json.encode(doc.hyperfine))
+    out.push(",\"corpus_root\":")
+    out.push(std.json.encode(doc.corpus_root))
+    out.push(",\"corpus_runs\":${SITE_CORPUS_RUNS},\"corpus_warmup\":${SITE_CORPUS_WARMUP}")
+    out.push(",\"tools\":")
+    out.push(tools_json(doc.tools))
+    out.push(",\"decode\":{\"runs\":${doc.runs},\"warmup\":${doc.warmup},\"rows\":[")
+    for i in 0..doc.decode_rows.len() {
+        if i > 0 { out.push(",") }
+        out.push(doc.decode_rows[i])
+    }
+    out.push("]}")
+    out.push(",\"corpus\":{\"runs\":${SITE_CORPUS_RUNS},\"warmup\":${SITE_CORPUS_WARMUP},\"root\":")
+    out.push(std.json.encode(std.path.join(doc.corpus_root, "jxl")))
+    out.push(",\"rows\":[")
+    for i in 0..doc.corpus_rows.len() {
+        if i > 0 { out.push(",") }
+        out.push(doc.corpus_rows[i])
+    }
+    out.push("]}")
+    out.push(",\"encode\":{\"runs\":${doc.runs},\"warmup\":${doc.warmup},\"rows\":[")
+    for i in 0..doc.encode_rows.len() {
+        if i > 0 { out.push(",") }
+        out.push(doc.encode_rows[i])
+    }
+    out.push("]}")
+    out.push(",\"tiny\":")
+    out.push(doc.tiny_json)
+    out.push(",\"transcode\":")
+    out.push(doc.transcode_json)
+    out.push(",\"sizes\":")
+    out.push(doc.sizes_text)
+    out.push(",\"conformance\":{\"status\":")
+    out.push(std.json.encode(doc.conformance_status))
+    out.push(",\"summary\":{\"passed\":${doc.conformance_passed},\"failed\":${doc.conformance_failed},\"skipped\":${doc.conformance_skipped},\"total\":${conformance_total}},\"cases\":")
+    out.push(doc.conformance_cases_json)
+    out.push("}}")
+    out
+}
+
+/// Runs one file's decode rows for a single thread mode. Falls back to per-tool hyperfine
+/// runs (and `jxl_cli --allow-level10` for Level 10 files) when the combined run fails.
+priv fn run_decode_mode(config: CompareConfig, mode: ThreadMode, tmp_dir: str, tag: str, have_blxl: bool, have_djxl: bool, have_jxl_cli: bool) -> Option<(Vec<Row>, HyperfineRun)> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let rows: Vec<Row> = build_rows(config, mode, tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli)
+    let json_path: str = benchmark_json_path(tmp_dir, tag, mode)
+    let combined: Option<HyperfineRun> = run_rows_hyperfine(config.hyperfine_path, config.runs, config.warmup, json_path, rows.view_of())
+    if combined is .Some(r) { return .Some((rows, r)) }
+    // Retry each tool alone so one unsupported file does not lose the other tools.
+    let updated_rows: Vec<Row> = Vec.new()
+    let all_stats: Vec<Option<Stats>> = Vec.new()
+    let all_memory: Vec<Option<Stats>> = Vec.new()
+    let missing: Vec<str> = Vec.new()
+    for i in 0..rows.len() {
+        let cmd: str = if rows[i].name == "jxl_cli" {
+            "${rows[i].command} --allow-level10"
+        } else {
+            rows[i].command.clone()
+        }
+        updated_rows.push(Row { name: rows[i].name.clone(), label: rows[i].label.clone(), command: cmd.clone() })
+        let single: Vec<Row> = Vec.new()
+        single.push(Row { name: rows[i].name.clone(), label: rows[i].label.clone(), command: cmd })
+        let single_json: str = std.path.join(tmp_dir, "blxl_bench_${tag}_${site_mode_key(mode)}_${rows[i].name}_single.json")
+        let res: Option<HyperfineRun> = run_rows_hyperfine(config.hyperfine_path, config.runs, config.warmup, single_json, single.view_of())
+        match res {
+            .Some(r) => {
+                all_stats.push(r.stats[0])
+                all_memory.push(r.memory[0])
+                if r.memory[0] is .None { missing.push(rows[i].name.clone()) }
+            },
+            .None => {
+                all_stats.push(.None)
+                all_memory.push(.None)
+            },
+        }
+    }
+    .Some((updated_rows, HyperfineRun { stats: all_stats, memory: all_memory, missing_memory: missing }))
+}
+
+priv struct DecodeTriple {
+    pub rows: Vec<Row>,
+    pub run: HyperfineRun,
+    pub blxl: Option<Stats>,
+    pub djxl: Option<Stats>,
+    pub jxl_cli: Option<Stats>,
+}
+
+/// Measures one decode configuration and pulls out the three decoders' stats.
+priv fn measure_decode_triple(config: CompareConfig, mode: ThreadMode, tmp_dir: str, tag: str, have_blxl: bool, have_djxl: bool, have_jxl_cli: bool) -> Option<DecodeTriple> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let measured: Option<(Vec<Row>, HyperfineRun)> = run_decode_mode(config, mode, tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli)
+    if measured is .None { return .None }
+    let (rows, run) = measured ?? (Vec.new(), HyperfineRun { stats: Vec.new(), memory: Vec.new(), missing_memory: Vec.new() })
+    let b: Option<Stats> = stats_of(run, rows.view_of(), "blxl")
+    let d: Option<Stats> = stats_of(run, rows.view_of(), "djxl")
+    let j: Option<Stats> = stats_of(run, rows.view_of(), "jxl_cli")
+    .Some(DecodeTriple { rows, run, blxl: b, djxl: d, jxl_cli: j })
+}
+
+/// Writes the shared `suite`/`name`/`path`/`width`/`height`/`bytes` JSON prefix.
+priv fn push_image_row_head(mut out: str, suite: str, name: str, path: str, width: u64, height: u64, bytes: Option<u64>) {
+    out.push("\"suite\":")
+    out.push(std.json.encode(suite))
+    out.push(",\"name\":")
+    out.push(std.json.encode(name))
+    out.push(",\"path\":")
+    out.push(std.json.encode(path))
+    out.push(",\"width\":${width},\"height\":${height},\"bytes\":")
+    match bytes {
+        .Some(n) => out.push(std.text.show(n)),
+        .None => out.push("null"),
+    }
+}
+
+priv fn decode_file_row(rel: str, root: str, config_base: CompareConfig, modes: [ThreadMode], tmp_dir: str, tag: str, have_blxl: bool, have_djxl: bool, have_jxl_cli: bool) -> Option<str> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let path: str = std.path.join(root, rel)
+    if !path_exists(path) {
+        std.sys.Stdio.eprintln("note: featured image missing: ${path} (skipped)")
+        return .None
+    }
+    let size: Option<u64> = file_size(path)
+    let dims: Option<(u64, u64)> = read_image_size(path)
+    let (width, height) = dims ?? (0, 0)
+    let megapixels: f64 = megapixels_of(width, height)
+
+    let modes_json: str = "{"
+    for mi in 0..modes.len() {
+        let mode: ThreadMode = modes[mi]
+        let config: CompareConfig = CompareConfig {
+            file: path.clone(),
+            blxl_path: config_base.blxl_path.clone(),
+            djxl_path: config_base.djxl_path.clone(),
+            jxl_cli_path: config_base.jxl_cli_path.clone(),
+            hyperfine_path: config_base.hyperfine_path.clone(),
+            runs: config_base.runs,
+            warmup: config_base.warmup,
+            threads: config_base.threads,
+        }
+        let measured: Option<DecodeTriple> = measure_decode_triple(config, mode, tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli)
+        if measured is .None { return .None }
+        let t: DecodeTriple = measured ?? DecodeTriple { rows: Vec.new(), run: HyperfineRun { stats: Vec.new(), memory: Vec.new(), missing_memory: Vec.new() }, blxl: .None, djxl: .None, jxl_cli: .None }
+        let rows: Vec<Row> = t.rows.clone()
+        let b: Option<Stats> = t.blxl
+        let d: Option<Stats> = t.djxl
+        let j: Option<Stats> = t.jxl_cli
+        let b_mem: Option<Stats> = memory_of(t.run, t.rows.view_of(), "blxl")
+        let d_mem: Option<Stats> = memory_of(t.run, t.rows.view_of(), "djxl")
+        let j_mem: Option<Stats> = memory_of(t.run, t.rows.view_of(), "jxl_cli")
+        let baseline: f64 = speed_of(b, megapixels)
+        let has_baseline: bool = baseline > 0.0
+        if mi > 0 { modes_json.push(",") }
+        modes_json.push("\"${site_mode_key(mode)}\":{")
+        modes_json.push("\"commands\":")
+        modes_json.push(commands_json(rows.view_of(), ["blxl", "djxl", "jxl_cli"]))
+        modes_json.push(",\"blxl\":")
+        modes_json.push(tool_json("blxl (Blood)", b, b_mem, megapixels, baseline, has_baseline, .None, width, height, .None))
+        modes_json.push(",\"djxl\":")
+        modes_json.push(tool_json("libjxl (djxl)", d, d_mem, megapixels, baseline, has_baseline, .None, width, height, .None))
+        modes_json.push(",\"jxl_cli\":")
+        modes_json.push(tool_json("jxl-rs (jxl_cli)", j, j_mem, megapixels, baseline, has_baseline, .None, width, height, .None))
+        modes_json.push(",\"winner\":")
+        modes_json.push(std.json.encode(winner3(b, d, j)))
+        modes_json.push("}")
+    }
+    modes_json.push("}")
+
+    let out: str = "{"
+    push_image_row_head(mut out, "jxl", rel, path, width, height, size)
+    out.push(",\"modes\":")
+    out.push(modes_json)
+    out.push("}")
+    .Some(out)
+}
+
+/// Measures one full-corpus file (3 tools, threads 1). Returns a complete JSON row.
+priv fn corpus_file_row(path: str, root: str, config_base: CompareConfig, tmp_dir: str, tag: str, have_blxl: bool, have_djxl: bool, have_jxl_cli: bool) -> Option<str> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let size: Option<u64> = file_size(path)
+    let dims: Option<(u64, u64)> = read_image_size(path)
+    let (width, height) = dims ?? (0, 0)
+    let megapixels: f64 = megapixels_of(width, height)
+    let config: CompareConfig = CompareConfig {
+        file: path.clone(),
+        blxl_path: config_base.blxl_path.clone(),
+        djxl_path: config_base.djxl_path.clone(),
+        jxl_cli_path: config_base.jxl_cli_path.clone(),
+        hyperfine_path: config_base.hyperfine_path.clone(),
+        runs: SITE_CORPUS_RUNS,
+        warmup: SITE_CORPUS_WARMUP,
+        threads: .One,
+    }
+    let measured: Option<DecodeTriple> = measure_decode_triple(config, .One, tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli)
+    if measured is .None { return .None }
+    let t: DecodeTriple = measured ?? DecodeTriple { rows: Vec.new(), run: HyperfineRun { stats: Vec.new(), memory: Vec.new(), missing_memory: Vec.new() }, blxl: .None, djxl: .None, jxl_cli: .None }
+    let b: Option<Stats> = t.blxl
+    let d: Option<Stats> = t.djxl
+    let j: Option<Stats> = t.jxl_cli
+    let rel: str = corpus_relative(root, path)
+    let out: str = "{"
+    push_image_row_head(mut out, "jxl", rel, path, width, height, size)
+    out.push(",\"blxl\":")
+    out.push(corpus_tool_json(b, megapixels))
+    out.push(",\"djxl\":")
+    out.push(corpus_tool_json(d, megapixels))
+    out.push(",\"jxl_cli\":")
+    out.push(corpus_tool_json(j, megapixels))
+    out.push(",\"winner\":")
+    out.push(std.json.encode(winner3(b, d, j)))
+    out.push("}")
+    .Some(out)
+}
+
+priv fn encode_file_row(rel: str, root: str, config_base: EncodeConfig, modes: [ThreadMode], tmp_dir: str, tag: str, have_ours: bool, have_cjxl: bool) -> Option<str> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+    let path: str = std.path.join(root, rel)
+    if !path_exists(path) {
+        std.sys.Stdio.eprintln("note: encode image missing: ${path} (skipped)")
+        return .None
+    }
+    let input_bytes: Option<u64> = file_size(path)
+    let modes_json: str = "{"
+    let width_box: u64 = 0
+    let height_box: u64 = 0
+    for mi in 0..modes.len() {
+        let mode: ThreadMode = modes[mi]
+        let config: EncodeConfig = EncodeConfig {
+            file: path.clone(),
+            ours_path: config_base.ours_path.clone(),
+            cjxl_path: config_base.cjxl_path.clone(),
+            hyperfine_path: config_base.hyperfine_path.clone(),
+            runs: config_base.runs,
+            warmup: config_base.warmup,
+            threads: config_base.threads,
+        }
+        let rows: Vec<Row> = build_encode_rows(config, mode, tmp_dir, tag, have_ours, have_cjxl)
+        let json_path: str = encode_json_path(tmp_dir, tag, mode)
+        let run_opt: Option<HyperfineRun> = run_rows_hyperfine(config.hyperfine_path, config.runs, config.warmup, json_path, rows.view_of())
+        if run_opt is .None { return .None }
+        let run: HyperfineRun = run_opt ?? HyperfineRun { stats: Vec.new(), memory: Vec.new(), missing_memory: Vec.new() }
+        let ours_stats: Option<Stats> = stats_of(run, rows.view_of(), "ours")
+        let ref_stats: Option<Stats> = stats_of(run, rows.view_of(), "cjxl")
+        let ours_mem: Option<Stats> = memory_of(run, rows.view_of(), "ours")
+        let ref_mem: Option<Stats> = memory_of(run, rows.view_of(), "cjxl")
+        let ours_out: Option<u64> = file_size(encode_output_path(tmp_dir, tag, mode, "ours"))
+        let ref_out: Option<u64> = file_size(encode_output_path(tmp_dir, tag, mode, "cjxl"))
+        let out_dims: Option<(u64, u64)> = read_image_size(encode_output_path(tmp_dir, tag, mode, "ours"))
+        let width: u64 = if width_box > 0 { width_box } else { (out_dims ?? (0, 0)).0 }
+        let height: u64 = if height_box > 0 { height_box } else { (out_dims ?? (0, 0)).1 }
+        let megapixels: f64 = megapixels_of(width, height)
+        let baseline: f64 = speed_of(ours_stats, megapixels)
+        let has_baseline: bool = baseline > 0.0
+        if mi > 0 { modes_json.push(",") }
+        modes_json.push("\"${site_mode_key(mode)}\":{")
+        modes_json.push("\"commands\":")
+        modes_json.push(commands_json(rows.view_of(), ["ours", "cjxl"]))
+        modes_json.push(",\"blxl\":")
+        modes_json.push(tool_json("blxl (Blood)", ours_stats, ours_mem, megapixels, baseline, has_baseline, ours_out, width, height, ours_out))
+        modes_json.push(",\"cjxl\":")
+        modes_json.push(tool_json("libjxl (cjxl)", ref_stats, ref_mem, megapixels, baseline, has_baseline, ref_out, width, height, ours_out))
+        modes_json.push(",\"winner\":")
+        modes_json.push(std.json.encode(winner2(ours_stats, ref_stats, "blxl", "cjxl")))
+        modes_json.push("}")
+        if width_box == 0 && width > 0 {
+            width_box = width
+            height_box = height
+        }
+    }
+    modes_json.push("}")
+    let out: str = "{"
+    push_image_row_head(mut out, std.path.parent(rel) catch { std.NotFound { .. } => "." }, rel, path, width_box, height_box, input_bytes)
+    out.push(",\"modes\":")
+    out.push(modes_json)
+    out.push("}")
+    .Some(out)
+}
+
+/// Runs `bench --site-json OUT` and writes the complete benchmark document.
+pub fn run_site_export(options: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let corpus_root: str = if options.corpus_dir.len() > 0 { expand_home(options.corpus_dir) } else { "testdata/corpus" }
+    let jxl_dir: str = std.path.join(corpus_root, "jxl")
+    if !is_directory(jxl_dir) {
+        std.sys.Stdio.eprintln("error: corpus not found: ${jxl_dir}")
+        return 1
+    }
+    let tools: SiteTools = resolve_site_tools(options)
+    let have_blxl: bool = path_exists(tools.blxl)
+    let have_djxl: bool = path_exists(tools.djxl)
+    let have_jxl_cli: bool = path_exists(tools.jxl_cli)
+    let have_cjxl: bool = path_exists(tools.cjxl)
+    let have_cjxl_ref: bool = path_exists(tools.cjxl_ref)
+    if !have_blxl {
+        std.sys.Stdio.eprintln("error: blxl not found: ${tools.blxl}")
+        return 1
+    }
+    let hyperfine_ver: str = hyperfine_version(tools.hyperfine)
+    let tmp_dir: str = benchmark_temp_dir()
+    let tag: str = std.text.show(std.sys.Process.pid())
+    let modes: Vec<ThreadMode> = thread_modes_of(options.threads)
+    let generated_utc: str = std.time.format_datetime_utc(std.time.utc(std.time.Timestamp { ns: std.time.wall_ns() }))
+    let command_line: str = site_command_line()
+
+    let decode_base: CompareConfig = CompareConfig {
+        file: "",
+        blxl_path: tools.blxl.clone(),
+        djxl_path: tools.djxl.clone(),
+        jxl_cli_path: tools.jxl_cli.clone(),
+        hyperfine_path: tools.hyperfine.clone(),
+        runs: options.runs,
+        warmup: options.warmup,
+        threads: options.threads,
+    }
+    let encode_base: EncodeConfig = EncodeConfig {
+        file: "",
+        ours_path: tools.cjxl.clone(),
+        cjxl_path: tools.cjxl_ref.clone(),
+        hyperfine_path: tools.hyperfine.clone(),
+        runs: options.runs,
+        warmup: options.warmup,
+        threads: options.threads,
+    }
+
+    // 1. Featured real-image decode benchmarks (threads 1 and max).
+    std.sys.Stdio.eprintln("== site export: featured decode (${SITE_FEATURED_JXL.len()} real corpus images) ==")
+    let featured_rows: Vec<str> = Vec.new()
+    for rel in SITE_FEATURED_JXL {
+        std.sys.Stdio.eprintln("  decode ${rel}")
+        let row_opt: Option<str> = decode_file_row(rel, jxl_dir, decode_base, modes.view_of(), tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli)
+        if row_opt is .Some(row) { featured_rows.push(row) }
+    }
+
+    // 2. Full corpus decode table (all .jxl files, threads 1).
+    let corpus_files: Vec<str> = collect_jxl_files(jxl_dir)
+    std.sys.Stdio.eprintln("== site export: full corpus decode (${corpus_files.len()} files, threads 1, runs ${SITE_CORPUS_RUNS}, warmup ${SITE_CORPUS_WARMUP}) ==")
+    let corpus_rows: Vec<str> = Vec.new()
+    for i in 0..corpus_files.len() {
+        let path: str = corpus_files[i].clone()
+        let row_opt: Option<str> = corpus_file_row(path, jxl_dir, decode_base, tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli)
+        match row_opt {
+            .Some(row) => corpus_rows.push(row),
+            .None => {
+                std.sys.Stdio.eprintln("error: corpus file failed to benchmark: ${path}")
+                return 1
+            },
+        }
+        std.sys.Stdio.eprintln("  corpus ${i + 1}/${corpus_files.len()} ${corpus_relative(jxl_dir, path)}")
+    }
+
+    // 3. Encode benchmark on real gb82 / gb82-sc PNGs (threads 1 and max).
+    std.sys.Stdio.eprintln("== site export: encode (${SITE_ENCODE_PNGS.len()} real PNGs) ==")
+    let encode_rows: Vec<str> = Vec.new()
+    for rel in SITE_ENCODE_PNGS {
+        std.sys.Stdio.eprintln("  encode ${rel}")
+        let row_opt: Option<str> = encode_file_row(rel, corpus_root, encode_base, modes.view_of(), tmp_dir, tag, have_cjxl, have_cjxl_ref)
+        if row_opt is .Some(row) { encode_rows.push(row) }
+    }
+
+    // 4. cjxl_tiny benchmark.
+    std.sys.Stdio.eprintln("== site export: cjxl_tiny ==")
+    let tiny_json: str = "{"
+    let tiny_ours_path: str = tools.cjxl_tiny.clone()
+    let tiny_ref_path: str = tools.cjxl_tiny_ref.clone()
+    if !path_exists(tiny_ours_path) || !path_exists(tiny_ref_path) {
+        tiny_json.push("\"status\":\"skipped\",\"width\":0,\"height\":0,\"depth\":")
+        tiny_json.push(std.json.encode(options.depth))
+        tiny_json.push(",\"runs\":${options.runs},\"warmup\":${options.warmup},\"rows\":{},\"winner\":\"\"}")
+    } else {
+        let pfm: str = std.path.join(tmp_dir, "blxl_bench_${tag}_tiny.pfm")
+        let dims_opt: Option<(u64, u64)> = prepare_tiny_pfm(pfm)
+        if dims_opt is .None { return 1 }
+        let dims: (u64, u64) = dims_opt ?? (256, 192)
+        let width: u64 = dims.0
+        let height: u64 = dims.1
+        let megapixels: f64 = megapixels_of(width, height)
+        let ours_out: str = std.path.join(tmp_dir, "blxl_bench_${tag}_tiny_ours.jxl")
+        let ref_out: str = std.path.join(tmp_dir, "blxl_bench_${tag}_tiny_ref.jxl")
+        let tiny_rows: Vec<Row> = Vec.new()
+        tiny_rows.push(Row { name: "ours", label: "cjxl_tiny (Blood)", command: tiny_command(TinyCommand { binary: tiny_ours_path.clone(), input: pfm.clone(), output: ours_out.clone(), depth: options.depth.clone() }) })
+        tiny_rows.push(Row { name: "ref", label: "libjxl (cjxl_tiny)", command: tiny_command(TinyCommand { binary: tiny_ref_path.clone(), input: pfm.clone(), output: ref_out.clone(), depth: options.depth.clone() }) })
+        let tiny_json_path: str = std.path.join(tmp_dir, "blxl_bench_${tag}_tiny.json")
+        let run_opt: Option<HyperfineRun> = run_rows_hyperfine(tools.hyperfine, options.runs, options.warmup, tiny_json_path, tiny_rows.view_of())
+        if run_opt is .None {
+            tiny_json.push("\"status\":\"fail\",\"width\":${width},\"height\":${height},\"depth\":")
+            tiny_json.push(std.json.encode(options.depth))
+            tiny_json.push(",\"runs\":${options.runs},\"warmup\":${options.warmup},\"rows\":{},\"winner\":\"\"}")
+        } else {
+            let run: HyperfineRun = run_opt ?? HyperfineRun { stats: Vec.new(), memory: Vec.new(), missing_memory: Vec.new() }
+            let ours_stats: Option<Stats> = stats_of(run, tiny_rows.view_of(), "ours")
+            let ref_stats: Option<Stats> = stats_of(run, tiny_rows.view_of(), "ref")
+            let ours_mem: Option<Stats> = memory_of(run, tiny_rows.view_of(), "ours")
+            let ref_mem: Option<Stats> = memory_of(run, tiny_rows.view_of(), "ref")
+            let ours_out_sz: Option<u64> = file_size(ours_out)
+            let ref_out_sz: Option<u64> = file_size(ref_out)
+            let baseline: f64 = speed_of(ours_stats, megapixels)
+            let has_baseline: bool = baseline > 0.0
+            tiny_json.push("\"status\":\"ok\",\"width\":${width},\"height\":${height},\"depth\":")
+            tiny_json.push(std.json.encode(options.depth))
+            tiny_json.push(",\"runs\":${options.runs},\"warmup\":${options.warmup},\"commands\":")
+            tiny_json.push(commands_json(tiny_rows.view_of(), ["ours", "ref"]))
+            tiny_json.push(",\"rows\":{\"ours\":")
+            tiny_json.push(tool_json("cjxl_tiny (Blood)", ours_stats, ours_mem, megapixels, baseline, has_baseline, ours_out_sz, width, height, ours_out_sz))
+            tiny_json.push(",\"ref\":")
+            tiny_json.push(tool_json("libjxl (cjxl_tiny)", ref_stats, ref_mem, megapixels, baseline, has_baseline, ref_out_sz, width, height, ours_out_sz))
+            tiny_json.push("},\"winner\":")
+            tiny_json.push(std.json.encode(winner2(ours_stats, ref_stats, "ours", "ref")))
+        }
+    }
+    tiny_json.push("}")
+
+    // 5. jxltran transcode benchmark.
+    std.sys.Stdio.eprintln("== site export: jxltran ==")
+    let transcode_json: str = "{"
+    let transcode_file: str = pick_transcode_sample(corpus_root)
+    let tran_ours_path: str = tools.jxltran.clone()
+    let tran_ref_path: str = tools.jxltran_ref.clone()
+    if transcode_file.len() == 0 || !path_exists(tran_ours_path) || !path_exists(tran_ref_path) {
+        transcode_json.push("\"status\":\"skipped\",\"file\":")
+        transcode_json.push(std.json.encode(transcode_file))
+        transcode_json.push(",\"width\":0,\"height\":0,\"runs\":${options.runs},\"warmup\":${options.warmup},\"rows\":{},\"winner\":\"\"}")
+    } else {
+        let dims: Option<(u64, u64)> = read_image_size(transcode_file)
+        let (width, height) = dims ?? (0, 0)
+        let megapixels: f64 = megapixels_of(width, height)
+        let ours_out: str = std.path.join(tmp_dir, "blxl_bench_${tag}_tran_ours.jxl")
+        let ref_out: str = std.path.join(tmp_dir, "blxl_bench_${tag}_tran_ref.jxl")
+        let tran_rows: Vec<Row> = Vec.new()
+        tran_rows.push(Row { name: "ours", label: "jxltran (Blood)", command: transcode_command(tran_ours_path, transcode_file, ours_out) })
+        tran_rows.push(Row { name: "ref", label: "reference jxltran", command: transcode_command(tran_ref_path, transcode_file, ref_out) })
+        let tran_json_path: str = std.path.join(tmp_dir, "blxl_bench_${tag}_tran.json")
+        let run_opt: Option<HyperfineRun> = run_rows_hyperfine(tools.hyperfine, options.runs, options.warmup, tran_json_path, tran_rows.view_of())
+        if run_opt is .None {
+            transcode_json.push("\"status\":\"fail\",\"file\":")
+            transcode_json.push(std.json.encode(transcode_file))
+            transcode_json.push(",\"width\":${width},\"height\":${height},\"runs\":${options.runs},\"warmup\":${options.warmup},\"rows\":{},\"winner\":\"\"}")
+        } else {
+            let run: HyperfineRun = run_opt ?? HyperfineRun { stats: Vec.new(), memory: Vec.new(), missing_memory: Vec.new() }
+            let ours_stats: Option<Stats> = stats_of(run, tran_rows.view_of(), "ours")
+            let ref_stats: Option<Stats> = stats_of(run, tran_rows.view_of(), "ref")
+            let ours_mem: Option<Stats> = memory_of(run, tran_rows.view_of(), "ours")
+            let ref_mem: Option<Stats> = memory_of(run, tran_rows.view_of(), "ref")
+            let ours_out_sz: Option<u64> = file_size(ours_out)
+            let ref_out_sz: Option<u64> = file_size(ref_out)
+            let baseline: f64 = speed_of(ours_stats, megapixels)
+            let has_baseline: bool = baseline > 0.0
+            transcode_json.push("\"status\":\"ok\",\"file\":")
+            transcode_json.push(std.json.encode(transcode_file))
+            transcode_json.push(",\"width\":${width},\"height\":${height},\"runs\":${options.runs},\"warmup\":${options.warmup},\"commands\":")
+            transcode_json.push(commands_json(tran_rows.view_of(), ["ours", "ref"]))
+            transcode_json.push(",\"rows\":{\"ours\":")
+            transcode_json.push(tool_json("jxltran (Blood)", ours_stats, ours_mem, megapixels, baseline, has_baseline, ours_out_sz, width, height, ours_out_sz))
+            transcode_json.push(",\"ref\":")
+            transcode_json.push(tool_json("reference jxltran", ref_stats, ref_mem, megapixels, baseline, has_baseline, ref_out_sz, width, height, ours_out_sz))
+            transcode_json.push("},\"winner\":")
+            transcode_json.push(std.json.encode(winner2(ours_stats, ref_stats, "ours", "ref")))
+        }
+    }
+    transcode_json.push("}")
+
+    // 6. Binary sizes (all rows + totals).
+    std.sys.Stdio.eprintln("== site export: binary sizes ==")
+    let size_entries: Vec<SizeEntry> = collect_size_entries(options)
+    let sizes_text: str = sizes_json(size_entries.view_of())
+
+    // 7. Conformance summary + rows.
+    std.sys.Stdio.eprintln("== site export: conformance ==")
+    let conformance_cases: Vec<ConformanceCase> = Vec.new()
+    let conformance_status: str = "skipped"
+    let conformance_passed: u64 = 0
+    let conformance_failed: u64 = 0
+    let conformance_skipped: u64 = 0
+    let prepared: Option<(str, Vec<str>)> = prepare_conformance_cases("", options.conformance_all)
+    if prepared is .Some(_) {
+        let (corpus_dir, cases) = prepared ?? ("", Vec.new())
+        let outcome: ConformanceOutcome = run_conformance_cases(corpus_dir, cases.view_of())
+        conformance_cases = outcome.cases
+        conformance_passed = outcome.passed
+        conformance_failed = outcome.failed
+        conformance_skipped = outcome.skipped
+        conformance_status = if outcome.failed > 0 { "fail" } else { "ok" }
+    } else {
+        std.sys.Stdio.eprintln("note: conformance skipped (testcases not available)")
+    }
+    let mode_keys: Vec<str> = Vec.new()
+    for m in modes { mode_keys.push(site_mode_key(m)) }
+
+    // Assemble the document.
+    let out: str = site_document_json(SiteExportDocument {
+        command: command_line,
+        generated_utc,
+        runs: options.runs,
+        warmup: options.warmup,
+        modes: mode_keys,
+        hyperfine: hyperfine_ver,
+        corpus_root,
+        tools,
+        decode_rows: featured_rows,
+        corpus_rows,
+        encode_rows,
+        tiny_json,
+        transcode_json,
+        sizes_text,
+        conformance_status,
+        conformance_passed,
+        conformance_failed,
+        conformance_skipped,
+        conformance_cases_json: conformance_json(conformance_cases.view_of()),
+    })
+
+    let dest: str = options.json_out
+    // `-` prints the document to stdout.
+    if dest == "-" {
+        if !write_stdout_text("${out}\n") {
+            std.sys.Stdio.eprintln("error: cannot write site export to stdout")
+            return 1
+        }
+    } else {
+        try { std.sys.write_text(dest, out)? } catch { std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error: cannot write ${dest}: ${std.sys.IoKind.message(kind)}")
+            return 1
+        } }
+        std.sys.Stdio.eprintln("wrote site export: ${dest}")
+    }
+    0
+}

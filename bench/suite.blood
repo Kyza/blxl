@@ -146,6 +146,25 @@ priv fn ours_speed_of(run: HyperfineRun, rows: [Row], megapixels: f64) -> f64 {
     ours_speed
 }
 
+/// Reads a PFM's dimensions, or None after printing the read error.
+pub fn read_pfm_dims(pfm: str) -> Option<(u64, u64)> needs { std.sys.Stdio, std.sys.Fs } {
+    let pfm_bytes: Vec<u8> = try { std.sys.Fs.read(pfm)? } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("error: cannot read ${pfm}")
+        return .None
+    } }
+    .Some(pfm_size(pfm_bytes.view_of()) ?? (256, 192))
+}
+
+/// Writes the 256x192 sample PFM and returns its parsed dimensions, or None after
+/// printing the read/write error.
+pub fn prepare_tiny_pfm(pfm: str) -> Option<(u64, u64)> needs { std.sys.Stdio, std.sys.Fs } {
+    if !write_pfm_sample(pfm, 256, 192) {
+        std.sys.Stdio.eprintln("error: cannot write sample PFM ${pfm}")
+        return .None
+    }
+    read_pfm_dims(pfm)
+}
+
 pub fn bench_tiny(config: TinyConfig) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     if !(std.sys.which(config.hyperfine_path, std.sys.WhichMode.BinaryOnly) is .Some(_)) {
         std.sys.Stdio.eprintln("error: hyperfine not found: ${config.hyperfine_path} (install with: sudo pacman -S hyperfine)")
@@ -168,20 +187,19 @@ pub fn bench_tiny(config: TinyConfig) -> u8 needs { std.sys.Stdio, std.sys.Fs, s
     } else {
         std.path.join(tmp_dir, "blxl_bench_${tag}_tiny.pfm")
     }
-    if config.pfm.len() > 0 {
+    let dims: (u64, u64) = if config.pfm.len() > 0 {
         if !path_exists(pfm) {
             std.sys.Stdio.eprintln("error: PFM input not found: ${pfm}")
             return 1
         }
-    } else if !write_pfm_sample(pfm, 256, 192) {
-        std.sys.Stdio.eprintln("error: cannot write sample PFM ${pfm}")
-        return 1
+        let dims_opt: Option<(u64, u64)> = read_pfm_dims(pfm)
+        if dims_opt is .None { return 1 }
+        dims_opt ?? (256, 192)
+    } else {
+        let dims_opt: Option<(u64, u64)> = prepare_tiny_pfm(pfm)
+        if dims_opt is .None { return 1 }
+        dims_opt ?? (256, 192)
     }
-    let pfm_bytes: Vec<u8> = try { std.sys.Fs.read(pfm)? } catch { std.sys.IoError { .. } => {
-        std.sys.Stdio.eprintln("error: cannot read ${pfm}")
-        return 1
-    } }
-    let dims: (u64, u64) = pfm_size(pfm_bytes.view_of()) ?? (256, 192)
     std.sys.Stdio.eprintln("pfm: ${pfm}")
     std.sys.Stdio.eprintln("mode: cjxl_tiny (PFM input, -d ${config.depth}), runs: ${config.runs}, warmup: ${config.warmup}, tool: ${hyperfine_version(config.hyperfine_path)}")
 
