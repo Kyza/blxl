@@ -17,9 +17,12 @@ const ABI_DECODE = 'blxl_' + 'decode'
 const ABI_ENCODE = 'blxl_' + 'encode'
 
 const COMMANDS = [
-  'blood build jxl_wasm.root --target wasm32-unknown-unknown --emit cdylib -o ./bin/codec.wasm',
-  'blood run site.main -- --codec ./bin/codec.wasm --out site/dist',
-  'cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1',
+  'blood build blxl.main -o ./blxl',
+  './blxl help',
+  './blxl decode image.jxl out.png',
+  './blxl cjxl photo.png photo.jxl -d 0',
+  './blxl jxltran image.jxl out.jxl',
+  './blxl cjxl_tiny photo.pfm photo.jxl',
 ].join('\n')
 
 const STATUS_IDLE = 'waiting for a file'
@@ -1127,7 +1130,12 @@ const previewClass = derive(() => {
   if (ui.previewUrl.val !== EMPTY_PIXEL) cls += ' has-image'
   return cls
 })
-const dropClass = derive(() => ui.dragging.val ? 'dropzone dragging' : 'dropzone')
+const dropClass = derive(() => {
+  let cls = 'dropzone'
+  if (ui.previewUrl.val !== EMPTY_PIXEL) cls += ' has-preview'
+  if (ui.dragging.val) cls += ' dragging'
+  return cls
+})
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -1161,6 +1169,65 @@ function formatBytes(n) {
 
 function formatMs(tenths) {
   return `${Math.floor(tenths / 10)}.${tenths % 10} ms`
+}
+
+function fmtInt(n) {
+  return String(Math.round(Number(n))).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+}
+
+function fmtKib(bytes) {
+  const kib = Number(bytes) / 1024
+  const whole = Math.floor(kib)
+  const frac = String(Math.round((kib - whole) * 100)).padStart(2, '0')
+  return `${fmtInt(whole)}.${frac}`
+}
+
+const TOOL_KEYS = ['blxl', 'djxl', 'jxl_cli']
+const TOOL_CLASS = { blxl: 'blxl', djxl: 'djxl', jxl_cli: 'jxlrs', cjxl: 'cjxl', ref: 'ref' }
+const TOOL_LABEL = { blxl: 'blxl', djxl: 'djxl', jxl_cli: 'jxl_cli', cjxl: 'cjxl', ref: 'ref' }
+
+function toolRssFlags(tools) {
+  const values = tools.map((t) => t && t.rss_mean_mib !== null && t.rss_mean_mib !== undefined ? t.rss_mean_mib : Infinity)
+  if (!values.some((v) => Number.isFinite(v))) return tools.map(() => false)
+  return winFlags(values)
+}
+
+function countToolWins(rows, modes, keys, valueOf) {
+  const counts = {}
+  for (const k of keys) counts[k] = 0
+  for (const r of rows) {
+    for (const mode of modes) {
+      const m = mode ? ((r.modes || {})[mode] || {}) : r
+      const values = keys.map((k) => {
+        const v = valueOf(m[k])
+        return v === null || v === undefined || Number.isNaN(v) ? Infinity : v
+      })
+      const flags = winFlags(values)
+      keys.forEach((k, i) => { if (flags[i]) counts[k] += 1 })
+    }
+  }
+  return counts
+}
+
+function corpusWinnerCounts() {
+  const counts = { blxl: 0, djxl: 0, jxl_cli: 0 }
+  for (const r of corpusRows()) {
+    if (r.winner !== undefined && counts[r.winner] !== undefined) counts[r.winner] += 1
+  }
+  return counts
+}
+
+function toolCountSpans(counts, keys) {
+  return keys.map((k) => span({ class: `tool-${TOOL_CLASS[k]}` }, `${TOOL_LABEL[k]} ${counts[k]}`))
+}
+
+function joinSpans(parts) {
+  const out = []
+  parts.forEach((part, i) => {
+    if (i > 0) out.push(' · ')
+    out.push(part)
+  })
+  return out
 }
 
 function outputName(fileName, decoded) {
@@ -1218,6 +1285,48 @@ function codePanel(title, lines) {
   return div({ class: 'code-panel' },
     title ? span({ class: 'code-title' }, title) : '',
     pre({ class: 'code' }, code(lines.join('\n'))),
+  )
+}
+
+// Status-token colouring: keeps the exact line text, wraps only matched tokens.
+const TONE_TOKEN = /(picked=\d+|executed=\d+|passed=\d+|failed=\d+|skipped=\d+|refused=\d+|ok:\s[^()]+|no findings in \d+ files|\b[a-z_]+=(?:ok|fail|skipped)\b|\b\d+ (?:passed|failed|skipped)\b)/g
+
+function tokenTone(tok) {
+  if (tok.startsWith('failed=') || tok.startsWith('refused=')) {
+    return Number(tok.split('=')[1]) > 0 ? 'tok-bad' : 'tok-good'
+  }
+  if (tok.startsWith('skipped=')) {
+    return Number(tok.split('=')[1]) > 0 ? 'tok-warn' : 'tok-muted'
+  }
+  if (/=(fail)$/.test(tok)) return 'tok-bad'
+  if (/=(skipped)$/.test(tok)) return 'tok-warn'
+  if (/^\d+ failed$/.test(tok)) return 'tok-bad'
+  if (/^\d+ skipped$/.test(tok)) return 'tok-warn'
+  return 'tok-good'
+}
+
+function toneLine(text) {
+  const out = []
+  let last = 0
+  for (const m of String(text).matchAll(TONE_TOKEN)) {
+    if (m.index > last) out.push(String(text).slice(last, m.index))
+    out.push(span({ class: `tok ${tokenTone(m[0])}` }, m[0]))
+    last = m.index + m[0].length
+  }
+  if (last < String(text).length) out.push(String(text).slice(last))
+  return out
+}
+
+function statusPanel(title, lines, commands = false) {
+  const children = []
+  lines.forEach((line, i) => {
+    if (commands) children.push(span({ class: 'tok tok-cmd' }, line))
+    else children.push(...toneLine(line))
+    if (i < lines.length - 1) children.push('\n')
+  })
+  return div({ class: 'code-panel status-panel' },
+    title ? span({ class: 'code-title' }, title) : '',
+    pre({ class: 'code' }, ...children),
   )
 }
 
@@ -1539,6 +1648,118 @@ async function copyCommands() {
   }
 }
 
+function heroToolChips() {
+  const tools = [
+    ['blxl', 'blxl', 'combined CLI (info, decode, debug, djxl, cjxl, jxltran, cjxl_tiny)'],
+    ['djxl', 'djxl', 'drop-in decoder'],
+    ['cjxl', 'cjxl', 'drop-in encoder'],
+    ['jxltran', 'jxltran', 'drop-in transcoder / rewriter'],
+    ['cjxl_tiny', 'tiny', 'tiny VarDCT PFM encoder'],
+    ['jxl', 'lib', 'JPEG XL library'],
+    ['jxl_wasm', 'wasm', 'WebAssembly converter'],
+    ['bench', 'bench', 'benchmark harness'],
+  ]
+  return div({ class: 'hero-tools', role: 'list', 'aria-label': 'implemented tools and libraries' },
+    span({ class: 'hero-tools-label' }, 'implements:'),
+    ...tools.map(([name, cls, desc]) => span({
+      class: `hero-tool tool-${cls}`,
+      role: 'listitem',
+      title: desc,
+    }, name)),
+  )
+}
+
+function heroWinsPlaceholder() {
+  if (ui.benchError.val) return span({ class: 'stat-value win-unavailable' }, 'benchmark data unavailable')
+  return span({ class: 'stat-value win-loading' }, '…')
+}
+
+function heroSpeedTile() {
+  return div({ class: 'stat win-stat' },
+    span({ class: 'stat-key' }, 'speed wins'),
+    () => {
+      if (!benchData()) return heroWinsPlaceholder()
+      const corpus = corpusWinnerCounts()
+      const featured = countToolWins(featuredRows(), ['1', 'max'], TOOL_KEYS, (t) => t ? t.mean_ms : Infinity)
+      const featuredTotal = featuredRows().length * 2
+      return div({ class: 'win-stat-body' },
+        span({ class: 'stat-value' }, ...joinSpans(toolCountSpans(corpus, TOOL_KEYS))),
+        span({ class: 'stat-note' },
+          ...joinSpans([
+            `corpus ${corpusRows().length}`,
+            `featured ${featuredTotal}`,
+            ...toolCountSpans(featured, TOOL_KEYS),
+          ]),
+        ),
+      )
+    },
+  )
+}
+
+function heroMemoryTile() {
+  return div({ class: 'stat win-stat' },
+    span({ class: 'stat-key' }, 'memory wins'),
+    () => {
+      if (!benchData()) return heroWinsPlaceholder()
+      const featured = countToolWins(featuredRows(), ['1', 'max'], TOOL_KEYS, (t) => t ? t.rss_mean_mib : null)
+      const encode = countToolWins(encodeRows(), ['1', 'max'], ['blxl', 'cjxl'], (t) => t ? t.rss_mean_mib : null)
+      const featuredTotal = featuredRows().length * 2
+      const encodeTotal = encodeRows().length * 2
+      const tiny = benchData().tiny
+      const transcode = benchData().transcode
+      const tinyLower = tiny && tiny.rows && tiny.rows.ours && tiny.rows.ref && tiny.rows.ours.rss_mean_mib < tiny.rows.ref.rss_mean_mib
+      const transLower = transcode && transcode.rows && transcode.rows.ours && transcode.rows.ref && transcode.rows.ours.rss_mean_mib < transcode.rows.ref.rss_mean_mib
+      return div({ class: 'win-stat-body' },
+        span({ class: 'stat-value' }, ...joinSpans(toolCountSpans(featured, TOOL_KEYS))),
+        span({ class: 'stat-note' },
+          ...joinSpans([
+            `featured RSS ${featuredTotal}`,
+            `encode ${encodeTotal}`,
+            ...toolCountSpans(encode, ['blxl', 'cjxl']),
+            tinyLower && transLower ? 'tiny/transcode: ours lower' : '',
+          ].filter(Boolean)),
+        ),
+      )
+    },
+  )
+}
+
+function heroSizeTile() {
+  return div({ class: 'stat win-stat' },
+    span({ class: 'stat-key' }, 'binary size wins'),
+    () => {
+      if (!benchData()) return heroWinsPlaceholder()
+      const sizes = benchData().sizes || {}
+      const binaries = sizes.binaries || []
+      const comparable = binaries.filter((e) => e.ratio !== null && e.ratio !== undefined)
+      const ours = comparable.filter((e) => e.kind === 'ours')
+      const smaller = ours.filter((e) => e.ratio < 1).length
+      const totals = sizes.totals || {}
+      const ratio = totals.ratio
+      const oursBytes = totals.ours_bytes ?? 0
+      const refBytes = totals.reference_bytes ?? 0
+      return div({ class: 'win-stat-body' },
+        span({ class: 'stat-value' },
+          span({ class: smaller > 0 ? 'size-ratio-good' : 'size-ratio-bad' }, `${smaller} of ${ours.length} smaller`),
+        ),
+        span({ class: 'stat-note' },
+          `ours ${totals.ours_count ?? 0}: ${fmtInt(oursBytes)} B / ${fmtKib(oursBytes)} KiB · `,
+          `refs ${totals.reference_count ?? 0}: ${fmtInt(refBytes)} B / ${fmtKib(refBytes)} KiB = `,
+          span({ class: ratio > 1 ? 'size-ratio-bad' : 'size-ratio-good' }, ratio === null || ratio === undefined ? 'n/a' : `${fmt(ratio)}x`),
+        ),
+      )
+    },
+  )
+}
+
+function heroWinsRow() {
+  return div({ class: 'hero-stats hero-wins', id: 'hero-wins' },
+    heroSpeedTile(),
+    heroMemoryTile(),
+    heroSizeTile(),
+  )
+}
+
 function hero() {
   return header({ class: 'hero' },
     div({ class: 'hero-bg', 'aria-hidden': 'true' },
@@ -1559,6 +1780,7 @@ function hero() {
             span({ class: 'badge blood' }, 'Blood 0.0.22'),
           ),
           p({ class: 'caveat' }, 'VarDCT lossy encode: not yet.'),
+          heroToolChips(),
         ),
         div({ class: 'hero-card' },
           div({ class: 'hero-card-head' }, span('JPEG XL'), span('codec pipeline')),
@@ -1578,6 +1800,7 @@ function hero() {
         statTile('conformance decoded', '38 / 38'),
         statTile('conformance match', '34 / 38'),
       ),
+      heroWinsRow(),
       div({ class: 'build-panel' },
         div({ class: 'build-title' },
           span({ class: 'code-title' }, 'build and run'),
@@ -1608,12 +1831,6 @@ function sampleButton(sample) {
 
 function previewArea() {
   return () => {
-    if (ui.previewUrl.val === EMPTY_PIXEL) {
-      return div({ class: 'preview-empty' },
-        div({ class: 'preview-empty-title' }, 'Image preview'),
-        div({ class: 'preview-empty-sub' }, 'choose a file to preview it here.'),
-      )
-    }
     if (ui.compareBefore.val) {
       return createRevealer({
         before: ui.compareBefore.val,
@@ -1633,40 +1850,54 @@ function previewArea() {
   }
 }
 
-function converterBand() {
-  const previewMeta = () => ui.previewDims.val
-    ? div({ class: 'preview-meta' },
-        span('Image preview'),
-        span(ui.previewDims.val),
-      )
-    : ''
+// The card is the dropzone in both states; empty shows the upload prompt, loaded shows the
+// integrated toolbar + edge-to-edge preview.
+function emptyPreview() {
+  return div({ class: 'preview-frame preview-frame-empty' },
+    div({ class: 'preview-empty' },
+      uploadIcon(),
+      div({ class: 'dropzone-title' }, 'drop .jxl / png / jpeg / webp'),
+      div({ class: 'dropzone-sub' }, 'local wasm · no upload'),
+      button({
+        type: 'button',
+        class: 'btn primary lg',
+        onclick: () => document.getElementById('file').click(),
+      }, 'Choose File'),
+      div({ class: 'preview-empty-meta' },
+        span({ class: 'preview-empty-title' }, 'Image preview'),
+        span({ class: 'preview-empty-sub' }, 'choose a file to preview it here.'),
+      ),
+    ),
+  )
+}
 
+function previewCard() {
+  return div({ class: 'preview-panel' },
+    div({ class: 'preview-toolbar' },
+      span({ class: 'preview-toolbar-title' }, 'Image preview'),
+      span({ class: 'preview-dims' }, ui.previewDims.val),
+      button({
+        type: 'button',
+        class: 'btn ghost sm',
+        onclick: () => document.getElementById('file').click(),
+      }, 'Choose File'),
+    ),
+    div({ class: 'preview-frame' }, previewArea()),
+  )
+}
+
+function converterBand() {
   return band(
     'converter',
     'CONVERTER',
     'local wasm · worker · nothing uploaded.',
     'drop a file, choose one, or try a sample.',
-    div({ class: 'converter-top' },
-      div({ class: 'converter-left' },
-        div({
-          id: 'dropzone',
-          class: dropClass,
-          ondragover: (e) => { e.preventDefault() },
-        },
-          uploadIcon(),
-          div({ class: 'dropzone-title' }, 'drop .jxl / png / jpeg / webp'),
-          div({ class: 'dropzone-sub' }, 'local wasm · no upload'),
-          button({
-            type: 'button',
-            class: 'btn primary lg',
-            onclick: () => document.getElementById('file').click(),
-          }, 'Choose File'),
-        ),
-      ),
-      div({ class: 'preview-panel' },
-        div({ class: 'preview-frame' }, previewArea()),
-        previewMeta(),
-      ),
+    div({
+      id: 'dropzone',
+      class: dropClass,
+      ondragover: (e) => { e.preventDefault() },
+    },
+      () => ui.previewUrl.val === EMPTY_PIXEL ? emptyPreview() : previewCard(),
     ),
     div({ class: 'samples' },
       span({ class: 'mini-label' }, 'samples:'),
@@ -1738,12 +1969,12 @@ function resultsBand() {
     ),
     p({ class: 'muted small' }, 'jxl_cli also differs (candle 0.00128, tirr_photo 0.2718, bike 0.000248, multiple_layers 0.000366, animation_spline 0.000154).'),
     p({ class: 'muted small' }, 'tolerance 6.1e-5 · 2026-12-24 · ./jxl_tools compare FILE.jxl'),
-    codePanel('gates', [
+    statusPanel('gates', [
       'blood check && blood test',
       'bandage',
       'blood lint jxl blxl djxl cjxl tools jxl_wasm site bench',
-    ]),
-    codePanel('recorded outcomes', GATES_OUTCOMES),
+    ], true),
+    statusPanel('recorded outcomes', GATES_OUTCOMES),
     codePanel(`jxl_wasm/main.blood (${ABI_DECODE})`, [
       'let jf: jxl.File = try { jxl.parse_jxl_file(data)? } catch { e => {',
       '    provide { std.Log.Null } { std.Log.error(jxl.Error.message(e)) }',
@@ -1802,12 +2033,28 @@ function toolWinFlags(tools) {
   return winFlags(values)
 }
 
-function winCell(text, isWin, label) {
+function winCell(text, isWin, label, tool = '') {
+  const cls = ['num']
+  if (tool) cls.push(`tool-${tool}`)
+  if (isWin) {
+    cls.push('win')
+    if (tool) cls.push(`win-${tool}`)
+  }
   return td({
-    class: isWin ? 'num win' : 'num',
+    class: cls.join(' '),
     'data-label': label,
     title: isWin ? 'fastest (lowest mean ms)' : '',
   }, text, isWin ? span({ class: 'win-mark', 'aria-hidden': 'true' }, '▲') : '')
+}
+
+function rssCell(tool, isLow, label, toolClass) {
+  const cls = ['num', 'rss-cell', `rss-${toolClass}`]
+  if (isLow) cls.push('rss-win')
+  return td({
+    class: cls.join(' '),
+    'data-label': label,
+    title: isLow ? 'lowest memory (lowest mean RSS)' : '',
+  }, rssText(tool), isLow ? span({ class: 'rss-mark', 'aria-hidden': 'true' }, '▼') : '')
 }
 
 function featuredRows() {
@@ -1878,13 +2125,13 @@ function benchChart() {
     return [m.blxl, m.djxl, m.jxl_cli].filter(Boolean).map((t) => t.mean_ms)
   }), 0.000001)
   const bar = (name, cls, tool, text) => div({ class: 'bench-line' },
-    span({ class: 'name' }, name),
+    span({ class: `name tool-${cls.replace('bar-', '')}` }, name),
     div({ class: 'bench-track' },
       div({ class: `bench-bar ${cls}`, style: `--w: ${Math.max(((tool ? tool.mean_ms : 0) / maxMs) * 100, 1.5).toFixed(2)}%` }),
     ),
     span({ class: 'bench-val' }, text),
   )
-  return div({ class: 'bench-list' },
+  return div({ class: 'bench-list speed-list' },
     ...rows.map((r) => {
       const m = r.modes[mode] || {}
       return div({ class: 'bench-item' },
@@ -1897,6 +2144,36 @@ function benchChart() {
   )
 }
 
+function benchMemoryChart() {
+  const b = benchData()
+  if (!b || !b.decode) return benchUnavailable()
+  const rows = b.decode.rows || []
+  if (!rows.length) return benchUnavailable()
+  const mode = ui.benchThreads.val
+  const maxRss = Math.max(...rows.flatMap((r) => {
+    const m = r.modes[mode] || {}
+    return [m.blxl, m.djxl, m.jxl_cli].filter(Boolean).map((t) => t.rss_mean_mib || 0)
+  }), 0.000001)
+  const bar = (name, cls, tool, text) => div({ class: 'bench-line' },
+    span({ class: `name tool-${cls.replace('bar-', '')}` }, name),
+    div({ class: 'bench-track' },
+      div({ class: `bench-bar mem-bar ${cls}`, style: `--w: ${Math.max(((tool && tool.rss_mean_mib ? tool.rss_mean_mib : 0) / maxRss) * 100, 1.5).toFixed(2)}%` }),
+    ),
+    span({ class: 'bench-val' }, text),
+  )
+  return div({ class: 'bench-list mem-list' },
+    ...rows.map((r) => {
+      const m = r.modes[mode] || {}
+      return div({ class: 'bench-item mem-item' },
+        div({ class: 'bench-file' }, r.name, span(`  ${r.width}×${r.height}`)),
+        bar('blxl', 'bar-blxl', m.blxl, rssText(m.blxl)),
+        bar('djxl', 'bar-djxl', m.djxl, rssText(m.djxl)),
+        bar('jxl_cli', 'bar-jxlrs', m.jxl_cli, rssText(m.jxl_cli)),
+      )
+    }),
+  )
+}
+
 function benchTable(mode) {
   const rows = featuredRows()
   if (!rows.length) return benchUnavailable()
@@ -1904,24 +2181,25 @@ function benchTable(mode) {
     table({ class: 'data-table bench-table bench-decode-table' },
       thead(tr(
         th('file'),
-        th({ class: 'num' }, 'blxl (Blood)'),
-        th({ class: 'num' }, 'libjxl (djxl)'),
-        th({ class: 'num' }, 'jxl-rs (jxl_cli)'),
-        th({ class: 'num' }, 'blxl RSS (MiB)'),
-        th({ class: 'num' }, 'djxl RSS (MiB)'),
-        th({ class: 'num' }, 'jxl_cli RSS (MiB)'),
+        th({ class: 'num tool-blxl' }, 'blxl (Blood)'),
+        th({ class: 'num tool-djxl' }, 'libjxl (djxl)'),
+        th({ class: 'num tool-jxlrs' }, 'jxl-rs (jxl_cli)'),
+        th({ class: 'num tool-blxl' }, 'blxl RSS (MiB)'),
+        th({ class: 'num tool-djxl' }, 'djxl RSS (MiB)'),
+        th({ class: 'num tool-jxlrs' }, 'jxl_cli RSS (MiB)'),
       )),
       tbody(...rows.map((r) => {
         const m = (r.modes || {})[mode] || {}
         const flags = toolWinFlags([m.blxl, m.djxl, m.jxl_cli])
+        const rssFlags = toolRssFlags([m.blxl, m.djxl, m.jxl_cli])
         return tr(
           td({ 'data-label': 'file' }, `${r.name} (${r.width}×${r.height})`),
-          winCell(toolCellText(m.blxl), flags[0], 'blxl (Blood)'),
-          winCell(toolCellText(m.djxl), flags[1], 'libjxl (djxl)'),
-          winCell(toolCellText(m.jxl_cli), flags[2], 'jxl-rs (jxl_cli)'),
-          td({ class: 'num', 'data-label': 'blxl RSS (MiB)' }, rssText(m.blxl)),
-          td({ class: 'num', 'data-label': 'djxl RSS (MiB)' }, rssText(m.djxl)),
-          td({ class: 'num', 'data-label': 'jxl_cli RSS (MiB)' }, rssText(m.jxl_cli)),
+          winCell(toolCellText(m.blxl), flags[0], 'blxl (Blood)', 'blxl'),
+          winCell(toolCellText(m.djxl), flags[1], 'libjxl (djxl)', 'djxl'),
+          winCell(toolCellText(m.jxl_cli), flags[2], 'jxl-rs (jxl_cli)', 'jxlrs'),
+          rssCell(m.blxl, rssFlags[0], 'blxl RSS (MiB)', 'blxl'),
+          rssCell(m.djxl, rssFlags[1], 'djxl RSS (MiB)', 'djxl'),
+          rssCell(m.jxl_cli, rssFlags[2], 'jxl_cli RSS (MiB)', 'jxlrs'),
         )
       })),
     ),
@@ -1937,9 +2215,9 @@ function corpusTable() {
         th('suite'),
         th('file'),
         th({ class: 'num' }, 'size'),
-        th({ class: 'num' }, 'blxl (Blood)'),
-        th({ class: 'num' }, 'libjxl (djxl)'),
-        th({ class: 'num' }, 'jxl-rs (jxl_cli)'),
+        th({ class: 'num tool-blxl' }, 'blxl (Blood)'),
+        th({ class: 'num tool-djxl' }, 'libjxl (djxl)'),
+        th({ class: 'num tool-jxlrs' }, 'jxl-rs (jxl_cli)'),
       )),
       tbody(...rows.map((r) => {
         const flags = toolWinFlags([r.blxl, r.djxl, r.jxl_cli])
@@ -1947,9 +2225,9 @@ function corpusTable() {
           td({ 'data-label': 'suite' }, r.suite),
           td({ 'data-label': 'file' }, `${r.name} (${r.width}×${r.height})`),
           td({ class: 'num', 'data-label': 'size' }, `${r.bytes} B`),
-          winCell(corpusCellText(r.blxl), flags[0], 'blxl (Blood)'),
-          winCell(corpusCellText(r.djxl), flags[1], 'libjxl (djxl)'),
-          winCell(corpusCellText(r.jxl_cli), flags[2], 'jxl-rs (jxl_cli)'),
+          winCell(corpusCellText(r.blxl), flags[0], 'blxl (Blood)', 'blxl'),
+          winCell(corpusCellText(r.djxl), flags[1], 'libjxl (djxl)', 'djxl'),
+          winCell(corpusCellText(r.jxl_cli), flags[2], 'jxl-rs (jxl_cli)', 'jxlrs'),
         )
       })),
     ),
@@ -1963,22 +2241,23 @@ function encodeTable(mode) {
     table({ class: 'data-table bench-table encode-table' },
       thead(tr(
         th('file'),
-        th({ class: 'num' }, 'blxl (Blood)'),
-        th({ class: 'num' }, 'libjxl (cjxl)'),
-        th({ class: 'num' }, 'blxl RSS (MiB)'),
-        th({ class: 'num' }, 'cjxl RSS (MiB)'),
-        th({ class: 'num' }, 'blxl size'),
-        th({ class: 'num' }, 'cjxl size'),
+        th({ class: 'num tool-blxl' }, 'blxl (Blood)'),
+        th({ class: 'num tool-cjxl' }, 'libjxl (cjxl)'),
+        th({ class: 'num tool-blxl' }, 'blxl RSS (MiB)'),
+        th({ class: 'num tool-cjxl' }, 'cjxl RSS (MiB)'),
+        th({ class: 'num tool-blxl' }, 'blxl size'),
+        th({ class: 'num tool-cjxl' }, 'cjxl size'),
       )),
       tbody(...rows.map((r) => {
         const m = (r.modes || {})[mode] || {}
         const flags = toolWinFlags([m.blxl, m.cjxl])
+        const rssFlags = toolRssFlags([m.blxl, m.cjxl])
         return tr(
           td({ 'data-label': 'file' }, `${r.name} (${r.width}×${r.height})`),
-          winCell(toolCellText(m.blxl), flags[0], 'blxl (Blood)'),
-          winCell(toolCellText(m.cjxl), flags[1], 'libjxl (cjxl)'),
-          td({ class: 'num', 'data-label': 'blxl RSS (MiB)' }, rssText(m.blxl)),
-          td({ class: 'num', 'data-label': 'cjxl RSS (MiB)' }, rssText(m.cjxl)),
+          winCell(toolCellText(m.blxl), flags[0], 'blxl (Blood)', 'blxl'),
+          winCell(toolCellText(m.cjxl), flags[1], 'libjxl (cjxl)', 'cjxl'),
+          rssCell(m.blxl, rssFlags[0], 'blxl RSS (MiB)', 'blxl'),
+          rssCell(m.cjxl, rssFlags[1], 'cjxl RSS (MiB)', 'cjxl'),
           td({ class: 'num', 'data-label': 'blxl size' }, sizeText(m.blxl)),
           td({ class: 'num', 'data-label': 'cjxl size' }, sizeText(m.cjxl)),
         )
@@ -1999,28 +2278,34 @@ function pairTable(kind, entry) {
   }
   const tools = [entry.rows.ours, entry.rows.ref]
   const flags = toolWinFlags(tools)
+  const rssFlags = toolRssFlags(tools)
   return div({ class: 'table-scroll' },
     table({ class: 'data-table bench-table pair-table' },
       thead(tr(
         th('input'),
-        th({ class: 'num' }, 'ours'),
-        th({ class: 'num' }, 'reference'),
-        th({ class: 'num' }, 'ours RSS (MiB)'),
-        th({ class: 'num' }, 'reference RSS (MiB)'),
-        th({ class: 'num' }, 'ours size'),
-        th({ class: 'num' }, 'reference size'),
+        th({ class: 'num tool-blxl' }, 'ours'),
+        th({ class: 'num tool-ref' }, 'reference'),
+        th({ class: 'num tool-blxl' }, 'ours RSS (MiB)'),
+        th({ class: 'num tool-ref' }, 'reference RSS (MiB)'),
+        th({ class: 'num tool-blxl' }, 'ours size'),
+        th({ class: 'num tool-ref' }, 'reference size'),
       )),
       tbody(tr(
         td({ 'data-label': 'input' }, pairLabel(kind, entry)),
-        winCell(toolCellText(entry.rows.ours), flags[0], 'ours'),
-        winCell(toolCellText(entry.rows.ref), flags[1], 'reference'),
-        td({ class: 'num', 'data-label': 'ours RSS (MiB)' }, rssText(entry.rows.ours)),
-        td({ class: 'num', 'data-label': 'reference RSS (MiB)' }, rssText(entry.rows.ref)),
+        winCell(toolCellText(entry.rows.ours), flags[0], 'ours', 'blxl'),
+        winCell(toolCellText(entry.rows.ref), flags[1], 'reference', 'ref'),
+        rssCell(entry.rows.ours, rssFlags[0], 'ours RSS (MiB)', 'blxl'),
+        rssCell(entry.rows.ref, rssFlags[1], 'reference RSS (MiB)', 'ref'),
         td({ class: 'num', 'data-label': 'ours size' }, sizeText(entry.rows.ours)),
         td({ class: 'num', 'data-label': 'reference size' }, sizeText(entry.rows.ref)),
       )),
     ),
   )
+}
+
+function conformanceStatus(c) {
+  if (c.success) return 'pass'
+  return c.skipped ? 'skip' : 'fail'
 }
 
 function conformanceTable() {
@@ -2039,11 +2324,20 @@ function conformanceTable() {
       )),
       tbody(...cases.map((c) => {
         const cmp = c.frame0_compare_npy || null
-        return tr(
+        const st = conformanceStatus(c)
+        const label = st === 'pass' ? 'PASS' : (st === 'skip' ? 'SKIP' : 'FAIL')
+        const pill = st === 'pass' ? 'pill-pass' : (st === 'skip' ? 'pill-skip' : 'pill-fail')
+        const peakLimit = cmp ? (cmp.peak_error ?? cmp.rmse_limit ?? null) : null
+        const rmseLimit = cmp ? (cmp.rmse_limit ?? null) : null
+        const peakOver = cmp && peakLimit !== null && cmp.actual_peak_error > peakLimit
+        const rmseOver = cmp && rmseLimit !== null && cmp.actual_rmse > rmseLimit
+        const peakCls = cmp ? (peakOver ? 'conf-over' : 'conf-ok') : ''
+        const rmseCls = cmp ? (rmseOver ? 'conf-over' : 'conf-ok') : ''
+        return tr({ class: `conf-row conf-${st}` },
           td({ 'data-label': 'test' }, c.test_id),
-          td({ 'data-label': 'status' }, c.success ? 'PASS' : (c.skipped ? 'SKIP' : 'FAIL')),
-          td({ class: 'num', 'data-label': 'peak error' }, cmp ? fmt(cmp.actual_peak_error, 6) : 'n/a'),
-          td({ class: 'num', 'data-label': 'rmse' }, cmp ? fmt(cmp.actual_rmse, 6) : 'n/a'),
+          td({ 'data-label': 'status' }, span({ class: `status-pill ${pill}` }, label)),
+          td({ class: `num conf-peak ${peakCls}`, 'data-label': 'peak error' }, cmp ? fmt(cmp.actual_peak_error, 6) : 'n/a'),
+          td({ class: `num conf-rmse ${rmseCls}`, 'data-label': 'rmse' }, cmp ? fmt(cmp.actual_rmse, 6) : 'n/a'),
           td({ 'data-label': 'message' }, c.message || ''),
         )
       })),
@@ -2147,6 +2441,63 @@ function corpusBrowser() {
   }
 }
 
+function benchSizesBlock() {
+  const b = benchData()
+  if (!b || !b.sizes || !b.sizes.binaries || !b.sizes.binaries.length) return benchUnavailable()
+  const binaries = b.sizes.binaries
+  const rows = binaries.filter((e) => e.bytes !== null && e.bytes !== undefined && e.name !== 'jxl_cli')
+  const others = binaries.filter((e) => e.name === 'jxl_cli')
+  const maxBytes = Math.max(...rows.map((e) => e.bytes || 0), 1)
+  const totals = b.sizes.totals || {}
+  const oursBytes = totals.ours_bytes ?? 0
+  const refBytes = totals.reference_bytes ?? 0
+  const ratio = totals.ratio
+  const ratioClass = (r) => r === null || r === undefined ? 'size-ratio-na' : (r > 1 ? 'size-ratio-bad' : 'size-ratio-good')
+  return div({ class: 'bench-sizes', id: 'bench-sizes' },
+    p({ class: 'mini-label' }, 'binary sizes · bytes · shorter = smaller'),
+    div({ class: 'table-scroll' },
+      table({ class: 'data-table sizes-table' },
+        thead(tr(
+          th('binary'),
+          th({ class: 'num' }, 'bytes'),
+          th({ class: 'num' }, 'KiB'),
+          th({ class: 'num' }, 'ratio vs reference'),
+          th('size'),
+        )),
+        tbody(...rows.map((e) => {
+          const isRef = e.kind === 'reference'
+          const w = Math.max(((e.bytes || 0) / maxBytes) * 100, 1.5)
+          return tr({
+            class: isRef ? 'size-ref-row' : 'size-ours-row',
+            title: e.path || '',
+          },
+            td({ 'data-label': 'binary' }, span({ class: isRef ? 'size-ref' : 'size-ours' }, e.name)),
+            td({ class: 'num', 'data-label': 'bytes' }, `${fmtInt(e.bytes)} B`),
+            td({ class: 'num', 'data-label': 'KiB' }, `${fmtKib(e.bytes)} KiB`),
+            td({ class: `num ${ratioClass(e.ratio)}`, 'data-label': 'ratio vs reference' }, e.ratio === null || e.ratio === undefined ? '—' : `${fmt(e.ratio)}x`),
+            td({ class: 'size-bar-cell' },
+              span({ class: 'size-bar-track' },
+                span({ class: `size-bar ${isRef ? 'size-bar-ref' : 'size-bar-ours'}`, style: `width: ${w.toFixed(2)}%` }),
+              ),
+            ),
+          )
+        })),
+      ),
+    ),
+    p({ class: 'size-totals' },
+      span({ class: 'size-ours' }, 'ours'),
+      ` ${totals.ours_count ?? 0} binaries ${fmtInt(oursBytes)} B / ${fmtKib(oursBytes)} KiB vs `,
+      span({ class: 'size-ref' }, 'references'),
+      ` ${totals.reference_count ?? 0} binaries ${fmtInt(refBytes)} B / ${fmtKib(refBytes)} KiB = `,
+      span({ class: ratioClass(ratio) }, `${fmt(ratio)}x`),
+      ' · Blood binaries are currently larger than the C++ references.',
+    ),
+    ...others.map((e) => p({ class: 'size-other' },
+      `${e.name} (reference): ${fmtInt(e.bytes)} B / ${fmtKib(e.bytes)} KiB · ${fmt(e.bytes / 1048576)} MB · excluded from bar scale`,
+    )),
+  )
+}
+
 function benchmarksBand() {
   return band(
     'benchmarks',
@@ -2158,6 +2509,8 @@ function benchmarksBand() {
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-blxl' }), 'blxl (Blood)'),
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-djxl' }), 'libjxl (djxl)'),
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-jxlrs' }), 'jxl-rs (jxl_cli)'),
+      span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-cjxl' }), 'libjxl (cjxl)'),
+      span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-ref' }), 'reference'),
       span({ class: 'legend-item' }, 'shorter = faster · ▲ = fastest'),
       div({ class: 'tabs bench-tabs' },
         button({ type: 'button', class: 'tab', 'aria-selected': () => ui.benchThreads.val === '1' ? 'true' : 'false', onclick: () => { ui.benchThreads.val = '1' } }, 'threads: 1'),
@@ -2170,11 +2523,17 @@ function benchmarksBand() {
     },
     () => {
       if (!benchData()) return ''
+      return benchSizesBlock()
+    },
+    () => {
+      if (!benchData()) return ''
       return details({ class: 'bench-details', id: 'featured-benchmarks' },
         summary({ class: 'opt-group-summary' }, span(`featured decode chart + tables · ${featuredRows().length} real corpus images`), span({ class: 'opt-count' }, 'threads 1 + max')),
         div({ class: 'bench-table-block' },
-          p({ class: 'mini-label' }, () => ui.benchThreads.val === '1' ? 'chart: threads: 1 (matched)' : 'chart: threads: max (machine default)'),
+          p({ class: 'mini-label' }, () => ui.benchThreads.val === '1' ? 'speed: threads: 1 (matched)' : 'speed: threads: max (machine default)'),
           benchChart(),
+          p({ class: 'mini-label' }, 'peak memory (RSS, MiB) · shorter = less memory'),
+          benchMemoryChart(),
           p({ class: 'mini-label' }, 'threads: 1 (matched)'),
           benchTable('1'),
           p({ class: 'mini-label' }, 'threads: max (machine default)'),
@@ -2233,7 +2592,7 @@ function benchmarksBand() {
       )
     },
     () => codePanel('bench suite', benchCommands()),
-    () => codePanel('bench modes', modesLines()),
+    () => statusPanel('bench modes', modesLines()),
     () => codePanel('binary sizes', sizesLines()),
     corpusBrowser(),
   )
