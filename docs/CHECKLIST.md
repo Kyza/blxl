@@ -24,11 +24,11 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-screenshot compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-25, trunk `15a775a`; EPF/transform parity + closed-form reciprocal):
+Last measured state (2026-12-25, trunk `c6211c8`; VarDCT lossy cjxl encoder merged):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=517 executed=517 passed=517 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 157 files` (`0.9% duplicated, 25 suppressed`); `bandage complexity` → `no findings in 157 files` (`7 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=526 executed=526 passed=526 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 158 files` (`0.9% duplicated, 25 suppressed`); `bandage complexity` → `no findings in 158 files` (`7 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
   decode, **0** shape mismatches; **120 / 120** match `djxl` within 6.1e-5 max abs error
@@ -210,12 +210,21 @@ than `jxl_cli`'s.
       (`same: 35 diff: 0 fail: 0`, total 10,731,144 B); `imac_dark.png` (2940×1912) hyperfine
       `-w 1 -r 5`: single 3.577 s ± 0.110 s / 276.8 MiB vs parallel 0.744 s ± 0.010 s /
       478.2 MiB (4.8x faster, 1.7x more peak RSS), same output sha256 `4ac364c326398912...`
-- [ ] VarDCT lossy encoder (forward transforms, XYB forward, quantizer and quant tables, AC
+- [x] VarDCT lossy encoder (forward transforms, XYB forward, quantizer and quant tables, AC
       strategy, adaptive quantization, LF/HF metadata, block context map, colour correlation,
-      entropy coding, distance→quality mapping, effort levels) — `cjxl -d > 0` currently warns and
-      writes lossless modular
+      entropy coding, distance→quality mapping, effort levels) — merged at `c6211c8` (branch
+      `e763544`): `jxl/encode/vardct.blood` generalized from the libjxl-tiny port; public
+      `encode_vardct_f32`, `encode_vardct_srgb`, `VardctOptions { effort, container,
+      bits_per_sample, srgb }`; `blxl/cjxl.blood` routes `-d > 0` (unless `--modular=1`) to
+      VarDCT with no fallback warning, honors `-d` (`0.5`/`1`/`2` → 1568/1388/990 B on
+      `testdata/gradient.ppm`), `--effort` (e=1 1449 B vs e=7 1388 B), and `--container=1`
+      (1428 B); `/usr/sbin/djxl` decodes the output and our decode matches its pixels
+      (`maxdiff 0.0`); `-d 0` stays Modular and `cjxl_tiny` output is unchanged. VarDCT alpha
+      is rejected with a clear error (`VarDCT encoding does not support alpha channels; use
+      --modular=1 or -d 0 to encode with modular lossless instead.`).
 - [ ] `cjxl` option semantics (`-e`, `--progressive_*`, `--resampling`, `--lossless_jpeg`,
-      `--modular`, `--effort`, …) — parsed and ignored, except `--num_threads` which is honored
+      `--modular`, `--effort`, …) — `-d` and `--effort` are now honored for VarDCT encoding;
+      `--progressive_*`, `--resampling`, `--lossless_jpeg` still parsed and ignored, except `--num_threads` which is honored
       (merged at `ad65865`, commit `76e454e`): status line prints `jxl.reported_threads` and the
       encode runs inside scoped `jxl.LimitedTasks` when `num_threads >= 0` (`-1` default, `0` = 1
       worker, `N` = min(N, pool)). Parent verification on `ad65865`: `flowers-lossless.png`

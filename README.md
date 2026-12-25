@@ -8,7 +8,7 @@ A Blood implementation of JPEG XL (ISO/IEC 18181): the codec library, drop-in co
 [![Blood](https://img.shields.io/badge/Blood-0.0.22-dc1f3a?style=for-the-badge&labelColor=1e1e2e)](https://github.com/anomalyco/blood)
 [![JPEG XL](https://img.shields.io/badge/JPEG_XL-ISO%2FIEC_18181-89b4fa?style=for-the-badge&labelColor=1e1e2e)](https://www.iso.org/standard/85066.html)
 [![decoder](https://img.shields.io/badge/decoder-modular_%2B_VarDCT-94e2d5?style=for-the-badge&labelColor=1e1e2e)](#what-it-does)
-[![encoder](https://img.shields.io/badge/encoder-lossless_modular-cba6f7?style=for-the-badge&labelColor=1e1e2e)](#what-it-does) [![wasm](https://img.shields.io/badge/wasm-converter-f9e2af?style=for-the-badge&labelColor=1e1e2e)](#tools) [![license](https://img.shields.io/badge/license-BSD--3--Clause-a6e3a1?style=for-the-badge&labelColor=1e1e2e)](#license-and-provenance) [![status](https://img.shields.io/badge/status-pre--alpha-fab387?style=for-the-badge&labelColor=1e1e2e)](#known-gaps-and-roadmap)
+[![encoder](https://img.shields.io/badge/encoder-lossless_%2B_VarDCT-cba6f7?style=for-the-badge&labelColor=1e1e2e)](#what-it-does) [![wasm](https://img.shields.io/badge/wasm-converter-f9e2af?style=for-the-badge&labelColor=1e1e2e)](#tools) [![license](https://img.shields.io/badge/license-BSD--3--Clause-a6e3a1?style=for-the-badge&labelColor=1e1e2e)](#license-and-provenance) [![status](https://img.shields.io/badge/status-pre--alpha-fab387?style=for-the-badge&labelColor=1e1e2e)](#known-gaps-and-roadmap)
 
 ## Quick start
 
@@ -68,7 +68,7 @@ The drop-in binaries take the same arguments as their libjxl 0.13.0 counterparts
 |---|---|
 | `blxl` | Combined CLI: `info`, `decode`, `debug`, `version`, `help`, and the `djxl`, `cjxl`, `jxltran`, `cjxl_tiny` subcommands |
 | `djxl` | Drop-in libjxl 0.13.0 decoder: PNG, PPM, PGM, PNM, PAM, PFM and npy output, metadata extraction, preview and ICC output |
-| `cjxl` | Drop-in libjxl 0.13.0 encoder for lossless modular output (`-d 0`) |
+| `cjxl` | Drop-in libjxl 0.13.0 encoder: lossless modular (`-d 0`) and VarDCT lossy (`-d > 0`, libjxl-tiny-derived encoder with `--effort` and container support) |
 | `jxltran` | Drop-in transcoder and rewriter: container and box remux, `jxlp` sort and merge, metadata extract/set/strip, orientation and crop, frame selection and order, blends, durations, names and regions, Gaborish/EPF, splines, photon noise, opsin and LF-global adjustments, `--check_reversible`, full bit-level `-v` trace |
 | `cjxl_tiny` | Drop-in libjxl-tiny VarDCT tiny encoder, linear sRGB PFM input |
 | `jxl_tools` | Dev tools: `dump` headers, `compare` pixels against `djxl`, `encode` a PPM/PGM, `corpus fetch\|verify\|status` |
@@ -114,6 +114,7 @@ flowchart LR
 
 - **Decode JPEG XL** (bare codestreams and ISOBMFF containers): modular and VarDCT frames, multi-frame images and animation blending, reference frames, previews, orientation, alpha and extra channels, spot colours, premultiplied alpha, plus decoding filters, upsampling and colour conversion.
 - **Encode lossless modular**: grayscale, RGB and RGBA input at the supported integer bit depths, multi-group tiling, ANS entropy coding, context-modelled MA trees, predictor selection, RCT and palette transforms, optional squeeze, optional ISOBMFF container wrapping and metadata boxes. Output is deterministic and round-trips pixel-exactly through `blxl`, `jxl_cli` and `djxl`.
+- **Encode lossy VarDCT**: `cjxl -d > 0` encodes sRGB input at a Butteraugli distance, with `--effort` levels and optional ISOBMFF container output, using the libjxl-tiny-derived VarDCT encoder in `jxl/encode/vardct.blood`.
 - **Tiny VarDCT encoder** (`cjxl_tiny`, from libjxl-tiny): linear sRGB PFM input, XYB VarDCT at a Butteraugli distance, ANS entropy coding and multi-group tiling.
 - **jxltran transcoding**: container and box remuxing, `jxlp` sorting and merging, metadata extraction, setting and stripping, orientation and crop, frame selection and TOC ordering, frame blends, durations, names and regions, Gaborish/EPF, splines, photon noise, opsin adjustments, LF-global adjustments, frame types, `--check_reversible` and the full bit-level `-v` trace. Only `--brob=compress` is unsupported (the Blood brotli package has no encoder); it prints the reference-compatible error and exits non-zero.
 - **WebAssembly converter**: `jxl_wasm` exports `blxl_decode`, `blxl_decode_args`, `blxl_encode` and `blxl_encode_args` with a fixed little-endian output header, so a browser can decode `.jxl` and encode PNG/JPEG/WebP input without a server.
@@ -286,7 +287,7 @@ Defaults, flags, output shapes and JSON schemas are in [docs/BENCH.md](docs/BENC
 
 ### Known gaps and roadmap
 
-- Full VarDCT lossy `cjxl` encoder and `cjxl` option semantics: not yet. `cjxl -d > 0` warns and writes lossless modular output.
+- VarDCT lossy encoding uses the libjxl-tiny-derived encoder: it does not match libjxl's full VarDCT quality decisions, and VarDCT does not support alpha (use `-d 0` or `--modular=1` for RGBA).
 - `jxltran --brob=compress`: unsupported because the Blood brotli package has no encoder; prints the reference-compatible error and exits non-zero.
 - General CMS/ICC colour transforms, JPEG reconstruction, incremental decoder API and the remaining `djxl` flags are not implemented yet.
 - `bench --conformance` compares against 8-bit `ref.png` references, and libjxl `djxl` gets the same failures.
