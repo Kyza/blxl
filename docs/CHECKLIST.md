@@ -4,19 +4,25 @@ Definition of done for the Blood JPEG XL implementation. The deliverable is comp
 when every box below is checked, backed by `blood check`, `blood test`, `bandage`, and the
 measured decoder corpus results.
 
-Last measured state (2026-12-24):
+Last measured state (2026-12-24, trunk `20ae84a`):
 
 - `blood check` → `ok: check`
-- `blood test` → `picked=273 executed=273 passed=273 failed=0` (fresh run with
-  `BLOOD_NO_VERDICT_CACHE=1`)
-- `bandage` → `no findings in 96 files` (`2.2% duplicated, 22 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `picked=350 executed=350 passed=350 failed=0`
+- `bandage` → `no findings in 105 files` (`1.7% duplicated, 24 suppressed`)
 - `blood lint jxl blxl djxl cjxl tools jxl_wasm site bench` → `ok: 0 lint findings`
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
   decode, **0** shape mismatches; **113 / 120** match `djxl` within 6.1e-5 max abs error.
 - conformance images (`conformance_test_images/`, 38 files): **38 / 38** decode, **34 / 38**
   within 6.1e-5 of `djxl`.
+- libjxl/conformance official testcases (`~/Projects/.reference/conformance/testcases`,
+  40 `input.jxl`): **40 / 40** decode with `./bin/blxl`.
+- Decode benchmark (fair hyperfine, 20 runs, 3 warmup) on the 4 sample files: blxl is faster
+  than both `djxl` and `jxl_cli` at both `--threads 1` and `--threads max` in all 8 rows
+  (see the table below). Corpus sweep (184 files): parallel 5082.44 ms (69.579 MP/s), serial
+  14953.84 ms (23.648 MP/s).
 - libjxl 0.13.0 `djxl` / `cjxl` are the output and CLI references; jxl-rs `jxl_cli` is the
-  decoder source reference and the second benchmark target.
+  decoder source reference and the second benchmark target; libjxl-tiny `cjxl_tiny` and
+  `jxltran` are the references for those tools.
 
 The 7 decoded files that still differ from `djxl` (all shapes match):
 
