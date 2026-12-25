@@ -325,7 +325,7 @@ means libjxl produced a smaller file:
       stay green
 - [ ] Full file-by-file idiomatic review beyond lint-flagged code (e.g. remaining indexed loops
       that need an index, `match` with one arm, redundant annotations) — in progress
-- [ ] Docs updated (`README.md`, `docs/PORT_MAP.md`, this checklist)
+- [x] Docs updated (`README.md`, `docs/PORT_MAP.md`, this checklist) — decode/encode benchmark tables refreshed to trunk `603789b`/`2795f0d` numbers
 
 ## GitHub issues
 
