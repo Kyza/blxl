@@ -196,13 +196,18 @@ than `jxl_cli`'s.
 ## Showcase site + wasm converter
 
 - [x] Blood static site generator (`site/main.blood` → `site/dist/`)
+- [x] Showcase page rebuilt as plain HTML/CSS/JS driven by vendored VanJS 1.5.2
+      (`site/vendor/van-1.5.2.js`, single ES module, MIT, zero dependencies, no transpiler); the
+      Blood wasm codec stays in a Web Worker (`site/codec-worker.js`); obsolete Blood canvas UI
+      removed (`site/ui/`, `site/model.blood`, `surface.wasm`, `pkg/ui` + `ui.web` lock entries)
 - [x] WebAssembly converter (`jxl_wasm`: `blxl_decode`, `blxl_encode`, wasm32-unknown-unknown)
 - [x] Serve the site from a local HTTP server for development
       (`python3 -m http.server 8765 --bind 127.0.0.1` in `site/dist`; http://127.0.0.1:8765)
 - [x] Verify the wasm converter in a real browser (decode + encode round-trip) — verified in
-      Helium 0.23.3.1 (Chromium 159) headless: bundled sample decodes (`decoded 64 × 48`),
-      uploaded PNG encodes (`encoded 8 × 8 lossless`), and the WebGPU→Canvas 2D fallback
-      renders the page when WebGPU canvas import fails
+      Helium 0.23.3.1 (Chromium 159) headless over CDP on http://127.0.0.1:8765/: all 4 samples
+      decode with correct previews and stats, uploaded 64x48 PNG encodes losslessly, zero
+      console errors/warnings, zero horizontal overflow at 1280x900, 900x1200 and 420x900, no
+      idle repaint loop (0 mutations in 1 s), codec.wasm not loaded on initial page load
 - [ ] Enable GitHub Pages and publish `gh-pages` (deferred by kyza; needs repo admin)
 
 ## Benchmarks
