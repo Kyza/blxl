@@ -346,11 +346,14 @@ blood run site.main -- --codec ./bin/codec.wasm --out site/dist
 cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 ```
 
-`site/main.blood` (package `site`) copies `index.html`, `style.css`, `site.js`,
-`codec-worker.js`, the vendored VanJS module and `codec.wasm` into a cleanly recreated
-`site/dist`, plus the four sample `.jxl` files and `.nojekyll`. The page keeps every spec
-section (hero, converter, results, benchmarks, decoder, encoder, interfaces, provenance, limits,
-footer), converting in the Web Worker and never blocking the UI thread.
+`site/main.blood` (package `site`, depending on `jxl` and `blxl`) copies `index.html`,
+`style.css`, `site.js`, `codec-worker.js`, the vendored VanJS module and `codec.wasm` into a
+cleanly recreated `site/dist`, writes the four sample `.jxl` files plus their native-decoded
+reference `samples/*.png` images and `.nojekyll`. The page keeps every spec section (hero,
+converter, results, benchmarks, decoder, encoder, interfaces, provenance, limits, footer),
+converting in the Web Worker and never blocking the UI thread. It includes searchable option
+suites for every `cjxl` and `djxl` option, and a draggable before/after revealer comparing the
+original image with the decoded/round-tripped output for the samples and uploads.
 
 `.github/workflows/site.yml` rebuilds the site on pushes to `trunk` (paths under `site/`,
 `jxl/`, `jxl_wasm/`, `testdata/`, `workspace.blood`, `package.lock`, the workflow file) and on

@@ -213,24 +213,37 @@ than `jxl_cli`'s.
 - [x] Serve the site from a local HTTP server for development
       (`python3 -m http.server 8765 --bind 127.0.0.1` in `site/dist`; http://127.0.0.1:8765)
 - [x] Verify the wasm converter in a real browser (decode + encode round-trip) — verified in
-      Helium 0.23.3.1 (Chromium 159) headless over CDP on http://127.0.0.1:8765/: all 4 samples
-      decode with correct previews and stats, uploaded 64x48 PNG encodes losslessly, zero
-      console errors/warnings, zero horizontal overflow at 1280x900, 900x1200 and 420x900, no
-      idle repaint loop (0 mutations in 1 s), codec.wasm not loaded on initial page load
+      Helium 0.23.3.1 (Chromium 159) headless over CDP on http://127.0.0.1:8765/ at `eb3d319`:
+      all 4 samples decode with correct previews and stats, uploaded 64x48 PNG encodes losslessly,
+      revealer works (drag 50→75%, keyboard Home/Right/End → 0/1/100), zero console
+      errors/warnings, zero horizontal overflow at 1280x900, 900x1200 and 420x900, no idle
+      repaint loop (0 DOM mutations in 1 s), codec.wasm not loaded on initial page load
 - [ ] Enable GitHub Pages and publish `gh-pages` (deferred by kyza; needs repo admin)
-- [ ] Full `cjxl` option suite on the site: every option in `docs/reference/cjxl-help.txt`, grouped
-      like the help text, each with its argument syntax, description and a concrete example command
-- [ ] Full `djxl` option suite on the site: every option in `docs/reference/djxl-help.txt`, grouped
-      like the help text, each with its argument syntax, description and a concrete example command
-- [ ] Draggable before/after image revealer (slider, mouse/touch/keyboard) to compare the original
-      image against the decoded/round-tripped image, used for the bundled samples and uploaded rasters
-- [ ] Site visuals and animations closer to Blood's official site (adapted to the static VanJS site,
-      no transpiler, local assets only, respects `prefers-reduced-motion`, 0 idle DOM mutations)
-- [ ] Site copy cut way down: "less words, more visuals" — measured in headless Helium: blxl site at `c4dafe0` had 1,677 visible words / 1,120 prose words (excluding pre/code/svg) across 10 areas; Blood's live site (https://blood-lang.org/) has 1,580 visible words / 966 prose words across 14 sections. Target: initial visible words ≤ Blood's (~1,580 or less), prose ≤ ~900, max ~1 short sentence per band, full cjxl/djxl option reference in compact collapsible rows, examples in code panels
-- [ ] Audit every site claim against current trunk: provenance copy says blxl is a Blood
-      implementation of JPEG XL (ISO/IEC 18181) drawing on jxl-rs, libjxl, libjxl-tiny and
-      jxltran; current benchmark numbers show blxl faster than both references on all four bench
-      images
+- [x] Full `cjxl` option suite on the site: every option in `docs/reference/cjxl-help.txt` (50
+      captured options) plus the 11 `-v -v -v -v` modular options (`CJXL_HELP_4`) = 61 option
+      records, grouped like the help text, each with syntax, help description, implementation
+      status/note, a concrete example command, per-row copy button, live search filter and command
+      builder; `blood test` asserts every flag parses from the help file is present (missing [])
+- [x] Full `djxl` option suite on the site: every one of the 28 options in
+      `docs/reference/djxl-help.txt` as a record with syntax, help description, status/note,
+      example command, copy button, search filter and command builder; completeness test missing []
+- [x] Draggable before/after image revealer (slider, pointer drag, touch, keyboard
+      Arrow/PageUp/PageDown/Home/End, `role="slider"` with aria-valuemin/max/now/valuetext,
+      visible percentage, synced range slider) — used for all 4 bundled samples (native build-time
+      reference PNG vs wasm decode, generated into `site/dist/samples/*.png` by `site/main.blood`)
+      and uploaded rasters (original image vs worker round-trip decode)
+- [x] Site visuals and animations closer to Blood's official site: dark ink-black/crimson styled
+      page, animated hero backdrop, scroll reveals, animated benchmark bars, option-builder
+      feedback, micro-interactions; static VanJS 1.5.2 site with no transpiler and local assets
+      only; respects `prefers-reduced-motion`; 0 idle DOM mutations
+- [x] Site copy cut way down: measured in headless Helium at `eb3d319` (same innerText method):
+      1,340 visible words / 899 prose words (excluding pre/code/svg) vs Blood's live site
+      (https://blood-lang.org/) 1,580 visible / 893 prose; was 1,677 / 1,355 before this pass
+- [x] Audit every site claim against current trunk: provenance band (`#provenance`,
+      `PROVENANCE`) states blxl is a Blood implementation of JPEG XL (ISO/IEC 18181) drawing on
+      jxl-rs, libjxl, libjxl-tiny and jxltran; benchmark numbers updated to the current README
+      tables (blxl faster than both references on all four bench images at 1 and max threads),
+      current gates/features/limits updated (gates 402 tests at `eb3d319`)
 
 ## Benchmarks
 
