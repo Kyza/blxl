@@ -124,41 +124,10 @@ pub fn build_flat_tree(tree: [TreeNode]) -> (Vec<[u8; 3]>, Vec<[i32; 3]>, Vec<u3
 
 /// Builds the flattened BFS form of `tree` as `FlatNode` entries.
 pub fn build_flat_nodes(tree: [TreeNode]) -> Vec<FlatNode> {
-    let flat: Vec<FlatNode> = Vec.with_capacity(tree.len())
-    let queue: Vec<u32> = Vec.with_capacity(tree.len())
-    if tree.len() == 0 { return flat }
-    queue.push(0)
-    let head: u64 = 0
-    while head < queue.len() {
-        let cur: u64 = queue[head].to_u64()
-        head += 1
-        match tree[cur] {
-            .Leaf { .. } => {
-                flat.push(FlatNode { properties: [0u8, 0u8, 0u8], splitvals: [0, 0, 0], target: 0x8000_0000u32 | cur.to_u32() })
-            },
-            .Split { property, val, left, right } => {
-                let child_id: u32 = (flat.len() + (queue.len() - head) + 1).to_u32()
-                let props: [u8; 3] = [property, 0u8, 0u8]
-                let vals: [i32; 3] = [val, 0, 0]
-                let children: [u32; 2] = [left, right]
-                for ci in 0..2u64 {
-                    let child: u64 = children[ci].to_u64()
-                    match tree[child] {
-                        .Leaf { .. } => {
-                            queue.push(children[ci])
-                            queue.push(children[ci])
-                        },
-                        .Split { property: cp, val: cv, left: cl, right: cr } => {
-                            props[ci + 1] = cp
-                            vals[ci + 1] = cv
-                            queue.push(cl)
-                            queue.push(cr)
-                        },
-                    }
-                }
-                flat.push(FlatNode { properties: props, splitvals: vals, target: child_id })
-            },
-        }
+    let (properties, splitvals, targets) = build_flat_tree(tree)
+    let flat: Vec<FlatNode> = Vec.with_capacity(properties.len())
+    for i in 0..properties.len() {
+        flat.push(FlatNode { properties: properties[i], splitvals: splitvals[i], target: targets[i] })
     }
     flat
 }
@@ -703,6 +672,20 @@ pub fn PrunedTree.uses_reference_properties(t: PrunedTree) -> bool {
     false
 }
 
+/// Next node index in a flattened tree for one split condition.
+@inline(always)
+@overflow(wrap)
+priv fn flat_next_index(target: u32, p: [u8; 3], sv: [i32; 3], properties: [i32]) -> u64 {
+    let p0: bool = properties[p[0].to_u64()] > sv[0]
+    let p1: bool = properties[p[1].to_u64()] > sv[1]
+    let p2: bool = properties[p[2].to_u64()] > sv[2]
+    if p0 {
+        (target + (if p1 { 0u32 } else { 1u32 })).to_u64()
+    } else {
+        (target + 2u32 + (if p2 { 0u32 } else { 1u32 })).to_u64()
+    }
+}
+
 /// Walks a flattened BFS tree (`FlatNode` entries) for a fixed 256-entry property buffer.
 @inline(always)
 @overflow(wrap)
@@ -714,16 +697,7 @@ pub fn walk_flat_nodes(nodes: [TreeNode], flat: [FlatNode], properties: [i32; 25
         if (target & 0x8000_0000u32) != 0 {
             return nodes[(target & 0x7fff_ffffu32).to_u64()]
         }
-        let p: [u8; 3] = node.properties
-        let sv: [i32; 3] = node.splitvals
-        let p0: bool = properties[p[0].to_u64()] > sv[0]
-        let p1: bool = properties[p[1].to_u64()] > sv[1]
-        let p2: bool = properties[p[2].to_u64()] > sv[2]
-        if p0 {
-            idx = (target + (if p1 { 0u32 } else { 1u32 })).to_u64()
-        } else {
-            idx = (target + 2u32 + (if p2 { 0u32 } else { 1u32 })).to_u64()
-        }
+        idx = flat_next_index(target, node.properties, node.splitvals, properties)
     }
 }
 
@@ -737,16 +711,7 @@ pub fn walk_flat(nodes: [TreeNode], props: [[u8; 3]], vals: [[i32; 3]], targets:
         if (target & 0x8000_0000u32) != 0 {
             return nodes[(target & 0x7fff_ffffu32).to_u64()]
         }
-        let p: [u8; 3] = props[idx]
-        let sv: [i32; 3] = vals[idx]
-        let p0: bool = properties[p[0].to_u64()] > sv[0]
-        let p1: bool = properties[p[1].to_u64()] > sv[1]
-        let p2: bool = properties[p[2].to_u64()] > sv[2]
-        if p0 {
-            idx = (target + (if p1 { 0u32 } else { 1u32 })).to_u64()
-        } else {
-            idx = (target + 2u32 + (if p2 { 0u32 } else { 1u32 })).to_u64()
-        }
+        idx = flat_next_index(target, props[idx], vals[idx], properties)
     }
 }
 

@@ -1559,6 +1559,34 @@ priv fn custom_float_sample_to_f32(f_in: u32, bits: u32, exp_bits: u32) -> f32 {
     std.f32.from_bits(fb | (exp_norm.to_u32() << 23) | (mantissa & 0x7fffff))
 }
 
+/// Converts every modular extra output channel to a float plane, releasing each integer
+/// channel after conversion.
+priv fn modular_extra_planes(mut img: ModularImage, metadata: ImageMetadata, fh: FrameHeader, intermediate: u64) -> Vec<ImageF32> {
+    let extra: Vec<ImageF32> = Vec.new()
+    for i in 0..metadata.extra_channel_info.len() {
+        let bid: u64 = img.output_buffers[3 + i]
+        let ec_shift: u64 = if i < fh.ec_upsampling.len() { ceil_log2_u32(fh.ec_upsampling[i]).to_u64() } else { 0 }
+        let bd: BitDepth = metadata.extra_channel_info[i].bit_depth
+        extra.push(modular_extra_plane(mut img, bid, ec_shift, intermediate, bd))
+    }
+    extra
+}
+
+/// Converts one modular extra channel `bid` into a float plane and releases its integer data.
+/// Applies integer-space downsampling when the frame is decoded at reduced resolution.
+priv fn modular_extra_plane(mut img: ModularImage, bid: u64, ec_shift: u64, intermediate: u64, bd: BitDepth) -> ImageF32 {
+    let additional_ec: u64 = if intermediate > ec_shift { intermediate - ec_shift } else { 0 }
+    if additional_ec > 0 {
+        img.buffers[bid].data = box_downsample_i32(img.buffers[bid].data, img.buffers[bid].width, img.buffers[bid].height, additional_ec)
+        img.buffers[bid].width = shrc(img.buffers[bid].width, additional_ec)
+        img.buffers[bid].height = shrc(img.buffers[bid].height, additional_ec)
+    }
+    let plane: ImageF32 = ImageF32.new(img.buffers[bid].width, img.buffers[bid].height)
+    fill_modular_plane(mut plane, img.buffers[bid].data.view_of(), bd)
+    img.buffers[bid].data = Vec.new()
+    plane
+}
+
 /// Converts the decoded modular output channels to frame planes, applying the filter pipeline.
 pub fn render_modular_planes(mut img: ModularImage, file: FileHeader, fh: FrameHeader, mut feat: FrameFeatures, reference_frames: Vec<ReferenceFrameInfo>, frame_counters: (u32, u32), lf_quant: LfQuantFactors) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
     render_modular_planes_shifted(mut img, file, fh, mut feat, reference_frames, frame_counters, lf_quant, 0)?
@@ -1609,22 +1637,7 @@ priv fn render_modular_planes_shifted(mut img: ModularImage, file: FileHeader, f
         color = out
     }
 
-    let extra: Vec<ImageF32> = Vec.new()
-    for i in 0..metadata.extra_channel_info.len() {
-        let bid: u64 = img.output_buffers[3 + i]
-        let ec_shift: u64 = if i < fh.ec_upsampling.len() { ceil_log2_u32(fh.ec_upsampling[i]).to_u64() } else { 0 }
-        let additional_ec: u64 = if intermediate > ec_shift { intermediate - ec_shift } else { 0 }
-        if additional_ec > 0 {
-            img.buffers[bid].data = box_downsample_i32(img.buffers[bid].data, img.buffers[bid].width, img.buffers[bid].height, additional_ec)
-            img.buffers[bid].width = shrc(img.buffers[bid].width, additional_ec)
-            img.buffers[bid].height = shrc(img.buffers[bid].height, additional_ec)
-        }
-        let bd: BitDepth = metadata.extra_channel_info[i].bit_depth
-        let plane: ImageF32 = ImageF32.new(img.buffers[bid].width, img.buffers[bid].height)
-        fill_modular_plane(mut plane, img.buffers[bid].data.view_of(), bd)
-        img.buffers[bid].data = Vec.new()
-        extra.push(plane)
-    }
+    let extra: Vec<ImageF32> = modular_extra_planes(mut img, metadata, fh, intermediate)
     // Release every remaining modular channel (transform inputs and unused slots).
     for k in 0..img.buffers.len() {
         if img.buffers[k].data.len() > 0 { img.buffers[k].data = Vec.new() }
@@ -1638,26 +1651,10 @@ priv fn render_modular_planes_shifted(mut img: ModularImage, file: FileHeader, f
 
 /// Finishes a modular image and converts its extra output channels to float planes, applying
 /// integer-space downsampling when the frame is decoded at reduced resolution.
-@overflow(wrap)
 pub fn modular_to_extra_planes(mut img: ModularImage, metadata: ImageMetadata, fh: FrameHeader, downsampling_shift: u64) -> Vec<ImageF32> {
     finish_modular_image(mut img)
     let intermediate: u64 = intermediate_shift_for_frame(fh, metadata, downsampling_shift)
-    let extra: Vec<ImageF32> = Vec.new()
-    for i in 0..metadata.extra_channel_info.len() {
-        let bid: u64 = img.output_buffers[3 + i]
-        let ec_shift: u64 = if i < fh.ec_upsampling.len() { ceil_log2_u32(fh.ec_upsampling[i]).to_u64() } else { 0 }
-        let additional_ec: u64 = if intermediate > ec_shift { intermediate - ec_shift } else { 0 }
-        if additional_ec > 0 {
-            img.buffers[bid].data = box_downsample_i32(img.buffers[bid].data, img.buffers[bid].width, img.buffers[bid].height, additional_ec)
-            img.buffers[bid].width = shrc(img.buffers[bid].width, additional_ec)
-            img.buffers[bid].height = shrc(img.buffers[bid].height, additional_ec)
-        }
-        let bd: BitDepth = metadata.extra_channel_info[i].bit_depth
-        let plane: ImageF32 = ImageF32.new(img.buffers[bid].width, img.buffers[bid].height)
-        fill_modular_plane(mut plane, img.buffers[bid].data.view_of(), bd)
-        extra.push(plane)
-    }
-    extra
+    modular_extra_planes(mut img, metadata, fh, intermediate)
 }
 
 /// Debugging aid: parses the modular GroupHeader from the frame's LfGlobal section (the
