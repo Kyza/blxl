@@ -24,7 +24,7 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-screenshot compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-25, trunk `a3c5add`; middle djxl/cjxl parity bundles + wasm encode parity merged and gate-clean):
+Last measured state (2026-12-25, trunk `ce4cc27`; middle djxl/cjxl parity bundles + wasm encode parity + site refresh merged and gate-clean):
 
 - `blood check` → `ok: check`
 - `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=592 executed=592 passed=592 failed=0 skipped=0 refused=0`
@@ -589,6 +589,16 @@ than `jxl_cli`'s.
       (libjxl `dec/jxl.cc:635-650`) is not implemented (offset strip/validation/warnings are);
       float outputs (`.npy`/`.pfm`) intentionally skip the alpha-blend clamp to preserve
       float parity.
+- [x] Showcase site copy refresh — merged at `ce4cc27` (branch `300fbba` / `sa-0-81d2f348`):
+      `site/site.js`, `site/site_tests.blood` and `docs/SITE_SPEC.md` updated for the middle
+      bundles and wasm VarDCT. Parent CDP verification on rebuilt `site/dist`: `picked=592`
+      present, `120 / 120` present, all stale strings false (`wasm converter stays lossless
+      modular`, `wasm converter stays modular lossless`, `picked=542`, `picked=587`,
+      `lossless modular only`), sample `has_permutation.jxl` → `decoded 2143 × 1050 (3 channels)`,
+      default upload of the local screenshot → `encoded 2127 × 1521` and gauge
+      `max Δ 169 · 2567146 pixels differ · PSNR 36.64 dB · vs original PNG`, then editing the
+      cjxl command to `-d 0` and Run In Converter → gauge
+      `lossless ✓ · max Δ 0 · 0 pixels differ · vs original PNG`; console `[]`, failed `[]`.
 - [x] `jxl_wasm` encoder/decoder parity — merged at `a3c5add` (branch `b660460` /
       `sa-0-8b8a2bb9`): `blxl_encode_args` routes `-d > 0` and `modular != 1` to
       `jxl.encode_vardct_srgb` (same as native `blxl/cjxl.blood`), expands grayscale to RGB,
