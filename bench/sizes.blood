@@ -14,10 +14,8 @@ pub const DEFAULT_REF_JXLTRAN: str = "~/Projects/.reference/jxltran/build/jxltra
 pub const DEFAULT_REF_CJXL_TINY: str = "~/Projects/.reference/libjxl-tiny/build/encoder/cjxl_tiny"
 pub const DEFAULT_REF_JXL_CLI: str = "~/Projects/.reference/jxl-rs/target/release/jxl_cli"
 pub const DEFAULT_REF_JXL_OXIDE: str = "~/Projects/.reference/jxl-oxide/bin/jxl-oxide"
-pub const DEFAULT_REF_JXLATTE: str = "~/Projects/.reference/jxlatte/jxlatte.jar"
 pub const DEFAULT_REF_J40: str = "~/Projects/.reference/j40/dj40"
 pub const DEFAULT_REF_FAST_LOSSLESS: str = "~/Projects/.reference/fast_lossless/fast_lossless"
-pub const DEFAULT_JAVA: str = "/home/kyza/.local/opt/jdk-21.0.13.1+2/bin/java"
 
 pub struct SizeEntry {
     pub name: str,
@@ -66,11 +64,6 @@ pub fn resolve_binary(explicit: str, default_path: str, bare_name: str) -> str n
     }
 }
 
-/// Java runtime for jxlatte: explicit path, then the default JDK, then `java` on PATH.
-pub fn resolve_java(explicit: str) -> str needs { std.sys.Fs, std.sys.Env } {
-    resolve_binary(explicit, DEFAULT_JAVA, "java")
-}
-
 /// Blood build outputs live in ./bin; only an explicit override or that path is used (the
 /// PATH is never searched for them so a system `djxl`/`cjxl`/`jxltran` is not mistaken for ours).
 pub fn resolve_ours(explicit: str, default_path: str) -> str needs { std.sys.Env } {
@@ -97,7 +90,6 @@ pub fn collect_size_entries(config: Options) -> Vec<SizeEntry> needs { std.sys.F
     let p_ref_cjxl_tiny: str = resolve_binary(config.ref_cjxl_tiny, DEFAULT_REF_CJXL_TINY, "cjxl_tiny")
     let p_jxl_cli: str = resolve_binary(config.jxl_cli, DEFAULT_REF_JXL_CLI, "jxl_cli")
     let p_ref_jxl_oxide: str = resolve_binary(config.jxl_oxide, DEFAULT_REF_JXL_OXIDE, "jxl-oxide")
-    let p_ref_jxlatte: str = resolve_file(config.jxlatte, DEFAULT_REF_JXLATTE)
     let p_ref_j40: str = resolve_binary(config.j40, DEFAULT_REF_J40, "dj40")
     let p_ref_fast_lossless: str = resolve_binary(config.fast_lossless, DEFAULT_REF_FAST_LOSSLESS, "fast_lossless")
 
@@ -113,7 +105,6 @@ pub fn collect_size_entries(config: Options) -> Vec<SizeEntry> needs { std.sys.F
     let s_ref_cjxl_tiny: Option<u64> = file_size(p_ref_cjxl_tiny)
     let s_jxl_cli: Option<u64> = file_size(p_jxl_cli)
     let s_ref_jxl_oxide: Option<u64> = file_size(p_ref_jxl_oxide)
-    let s_ref_jxlatte: Option<u64> = file_size(p_ref_jxlatte)
     let s_ref_j40: Option<u64> = file_size(p_ref_j40)
     let s_ref_fast_lossless: Option<u64> = file_size(p_ref_fast_lossless)
 
@@ -131,7 +122,6 @@ pub fn collect_size_entries(config: Options) -> Vec<SizeEntry> needs { std.sys.F
     entries.push(SizeEntry { name: "ref cjxl_tiny", kind: "reference", path: p_ref_cjxl_tiny, bytes: s_ref_cjxl_tiny, reference: "", reference_bytes: .None })
     entries.push(SizeEntry { name: "jxl_cli", kind: "reference", path: p_jxl_cli, bytes: s_jxl_cli, reference: "", reference_bytes: .None })
     entries.push(SizeEntry { name: "jxl-oxide", kind: "reference", path: p_ref_jxl_oxide, bytes: s_ref_jxl_oxide, reference: "", reference_bytes: .None })
-    entries.push(SizeEntry { name: "jxlatte", kind: "reference", path: p_ref_jxlatte, bytes: s_ref_jxlatte, reference: "", reference_bytes: .None })
     entries.push(SizeEntry { name: "dj40", kind: "reference", path: p_ref_j40, bytes: s_ref_j40, reference: "", reference_bytes: .None })
     entries.push(SizeEntry { name: "fast_lossless", kind: "reference", path: p_ref_fast_lossless, bytes: s_ref_fast_lossless, reference: "", reference_bytes: .None })
     entries
@@ -146,7 +136,15 @@ pub fn fmt_kib(bytes: u64) -> str {
 }
 
 pub fn format_sizes_header() -> str {
-    "${pad_right("binary", 16)}${pad_left("bytes", 12)}  ${pad_left("KiB", 12)}  ${pad_left("ratio", 10)}  ${pad_right("reference", 16)}  path"
+    "${pad_right("binary", 16)}${pad_left("bytes", 12)}  ${pad_left("KiB", 12)}  ${pad_left("ref bytes", 12)}  ${pad_left("ref KiB", 12)}  ${pad_left("ratio", 10)}  ${pad_right("reference", 16)}  path"
+}
+
+/// True when `name` is a reference row already shown on a paired Blood binary's row.
+pub fn is_paired_reference(entries: [SizeEntry], name: str) -> bool {
+    for e in entries {
+        if e.reference.len() > 0 && e.reference == name { return true }
+    }
+    false
 }
 
 pub fn format_size_entry(e: SizeEntry) -> str {
@@ -155,6 +153,14 @@ pub fn format_size_entry(e: SizeEntry) -> str {
         .None => "-",
     }
     let kib_str: str = match e.bytes {
+        .Some(v) => fmt_kib(v),
+        .None => "-",
+    }
+    let ref_bytes_str: str = match e.reference_bytes {
+        .Some(v) => std.text.show(v),
+        .None => "-",
+    }
+    let ref_kib_str: str = match e.reference_bytes {
         .Some(v) => fmt_kib(v),
         .None => "-",
     }
@@ -170,7 +176,7 @@ pub fn format_size_entry(e: SizeEntry) -> str {
         "-"
     }
     let ref_str: str = if e.reference.len() > 0 { e.reference.clone() } else { "-" }
-    "${pad_right(e.name, 16)}${pad_left(bytes_str, 12)}  ${pad_left(kib_str, 12)}  ${pad_left(ratio_str, 10)}  ${pad_right(ref_str, 16)}  ${e.path}"
+    "${pad_right(e.name, 16)}${pad_left(bytes_str, 12)}  ${pad_left(kib_str, 12)}  ${pad_left(ref_bytes_str, 12)}  ${pad_left(ref_kib_str, 12)}  ${pad_left(ratio_str, 10)}  ${pad_right(ref_str, 16)}  ${e.path}"
 }
 
 /// Totals of the "ours" rows, the reference rows that have a counterpart (every reference
@@ -227,7 +233,9 @@ pub fn print_sizes(entries: [SizeEntry]) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("binary sizes (bytes, KiB = bytes / 1024, ratio = ours / reference)")
     std.sys.Stdio.eprintln(format_sizes_header())
     for i in 0..entries.len() {
-        std.sys.Stdio.eprintln(format_size_entry(entries[i]))
+        let e: SizeEntry = entries[i].clone()
+        if e.kind == "reference" && is_paired_reference(entries, e.name) { continue }
+        std.sys.Stdio.eprintln(format_size_entry(e))
     }
     std.sys.Stdio.eprintln(format_size_totals(entries))
     for i in 0..entries.len() {
