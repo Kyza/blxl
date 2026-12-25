@@ -24,7 +24,7 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-screenshot compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-25, trunk `b9e8117`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel output + IDCT/dequant perf recovery merged, all gates green):
+Last measured state (2026-12-25, trunk `1125a18`; all merged changes up to JPEG pixel output, IDCT/dequant perf recovery and final site copy; downsampling branch in progress):
 
 - `blood check` → `ok: check`
 - `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=630 executed=630 passed=630 failed=0 skipped=0 refused=0`
@@ -402,10 +402,16 @@ than `jxl_cli`'s.
       `.png`, `-j -J` and `-q 90 -J` produce the exact contract errors. Alpha input produces a valid
       1024×1024 RGB JPEG; grayscale input produces a valid RGB JPEG (`pkg/image.jpeg_encode` has no
       grayscale mode, while the reference writes a single-component L JPEG).
-- [x] Showcase site copy refresh — merged at `5ccc59b` (branch `6ad8d36` / `sa-0-faef5ac0`):
-      updated `site/site.js`, `site/site_tests.blood` and `docs/SITE_SPEC.md` for CMS/`--display_nits`,
-      wasm wiring, G18, G4/G19, G20 and 627-test gate counts; `site/dist` rebuilt. Follow-up
-      still needed to record the 629-test count and JPEG pixel output status after `7d70f24`.
+- [x] Showcase site copy refresh — first refresh merged at `5ccc59b` (branch `6ad8d36` /
+      `sa-0-faef5ac0`) for CMS/`--display_nits`, wasm wiring, G18, G4/G19, G20 and 627-test gate
+      counts. Final refresh merged at `1125a18` (branch `63cdc91` / `sa-0-9bcc5d03`) for the
+      630-test gates, JPEG pixel output (`--pixels_to_jpeg` and `--jpeg_quality` supported;
+      `--reconstruct_jpeg` and `--use_sjpeg` partial; djxl status totals 22 supported / 6 partial /
+      0 ignored; cjxl 9/6/46), recovered performance, `README.md:292`, and the fresh
+      `site/bench.json` numbers; `site/dist` rebuilt with full corpus (31,331 B `corpus.json`) and
+      served by restarted server `proc_72b6a36f6788` (pid 2020800). Headless CDP verification:
+      `consoleEvents=[]`, `exceptions=0`, `logEntries=[]`, `picked=630` and
+      `no findings in 169 files` rendered, old 627/168/0.8%/post-parity-regression strings absent.
 - [x] G4 partial progressive decode + G19 incremental streaming decoder API — merged at
       `544bc6f` (branch `e8a1e9f` / `sa-2-23f529d2`). `DecodeOptions.allow_partial_files:
       bool = false`; `read_frame_sections_impl(..., allow_partial)` tolerates missing TOC
