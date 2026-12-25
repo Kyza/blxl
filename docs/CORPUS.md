@@ -108,15 +108,60 @@ Both tests carry `@timeout(ms: 600000)` because decoding the whole corpus is slo
 
 ## Benchmarks
 
-`bench/main.blood` has two modes. The fair cross-decoder comparison for one file
+`bench/main.blood` has three modes. The fair cross-decoder comparison for one file
 (`./bin/bench FILE.jxl`, hyperfine-based, all three decoders run as whole processes with the
 same input and `.npy` output) runs one block per thread mode by default (`--threads 1|max|both`,
 default `both`). Each row reports wall-clock time in ms, speed in MP/s, ratio vs blxl, and peak
 RSS in MiB (mean and max) parsed from hyperfine's `summary.memory_peak_resident` in the same
 JSON. The flags (`--threads`, `--blxl`, `--djxl`, `--jxl-cli`, `--hyperfine`,
 `--runs`, `--warmup`, `--reps`) and measured numbers are documented in the
-[README](../README.md#benchmarks). Corpus mode times every file in a directory with the
-Blood decoder only (in-process, no `djxl`/`jxl_cli`, no hyperfine):
+[README](../README.md#benchmarks).
+
+The encode comparison (`./bin/bench --encode FILE`, hyperfine-based) runs the Blood encoder
+(`./bin/cjxl` by default) against libjxl's `cjxl` v0.13.0 as whole processes producing `-d 0`
+(modular lossless) output. `--threads 1` compares `./bin/cjxl IN OUT.jxl -d 0` (the encoder is
+single-threaded) with `cjxl --num_threads=0 IN OUT.jxl -d 0`; `--threads max` compares the same
+blxl command with `cjxl IN OUT.jxl -d 0`. `--threads both` (default) runs both blocks.
+`--blxl PATH` (default `./bin/cjxl`), `--cjxl PATH` (default `cjxl`) and `--hyperfine PATH`
+override the binaries, and each tool/mode writes its own output and JSON files in the temporary
+benchmark directory. Each row reports the same time columns plus speed in MP/s, speed ratio vs
+blxl, peak RSS (mean/max MiB), output size in bytes, bpp (`size * 8 / (width * height)`) and
+size ratio vs blxl (less than 1 means libjxl's output is smaller):
+
+```sh
+blood build cjxl.main -o ./bin/cjxl
+blood build bench.main -o ./bin/bench
+./bin/bench --encode testdata/corpus/gb82/flowers-lossless.png --cjxl cjxl
+./bin/bench --encode testdata/corpus/gb82-sc/codec_wiki.png --cjxl cjxl --threads 1
+```
+
+Measured on 2026-12-24 (hyperfine 2.0.0, `--runs 10 --warmup 3`, libjxl `cjxl` v0.13.0)
+over the gb82/gb82-sc PNG corpus at `-d 0`, one run per file:
+
+| File | blxl (Blood) | libjxl cjxl (`--num_threads=0`) | Size ratio | Peak RSS blxl / libjxl (MiB) |
+|---|---:|---:|---:|---:|
+| `flowers-lossless.png` (576×576) | 203.88 ms · 1.627 MP/s | 318.30 ms · 1.042 MP/s | 470,913 / 445,655 B = 1.057x | 19.80 / 26.95 (max threads: 41.60) |
+| `codec_wiki.png` (2560×1664) | 1004.42 ms · 4.241 MP/s | 796.04 ms · 5.351 MP/s | 236,933 / 199,164 B = 1.190x | 165.48 / 132.10 (max threads: 163.37, 130.20 ms) |
+| `windows95.png` (640×480, 4-bit palette) | — | — | 16,267 / 11,173 B = 1.456x | — |
+| `imac_dark.png` (2940×1912) | — | — | 879,775 / 613,570 B = 1.434x | — |
+| `imessage.png` (1206×2622) | — | — | 425,081 / 275,676 B = 1.542x | — |
+| `gui.png` (1356×1132, RGBA) | — | — | 45,155 / 44,754 B = 1.009x | — |
+
+Corpus totals (35 PNGs: 25 photos + 10 screen images):
+
+| Set | blxl before | blxl now | libjxl cjxl | Ratio vs libjxl |
+|---|---:|---:|---:|---:|
+| Photos (25) | 16,270,587 B | 7,642,471 B | 7,174,315 B | 1.065x |
+| Screen content (10) | 64,828,607 B (9 files; `windows95.png` failed) | 3,088,673 B | 2,285,329 B | 1.352x |
+| Total (35) | 81,099,194 B in 4.45 s (34 files) | 10,731,144 B in 15.97 s | 9,459,644 B in 12.26 s | 1.134x |
+
+Additional single-file measurements at `-d 0`: `testdata/gradient.ppm` (64×48): blxl 218 B
+(was 6,218 B), libjxl 159 B (1.371x); a 576×576 16-bit grayscale PNG: blxl 306,957 B, libjxl
+204,060 B (1.504x). Every output decodes pixel-exactly with `djxl`, `jxl_cli` and `blxl`
+(verified by decoding back and comparing samples, and with `./bin/jxl_tools compare OUT.jxl`).
+
+Corpus mode times every file in a directory with the Blood decoder only (in-process, no
+`djxl`/`jxl_cli`, no hyperfine):
 
 ```sh
 blood build bench.main -o ./bin/bench

@@ -118,20 +118,34 @@ than `jxl_cli`'s.
 ## Encoder
 
 - [x] Bit writer (`jxl/encode/bit_writer.blood`)
-- [x] Modular lossless encoder: 1/3/4 channels, 8-bit and 16-bit (`encode_modular_lossless`
-      and `encode_modular_lossless_samples`), integer bit depth 1..16 (`BitDepth` header),
-      Gradient predictor, fixed Huffman codes, `(4, 2, 0)` hybrid uint
+- [x] Modular lossless encoder: 1/2/3/4 channels, 8-bit and 16-bit (`encode_modular_lossless`
+      and `encode_modular_lossless_samples`), integer bit depth 1..16 (`BitDepth` header)
       (`jxl/encode/modular.blood`)
 - [x] Multi-group encoding (group size 256×256, `group_size_shift=1`; tested at 1500×1200)
-- [x] YCoCg RCT (rct_type 6) for 3+ channels
+- [x] RCT transform for 3+ channels with per-image operation selection (`RCT_OPS = [0, 4, 5, 6]`,
+      `forward_rct`, the exact inverse of `jxl.rct_pixel`)
+- [x] Palette transform when the image has at most 70,000 distinct colours and the palette
+      layout has a lower estimated entropy cost (`try_build_palette`, `MAX_PALETTE_COLORS`)
+- [x] ANS entropy coding (`jxl/encode/ans_writer.blood`): `(4, 2, 0)` hybrid uint prefix code,
+      per-leaf 12-bit ANS histograms, context map, MA tree with multiple leaves splitting on
+      stream id, channel and local-gradient properties (9..12)
+- [x] Per-class predictor selection from 14 predictors (including the weighted predictor) by
+      estimated entropy cost (`best_predictor_for_class`, two-stage sampling)
+- [x] Squeeze transform (forward horizontal/vertical squeeze, inverse of
+      `jxl.apply_hsqueeze`/`apply_vsqueeze`), opt-in via
+      `encode_modular_lossless_options(..., EncodeOptions { container, squeeze })`; off by
+      default because it increased output size on the gb82/gb82-sc corpus once ANS + MA tree
+      contexts were enabled
 - [x] Optional ISOBMFF container wrapping (`wrap_jxl_container`,
       `encode_modular_lossless_container`), `cjxl --container=0/1`
+- [x] Sub-byte PNG input: 1/2/4-bit grayscale and palette PNGs (`blxl/input.blood`;
+      `testdata/corpus/gb82-sc/windows95.png` encodes)
 - [x] Round-trips through `blxl`, `jxl_cli` and `djxl` (tests in `jxl/encode/encode_tests.blood`,
       incl. verify property test with random sizes/bit depths up to >1024)
-- [ ] Modular encoder: palette / squeeze transforms
-- [ ] Modular encoder: ANS entropy and better predictor/tree selection
+- [x] Encode benchmarks vs libjxl `cjxl` (`./bin/bench --encode FILE`, see README): 35-file
+      gb82/gb82-sc corpus 10,731,144 B vs 9,459,644 B (1.134x), previously 81,099,194 B
 - [ ] Modular encoder: container metadata boxes (ICC/Exif/XMP)
-- [ ] Modular encoder: 16-bit PNG input (16-bit PNM works)
+- [ ] Modular encoder: multi-threaded encoding (currently single-threaded)
 - [ ] VarDCT lossy encoder (forward transforms, XYB forward, quantizer and quant tables, AC
       strategy, adaptive quantization, LF/HF metadata, block context map, colour correlation,
       entropy coding, distance→quality mapping, effort levels) — `cjxl -d > 0` currently warns and

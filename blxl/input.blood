@@ -113,8 +113,19 @@ priv fn paeth(a: i32, b: i32, c: i32) -> i32 {
     c
 }
 
+/// Sample `index` (row-major) from a PNG row buffer whose samples are packed with
+/// `bit_depth` < 8 bits, most significant bits first within each byte.
+priv fn png_packed_sample(out: [u8], stride: u64, width: u64, index: u64, bit_depth: u64) -> u64 {
+    let per_byte: u64 = 8 / bit_depth
+    let x: u64 = index % width
+    let y: u64 = index / width
+    let byte: u8 = out[y * stride + x / per_byte]
+    let shift: u32 = (8 - bit_depth * (x % per_byte + 1)).to_u32()
+    (byte.to_u64() >> shift) & ((1u64 << bit_depth) - 1)
+}
+
 /// Reads a non-interlaced PNG: 8-bit color types 0, 2, 3, 4, 6; 16-bit color types
-/// 0, 2, 4, 6.
+/// 0, 2, 4, 6; 1/2/4-bit color types 0 (grayscale, expanded to 8 bits) and 3 (palette).
 pub fn read_png(data: [u8]) -> InputImage fails { jxl.Error } {
     if !is_png(data) { fail jxl.Error.InvalidSignature }
     let width: u64 = 0
@@ -150,9 +161,10 @@ pub fn read_png(data: [u8]) -> InputImage fails { jxl.Error } {
         pos = chunk_start + chunk_len + 4
     }
     if width == 0 || height == 0 { fail jxl.Error.InvalidBox }
-    if bit_depth != 8 && bit_depth != 16 { fail jxl.Error.Unsupported }
+    if bit_depth != 1 && bit_depth != 2 && bit_depth != 4 && bit_depth != 8 && bit_depth != 16 { fail jxl.Error.Unsupported }
     if interlace != 0 { fail jxl.Error.Unsupported }
     if bit_depth == 16 && color_type == 3 { fail jxl.Error.Unsupported }
+    if bit_depth < 8 && color_type != 0 && color_type != 3 { fail jxl.Error.Unsupported }
     let channels: u64 = if color_type == 0 {
         1
     } else if color_type == 2 {
@@ -170,7 +182,9 @@ pub fn read_png(data: [u8]) -> InputImage fails { jxl.Error } {
     let raw: Vec<u8> = std.compress.deflate.inflate_zlib(idat.view_of(), std.compress.deflate.Options.default()) catch { _ => fail jxl.Error.InvalidBox }
     let bytes_per_sample: u64 = if bit_depth == 16 { 2 } else { 1 }
     let bpp: u64 = channels * bytes_per_sample
-    let stride: u64 = width * bpp
+    // Sub-byte samples are packed across the row; PNG filters operate on bytes with a
+    // 1-byte pixel stride.
+    let stride: u64 = if bit_depth < 8 { (width * bit_depth + 7) / 8 } else { width * bpp }
     if raw.len() < (stride + 1) * height { fail jxl.Error.SectionTooShort }
 
     // Unfilter into `out`.
@@ -202,17 +216,31 @@ pub fn read_png(data: [u8]) -> InputImage fails { jxl.Error } {
     }
 
     if color_type == 3 {
-        // Palette index to RGB.
+        // Palette index to RGB (indices may be packed at 1/2/4 bits).
         let pal_channels: u64 = palette.len() / 3
         let samples: Vec<u8> = Vec.with_capacity(width * height * 3)
         for i in 0..(width * height) {
-            let idx: u64 = out[i].to_u64()
+            let idx: u64 = if bit_depth == 8 {
+                out[i].to_u64()
+            } else {
+                png_packed_sample(out.view_of(), stride, width, i, bit_depth)
+            }
             if idx >= pal_channels { fail jxl.Error.InvalidBox }
             samples.push(palette[idx * 3])
             samples.push(palette[idx * 3 + 1])
             samples.push(palette[idx * 3 + 2])
         }
         return InputImage { width, height, channels: 3, samples, samples16: Vec.new(), bits: 8 }
+    }
+    if bit_depth < 8 {
+        // 1/2/4-bit grayscale expanded to 8 bits (0 -> 0, max -> 255).
+        let maxv: u64 = (1u64 << bit_depth) - 1
+        let samples: Vec<u8> = Vec.with_capacity(width * height)
+        for i in 0..(width * height) {
+            let v: u64 = png_packed_sample(out.view_of(), stride, width, i, bit_depth)
+            samples.push(((v * 255 + maxv / 2) / maxv).to_u8())
+        }
+        return InputImage { width, height, channels: 1, samples, samples16: Vec.new(), bits: 8 }
     }
     if bit_depth == 16 {
         // Big-endian 16-bit samples.
@@ -399,5 +427,133 @@ test "read png 16-bit gray+alpha encodes and decodes losslessly" {
         let actual: f32 = decoded.data[i] * 65535.0
         let expected: f32 = samples[i].to_f32()
         assert (actual - expected).abs() < 0.05
+    }
+}
+
+// ── 1/2/4-bit PNG ──────────────────────────────────────────────────────────────────────────────
+
+/// Builds a non-interlaced PNG with packed sub-byte samples (`rows` holds `stride * height`
+/// unfiltered bytes, filter type 0) and an optional PLTE chunk.
+// bandage-ignore-next-line test-only-definition -- fixture builder used by the sub-byte PNG tests
+priv fn png_packed_bytes(width: u64, height: u64, bit_depth: u8, color_type: u8, palette: [u8], rows: [u8]) -> Vec<u8> {
+    let stride: u64 = (width * bit_depth.to_u64() + 7) / 8
+    let raw: Vec<u8> = Vec.with_capacity((stride + 1) * height)
+    for y in 0..height {
+        raw.push(0)
+        for x in 0..stride {
+            raw.push(rows[y * stride + x])
+        }
+    }
+    // bandage-ignore-next-line code-duplication -- PNG fixture builder mirrors blxl/output.blood png_bytes_typed
+    let compressed: Vec<u8> = std.compress.deflate.deflate_zlib_level(raw.view_of(), 6)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(compressed.len() + 128)
+    out.push_bytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    let ihdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(13)
+    push_u32_be(mut ihdr, width.to_u32())
+    push_u32_be(mut ihdr, height.to_u32())
+    ihdr.push_byte(bit_depth)
+    ihdr.push_byte(color_type)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    png_chunk(mut out, "IHDR", ihdr.view_of())
+    if palette.len() > 0 {
+        png_chunk(mut out, "PLTE", palette)
+    }
+    png_chunk(mut out, "IDAT", compressed.view_of())
+    png_chunk(mut out, "IEND", [])
+    out.into_vec()
+}
+
+test "read png 4-bit palette" {
+    // 3x2, 4-bit indices: row0 = 0,1,2 -> bytes 0x01 0x20; row1 = 2,0,1 -> 0x20 0x10.
+    let palette: [u8] = [255, 0, 0, 0, 255, 0, 0, 0, 255]
+    let rows: [u8] = [0x01, 0x20, 0x20, 0x10]
+    let png: Vec<u8> = png_packed_bytes(3, 2, 4, 3, palette, rows)
+    let img: InputImage = read_png(png.view_of())?
+    assert img.width == 3 && img.height == 2 && img.channels == 3
+    assert img.bits == 8
+    let expected: [u8] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 255, 255, 0, 0, 0, 255, 0]
+    assert img.samples.len() == expected.len()
+    for i in 0..expected.len() {
+        assert img.samples[i] == expected[i]
+    }
+}
+
+test "read png 1-bit gray expands to 8 bits" {
+    // 9x2, row0 bits 101010101 -> 0xAA 0x80; row1 all zero -> 0x00 0x00.
+    let rows: [u8] = [0xAA, 0x80, 0x00, 0x00]
+    let png: Vec<u8> = png_packed_bytes(9, 2, 1, 0, [], rows)
+    let img: InputImage = read_png(png.view_of())?
+    assert img.width == 9 && img.height == 2 && img.channels == 1
+    assert img.bits == 8
+    assert img.samples.len() == 18
+    for x in 0..9u64 {
+        assert img.samples[x] == if x % 2 == 0 { 255u8 } else { 0u8 }
+        assert img.samples[9 + x] == 0
+    }
+}
+
+test "read png 2-bit gray expands to 8 bits" {
+    // 5x1, values 0,1,2,3,0 -> 0b00_01_10_11, 0b00_000000 -> 0x1B, 0x00.
+    let rows: [u8] = [0x1B, 0x00]
+    let png: Vec<u8> = png_packed_bytes(5, 1, 2, 0, [], rows)
+    let img: InputImage = read_png(png.view_of())?
+    assert img.channels == 1
+    assert img.samples.len() == 5
+    assert img.samples[0] == 0
+    assert img.samples[1] == 85
+    assert img.samples[2] == 170
+    assert img.samples[3] == 255
+    assert img.samples[4] == 0
+}
+
+test "read png 2-bit palette" {
+    // 5x1, indices 3,2,1,0,3 -> 0b11_10_01_00, 0b11_000000 -> 0xE4, 0xC0.
+    let palette: [u8] = [0, 0, 0, 10, 20, 30, 40, 50, 60, 200, 210, 220]
+    let rows: [u8] = [0xE4, 0xC0]
+    let png: Vec<u8> = png_packed_bytes(5, 1, 2, 3, palette, rows)
+    let img: InputImage = read_png(png.view_of())?
+    assert img.channels == 3
+    assert img.samples.len() == 15
+    assert img.samples[0] == 200 && img.samples[1] == 210 && img.samples[2] == 220
+    assert img.samples[3] == 40 && img.samples[4] == 50 && img.samples[5] == 60
+    assert img.samples[6] == 10 && img.samples[7] == 20 && img.samples[8] == 30
+    assert img.samples[9] == 0 && img.samples[10] == 0 && img.samples[11] == 0
+    assert img.samples[12] == 200 && img.samples[13] == 210 && img.samples[14] == 220
+}
+
+test "4-bit palette png encodes and decodes losslessly" {
+    // 16x8 with 4 palette colors, alternating in 2x2 blocks.
+    let width: u64 = 16
+    let height: u64 = 8
+    let palette: [u8] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]
+    let stride: u64 = width * 4 / 8
+    let rows: Vec<u8> = Vec.with_capacity(stride * height)
+    let expected: Vec<u8> = Vec.with_capacity(width * height * 3)
+    for y in 0..height {
+        let row: Vec<u8> = Vec.with_capacity(stride)
+        for _ in 0..stride { row.push(0) }
+        for x in 0..width {
+            let idx: u64 = ((x / 2) + (y / 2)) % 4
+            row[x / 2] = row[x / 2] | (idx.to_u8() << (4 - 4 * (x % 2)).to_u8())
+            expected.push(palette[idx * 3])
+            expected.push(palette[idx * 3 + 1])
+            expected.push(palette[idx * 3 + 2])
+        }
+        for b in row { rows.push(b) }
+    }
+    let png: Vec<u8> = png_packed_bytes(width, height, 4, 3, palette, rows.view_of())
+    let img: InputImage = read_png(png.view_of())?
+    assert img.width == width && img.height == height && img.channels == 3
+    assert img.samples.len() == expected.len()
+    for i in 0..expected.len() {
+        assert img.samples[i] == expected[i]
+    }
+    let encoded: Vec<u8> = jxl.encode_modular_lossless(width, height, 3, img.samples.view_of())?
+    let decoded: jxl.DecodedImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { jxl.decode_codestream(encoded.view_of())? }
+    assert decoded.width == width && decoded.height == height && decoded.channels == 3
+    for i in 0..expected.len() {
+        assert decoded.data[i] == expected[i]
     }
 }
