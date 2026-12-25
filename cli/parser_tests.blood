@@ -1,0 +1,411 @@
+namespace blxl_cli
+
+// Tests for the shared pure CLI layer: the shell-like tokenizer, program-token stripping,
+// the cjxl and djxl option parsers and their validation helpers.
+
+priv fn tokens_str(tokens: [str]) -> str {
+    let out: str = ""
+    for i in 0..tokens.len() {
+        if i > 0 { out.push("|") }
+        out.push(tokens[i])
+    }
+    out
+}
+
+priv fn cjxl_error(args: [str]) -> str {
+    let options: CjxlOptions = CjxlOptions.default()
+    let err: Option<str> = parse_cjxl_args(args, mut options)
+    err ?? ""
+}
+
+priv fn djxl_error(args: [str]) -> str {
+    let options: DjxlOptions = DjxlOptions.default()
+    let err: Option<str> = parse_djxl_args(args, mut options)
+    err ?? ""
+}
+
+priv fn quoted(t: str) -> str {
+    let out: str = "\""
+    let i: u64 = 0
+    while i < t.len() {
+        let c: u8 = t.byte(i)
+        if c == '"' || c == '\\' { out.push_byte('\\') }
+        if c < 128 {
+            out.push_byte(c)
+            i += 1
+        } else {
+            let d: std.text.Decoded = t.decode_char(i)
+            out.push(t[i..i + d.len])
+            i += d.len
+        }
+    }
+    out.push_byte('"')
+    out
+}
+
+priv fn expect_tokens(line: str) -> Vec<str> {
+    match tokenize_command_line(line) {
+        Result.Ok(tokens) => tokens,
+        Result.Err(_) => {
+            assert false
+            Vec.new()
+        }
+    }
+}
+
+priv fn tokenize_matches(tokens: Vec<str>, line: str) -> bool {
+    match tokenize_command_line(line) {
+        Result.Ok(parsed) => {
+            if parsed.len() != tokens.len() { return false }
+            for i in 0..tokens.len() {
+                if parsed[i] != tokens[i] { return false }
+            }
+            true
+        },
+        Result.Err(_) => false,
+    }
+}
+
+// ── Tokenizer ─────────────────────────────────────────────────────────────────────────────────
+
+test "tokenize splits whitespace, quotes and escapes" {
+    let tokens: Vec<str> = expect_tokens("  ./cjxl  photo.png photo.jxl -d 0 --container=1  ")
+    assert tokens_str(tokens.view_of()) == "./cjxl|photo.png|photo.jxl|-d|0|--container=1"
+    let grouped: Vec<str> = expect_tokens("a 'b c' \"d e\" f\\ g")
+    assert tokens_str(grouped.view_of()) == "a|b c|d e|f g"
+}
+
+test "tokenize keeps empty quoted tokens, concatenates quotes and literal backslashes in single quotes" {
+    let tokens: Vec<str> = expect_tokens("'' \"\" a'b'c\"d\" 'x\\y'")
+    assert tokens.len() == 4
+    assert tokens[0] == "" && tokens[1] == ""
+    assert tokens[2] == "abcd"
+    assert tokens[3] == "x\\y"
+    let trailing: Vec<str> = expect_tokens("'a\\'")
+    assert tokens_str(trailing.view_of()) == "a\\"
+}
+
+test "tokenize preserves UTF-8 and escapes multi-byte characters" {
+    let tokens: Vec<str> = expect_tokens("café '日本語' \"a\\é\"")
+    assert tokens.len() == 3
+    assert tokens[0] == "café"
+    assert tokens[1] == "日本語"
+    assert tokens[2] == "aé"
+}
+
+test "tokenize reports unterminated quotes and a trailing backslash" {
+    assert (tokenize_command_line("cjxl 'unterminated").err() ?? "") == "Unterminated quote in argument string."
+    assert (tokenize_command_line("cjxl \"unterminated").err() ?? "") == "Unterminated quote in argument string."
+    assert (tokenize_command_line("cjxl -d 0 \\").err() ?? "") == "Trailing backslash at end of argument string."
+    assert (tokenize_command_line("cjxl '' ''").is_ok()) == true
+}
+
+test "tokenize round-trips random quoted tokens" {
+    verify.property(name: "tokenize_roundtrip", seed: 0x544f_4b45_4eu64, trials: 64u64) { mut t =>
+        let count: u64 = t.uint_span(0u64, 6u64)
+        let expected: Vec<str> = Vec.with_capacity(count)
+        let line: str = ""
+        for i in 0..count {
+            let len: u64 = t.uint_span(0u64, 8u64)
+            let token: str = ""
+            for _ in 0..len {
+                token.push_byte(t.uint_span(32u64, 126u64).to_u8() & 127)
+            }
+            expected.push(token.clone())
+            if i > 0 { line.push(" ") }
+            line.push(quoted(token))
+        }
+        tokenize_matches(expected, line)
+    }
+}
+
+test "strip_program_token drops cjxl, paths, blxl prefix and Windows paths" {
+    let names: Vec<str> = Vec.new()
+    names.push("cjxl")
+    names.push("./cjxl")
+    names.push("/usr/bin/cjxl")
+    names.push("'C:\\tools\\cjxl'")
+    names.push("blxl cjxl")
+    names.push("./blxl ./cjxl")
+    for i in 0..names.len() {
+        let line: str = "${names[i].clone()} photo.png photo.jxl --container=1"
+        let tokens: Vec<str> = expect_tokens(line)
+        let stripped: Vec<str> = strip_program_token(tokens, "cjxl")
+        assert tokens_str(stripped.view_of()) == "photo.png|photo.jxl|--container=1"
+    }
+    // `mycjxl` is not a path separator plus `cjxl`, so it stays a positional token.
+    let not_program: Vec<str> = expect_tokens("mycjxl photo.png")
+    let kept_all: Vec<str> = strip_program_token(not_program, "cjxl")
+    assert tokens_str(kept_all.view_of()) == "mycjxl|photo.png"
+    let flags: Vec<str> = expect_tokens("--container=1 -d 0")
+    let kept: Vec<str> = strip_program_token(flags, "cjxl")
+    assert tokens_str(kept.view_of()) == "--container=1|-d|0"
+    let djxl_tokens: Vec<str> = expect_tokens("blxl djxl in.jxl out.png")
+    let djxl_rest: Vec<str> = strip_program_token(djxl_tokens, "djxl")
+    assert tokens_str(djxl_rest.view_of()) == "in.jxl|out.png"
+}
+
+// ── cjxl parser ───────────────────────────────────────────────────────────────────────────────
+
+test "cjxl defaults match the CLI defaults" {
+    let o: CjxlOptions = CjxlOptions.default()
+    assert o.file_in == "" && o.file_out == ""
+    assert !o.have_in && !o.have_out
+    assert o.distance == 1.0 && !o.distance_matched
+    assert o.quality == -1001.0 && !o.quality_matched
+    assert o.effort == 7
+    assert o.alpha_distance == 0.0
+    assert !o.version && !o.quiet && !o.help && o.verbosity == 0
+    assert o.modular == -1 && o.lossless_jpeg == 1 && !o.lossless_jpeg_matched
+    assert o.container == -1 && o.num_threads == -1 && o.num_reps == 1
+    assert !o.disable_output && !o.already_downsampled && !o.allow_expert_options
+    assert distance_from_quality(100.0) == 0.0
+    assert (distance_from_quality(90.0) - 1.0).abs() < 1e-12
+    assert (distance_from_quality(50.0) - 4.6).abs() < 1e-12
+    assert (distance_from_quality(0.0) - 25.0).abs() < 1e-12
+}
+
+test "cjxl parser reads files and every main option family" {
+    let o: CjxlOptions = CjxlOptions.default()
+    let args: [str] = [
+        "photo.png", "photo.jxl", "-d", "0", "--container=1", "--effort", "9",
+        "--quality=90", "--alpha_distance=2.5", "-m", "1", "-j", "0",
+        "--num_threads=4", "--num_reps=3", "--allow_expert_options", "--disable_output",
+        "--already_downsampled", "-v", "-v", "--quiet", "--progressive", "--p",
+        "--progressive_ac", "--qprogressive_ac", "--streaming_input", "--streaming_output",
+        "--photon_noise_iso=3200", "--resampling=2", "--epf=2", "--gaborish=1",
+        "--dots", "--patches=1", "--frame_indexing=2", "--faster_decoding=1",
+    ]
+    assert parse_cjxl_args(args, mut o) is .None
+    assert o.have_in && o.file_in == "photo.png"
+    assert o.have_out && o.file_out == "photo.jxl"
+    assert o.distance == 0.0 && o.distance_matched
+    assert o.container == 1
+    assert o.effort == 9
+    assert o.quality == 90.0 && o.quality_matched
+    assert o.alpha_distance == 2.5
+    assert o.modular == 1
+    assert o.lossless_jpeg == 0 && o.lossless_jpeg_matched
+    assert o.num_threads == 4
+    assert o.num_reps == 3
+    assert o.allow_expert_options
+    assert o.disable_output
+    assert o.already_downsampled
+    assert o.verbosity == 2
+    assert o.quiet
+}
+
+test "cjxl parser accepts aliases, help/version, -- and rejects a third positional" {
+    let o: CjxlOptions = CjxlOptions.default()
+    let args: [str] = ["-h", "-V", "-e", "11", "-a", "1.5", "-m", "0", "-j", "1", "--container", "0", "--version"]
+    assert parse_cjxl_args(args, mut o) is .None
+    assert o.help && o.version
+    assert o.effort == 11 && o.alpha_distance == 1.5 && o.modular == 0
+    assert o.lossless_jpeg == 1 && o.lossless_jpeg_matched
+    assert o.container == 0
+    let p: CjxlOptions = CjxlOptions.default()
+    assert parse_cjxl_args(["--", "--not-a-flag.png", "-x.png"], mut p) is .None
+    assert p.file_in == "--not-a-flag.png" && p.file_out == "-x.png"
+    assert cjxl_error(["a.png", "b.jxl", "c.jxl"]) == "Unknown argument: c.jxl"
+}
+
+test "cjxl parser reports the exact CLI error lines" {
+    assert cjxl_error(["--distance"]) == "--distance expected an argument but none passed."
+    assert cjxl_error(["-d"]) == "-d expected an argument but none passed."
+    assert cjxl_error(["--distance=abc"]) == "Error parsing flag --distance=abc"
+    assert cjxl_error(["--quality=abc"]) == "Error parsing flag --quality=abc"
+    assert cjxl_error(["--effort=high"]) == "Error parsing flag --effort=high"
+    assert cjxl_error(["--num_threads=abc"]) == "Error parsing flag --num_threads=abc"
+    assert cjxl_error(["--container=abc"]) == "Error parsing flag --container=abc"
+    assert cjxl_error(["--bogus=1"]) == "Unknown argument: --bogus=1"
+    assert cjxl_error(["--bogus"]) == "--bogus expected an argument but none passed."
+    assert cjxl_error(["-x", "1"]) == "Unknown argument: -x"
+}
+
+test "cjxl validation helpers match the CLI messages" {
+    assert (validate_num_threads(-1) is .None)
+    assert (validate_num_threads(0) is .None)
+    assert (validate_num_threads(8) is .None)
+    assert (validate_num_threads(-2) ?? "") == "Invalid flag value for --num_threads: must be -1, 0 or positive."
+    assert (validate_cjxl_effort(1, false) is .None)
+    assert (validate_cjxl_effort(10, false) is .None)
+    assert (validate_cjxl_effort(11, true) is .None)
+    assert (validate_cjxl_effort(0, false) ?? "") == "Invalid flag value for --effort: Valid range is {1, 2, ..., 10}."
+    assert (validate_cjxl_effort(11, false) ?? "") == "Invalid flag value for --effort: Valid range is {1, 2, ..., 10}."
+    assert (validate_cjxl_effort(12, true) ?? "") == "Invalid flag value for --effort: Valid range is {1, 2, ..., 11}."
+    let conflict: CjxlOptions = CjxlOptions.default()
+    conflict.distance_matched = true
+    conflict.quality_matched = true
+    assert (resolve_cjxl_distance(mut conflict, false) ?? "") == "Must not set both --distance and --quality."
+    let by_quality: CjxlOptions = CjxlOptions.default()
+    by_quality.quality = 90.0
+    by_quality.quality_matched = true
+    assert (resolve_cjxl_distance(mut by_quality, false) is .None)
+    assert (by_quality.distance - 1.0).abs() < 1e-12 && by_quality.distance_matched
+    let default_lossless: CjxlOptions = CjxlOptions.default()
+    assert (resolve_cjxl_distance(mut default_lossless, true) is .None)
+    assert default_lossless.distance == 0.0
+    let default_lossy: CjxlOptions = CjxlOptions.default()
+    assert (resolve_cjxl_distance(mut default_lossy, false) is .None)
+    assert default_lossy.distance == 1.0
+}
+
+test "cjxl command line string parses program tokens, positionals and flags" {
+    let o: CjxlOptions = CjxlOptions.default()
+    assert (cjxl_args_from_command_line("./cjxl photo.png photo.jxl -d 0 --container=1", mut o) is .None)
+    assert o.file_in == "photo.png" && o.file_out == "photo.jxl"
+    assert o.distance == 0.0 && o.container == 1
+    let flags_only: CjxlOptions = CjxlOptions.default()
+    assert (cjxl_args_from_command_line("--container=1 -d 0", mut flags_only) is .None)
+    assert flags_only.container == 1 && flags_only.distance == 0.0 && !flags_only.have_in && !flags_only.have_out
+    let empty: CjxlOptions = CjxlOptions.default()
+    assert (cjxl_args_from_command_line("", mut empty) is .None)
+    assert empty.container == -1 && empty.distance == 1.0 && empty.effort == 7
+    let combined: CjxlOptions = CjxlOptions.default()
+    assert (cjxl_args_from_command_line("blxl cjxl in.png out.jxl --effort=3", mut combined) is .None)
+    assert combined.file_in == "in.png" && combined.file_out == "out.jxl" && combined.effort == 3
+    let bad: CjxlOptions = CjxlOptions.default()
+    assert (cjxl_args_from_command_line("cjxl --bogus=1", mut bad) ?? "") == "Unknown argument: --bogus=1"
+    let unterminated: CjxlOptions = CjxlOptions.default()
+    assert (cjxl_args_from_command_line("cjxl 'oops", mut unterminated) ?? "") == "Unterminated quote in argument string."
+}
+
+priv fn cjxl_property_holds(container: i64, distance: u64, effort: u64, num_threads: i64, expert: bool) -> bool {
+    let line: str = "cjxl in.png out.jxl --container=${container} -d ${distance} --effort=${effort} --num_threads=${num_threads}"
+    let full: str = if expert { "${line} --allow_expert_options" } else { line }
+    let o: CjxlOptions = CjxlOptions.default()
+    if cjxl_args_from_command_line(full, mut o).is_some() { return false }
+    o.container == container && o.distance == distance.to_f64() && o.effort == effort
+        && o.num_threads == num_threads && o.allow_expert_options == expert
+        && validate_cjxl_effort(o.effort, o.allow_expert_options).is_none()
+}
+
+test "cjxl parser reads random option combinations" {
+    verify.property(name: "cjxl_options_property", seed: 0x4358_4c5au64, trials: 48u64) { mut t =>
+        let container: i64 = t.uint_span(0u64, 3u64).to_i64() - 1
+        let distance: u64 = t.uint_span(0u64, 10u64)
+        let expert: bool = t.bool()
+        let max_effort: u64 = if expert { 11 } else { 10 }
+        let effort: u64 = t.uint_span(1u64, max_effort)
+        let num_threads: i64 = t.uint_span(0u64, 9u64).to_i64() - 1
+        cjxl_property_holds(container, distance, effort, num_threads, expert)
+    }
+}
+
+// ── djxl parser ───────────────────────────────────────────────────────────────────────────────
+
+test "djxl defaults match the CLI defaults" {
+    let o: DjxlOptions = DjxlOptions.default()
+    assert o.file_in == "" && o.file_out == ""
+    assert !o.have_in && !o.have_out
+    assert o.output_format == ""
+    assert !o.version && !o.quiet && !o.help && o.verbosity == 0
+    assert o.num_threads == -1
+    assert o.bits_per_sample == -1 && !o.bits_per_sample_matched
+    assert o.display_nits == 0.0 && o.color_space == ""
+    assert o.downsampling == 0
+    assert !o.allow_partial_files && !o.pixels_to_jpeg && !o.reconstruct_jpeg
+    assert o.jpeg_quality == 95 && !o.jpeg_quality_matched && !o.use_sjpeg
+    assert o.render_spotcolors && o.coalescing
+    assert !o.output_extra_channels && !o.output_frames
+    assert o.preview_out == "" && o.icc_out == "" && o.orig_icc_out == "" && o.metadata_out == ""
+    assert o.background_spec == "white"
+    assert !o.alpha_blend && !o.print_read_bytes && o.num_reps == 1 && !o.disable_output
+}
+
+test "djxl parser reads files and every main option family" {
+    let o: DjxlOptions = DjxlOptions.default()
+    let args: [str] = [
+        "in.jxl", "out.png", "--output_format=ppm", "--num_threads=2",
+        "--bits_per_sample=16", "--display_nits=1000", "--color_space=srgb",
+        "--downsampling=2", "--allow_partial_files", "-j", "-J", "--use_sjpeg",
+        "--norender_spotcolors", "--no_coalescing", "--output_extra_channels",
+        "--output_frames", "--alpha_blend", "--background=#ff0000", "--print_read_bytes",
+        "--disable_output", "--num_reps=2", "--preview_out=p.npy", "--icc_out=i.icc",
+        "--orig_icc_out=o.icc", "--metadata_out=m.json", "-q", "80", "-v", "-v",
+    ]
+    assert parse_djxl_args(args, mut o) is .None
+    assert o.have_in && o.file_in == "in.jxl"
+    assert o.have_out && o.file_out == "out.png"
+    assert o.output_format == "ppm"
+    assert o.num_threads == 2
+    assert o.bits_per_sample == 16 && o.bits_per_sample_matched
+    assert o.display_nits == 1000.0
+    assert o.color_space == "srgb"
+    assert o.downsampling == 2
+    assert o.allow_partial_files && o.pixels_to_jpeg && o.reconstruct_jpeg && o.use_sjpeg
+    assert !o.render_spotcolors && !o.coalescing
+    assert o.output_extra_channels && o.output_frames
+    assert o.alpha_blend && o.background_spec == "#ff0000"
+    assert o.print_read_bytes && o.disable_output
+    assert o.num_reps == 2
+    assert o.preview_out == "p.npy" && o.icc_out == "i.icc"
+    assert o.orig_icc_out == "o.icc" && o.metadata_out == "m.json"
+    assert o.jpeg_quality == 80 && o.jpeg_quality_matched
+    assert o.verbosity == 2
+}
+
+test "djxl parser accepts aliases, help/version, -- and rejects a third positional" {
+    let o: DjxlOptions = DjxlOptions.default()
+    let args: [str] = ["-h", "-V", "--version", "--quiet", "-s", "4", "--downsampling", "8", "in.jxl", "out.png"]
+    assert parse_djxl_args(args, mut o) is .None
+    assert o.help && o.version && o.quiet
+    assert o.downsampling == 8
+    assert o.file_in == "in.jxl" && o.file_out == "out.png"
+    assert djxl_error(["a.jxl", "b.png", "c.png"]) == "Unknown argument: c.png"
+    let p: DjxlOptions = DjxlOptions.default()
+    assert parse_djxl_args(["--", "--not-a-flag.jxl", "-out.png"], mut p) is .None
+    assert p.file_in == "--not-a-flag.jxl" && p.file_out == "-out.png"
+}
+
+test "djxl parser reports the exact CLI error lines" {
+    assert djxl_error(["--downsampling"]) == "--downsampling expected an argument but none passed."
+    assert djxl_error(["-s"]) == "-s expected an argument but none passed."
+    assert djxl_error(["--bogus"]) == "--bogus expected an argument but none passed."
+    assert djxl_error(["--bogus=1"]) == "Unknown argument: --bogus=1"
+    assert djxl_error(["--num_threads=abc"]) == "Error parsing flag --num_threads=abc"
+    assert djxl_error(["--downsampling=-1"]) == "Error parsing flag --downsampling=-1"
+    assert djxl_error(["--display_nits=abc"]) == "Error parsing flag --display_nits=abc"
+    assert djxl_error(["--jpeg_quality=abc"]) == "Error parsing flag --jpeg_quality=abc"
+    assert djxl_error(["--num_reps=abc"]) == "Error parsing flag --num_reps=abc"
+}
+
+test "djxl command line string parses program tokens, positionals and flags" {
+    let o: DjxlOptions = DjxlOptions.default()
+    assert (djxl_args_from_command_line("./djxl in.jxl out.png --num_threads=2 --downsampling=2", mut o) is .None)
+    assert o.file_in == "in.jxl" && o.file_out == "out.png"
+    assert o.num_threads == 2 && o.downsampling == 2
+    let flags_only: DjxlOptions = DjxlOptions.default()
+    assert (djxl_args_from_command_line("--num_threads=2 --downsampling=4", mut flags_only) is .None)
+    assert flags_only.num_threads == 2 && flags_only.downsampling == 4 && !flags_only.have_in
+    let empty: DjxlOptions = DjxlOptions.default()
+    assert (djxl_args_from_command_line("", mut empty) is .None)
+    assert empty.num_threads == -1 && empty.downsampling == 0
+    let combined: DjxlOptions = DjxlOptions.default()
+    assert (djxl_args_from_command_line("blxl djxl in.jxl out.png -s 8", mut combined) is .None)
+    assert combined.file_in == "in.jxl" && combined.downsampling == 8
+    let bad: DjxlOptions = DjxlOptions.default()
+    assert (djxl_args_from_command_line("djxl --bogus=1", mut bad) ?? "") == "Unknown argument: --bogus=1"
+    let unterminated: DjxlOptions = DjxlOptions.default()
+    assert (djxl_args_from_command_line("djxl \"oops", mut unterminated) ?? "") == "Unterminated quote in argument string."
+}
+
+priv fn djxl_property_holds(downsampling: u64, num_threads: i64, bits: i64) -> bool {
+    let line: str = "djxl in.jxl out.png --downsampling=${downsampling} --num_threads=${num_threads} --bits_per_sample=${bits}"
+    let o: DjxlOptions = DjxlOptions.default()
+    if djxl_args_from_command_line(line, mut o).is_some() { return false }
+    o.downsampling == downsampling && o.num_threads == num_threads
+        && o.bits_per_sample == bits && o.bits_per_sample_matched
+        && validate_num_threads(o.num_threads).is_none()
+}
+
+test "djxl parser reads random option combinations" {
+    verify.property(name: "djxl_options_property", seed: 0x4458_4c5au64, trials: 48u64) { mut t =>
+        let downsampling: u64 = t.uint_span(0u64, 12u64)
+        let num_threads: i64 = t.uint_span(0u64, 9u64).to_i64() - 1
+        let bits: i64 = t.uint_span(0u64, 20u64).to_i64()
+        djxl_property_holds(downsampling, num_threads, bits)
+    }
+}
+
+

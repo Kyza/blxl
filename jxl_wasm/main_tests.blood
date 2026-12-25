@@ -1,0 +1,374 @@
+namespace jxl_wasm
+
+// Tests for the wasm codec exports: the legacy ABI, the option-string exports and the
+// status-3 CLI error channel.
+//
+// `@export` functions are native library roots and cannot be called from Blood, so the tests
+// call the same inner functions the exports wrap, under the same `PoolTasks` provider.
+
+priv const BIG: u64 = 1048576
+
+priv fn make_image(width: u64, height: u64, channels: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12 + width * height * channels)
+    b.push_u32_le(width.to_u32())
+    b.push_u32_le(height.to_u32())
+    b.push_u32_le(channels.to_u32())
+    for y in 0..height {
+        for x in 0..width {
+            for c in 0..channels {
+                b.push_byte(((x * 11 + y * 7 + c * 53) % 256).to_u8())
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_ok(data: [u8], args: str) -> Vec<u8> needs { std.tasks.Tasks } {
+    let args_bytes: Vec<u8> = std.bytes.of_str(args)
+    let out: Vec<u8> = Vec.filled(BIG, 0u8)
+    let rc: u32 = blxl_encode_args_inner(data, args_bytes.view_of(), mut out.view_of_mut())
+    assert read_u32(out.view_of(), 0) == 0
+    assert read_u32(out.view_of(), 4) == rc - 16
+    assert read_u32(out.view_of(), 8) == 0
+    assert read_u32(out.view_of(), 12) == 0
+    out.slice(16, rc.to_u64())
+}
+
+priv fn decode_ok(data: [u8], args: str) -> Vec<u8> needs { std.tasks.Tasks } {
+    let args_bytes: Vec<u8> = std.bytes.of_str(args)
+    let out: Vec<u8> = Vec.filled(BIG, 0u8)
+    let rc: u32 = blxl_decode_args_inner(data, args_bytes.view_of(), mut out.view_of_mut())
+    assert read_u32(out.view_of(), 0) == 0
+    out.slice(0, rc.to_u64())
+}
+
+priv fn expect_encode_error(data: [u8], args: str, message: str) needs { std.tasks.Tasks } {
+    let args_bytes: Vec<u8> = std.bytes.of_str(args)
+    let out: Vec<u8> = Vec.filled(BIG, 0u8)
+    let rc: u32 = blxl_encode_args_inner(data, args_bytes.view_of(), mut out.view_of_mut())
+    assert read_u32(out.view_of(), 0) == 3
+    assert read_u32(out.view_of(), 4) == message.len().to_u32()
+    assert read_u32(out.view_of(), 8) == 0
+    assert read_u32(out.view_of(), 12) == 0
+    assert rc.to_u64() == 16 + message.len()
+    assert std.text.from_utf8_lossy(out.view_of()[16..rc.to_u64()]) == message
+}
+
+priv fn expect_decode_error(data: [u8], args: str, message: str) needs { std.tasks.Tasks } {
+    let args_bytes: Vec<u8> = std.bytes.of_str(args)
+    let out: Vec<u8> = Vec.filled(BIG, 0u8)
+    let rc: u32 = blxl_decode_args_inner(data, args_bytes.view_of(), mut out.view_of_mut())
+    assert read_u32(out.view_of(), 0) == 3
+    assert read_u32(out.view_of(), 4) == message.len().to_u32()
+    assert read_u32(out.view_of(), 8) == 0
+    assert read_u32(out.view_of(), 12) == 0
+    assert rc.to_u64() == 16 + message.len()
+    assert std.text.from_utf8_lossy(out.view_of()[16..rc.to_u64()]) == message
+}
+
+test "empty args match the legacy encode and decode exports" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(16, 16, 3)
+        let empty_args: Vec<u8> = Vec.new()
+        let old_out: Vec<u8> = Vec.filled(BIG, 0u8)
+        let old_rc: u32 = encode_with_options(data.view_of(), false, -1, mut old_out.view_of_mut())
+        assert old_rc.to_u64() > 16
+        assert read_u32(old_out.view_of(), 0) == 0
+        assert read_u32(old_out.view_of(), 4) == old_rc - 16
+        let new_out: Vec<u8> = Vec.filled(BIG, 0u8)
+        let new_rc: u32 = blxl_encode_args_inner(data.view_of(), empty_args.view_of(), mut new_out.view_of_mut())
+        assert new_rc == old_rc
+        for i in 0..old_rc.to_u64() {
+            assert old_out[i] == new_out[i]
+        }
+        let codestream: Vec<u8> = old_out.slice(16, old_rc.to_u64())
+        let old_dec: Vec<u8> = Vec.filled(BIG, 0u8)
+        let old_dec_rc: u32 = decode_with_options(codestream.view_of(), jxl.DecodeOptions.default(), mut old_dec.view_of_mut())
+        assert old_dec_rc.to_u64() == 16 + 16 * 16 * 3
+        assert read_u32(old_dec.view_of(), 0) == 0
+        assert read_u32(old_dec.view_of(), 4) == 16
+        assert read_u32(old_dec.view_of(), 8) == 16
+        assert read_u32(old_dec.view_of(), 12) == 3
+        let new_dec: Vec<u8> = Vec.filled(BIG, 0u8)
+        let new_dec_rc: u32 = blxl_decode_args_inner(codestream.view_of(), empty_args.view_of(), mut new_dec.view_of_mut())
+        assert new_dec_rc == old_dec_rc
+        for i in 0..old_dec_rc.to_u64() {
+            assert old_dec[i] == new_dec[i]
+        }
+        for i in 0..(16u64 * 16u64 * 3u64) {
+            assert old_dec[16 + i] == data[12 + i]
+        }
+        // The legacy export paths are the same encode/decode calls with default options.
+        let direct_enc: Vec<u8> = jxl.encode_modular_lossless(16, 16, 3, data.view_of()[12..12 + 16 * 16 * 3])?
+        assert direct_enc.len() == codestream.len()
+        for i in 0..direct_enc.len() {
+            assert direct_enc[i] == codestream[i]
+        }
+        let direct_dec: jxl.DecodedImage = jxl.decode_codestream(codestream.view_of())?
+        assert direct_dec.width == 16 && direct_dec.height == 16 && direct_dec.channels == 3
+        for i in 0..direct_dec.data.len() {
+            assert old_dec[16 + i] == direct_dec.data[i]
+        }
+    }
+}
+
+test "blxl_encode_args --container=1 writes a container that decodes back" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(16, 16, 3)
+        let bare: Vec<u8> = encode_ok(data.view_of(), "")
+        assert bare[0] == 0xff && bare[1] == 0x0a
+        let container: Vec<u8> = encode_ok(data.view_of(), "--container=1")
+        let signature: [u8; 12] = [0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a]
+        assert container.len() > 12
+        for i in 0..12u64 {
+            assert container[i] == signature[i]
+        }
+        let jf: jxl.File = jxl.parse_jxl_file(container.view_of())?
+        assert jf.is_container
+        let bare_flag: Vec<u8> = encode_ok(data.view_of(), "--container=0")
+        assert bare_flag.len() == bare.len()
+        for i in 0..bare.len() {
+            assert bare_flag[i] == bare[i]
+        }
+        let default_container: Vec<u8> = encode_ok(data.view_of(), "--container=-1")
+        assert default_container.len() == bare.len()
+        for i in 0..bare.len() {
+            assert default_container[i] == bare[i]
+        }
+        let decoded: Vec<u8> = decode_ok(container.view_of(), "")
+        assert read_u32(decoded.view_of(), 0) == 0
+        assert read_u32(decoded.view_of(), 4) == 16
+        assert read_u32(decoded.view_of(), 8) == 16
+        assert read_u32(decoded.view_of(), 12) == 3
+        for i in 0..(16u64 * 16u64 * 3u64) {
+            assert decoded[16 + i] == data[12 + i]
+        }
+    }
+}
+
+test "blxl_encode_args takes full command lines and ignores the other cjxl flags" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(16, 16, 3)
+        let bare: Vec<u8> = encode_ok(data.view_of(), "")
+        let cli: Vec<u8> = encode_ok(data.view_of(), "./cjxl photo.png photo.jxl -d 0 --container=0")
+        assert cli.len() == bare.len()
+        for i in 0..bare.len() {
+            assert cli[i] == bare[i]
+        }
+        let combined: Vec<u8> = encode_ok(data.view_of(), "blxl cjxl photo.png photo.jxl --container 0")
+        assert combined.len() == bare.len()
+        for i in 0..bare.len() {
+            assert combined[i] == bare[i]
+        }
+        let ignored: Vec<u8> = encode_ok(data.view_of(), "./cjxl a.png b.jxl -d 0 -e 9 --modular=1 --progressive --p --progressive_ac --qprogressive_ac --streaming_input --streaming_output --photon_noise_iso=3200 --resampling=2 --epf=2 --gaborish=1 --dots --patches=1 --frame_indexing=2 --num_threads=2 --num_reps=3 --quiet -v -v --already_downsampled --disable_output --allow_expert_options --effort=11")
+        assert ignored.len() == bare.len()
+        for i in 0..bare.len() {
+            assert ignored[i] == bare[i]
+        }
+        let container_cli: Vec<u8> = encode_ok(data.view_of(), "./cjxl photo.png photo.jxl --container=1")
+        assert container_cli[0] == 0 && container_cli[3] == 0x0c
+    }
+}
+
+test "blxl_encode_args size probe reports the codestream length" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(16, 16, 3)
+        let bare: Vec<u8> = encode_ok(data.view_of(), "")
+        let empty_args: Vec<u8> = Vec.new()
+        let probe: Vec<u8> = Vec.filled(16, 0u8)
+        let rc: u32 = blxl_encode_args_inner(data.view_of(), empty_args.view_of(), mut probe.view_of_mut())
+        assert rc == 0
+        assert read_u32(probe.view_of(), 0) == 2
+        assert read_u32(probe.view_of(), 4) == bare.len().to_u32()
+        assert read_u32(probe.view_of(), 8) == 0
+        assert read_u32(probe.view_of(), 12) == 0
+        let full: Vec<u8> = Vec.filled(16 + bare.len(), 0u8)
+        let rc2: u32 = blxl_encode_args_inner(data.view_of(), empty_args.view_of(), mut full.view_of_mut())
+        assert rc2.to_u64() == 16 + bare.len()
+        assert read_u32(full.view_of(), 0) == 0
+        assert read_u32(full.view_of(), 4) == bare.len().to_u32()
+        for i in 0..bare.len() {
+            assert full[16 + i] == bare[i]
+        }
+    }
+}
+
+test "blxl_encode_args reports CLI errors with status 3" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(4, 4, 3)
+        expect_encode_error(data.view_of(), "--bogus=1", "Unknown argument: --bogus=1")
+        expect_encode_error(data.view_of(), "--distance", "--distance expected an argument but none passed.")
+        expect_encode_error(data.view_of(), "--container=abc", "Error parsing flag --container=abc")
+        expect_encode_error(data.view_of(), "--effort=0", "Invalid flag value for --effort: Valid range is {1, 2, ..., 10}.")
+        expect_encode_error(data.view_of(), "--effort=11", "Invalid flag value for --effort: Valid range is {1, 2, ..., 10}.")
+        expect_encode_error(data.view_of(), "--effort=12 --allow_expert_options", "Invalid flag value for --effort: Valid range is {1, 2, ..., 11}.")
+        expect_encode_error(data.view_of(), "--num_threads=-2", "Invalid flag value for --num_threads: must be -1, 0 or positive.")
+        expect_encode_error(data.view_of(), "--quality=50 --distance=1", "Must not set both --distance and --quality.")
+        expect_encode_error(data.view_of(), "a.png b.jxl c.jxl", "Unknown argument: c.jxl")
+        expect_encode_error(data.view_of(), "'unterminated", "Unterminated quote in argument string.")
+        expect_encode_error(data.view_of(), "-d 0 \\", "Trailing backslash at end of argument string.")
+        let allowed: Vec<u8> = encode_ok(data.view_of(), "--effort=11 --allow_expert_options")
+        assert allowed.len() > 0
+    }
+}
+
+test "blxl_encode_args and blxl_decode_args reject non-UTF-8 argument bytes" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(4, 4, 3)
+        let codestream: Vec<u8> = encode_ok(data.view_of(), "")
+        let bad: Vec<u8> = Vec.new()
+        bad.push(0xff)
+        let out: Vec<u8> = Vec.filled(BIG, 0u8)
+        let rc: u32 = blxl_encode_args_inner(data.view_of(), bad.view_of(), mut out.view_of_mut())
+        assert read_u32(out.view_of(), 0) == 3
+        assert rc.to_u64() == 16 + "Invalid UTF-8 in argument string.".len()
+        assert std.text.from_utf8_lossy(out.view_of()[16..rc.to_u64()]) == "Invalid UTF-8 in argument string."
+        let dout: Vec<u8> = Vec.filled(BIG, 0u8)
+        let drc: u32 = blxl_decode_args_inner(codestream.view_of(), bad.view_of(), mut dout.view_of_mut())
+        assert read_u32(dout.view_of(), 0) == 3
+        assert drc.to_u64() == 16 + "Invalid UTF-8 in argument string.".len()
+        assert std.text.from_utf8_lossy(dout.view_of()[16..drc.to_u64()]) == "Invalid UTF-8 in argument string."
+    }
+}
+
+test "blxl_decode_args maps --downsampling to the decoder output shift" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(16, 16, 3)
+        let codestream: Vec<u8> = encode_ok(data.view_of(), "")
+        let args_list: Vec<str> = Vec.new()
+        args_list.push("")
+        args_list.push("--downsampling=0")
+        args_list.push("--downsampling=1")
+        args_list.push("--downsampling=2")
+        args_list.push("--downsampling=3")
+        args_list.push("--downsampling=4")
+        args_list.push("--downsampling=8")
+        let expected: Vec<u64> = Vec.new()
+        expected.push(16)
+        expected.push(16)
+        expected.push(16)
+        expected.push(8)
+        expected.push(16)
+        expected.push(4)
+        expected.push(2)
+        for i in 0..args_list.len() {
+            let resp: Vec<u8> = decode_ok(codestream.view_of(), args_list[i])
+            let w: u64 = read_u32(resp.view_of(), 4).to_u64()
+            let h: u64 = read_u32(resp.view_of(), 8).to_u64()
+            let c: u64 = read_u32(resp.view_of(), 12).to_u64()
+            assert w == expected[i] && h == expected[i] && c == 3
+            assert resp.len() == 16 + w * h * c
+        }
+        let jf: jxl.File = jxl.parse_jxl_file(codestream.view_of())?
+        let ref32: jxl.DecodedImageF32 = jxl.decode_codestream_f32_with_options(jf.codestream.view_of(), jxl.DecodeOptions { downsampling_shift: 1 })?
+        let ref8: jxl.DecodedImage = jxl.decoded_f32_to_u8(ref32)
+        let resp: Vec<u8> = decode_ok(codestream.view_of(), "--downsampling=2")
+        assert resp.len() == 16 + ref8.data.len()
+        for i in 0..ref8.data.len() {
+            assert resp[16 + i] == ref8.data[i]
+        }
+        let short: Vec<u8> = decode_ok(codestream.view_of(), "-s 4")
+        assert read_u32(short.view_of(), 4) == 4 && read_u32(short.view_of(), 8) == 4
+    }
+}
+
+test "blxl_decode_args size probe reports downsampled dimensions" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(16, 16, 3)
+        let codestream: Vec<u8> = encode_ok(data.view_of(), "")
+        let args_bytes: Vec<u8> = std.bytes.of_str("--downsampling=2")
+        let probe: Vec<u8> = Vec.filled(16, 0u8)
+        let rc: u32 = blxl_decode_args_inner(codestream.view_of(), args_bytes.view_of(), mut probe.view_of_mut())
+        assert rc == 0
+        assert read_u32(probe.view_of(), 0) == 2
+        assert read_u32(probe.view_of(), 4) == 8
+        assert read_u32(probe.view_of(), 8) == 8
+        assert read_u32(probe.view_of(), 12) == 3
+        let full: Vec<u8> = Vec.filled(16 + 8 * 8 * 3, 0u8)
+        let rc2: u32 = blxl_decode_args_inner(codestream.view_of(), args_bytes.view_of(), mut full.view_of_mut())
+        assert rc2.to_u64() == 16 + 8 * 8 * 3
+        assert read_u32(full.view_of(), 0) == 0
+        assert read_u32(full.view_of(), 4) == 8
+        assert read_u32(full.view_of(), 8) == 8
+        assert read_u32(full.view_of(), 12) == 3
+    }
+}
+
+test "blxl_decode_args validates, applies and ignores djxl options" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(16, 16, 3)
+        let codestream: Vec<u8> = encode_ok(data.view_of(), "")
+        let base: Vec<u8> = decode_ok(codestream.view_of(), "")
+        let thread_args: Vec<str> = Vec.new()
+        thread_args.push("--num_threads=-1")
+        thread_args.push("--num_threads=0")
+        thread_args.push("--num_threads=1")
+        thread_args.push("--num_threads=4")
+        thread_args.push("--num_threads=1000")
+        for i in 0..thread_args.len() {
+            let resp: Vec<u8> = decode_ok(codestream.view_of(), thread_args[i])
+            assert resp.len() == base.len()
+            for k in 0..base.len() {
+                assert resp[k] == base[k]
+            }
+        }
+        let ignored: str = "--quiet --allow_partial_files --pixels_to_jpeg --reconstruct_jpeg --use_sjpeg --norender_spotcolors --no_coalescing --output_extra_channels --output_frames --alpha_blend --background=white --print_read_bytes --disable_output --num_reps=2 --bits_per_sample=16 --display_nits=1000 --color_space=srgb --output_format=png --preview_out=p.npy --icc_out=i.icc --orig_icc_out=o.icc --metadata_out=m.json --jpeg_quality=80 -v"
+        let ignored_resp: Vec<u8> = decode_ok(codestream.view_of(), ignored)
+        assert ignored_resp.len() == base.len()
+        for i in 0..base.len() {
+            assert ignored_resp[i] == base[i]
+        }
+        let cli: Vec<u8> = decode_ok(codestream.view_of(), "./djxl in.jxl out.png --num_threads=2")
+        assert cli.len() == base.len()
+        for i in 0..base.len() {
+            assert cli[i] == base[i]
+        }
+        let combined: Vec<u8> = decode_ok(codestream.view_of(), "blxl djxl in.jxl out.png --num_threads=2")
+        assert combined.len() == base.len()
+        for i in 0..base.len() {
+            assert combined[i] == base[i]
+        }
+        expect_decode_error(codestream.view_of(), "--num_threads=-2", "Invalid flag value for --num_threads: must be -1, 0 or positive.")
+        expect_decode_error(codestream.view_of(), "--num_threads=abc", "Error parsing flag --num_threads=abc")
+        expect_decode_error(codestream.view_of(), "--bogus=1", "Unknown argument: --bogus=1")
+        expect_decode_error(codestream.view_of(), "--downsampling", "--downsampling expected an argument but none passed.")
+        expect_decode_error(codestream.view_of(), "a.jxl b.png c.png", "Unknown argument: c.png")
+    }
+}
+
+test "option errors follow the size probe convention" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(4, 4, 3)
+        let codestream: Vec<u8> = encode_ok(data.view_of(), "")
+        let args: Vec<u8> = std.bytes.of_str("--bogus=1")
+        let message: str = "Unknown argument: --bogus=1"
+        let probe: Vec<u8> = Vec.filled(16, 0u8)
+        let rc: u32 = blxl_encode_args_inner(data.view_of(), args.view_of(), mut probe.view_of_mut())
+        assert rc == 0
+        assert read_u32(probe.view_of(), 0) == 2
+        assert read_u32(probe.view_of(), 4) == message.len().to_u32()
+        assert read_u32(probe.view_of(), 8) == 0
+        assert read_u32(probe.view_of(), 12) == 0
+        let full: Vec<u8> = Vec.filled(16 + message.len(), 0u8)
+        let rc2: u32 = blxl_encode_args_inner(data.view_of(), args.view_of(), mut full.view_of_mut())
+        assert rc2.to_u64() == 16 + message.len()
+        assert read_u32(full.view_of(), 0) == 3
+        assert read_u32(full.view_of(), 4) == message.len().to_u32()
+        assert std.text.from_utf8_lossy(full.view_of()[16..rc2.to_u64()]) == message
+        let dargs: Vec<u8> = std.bytes.of_str("--num_threads=-2")
+        let dmessage: str = "Invalid flag value for --num_threads: must be -1, 0 or positive."
+        let dprobe: Vec<u8> = Vec.filled(16, 0u8)
+        let drc: u32 = blxl_decode_args_inner(codestream.view_of(), dargs.view_of(), mut dprobe.view_of_mut())
+        assert drc == 0
+        assert read_u32(dprobe.view_of(), 0) == 2
+        assert read_u32(dprobe.view_of(), 4) == dmessage.len().to_u32()
+        assert read_u32(dprobe.view_of(), 8) == 0
+        assert read_u32(dprobe.view_of(), 12) == 0
+        let dfull: Vec<u8> = Vec.filled(16 + dmessage.len(), 0u8)
+        let drc2: u32 = blxl_decode_args_inner(codestream.view_of(), dargs.view_of(), mut dfull.view_of_mut())
+        assert drc2.to_u64() == 16 + dmessage.len()
+        assert read_u32(dfull.view_of(), 0) == 3
+        assert read_u32(dfull.view_of(), 4) == dmessage.len().to_u32()
+        assert std.text.from_utf8_lossy(dfull.view_of()[16..drc2.to_u64()]) == dmessage
+    }
+}

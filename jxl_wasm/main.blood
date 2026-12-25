@@ -2,14 +2,59 @@ namespace jxl_wasm
 
 // WebAssembly converter ABI used by the showcase site.
 //
-// Output layout (both exports):
-//   u32 status   0 = ok, 1 = decode/encode error, 2 = output buffer too small
-//   u32 width    (decode) image width;  (encode) codestream byte length
-//   u32 height   (decode) image height; (encode) 0
-//   u32 channels (decode) 1..4;         (encode) 0
-//   bytes         (decode) interleaved u8 samples; (encode) JPEG XL codestream
+// Exports:
+//   blxl_decode(data, out)              decode with default options
+//   blxl_decode_args(data, args, out)   decode with a djxl-style CLI argument string
+//   blxl_encode(data, out)              encode with default options
+//   blxl_encode_args(data, args, out)   encode with a cjxl-style CLI argument string
+//
+// Output layout (every export, all u32 fields little-endian):
+//   u32 status    0 = ok, 1 = codec error, 2 = output buffer too small,
+//                  3 = CLI/option error (UTF-8 message in the payload)
+//   u32 width     (decode) image width; (encode) codestream byte length;
+//                  (status 3) error message byte length
+//   u32 height    (decode) image height; (encode/status 3) 0
+//   u32 channels  (decode) 1..4; (encode/status 3) 0
+//   bytes          (decode) interleaved u8 samples; (encode) JPEG XL codestream;
+//                  (status 3) UTF-8 error message, no trailing NUL
 //
 // Returns the number of bytes written (16 + payload), or 0 on failure.
+//
+// Size probe: calling with `out` shorter than the needed 16 + payload writes status 2 and the
+// required sizes in the header fields (width/height/channels for decode; width for encode and for
+// a status-3 error message), then returns 0. Call again with a large enough buffer.
+//
+// `args` is the UTF-8 bytes of a CLI command line, for example
+// `./cjxl photo.png photo.jxl -d 0 --container=1` or
+// `./djxl in.jxl out.png --num_threads=2 --downsampling=2`, or just flags like
+// `--container=1 -d 0`. Empty args selects the defaults and produces exactly the same output as
+// the no-args export. The command line is tokenized by the shared shell-like tokenizer; a leading
+// program token (`cjxl`, `./cjxl`, any path ending in `/cjxl`, or `blxl cjxl`; same for djxl) is
+// dropped. Positional file names are accepted and ignored (the bytes come from `data`); more than
+// two positionals is the parser's `Unknown argument` error, like the CLI.
+//
+// Status-3 messages are the shared parser's exact error lines, plus the tokenizer/encoding
+// errors: `Invalid UTF-8 in argument string.`, `Unterminated quote in argument string.` and
+// `Trailing backslash at end of argument string.`.
+//
+// Encoder input layout: u32 width, u32 height, u32 channels, then width*height*channels bytes.
+// Encoder options: parsed and validated by the shared pure cjxl parser (`--container=1` wraps the
+// codestream in the ISOBMFF container, `--container=0` or the default is a bare codestream;
+// `--effort` range, `--num_threads` range and the `--distance`/`--quality` conflict are the CLI's
+// exact error messages). All other recognized cjxl flags are accepted and ignored, exactly like
+// the CLI. `-d > 0` behaves like the CLI encoder (writes lossless modular output).
+//
+// Decoder options: parsed and validated by the shared pure djxl parser (`--num_threads` limits
+// workers through jxl.LimitedTasks / jxl.effective_worker_limit; `--downsampling=N` maps
+// N in {1, 2, 4, 8} to the decoder's `downsampling_shift` 0..3). Note: libjxl's native djxl uses
+// --downsampling as a progressive-pass hint that keeps full output dimensions, while this wasm
+// showcase uses the decoder's `downsampling_shift` feature, so the output dimensions really are
+// 1/2^shift. Values other than 1/2/4/8 are accepted by the parser and treated as no downsampling.
+
+priv const STATUS_OK: u32 = 0
+priv const STATUS_CODEC_ERROR: u32 = 1
+priv const STATUS_TOO_SMALL: u32 = 2
+priv const STATUS_CLI_ERROR: u32 = 3
 
 priv fn write_u32(mut out: [u8], at: u64, v: u32) {
     out[at] = (v & 255).to_u8()
@@ -22,35 +67,64 @@ priv fn read_u32(src: [u8], at: u64) -> u32 {
     src[at].to_u32() | (src[at + 1].to_u32() << 8) | (src[at + 2].to_u32() << 16) | (src[at + 3].to_u32() << 24)
 }
 
-/// Decodes a JPEG XL file (bare codestream or container) to interleaved 8-bit samples.
-@export("blxl_decode")
-pub fn blxl_decode(data: [u8], mut out: [u8]) -> u32 {
-    provide { std.tasks.PoolTasks } {
-        blxl_decode_inner(data, mut out)
+/// UTF-8 text of the raw CLI argument bytes, or None when they are not valid UTF-8.
+priv fn args_text(args: [u8]) -> Option<str> {
+    try {
+        .Some(std.text.from_utf8_slice(args)?)
+    } catch {
+        std.Malformed { .. } => .None
     }
 }
 
-priv fn blxl_decode_inner(data: [u8], mut out: [u8]) -> u32 needs { std.tasks.Tasks } {
+/// Writes a status-3 CLI/option error message, or the status-2 size probe when it does not fit.
+priv fn write_cli_error(mut out: [u8], message: str) -> u32 {
+    if out.len() < 16 { return 0 }
+    let message_bytes: Vec<u8> = std.bytes.of_str(message)
+    let len: u64 = message_bytes.len()
+    let need: u64 = 16 + len
+    if out.len() < need {
+        write_u32(mut out, 0, STATUS_TOO_SMALL)
+        write_u32(mut out, 4, len.to_u32())
+        write_u32(mut out, 8, 0)
+        write_u32(mut out, 12, 0)
+        return 0
+    }
+    write_u32(mut out, 0, STATUS_CLI_ERROR)
+    write_u32(mut out, 4, len.to_u32())
+    write_u32(mut out, 8, 0)
+    write_u32(mut out, 12, 0)
+    for i in 0..len {
+        out[16 + i] = message_bytes[i]
+    }
+    need.to_u32()
+}
+
+/// Decodes with explicit `DecodeOptions` (worker limit and output downsampling shift) and
+/// returns 8-bit interleaved samples.
+priv fn decode_with_options(data: [u8], options: jxl.DecodeOptions, mut out: [u8]) -> u32 needs { std.tasks.Tasks } {
     if out.len() < 16 { return 0 }
     let jf: jxl.File = try { jxl.parse_jxl_file(data)? } catch { e => {
         provide { std.Log.Null } { std.Log.error(jxl.Error.message(e)) }
-        write_u32(mut out, 0, 1)
+        write_u32(mut out, 0, STATUS_CODEC_ERROR)
         return 0
     } }
-    let img: jxl.DecodedImage = try { jxl.decode_codestream(jf.codestream.view_of())? } catch { e => {
+    let img: jxl.DecodedImage = try {
+        let decoded: jxl.DecodedImageF32 = jxl.decode_codestream_f32_with_options(jf.codestream.view_of(), options)?
+        jxl.decoded_f32_to_u8(decoded)
+    } catch { e => {
         provide { std.Log.Null } { std.Log.error(jxl.Error.message(e)) }
-        write_u32(mut out, 0, 1)
+        write_u32(mut out, 0, STATUS_CODEC_ERROR)
         return 0
     } }
     let need: u64 = 16 + img.data.len()
     if out.len() < need {
-        write_u32(mut out, 0, 2)
+        write_u32(mut out, 0, STATUS_TOO_SMALL)
         write_u32(mut out, 4, img.width.to_u32())
         write_u32(mut out, 8, img.height.to_u32())
         write_u32(mut out, 12, img.channels.to_u32())
         return 0
     }
-    write_u32(mut out, 0, 0)
+    write_u32(mut out, 0, STATUS_OK)
     write_u32(mut out, 4, img.width.to_u32())
     write_u32(mut out, 8, img.height.to_u32())
     write_u32(mut out, 12, img.channels.to_u32())
@@ -60,42 +134,48 @@ priv fn blxl_decode_inner(data: [u8], mut out: [u8]) -> u32 needs { std.tasks.Ta
     need.to_u32()
 }
 
-/// Encodes raw interleaved 8-bit samples as a lossless modular JPEG XL codestream.
-/// Input layout: u32 width, u32 height, u32 channels, then width*height*channels bytes.
-@export("blxl_encode")
-pub fn blxl_encode(data: [u8], mut out: [u8]) -> u32 {
-    provide { std.tasks.PoolTasks } {
-        blxl_encode_inner(data, mut out)
-    }
-}
-
-priv fn blxl_encode_inner(data: [u8], mut out: [u8]) -> u32 needs { std.tasks.Tasks } {
+/// Encodes raw interleaved 8-bit samples from `data` (u32 width, u32 height, u32 channels,
+/// then samples), optionally wrapped in the ISOBMFF container and optionally under a
+/// `--num_threads` worker limit.
+priv fn encode_with_options(data: [u8], use_container: bool, num_threads: i64, mut out: [u8]) -> u32 needs { std.tasks.Tasks } {
     if data.len() < 12 || out.len() < 16 { return 0 }
     let width: u64 = read_u32(data, 0).to_u64()
     let height: u64 = read_u32(data, 4).to_u64()
     let channels: u64 = read_u32(data, 8).to_u64()
     let expected: u64 = width * height * channels
     if data.len() < 12 + expected {
-        write_u32(mut out, 0, 1)
+        write_u32(mut out, 0, STATUS_CODEC_ERROR)
         return 0
     }
     if channels != 1 && channels != 3 && channels != 4 {
-        write_u32(mut out, 0, 1)
+        write_u32(mut out, 0, STATUS_CODEC_ERROR)
         return 0
     }
-    let samples: [u8] = data[12..12 + expected]
-    let encoded: Vec<u8> = try { jxl.encode_modular_lossless(width, height, channels, samples)? } catch { e => {
+    let samples: Vec<u32> = Vec.with_capacity(expected)
+    for i in 0..expected {
+        samples.push(data[12 + i].to_u32())
+    }
+    let encoded: Vec<u8> = try {
+        if num_threads >= 0 {
+            let limit: u64 = jxl.effective_worker_limit(num_threads, std.tasks.Tasks.width())
+            provide { jxl.LimitedTasks(limit) } { jxl.encode_modular_lossless_container(width, height, channels, samples.view_of(), 8, use_container)? }
+        } else {
+            jxl.encode_modular_lossless_container(width, height, channels, samples.view_of(), 8, use_container)?
+        }
+    } catch { e => {
         provide { std.Log.Null } { std.Log.error(jxl.Error.message(e)) }
-        write_u32(mut out, 0, 1)
+        write_u32(mut out, 0, STATUS_CODEC_ERROR)
         return 0
     } }
     let need: u64 = 16 + encoded.len()
     if out.len() < need {
-        write_u32(mut out, 0, 2)
+        write_u32(mut out, 0, STATUS_TOO_SMALL)
         write_u32(mut out, 4, encoded.len().to_u32())
+        write_u32(mut out, 8, 0)
+        write_u32(mut out, 12, 0)
         return 0
     }
-    write_u32(mut out, 0, 0)
+    write_u32(mut out, 0, STATUS_OK)
     write_u32(mut out, 4, encoded.len().to_u32())
     write_u32(mut out, 8, 0)
     write_u32(mut out, 12, 0)
@@ -103,6 +183,91 @@ priv fn blxl_encode_inner(data: [u8], mut out: [u8]) -> u32 needs { std.tasks.Ta
         out[16 + i] = encoded[i]
     }
     need.to_u32()
+}
+
+/// Decodes a JPEG XL file (bare codestream or container) to interleaved 8-bit samples.
+@export("blxl_decode")
+pub fn blxl_decode(data: [u8], mut out: [u8]) -> u32 {
+    provide { std.tasks.PoolTasks } {
+        decode_with_options(data, jxl.DecodeOptions.default(), mut out)
+    }
+}
+
+/// Decodes a JPEG XL file to interleaved 8-bit samples with djxl-style CLI options in `args`.
+@export("blxl_decode_args")
+pub fn blxl_decode_args(data: [u8], args: [u8], mut out: [u8]) -> u32 {
+    provide { std.tasks.PoolTasks } {
+        blxl_decode_args_inner(data, args, mut out)
+    }
+}
+
+priv fn blxl_decode_args_inner(data: [u8], args: [u8], mut out: [u8]) -> u32 needs { std.tasks.Tasks } {
+    if out.len() < 16 { return 0 }
+    let text: str = match args_text(args) {
+        .Some(value) => value,
+        .None => return write_cli_error(mut out, "Invalid UTF-8 in argument string."),
+    }
+    let cli_options: blxl_cli.DjxlOptions = blxl_cli.DjxlOptions.default()
+    if blxl_cli.djxl_args_from_command_line(text, mut cli_options) is .Some(message) {
+        return write_cli_error(mut out, message)
+    }
+    if blxl_cli.validate_num_threads(cli_options.num_threads) is .Some(message) {
+        return write_cli_error(mut out, message)
+    }
+    let options: jxl.DecodeOptions = jxl.DecodeOptions {
+        num_threads: cli_options.num_threads,
+        downsampling_shift: downsampling_shift_for(cli_options.downsampling),
+    }
+    decode_with_options(data, options, mut out)
+}
+
+/// Maps djxl's `--downsampling` value to the decoder's output downsampling shift:
+/// 1 -> 0, 2 -> 1, 4 -> 2, 8 -> 3; any other value means no downsampling.
+priv fn downsampling_shift_for(downsampling: u64) -> u64 {
+    if downsampling == 2 { return 1 }
+    if downsampling == 4 { return 2 }
+    if downsampling == 8 { return 3 }
+    0
+}
+
+/// Encodes raw interleaved 8-bit samples as a lossless modular JPEG XL codestream.
+/// Input layout: u32 width, u32 height, u32 channels, then width*height*channels bytes.
+@export("blxl_encode")
+pub fn blxl_encode(data: [u8], mut out: [u8]) -> u32 {
+    provide { std.tasks.PoolTasks } {
+        encode_with_options(data, false, -1, mut out)
+    }
+}
+
+/// Encodes raw interleaved 8-bit samples with cjxl-style CLI options in `args`.
+@export("blxl_encode_args")
+pub fn blxl_encode_args(data: [u8], args: [u8], mut out: [u8]) -> u32 {
+    provide { std.tasks.PoolTasks } {
+        blxl_encode_args_inner(data, args, mut out)
+    }
+}
+
+priv fn blxl_encode_args_inner(data: [u8], args: [u8], mut out: [u8]) -> u32 needs { std.tasks.Tasks } {
+    if out.len() < 16 { return 0 }
+    let text: str = match args_text(args) {
+        .Some(value) => value,
+        .None => return write_cli_error(mut out, "Invalid UTF-8 in argument string."),
+    }
+    let options: blxl_cli.CjxlOptions = blxl_cli.CjxlOptions.default()
+    if blxl_cli.cjxl_args_from_command_line(text, mut options) is .Some(message) {
+        return write_cli_error(mut out, message)
+    }
+    if blxl_cli.validate_num_threads(options.num_threads) is .Some(message) {
+        return write_cli_error(mut out, message)
+    }
+    if blxl_cli.validate_cjxl_effort(options.effort, options.allow_expert_options) is .Some(message) {
+        return write_cli_error(mut out, message)
+    }
+    if blxl_cli.resolve_cjxl_distance(mut options, false) is .Some(message) {
+        return write_cli_error(mut out, message)
+    }
+    let use_container: bool = options.container == 1
+    encode_with_options(data, use_container, options.num_threads, mut out)
 }
 
 /// Keep-alive anchor.
