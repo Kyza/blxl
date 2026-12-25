@@ -24,10 +24,10 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-screenshot compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-25, trunk `1f8fd65`; G2 CMS colour transforms + G3 display_nits merged, all gates green):
+Last measured state (2026-12-25, trunk `8afdde8`; G2/G3 + encoder library options merged, all gates green):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=606 executed=606 passed=606 failed=0 skipped=0 refused=0`
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=611 executed=611 passed=611 failed=0 skipped=0 refused=0`
 - `bandage` → `no findings in 167 files` (`0.8% duplicated, 29 suppressed`); `bandage complexity` → `no findings in 167 files` (`7 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
@@ -371,6 +371,23 @@ than `jxl_cli`'s.
       invalid colour prints `Invalid background color ...`)
 - [x] `djxl --output_extra_channels`, `--output_frames`, `--allow_partial_files`, `--print_read_bytes`
       (with libjxl-compatible messages, e.g. `Input file is truncated ...` and `Decoded bytes: N`)
+- [x] Encoder library options (G20 partial) — merged at `8afdde8` (branch `c076c88` /
+      `sa-0-2400ca9a`): `EncodeOptions` gains `frame_name: Vec<u8>`, `extra_channel_name:
+      Vec<u8>`, `alpha_associated: bool`, `codestream_level: i64`; public `write_bytes` mirrors
+      `read_bytes` (max name length 1071), `wrap_jxl_container_with_boxes_and_level` writes the
+      `jxll` box after `ftyp` and before metadata boxes/`jxlc`; `VardctOptions.codestream_level`;
+      `blxl/cjxl.blood` wires `--codestream_level` and `--premultiply` with libjxl validation.
+      Parent-verified: `--codestream_level=10` → 267 B container, boxes
+      `[('JXL ', 12), ('ftyp', 20), ('jxll', 9, '0a'), ('jxlc', 226)]`, `/usr/sbin/djxl` rc 0;
+      level 5 accepted by ref; `--container=0 --codestream_level=10` still writes a container;
+      `--premultiply=1` → `alpha_associated=yes`, `--premultiply=0` → `alpha_associated=no`;
+      `--codestream_level=7` → `Setting --codestream_level failed.` / `EncodeImageJXL() failed.`
+      rc 1; `--premultiply=2` → `premultiply must be one of: -1, 0, 1.` / `EncodeImageJXL() failed.`
+      rc 1. Frame name and extra-channel name are library-only (libjxl `cjxl` has no flags either)
+      and are covered by tests; a temporary tool encoding `frame_name=b"hello"` produced
+      `"name": "hello"` in reference `djxl --metadata_out` JSON. Remaining G20 surface: frame
+      settings object, upsampling mode, progressive/group order, resampling, output streaming,
+      debug/stats, JPEG transcode.
 - [ ] Library API: decoder options (downsampling, colour profile), streaming/incremental decode,
       encoder options and VarDCT encode
 
