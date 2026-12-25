@@ -536,9 +536,36 @@ pub fn write_bit_depth(mut w: BitWriter, bits_per_sample: u32) {
     }
 }
 
+/// Maximum encoded byte-string length for the ISO/IEC 18181-1 B.2 `String` coder
+/// (`BitsOffset(10, 48)` covers 48..1071; libjxl's `JxlEncoderSetFrameName` max is 1071).
+pub const MAX_ENCODED_NAME_LEN: u64 = 1071
+
+/// Writes a length-prefixed byte string (ISO/IEC 18181-1 B.2 `String`), mirroring
+/// `read_bytes` exactly: 0, Bits(4), BitsOffset(5, 16), BitsOffset(10, 48).
+/// `data.len()` must not exceed `MAX_ENCODED_NAME_LEN` (1071).
+pub fn write_bytes(mut w: BitWriter, data: [u8]) {
+    let len: u64 = data.len()
+    if len == 0 {
+        w.write(0, 2)
+    } else if len < 16 {
+        w.write(1, 2)
+        w.write(len, 4)
+    } else if len < 48 {
+        w.write(2, 2)
+        w.write(len - 16, 5)
+    } else {
+        w.write(3, 2)
+        w.write(len - 48, 10)
+    }
+    for b in data {
+        w.write(b.to_u64(), 8)
+    }
+}
+
 /// Writes the ImageMetadata: samples of `bits_per_sample` bits (32 = float32), the given
-/// color encoding, optional alpha (channels 2 = gray+alpha, 4 = RGBA).
-priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u32, color_encoding: ColorEncoding) {
+/// color encoding, optional alpha (channels 2 = gray+alpha, 4 = RGBA) with its name and
+/// `alpha_associated` flag.
+priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u32, color_encoding: ColorEncoding, extra_channel_name: [u8], alpha_associated: bool) {
     w.write(0, 1) // all_default = 0
     w.write(0, 1) // extra_fields = 0
     if bits_per_sample == 32 {
@@ -552,7 +579,7 @@ priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u
     let has_alpha: bool = channels == 2 || channels == 4
     if has_alpha {
         w.write(1, 2) // extra channel count selector 1 -> 1
-        // ExtraChannelInfo: alpha, same bit depth, dim_shift 0, empty name, not associated
+        // ExtraChannelInfo: alpha, same bit depth, dim_shift 0, optional name and associated flag
         w.write(0, 1) // all_default = 0
         w.write(0, 2) // ec_type selector 0 -> Alpha (0)
         if bits_per_sample == 32 {
@@ -561,8 +588,8 @@ priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u
             write_bit_depth(mut w, bits_per_sample)
         }
         w.write(0, 2) // dim_shift selector 0 -> 0
-        w.write(0, 2) // name length selector 0 -> 0
-        w.write(0, 1) // alpha_associated = 0
+        write_bytes(mut w, extra_channel_name)
+        w.write(if alpha_associated { 1 } else { 0 }, 1)
     } else {
         w.write(0, 2) // extra channel count selector 0 -> 0
     }
@@ -591,7 +618,7 @@ priv fn group_size_shift_for(width: u64, height: u64) -> u32 {
 }
 
 /// Writes the FrameHeader for a single-pass, full-frame modular frame.
-priv fn write_frame_header(mut w: BitWriter, width: u64, height: u64, channels: u64) {
+priv fn write_frame_header(mut w: BitWriter, width: u64, height: u64, channels: u64, frame_name: [u8]) {
     w.zero_pad_to_byte()
     w.write(0, 1) // all_default = 0
     w.write(0, 2) // frame_type = RegularFrame (0)
@@ -611,7 +638,7 @@ priv fn write_frame_header(mut w: BitWriter, width: u64, height: u64, channels: 
         w.write(0, 2) // ec_blending_info[0] mode selector 0 -> Replace
     }
     w.write(1, 1) // is_last = 1
-    w.write(0, 2) // name length selector 0 -> empty
+    write_bytes(mut w, frame_name)
     // restoration_filter
     w.write(0, 1) // all_default = 0
     w.write(0, 1) // gab = 0
@@ -2054,7 +2081,7 @@ priv fn num_lf_groups_for(width: u64, height: u64, group_dim: u64) -> u64 {
 }
 
 /// Encodes the bare codestream (no container).
-priv fn encode_codestream(width: u64, height: u64, channels: u64, samples: [u32], bits_per_sample: u32, use_squeeze: bool, color_encoding: ColorEncoding, icc: [u8]) -> Vec<u8> needs { std.tasks.Tasks } {
+priv fn encode_codestream(width: u64, height: u64, channels: u64, samples: [u32], bits_per_sample: u32, use_squeeze: bool, color_encoding: ColorEncoding, icc: [u8], frame_name: [u8], extra_channel_name: [u8], alpha_associated: bool) -> Vec<u8> needs { std.tasks.Tasks } {
     let parallel: bool = width * height >= ENCODE_PARALLEL_MIN_SAMPLES && std.tasks.Tasks.width() > 1
     let shift: u32 = group_size_shift_for(width, height)
     let group_dim: u64 = MIN_GROUP_DIM << shift
@@ -2177,12 +2204,12 @@ priv fn encode_codestream(width: u64, height: u64, channels: u64, samples: [u32]
     w.write(0xff, 8)
     w.write(0x0a, 8)
     write_size_header(mut w, width, height)
-    write_image_metadata(mut w, channels, bits_per_sample, color_encoding)
+    write_image_metadata(mut w, channels, bits_per_sample, color_encoding, extra_channel_name, alpha_associated)
     w.write(1, 1) // CustomTransformData: all_default
     if color_encoding.want_icc {
         write_icc_profile(mut w, icc)
     }
-    write_frame_header(mut w, width, height, channels)
+    write_frame_header(mut w, width, height, channels, frame_name)
     write_toc(mut w, section_lens.view_of())
     for sec in section_bytes {
         for byte in sec {
@@ -2204,9 +2231,17 @@ pub struct MetadataBox {
 /// `jxlc` box holding the codestream. libjxl writes metadata boxes between `ftyp` and
 /// `jxlc` (lib/jxl/encode.cc: boxes are queued before the frame in lib/extras/enc/jxl.cc).
 pub fn wrap_jxl_container_with_boxes(codestream: [u8], boxes: Vec<MetadataBox>) -> Vec<u8> {
+    wrap_jxl_container_with_boxes_and_level(codestream, boxes, -1)
+}
+
+/// Like `wrap_jxl_container_with_boxes`, with an optional `jxll` codestream-level box written
+/// directly after `ftyp` (before metadata boxes and `jxlc`). `codestream_level` must be 5 or
+/// 10 (or -1 to omit the box); container box order is `JXL `, `ftyp`, `jxll`, boxes, `jxlc`.
+pub fn wrap_jxl_container_with_boxes_and_level(codestream: [u8], boxes: Vec<MetadataBox>, codestream_level: i64) -> Vec<u8> {
     let extra: u64 = 0
     for box in boxes { extra += 8 + box.data.len() }
-    let out: Vec<u8> = Vec.with_capacity(40 + codestream.len() + extra)
+    let level_bytes: u64 = if codestream_level >= 0 { 9 } else { 0 }
+    let out: Vec<u8> = Vec.with_capacity(40 + codestream.len() + extra + level_bytes)
     for b in CONTAINER_SIGNATURE {
         out.push(b)
     }
@@ -2214,6 +2249,18 @@ pub fn wrap_jxl_container_with_boxes(codestream: [u8], boxes: Vec<MetadataBox>) 
     let ftyp: [u8; 20] = [0, 0, 0, 0x14, 0x66, 0x74, 0x79, 0x70, 0x6a, 0x78, 0x6c, 0x20, 0, 0, 0, 0, 0x6a, 0x78, 0x6c, 0x20]
     for b in ftyp {
         out.push(b)
+    }
+    if codestream_level >= 0 {
+        // jxll box: size 9, type "jxll", one-byte codestream level (libjxl encode.cc:1055).
+        out.push(0)
+        out.push(0)
+        out.push(0)
+        out.push(9)
+        out.push('j')
+        out.push('x')
+        out.push('l')
+        out.push('l')
+        out.push((codestream_level.to_u64() & 0xff).to_u8())
     }
     for box in boxes {
         let box_size: u64 = 8 + box.data.len()
@@ -2274,14 +2321,23 @@ pub fn encode_modular_lossless_samples(width: u64, height: u64, channels: u64, s
 }
 
 /// Encoder layout options: wrap the codestream in an ISOBMFF JPEG XL container, apply the
-/// squeeze transform, and/or write an explicit color encoding (`use_color_encoding`; otherwise
-/// sRGB or gray is derived from the channel count).
-@derive(Copy)
+/// squeeze transform, write an explicit color encoding (`use_color_encoding`; otherwise
+/// sRGB or gray is derived from the channel count), and set frame/extra-channel metadata or
+/// the codestream level.
 pub struct EncodeOptions {
     pub container: bool,
     pub squeeze: bool,
     pub color_encoding: ColorEncoding = ColorEncoding.default(),
     pub use_color_encoding: bool = false,
+    /// Frame name bytes written in the frame header (max 1071 bytes; empty by default).
+    pub frame_name: Vec<u8> = Vec.new(),
+    /// Name of the alpha extra channel (channels 2/4), max 1071 bytes; empty by default.
+    pub extra_channel_name: Vec<u8> = Vec.new(),
+    /// Marks the alpha extra channel as associated (premultiplied) in image metadata.
+    pub alpha_associated: bool = false,
+    /// Codestream level: -1 = no `jxll` box, 5 or 10 = write a `jxll` box (and force the
+    /// container, like libjxl does for level 10 even with `--container=0`).
+    pub codestream_level: i64 = -1,
 }
 
 /// Like `encode_modular_lossless_samples`, optionally wrapping the codestream in an
@@ -2323,9 +2379,19 @@ priv fn validate_modular_inputs(width: u64, height: u64, channels: u64, samples:
     }
 }
 
+priv fn validate_encode_options(options: EncodeOptions) -> () fails { Error } {
+    if options.frame_name.len() > MAX_ENCODED_NAME_LEN || options.extra_channel_name.len() > MAX_ENCODED_NAME_LEN {
+        fail Error.Unsupported
+    }
+    if options.codestream_level != -1 && options.codestream_level != 5 && options.codestream_level != 10 {
+        fail Error.Unsupported
+    }
+}
+
 /// Encodes interleaved integer samples with an explicit color encoding, ICC profile and
-/// metadata boxes. When `options.container` is true or any box is present the codestream is
-/// wrapped in an ISOBMFF container carrying the boxes between `ftyp` and `jxlc`.
+/// metadata boxes. When `options.container` is true, any box is present, or a codestream
+/// level is set, the codestream is wrapped in an ISOBMFF container carrying the boxes
+/// between `ftyp` and `jxlc` (and the `jxll` level box before the boxes).
 pub fn encode_modular_lossless_with_metadata(
     width: u64,
     height: u64,
@@ -2337,6 +2403,7 @@ pub fn encode_modular_lossless_with_metadata(
     boxes: Vec<MetadataBox>,
 ) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     validate_modular_inputs(width, height, channels, samples, bits_per_sample)?
+    validate_encode_options(options)?
     let color: ColorEncoding = if options.use_color_encoding {
         options.color_encoding
     } else {
@@ -2346,9 +2413,9 @@ pub fn encode_modular_lossless_with_metadata(
         fail Error.InvalidIccStream
     }
     validate_color_encoding(color)?
-    let codestream: Vec<u8> = encode_codestream(width, height, channels, samples, bits_per_sample, options.squeeze, color, icc)
-    if options.container || boxes.len() > 0 {
-        wrap_jxl_container_with_boxes(codestream.view_of(), boxes)
+    let codestream: Vec<u8> = encode_codestream(width, height, channels, samples, bits_per_sample, options.squeeze, color, icc, options.frame_name.view_of(), options.extra_channel_name.view_of(), options.alpha_associated)
+    if options.container || boxes.len() > 0 || options.codestream_level >= 0 {
+        wrap_jxl_container_with_boxes_and_level(codestream.view_of(), boxes, options.codestream_level)
     } else {
         codestream
     }
@@ -2366,6 +2433,7 @@ pub fn encode_modular_lossless_float32(
     boxes: Vec<MetadataBox>,
 ) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     validate_modular_shape(width, height, channels)?
+    validate_encode_options(options)?
     let need: u64 = width * height * channels
     if data.len() < need { fail Error.Unsupported }
     let color: ColorEncoding = if options.use_color_encoding {
@@ -2376,9 +2444,9 @@ pub fn encode_modular_lossless_float32(
     validate_color_encoding(color)?
     let samples: Vec<u32> = Vec.with_capacity(need)
     for i in 0..need { samples.push(std.f32.to_bits(data[i])) }
-    let codestream: Vec<u8> = encode_codestream(width, height, channels, samples.view_of(), 32, false, color, [])
-    if options.container || boxes.len() > 0 {
-        wrap_jxl_container_with_boxes(codestream.view_of(), boxes)
+    let codestream: Vec<u8> = encode_codestream(width, height, channels, samples.view_of(), 32, false, color, [], options.frame_name.view_of(), options.extra_channel_name.view_of(), options.alpha_associated)
+    if options.container || boxes.len() > 0 || options.codestream_level >= 0 {
+        wrap_jxl_container_with_boxes_and_level(codestream.view_of(), boxes, options.codestream_level)
     } else {
         codestream
     }

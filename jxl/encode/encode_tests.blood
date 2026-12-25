@@ -1200,3 +1200,108 @@ test "float32 modular encoding rejects invalid inputs" {
         assert bad_channels
     }
 }
+
+// ── Encoder library options: frame name, extra channel name/alpha, codestream level ──────────
+
+test "write_bytes round-trips read_bytes length selectors" {
+    let lens: [u64; 7] = [0u64, 1, 15, 16, 47, 48, 1071]
+    for n in lens {
+        let data: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n { data.push(((i * 37) % 251).to_u8()) }
+        let w: BitWriter = BitWriter.new()
+        write_bytes(mut w, data.view_of())
+        let br: BitReader = BitReader.new(w.bytes().view_of())
+        let back: Vec<u8> = read_bytes(mut br)?
+        assert back.len() == data.len()
+        for i in 0..data.len() { assert back[i] == data[i] }
+    }
+}
+
+test "encode writes frame name and alpha extra channel name/associated" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let samples: Vec<u32> = Vec.with_capacity(16)
+        for i in 0..16u64 { samples.push((i * 17).to_u32()) }
+        let options: EncodeOptions = EncodeOptions {
+            container: false,
+            squeeze: false,
+            frame_name: std.bytes.of_str("hello"),
+            extra_channel_name: std.bytes.of_str("alpha"),
+            alpha_associated: true,
+        }
+        let encoded: Vec<u8> = encode_modular_lossless_with_metadata(2, 2, 4, samples.view_of(), 8, options, [], Vec.new())?
+        let br: BitReader = BitReader.new(encoded.view_of())
+        let fh: FileHeader = read_file_header(mut br)?
+        assert fh.image_metadata.extra_channel_info.len() == 1
+        assert fh.image_metadata.extra_channel_info[0].alpha_associated
+        assert std.text.from_utf8_slice(fh.image_metadata.extra_channel_info[0].name.view_of())? == "alpha"
+        let img: DecodedImage = decode_codestream(encoded.view_of())?
+        assert img.channels == 4
+        assert img.frames.len() == 1
+        assert std.text.from_utf8_slice(img.frames[0].name.view_of())? == "hello"
+        assert img.alpha_premultiplied
+
+        // Defaults leave both names empty and alpha non-associated (byte-identical selector 0).
+        let defaults: EncodeOptions = EncodeOptions { container: false, squeeze: false }
+        let plain: Vec<u8> = encode_modular_lossless_with_metadata(2, 2, 4, samples.view_of(), 8, defaults, [], Vec.new())?
+        let pbr: BitReader = BitReader.new(plain.view_of())
+        let pfh: FileHeader = read_file_header(mut pbr)?
+        assert !pfh.image_metadata.extra_channel_info[0].alpha_associated
+        assert pfh.image_metadata.extra_channel_info[0].name.len() == 0
+        let pimg: DecodedImage = decode_codestream(plain.view_of())?
+        assert pimg.frames[0].name.len() == 0
+        assert !pimg.alpha_premultiplied
+    }
+}
+
+test "encode writes jxll codestream level box and rejects invalid levels" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let samples: Vec<u32> = [0u32, 128, 255]
+        let xmp: Vec<u8> = std.bytes.of_str("<x/>")
+        let boxes: Vec<MetadataBox> = Vec.with_capacity(1)
+        boxes.push(MetadataBox { box_type: "xml ", data: xmp })
+
+        let opts10: EncodeOptions = EncodeOptions { container: false, squeeze: false, codestream_level: 10 }
+        let enc10: Vec<u8> = encode_modular_lossless_with_metadata(1, 1, 3, samples.view_of(), 8, opts10, [], boxes)?
+        assert is_container(enc10.view_of())
+        let f10: File = parse_jxl_file(enc10.view_of())?
+        assert f10.is_container
+        assert f10.level == 10
+        // Box order: ftyp, jxll, metadata boxes, jxlc.
+        assert f10.boxes.len() == 4
+        assert f10.boxes[0].type_name() == "ftyp"
+        assert f10.boxes[1].type_name() == "jxll"
+        assert f10.boxes[1].contents_size == 1
+        assert f10.boxes[2].type_name() == "xml "
+        assert f10.boxes[3].type_name() == "jxlc"
+        assert f10.xmp.len() == 4
+        let img10: DecodedImage = decode_codestream(f10.codestream.view_of())?
+        assert img10.width == 1 && img10.height == 1 && img10.channels == 3
+
+        // Level 5 is also valid, writes jxll, and forces the container (never drops the level).
+        let opts5: EncodeOptions = EncodeOptions { container: false, squeeze: false, codestream_level: 5 }
+        let enc5: Vec<u8> = encode_modular_lossless_with_metadata(1, 1, 3, samples.view_of(), 8, opts5, [], Vec.new())?
+        assert is_container(enc5.view_of())
+        let f5: File = parse_jxl_file(enc5.view_of())?
+        assert f5.is_container
+        assert f5.level == 5
+        assert f5.boxes.len() == 3
+        assert f5.boxes[1].type_name() == "jxll"
+
+        // Invalid levels are rejected (libjxl allows only -1, 5, 10).
+        let bad_level: bool = try {
+            let opts: EncodeOptions = EncodeOptions { container: false, squeeze: false, codestream_level: 2 }
+            let _ = encode_modular_lossless_with_metadata(1, 1, 3, samples.view_of(), 8, opts, [], Vec.new())?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert bad_level
+
+        // Names longer than 1071 bytes are rejected (libjxl JxlEncoderSetFrameName max).
+        let long_name: Vec<u8> = Vec.filled(1072u64, 'a')
+        let bad_name: bool = try {
+            let opts: EncodeOptions = EncodeOptions { container: false, squeeze: false, frame_name: long_name }
+            let _ = encode_modular_lossless_with_metadata(1, 1, 3, samples.view_of(), 8, opts, [], Vec.new())?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert bad_name
+    }
+}

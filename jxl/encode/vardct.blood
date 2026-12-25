@@ -77,6 +77,9 @@ pub struct VardctOptions {
     pub use_color_encoding: bool = false,
     /// ICC profile to embed (only used when `color_encoding.want_icc`).
     pub icc: Vec<u8> = Vec.new(),
+    /// Codestream level: -1 = no `jxll` box, 5 or 10 = write a `jxll` box (forcing the
+    /// container when `container` is false, like libjxl does for level 10).
+    pub codestream_level: i64 = -1,
 }
 
 priv const TINY_GROUP_DIM: u64 = 256
@@ -1290,6 +1293,9 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
     if options.bits_per_sample > MAX_BITS_PER_SAMPLE {
         fail Error.InvalidBitsPerSample { value: options.bits_per_sample }
     }
+    if options.codestream_level != -1 && options.codestream_level != 5 && options.codestream_level != 10 {
+        fail Error.Unsupported
+    }
     let needed: u64 = width.saturating_mul(height).saturating_mul(3)
     if rgb.len() < needed {
         fail Error.Unsupported
@@ -1434,8 +1440,8 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
             final.push(b)
         }
     }
-    if options.container {
-        wrap_jxl_container(final.view_of())
+    if options.container || options.codestream_level >= 0 {
+        wrap_jxl_container_with_boxes_and_level(final.view_of(), Vec.new(), options.codestream_level)
     } else {
         final
     }
@@ -1473,5 +1479,6 @@ pub fn encode_vardct_srgb(width: u64, height: u64, rgb: [u32], bits_per_sample: 
         color_encoding: options.color_encoding,
         use_color_encoding: options.use_color_encoding,
         icc: options.icc.clone(),
+        codestream_level: options.codestream_level,
     })?
 }

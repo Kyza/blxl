@@ -180,6 +180,11 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
         return 1
     }
+    if (img.channels == 2 || img.channels == 4) && options.premultiply != -1 && options.premultiply != 0 && options.premultiply != 1 {
+        std.sys.Stdio.eprintln("premultiply must be one of: -1, 0, 1.")
+        std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
+        return 1
+    }
     if options.already_downsampled && options.resampling < 0 {
         std.sys.Stdio.eprintln("JxlEncoderSetBasicInfo() failed.")
         std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
@@ -262,10 +267,10 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         if options.num_threads >= 0 {
             let limit: u64 = jxl.effective_worker_limit(options.num_threads, pool_width)
             provide { jxl.LimitedTasks(limit) } {
-                encode_cjxl_image(lossless, width, height, channels, vardct_bits, samples32.view_of(), floating, data_f32.view_of(), color, icc.view_of(), boxes, options.distance.to_f32(), options.effort, use_container)?
+                encode_cjxl_image(lossless, width, height, channels, vardct_bits, samples32.view_of(), floating, data_f32.view_of(), color, icc.view_of(), boxes, options.distance.to_f32(), options.effort, options.codestream_level, options.premultiply == 1, use_container)?
             }
         } else {
-            encode_cjxl_image(lossless, width, height, channels, vardct_bits, samples32.view_of(), floating, data_f32.view_of(), color, icc.view_of(), boxes, options.distance.to_f32(), options.effort, use_container)?
+            encode_cjxl_image(lossless, width, height, channels, vardct_bits, samples32.view_of(), floating, data_f32.view_of(), color, icc.view_of(), boxes, options.distance.to_f32(), options.effort, options.codestream_level, options.premultiply == 1, use_container)?
         }
     } catch { e => {
         std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
@@ -314,6 +319,8 @@ priv fn encode_cjxl_image(
     boxes: Vec<jxl.MetadataBox>,
     distance: f32,
     effort: u64,
+    codestream_level: i64,
+    alpha_associated: bool,
     use_container: bool,
 ) -> Vec<u8> needs { std.tasks.Tasks } fails { jxl.Error } {
     if lossless {
@@ -322,6 +329,8 @@ priv fn encode_cjxl_image(
             squeeze: false,
             color_encoding: color,
             use_color_encoding: true,
+            alpha_associated: alpha_associated,
+            codestream_level: codestream_level,
         }
         if floating {
             return jxl.encode_modular_lossless_float32(width, height, channels, data_f32, enc_options, boxes)?
@@ -341,6 +350,7 @@ priv fn encode_cjxl_image(
         color_encoding: color,
         use_color_encoding: use_vardct_color,
         icc: vardct_icc,
+        codestream_level: codestream_level,
     }
     let codestream: Vec<u8> = if channels == 1 {
         let rgb32: Vec<u32> = Vec.with_capacity(width * height * 3)
@@ -354,8 +364,8 @@ priv fn encode_cjxl_image(
     } else {
         jxl.encode_vardct_srgb(width, height, samples32, bits, distance, vardct_options)?
     }
-    if use_container || boxes.len() > 0 {
-        jxl.wrap_jxl_container_with_boxes(codestream.view_of(), boxes)
+    if use_container || boxes.len() > 0 || codestream_level >= 0 {
+        jxl.wrap_jxl_container_with_boxes_and_level(codestream.view_of(), boxes, codestream_level)
     } else {
         codestream
     }
