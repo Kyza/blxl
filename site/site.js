@@ -650,14 +650,14 @@ function interfacesBand() {
 }
 
 // ---------------------------------------------------------------------------
-// Cleanroom
+// Provenance
 // ---------------------------------------------------------------------------
 
-function cleanroomBand() {
+function provenanceBand() {
   return band(
-    'cleanroom',
-    'CLEANROOM',
-    'an independent Blood implementation of JPEG XL. it follows ISO/IEC 18181 and the Rust decoder jxl-rs (BSD-3-Clause). source viewing is allowed; libjxl v0.13.0 is the black-box output oracle.',
+    'provenance',
+    'PROVENANCE',
+    'a Blood implementation of JPEG XL (ISO/IEC 18181), drawing on jxl-rs, libjxl, libjxl-tiny and jxltran. implemented in Blood 0.0.22.',
     '',
     list([
       'ISO/IEC 18181-1:2024 — core coding system',
@@ -932,7 +932,7 @@ function mount() {
     decoderBand(),
     encoderBand(),
     interfacesBand(),
-    cleanroomBand(),
+    provenanceBand(),
     limitsBand(),
     footerBand(),
   )

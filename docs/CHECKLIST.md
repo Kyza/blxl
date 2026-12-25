@@ -165,18 +165,18 @@ than `jxl_cli`'s.
       writes lossless modular
 - [ ] `cjxl` option semantics (`-e`, `--progressive_*`, `--resampling`, `--lossless_jpeg`,
       `--modular`, `--effort`, …) — currently parsed and ignored
-- [ ] libjxl-tiny equivalent VarDCT tiny encoder (`jxl/encode/tiny.blood`; cleanroom from
-      libjxl-tiny docs/spec; PFM linear-sRGB input, no alpha) producing valid VarDCT
-      codestreams that decode with `djxl`, `jxl_cli` and `blxl`, faster and with less memory
-      than the reference `cjxl_tiny`
+- [ ] libjxl-tiny equivalent VarDCT tiny encoder (`jxl/encode/tiny.blood`; Blood implementation
+      based on libjxl-tiny and ISO/IEC 18181; PFM linear-sRGB input, no alpha) producing valid
+      VarDCT codestreams that decode with `djxl`, `jxl_cli` and `blxl`, faster and with less
+      memory than the reference `cjxl_tiny`
 - [ ] `cjxl_tiny` drop-in CLI (`blxl cjxl_tiny` + standalone `cjxl_tiny` wrapper binary)
       matching the reference `cjxl_tiny` usage/errors, with tests
 
 ## CLI / library API (libjxl drop-in)
 
 - [x] `blxl` combined binary: `info`, `decode`, `debug`, `djxl`, `cjxl`, `version`
-- [ ] `blxl jxltran ARGS...` subcommand + standalone `jxltran` drop-in binary (cleanroom
-      jxltran implementation: container/box remux, `jxlp` handling, metadata extract/set/strip,
+- [ ] `blxl jxltran ARGS...` subcommand + standalone `jxltran` drop-in binary (Blood jxltran
+      implementation: container/box remux, `jxlp` handling, metadata extract/set/strip,
       orientation/crop, codestream frame edits, Gaborish/EPF/noise/spline parameters),
       matching the reference jxltran behavior, with tests and faster/lower-memory benchmarks
       than the reference
@@ -227,10 +227,10 @@ than `jxl_cli`'s.
 - [ ] Site visuals and animations closer to Blood's official site (adapted to the static VanJS site,
       no transpiler, local assets only, respects `prefers-reduced-motion`, 0 idle DOM mutations)
 - [ ] Site copy cut way down: "less words, more visuals" — measured in headless Helium: blxl site at `c4dafe0` had 1,677 visible words / 1,120 prose words (excluding pre/code/svg) across 10 areas; Blood's live site (https://blood-lang.org/) has 1,580 visible words / 966 prose words across 14 sections. Target: initial visible words ≤ Blood's (~1,580 or less), prose ≤ ~900, max ~1 short sentence per band, full cjxl/djxl option reference in compact collapsible rows, examples in code panels
-- [ ] Audit every site claim against current trunk: no "cleanroom"/"clean room" claim (blxl is NOT
-      a cleanroom implementation; it is a Blood implementation of ISO/IEC 18181 drawing on jxl-rs,
-      libjxl, libjxl-tiny and jxltran), and current benchmark numbers show blxl faster than both
-      references on all four bench images
+- [ ] Audit every site claim against current trunk: provenance copy says blxl is a Blood
+      implementation of JPEG XL (ISO/IEC 18181) drawing on jxl-rs, libjxl, libjxl-tiny and
+      jxltran; current benchmark numbers show blxl faster than both references on all four bench
+      images
 
 ## Benchmarks
 

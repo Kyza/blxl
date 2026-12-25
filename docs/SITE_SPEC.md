@@ -28,10 +28,9 @@ install). The visible page uses HTML elements, CSS and VanJS reactive state; the
 UI wasm and no canvas-based UI. Nothing is copied from Blood's official site: no text, no
 code, no CSS, no fonts, no images, no assets and no exact layout.
 
-**Provenance note.** blxl is an independent Blood implementation of JPEG XL. Viewing
-source is allowed (it is not a strict cleanroom); libjxl v0.13.0 `djxl` is the black-box
-output oracle. Every number below is taken from the repository docs/commands named next to
-it.
+**Provenance note.** blxl is a Blood implementation of JPEG XL (ISO/IEC 18181) that draws on
+jxl-rs, libjxl, libjxl-tiny and jxltran. libjxl v0.13.0 `djxl` is the output oracle. Every
+number below is taken from the repository docs/commands named next to it.
 
 ---
 
@@ -149,7 +148,7 @@ DOM shape:
   <div class="wrap"> hero copy + pipeline card + stat tiles + caveat + build panel </div>
 </header>
 <section class="band" id="converter">   <!-- likewise results, benchmarks, decoder,
-  <div class="wrap band-grid">          encoder, interfaces, cleanroom, limits -->
+  <div class="wrap band-grid">          encoder, interfaces, provenance, limits -->
     <aside class="rail"> label + explanation + instruction </aside>
     <div class="body"> ... </div>
   </div>
@@ -174,7 +173,7 @@ elements extending past `innerWidth`.
 ## 4. Information architecture
 
 Page order: hero → converter → results → benchmarks → decoder → encoder → interfaces →
-cleanroom → limits → footer.
+provenance → limits → footer.
 
 ### 4.1 Hero
 
@@ -432,10 +431,10 @@ cleanroom → limits → footer.
 - **Acceptance:** all three tabs render and switch with keyboard (Enter/Space) and pointer;
   codec exports exist only in `codec.wasm`, never in the page script.
 
-### 4.8 Cleanroom / provenance
+### 4.8 Provenance
 
-- **Label:** `CLEANROOM`
-- **Rail copy (exact):** `an independent Blood implementation of JPEG XL. it follows ISO/IEC 18181 and the Rust decoder jxl-rs (BSD-3-Clause). source viewing is allowed; libjxl v0.13.0 is the black-box output oracle.`
+- **Label:** `PROVENANCE`
+- **Rail copy (exact):** `a Blood implementation of JPEG XL (ISO/IEC 18181), drawing on jxl-rs, libjxl, libjxl-tiny and jxltran. implemented in Blood 0.0.22.`
 - **Facts (exact):**
   - `ISO/IEC 18181-1:2024 — core coding system`
   - `ISO/IEC 18181-2:2026 — file format`
@@ -1120,11 +1119,11 @@ verified in a real browser, not only by a DOM mock.
       requests (`index.html`, `style.css`, `site.js`, `vendor/van-1.5.2.js` initially; no
       `codec.wasm` before the first conversion).
 - [ ] B3. Sections appear in this order: hero, converter, results, benchmarks, decoder,
-      encoder, interfaces, cleanroom, limits, footer.
+      encoder, interfaces, provenance, limits, footer.
 - [ ] B4. At 1280×900, 900×1200 and 420×900: no horizontal overflow, no clipped/overlapping
       text; rails stack above bodies below 1000 px; all buttons and links are reachable.
 - [ ] B5. Keyboard-only navigation reaches every control with a visible focus ring; the
-      `Library`/`CLI`/`WASM` tabs switch with Enter/Space; all footer/cleanroom links open
+      `Library`/`CLI`/`WASM` tabs switch with Enter/Space; all footer/provenance links open
       their exact URLs.
 
 ### C. Converter behaviour (main thread UI + worker codec)
@@ -1179,9 +1178,8 @@ verified in a real browser, not only by a DOM mock.
       exact values and the pre-optimization caveat.
 - [ ] D2. VarDCT lossy encoding is explicitly marked not implemented; no copy claims it
       works; the encoder band says `lossless modular only`.
-- [ ] D3. Cleanroom band states ISO/IEC 18181, Blood 0.0.22, jxl-rs BSD-3-Clause, source
-      viewing is allowed, libjxl v0.13.0 as output oracle, and links to the five URLs in
-      4.8/4.10.
+- [ ] D3. Provenance band states ISO/IEC 18181, Blood 0.0.22, jxl-rs BSD-3-Clause, libjxl
+      v0.13.0 as output oracle, and links to the five URLs in 4.8/4.10.
 - [ ] D4. No text, code, CSS, font or asset is copied from `https://blood-lang.org`; the
       UI is HTML + CSS + VanJS 1.5.2, using only the palette in 3.1 and local vendored JS.
 
@@ -1221,8 +1219,8 @@ Decisions (resolved by the parent, 2026-12-24):
 5. The showcase UI is plain HTML/CSS/JS with the vendored single-file VanJS 1.5.2 library
    (MIT, no transpiler); the obsolete Blood-native canvas UI (`site/ui`, `site.ui`,
    `surface.wasm`, `ui.web`, `ui.wgsl`, host JS patches) is removed.
-6. Source viewing is allowed, so the “cleanroom” wording now says the project is an
-   independent Blood implementation that follows ISO/IEC 18181 and jxl-rs, with libjxl
-   v0.13.0 `djxl` as the black-box output oracle.
+6. Provenance wording: the project is a Blood implementation of JPEG XL (ISO/IEC 18181)
+   drawing on jxl-rs, libjxl, libjxl-tiny and jxltran, with libjxl v0.13.0 `djxl` as the
+   output oracle.
 7. Tests that use Blood services use crip v0.6.0 fault injection (`site/site_crip_tests.blood`)
    in addition to the static asset tests.

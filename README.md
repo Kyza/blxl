@@ -38,7 +38,7 @@ blood run site.main                    # writes the showcase site to site/dist
 
 In progress / next (see `docs/CHECKLIST.md` for the full deliverable list):
 
-- **libjxl-tiny-style VarDCT encoder**: cleanroom Blood implementation of the simple
+- **libjxl-tiny-style VarDCT encoder**: Blood implementation of the simple
   photographic encoder (PFM linear-sRGB input, no alpha; DCT8/8×16/16×8, gradient DC predictor,
   default block context model, ANS), exposed as a `cjxl_tiny` drop-in binary and inside `blxl`,
   with speed and peak-memory benchmarks against the reference `cjxl_tiny`.
@@ -349,7 +349,7 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 `site/main.blood` (package `site`) copies `index.html`, `style.css`, `site.js`,
 `codec-worker.js`, the vendored VanJS module and `codec.wasm` into a cleanly recreated
 `site/dist`, plus the four sample `.jxl` files and `.nojekyll`. The page keeps every spec
-section (hero, converter, results, benchmarks, decoder, encoder, interfaces, cleanroom, limits,
+section (hero, converter, results, benchmarks, decoder, encoder, interfaces, provenance, limits,
 footer), converting in the Web Worker and never blocking the UI thread.
 
 `.github/workflows/site.yml` rebuilds the site on pushes to `trunk` (paths under `site/`,
