@@ -1,23 +1,23 @@
 # Building and deploying the showcase site
 
-The showcase site is a Blood native UI app: the page is drawn with `pkg/ui` widgets in
-`site/ui/app.blood`, compiled to `wasm32-unknown-unknown` and hosted by the `pkg/ui/web`
-browser JS host (`ui.web.Surface`). The JPEG XL converter runs in a Web Worker
-(`codec-worker.js`) over a separate `codec.wasm` built from `jxl_wasm/`; no codec work runs
-on the UI thread. `site/main.blood` is the Blood generator that copies the wasm files, the
-browser host, the shaders, the worker, the glue and the bundled samples into `site/dist/`.
-The normative site specification is [SITE_SPEC.md](SITE_SPEC.md).
+The showcase site is a plain HTML/CSS/JS page driven by the vendored single-file **VanJS
+1.5.2** library (`site/vendor/van-1.5.2.js`, MIT, no transpiler, no npm install). The
+JPEG XL converter runs in a Web Worker (`site/codec-worker.js`) over a separate
+`codec.wasm` built from `jxl_wasm/`; no codec work runs on the UI thread. There is no UI
+wasm and no canvas-based UI. `site/main.blood` is the Blood generator that copies the
+static assets, the vendored library, the worker, the codec wasm and the bundled samples
+into `site/dist/`. The normative site specification is [SITE_SPEC.md](SITE_SPEC.md).
 
 ## Package layout
 
 | Path | Role |
 |---|---|
-| `site/` (package `site`) | Pure `Model` + text helpers (`model.blood`), tests (`site_tests.blood`), generator (`main.blood`, entry `site.main`) |
-| `site/ui/` (package `site.ui`) | Blood native UI page (`app.blood`) and wasm exports (`frame.blood`) over `pkg/ui` + `ui.web` |
+| `site/` (package `site`) | Generator (`main.blood`, entry `site.main`), static page (`index.html`, `style.css`, `site.js`), worker (`codec-worker.js`), vendored VanJS (`vendor/van-1.5.2.js`, `vendor/LICENSE`), Blood tests (`site_tests.blood`, `site_crip_tests.blood`) |
+| `site/dist/` | Generated site (not committed) |
 
-`site` does not depend on `pkg/ui`, so `blood test` and `blood run site.main` work on Linux
-without the external-`pkg/ui` `BLOOD_CC` workaround; the wasm UI lives in `site/ui`
-(the split allowed by SITE_SPEC.md section 6.3).
+The package has no `ui` or `ui.web` dependency, so `blood test` and `blood run site.main`
+need no external `pkg/ui` build workaround. `site/package.blood` adds crip v0.6.0 as a
+`test_deps` dependency for fault-injection tests.
 
 ## Build locally
 
@@ -26,45 +26,54 @@ From the workspace root:
 ```sh
 export BLOOD_WASM_LD="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/wasm-ld"
 blood build jxl_wasm.root --target wasm32-unknown-unknown --emit cdylib -o ./bin/codec.wasm
-blood build site.ui --target wasm32-unknown-unknown --emit cdylib -o ./bin/surface.wasm
-blood run site.main -- --wasm ./bin/surface.wasm --codec ./bin/codec.wasm --out site/dist
+blood run site.main -- --codec ./bin/codec.wasm --out site/dist
 ```
 
-`blood run site.main` with no arguments uses the same defaults (`bin/surface.wasm`,
-`bin/codec.wasm`, `site/dist`). It writes `site/dist/` with:
+`blood run site.main` with no arguments uses the same defaults (`bin/codec.wasm`,
+`site/dist`). It writes `site/dist/` with:
 
-- `index.html` — minimal bootstrap (`#surface` with `#back`, `#labels`, `#access`, hidden
-  `<input id="file" type="file" accept=".jxl,.png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp">`,
-  preview canvas `#preview`, hidden download anchor `#download`)
-- `surface.wasm` — the Blood UI app (`site.ui`)
-- `codec.wasm` — the JPEG XL codec (`jxl_wasm`, exports `blxl_decode` / `blxl_encode`)
-- `codec-worker.js` — module Web Worker that loads `codec.wasm`, decodes `.jxl` files with
-  `blxl_decode`, browser-decodes PNG/JPEG/WebP with `createImageBitmap` + `OffscreenCanvas`
-  and encodes with `blxl_encode`, and reports the codec-only `elapsedMs`
-- `site.js` — glue: file picker / drag-and-drop, worker requests, preview canvas,
-  download blob, bundled samples, copy commands, and the `site_set_result` /
-  `site_take_action` bridge into the Blood UI model
-- `host.js`, `window.js`, `render.js`, `editor.js`, `trap.js`, `abi.js` — copied from the
-  fetched `ui.web` package under `.blood/pkgs/` (the generator finds it by reading each
-  `package.blood` for `name: "ui.web"`); `host.js`/`window.js` get small documented patches
-  so `site.js` can reach the wasm instance and request a repaint
-- `ui.wgsl` — the `ui` shader include (`linux/shaders.wgsl.inc`)
+- `index.html` — HTML shell with `<div id="app">`, the stylesheet link, the module script
+  and the hidden `<input id="file" type="file"
+  accept=".jxl,.png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp">`
+- `style.css` — Blood-style dark theme (`#111113` bg, `#18181b` surface, `#27272a`
+  border, `#f4f4f5` text, `#a1a1aa` muted, `#71717a` subtle, `#dc2626` accent),
+  responsive layout and all component styles
+- `site.js` — the VanJS app and main-thread glue: builds the DOM, handles the file picker,
+  drag-and-drop, sample buttons, copy button and tabs, posts file bytes to the worker,
+  turns returned samples/RGBA pixels into a PNG preview `<img>`/download blob, and updates
+  the status and stats
+- `codec-worker.js` — module Web Worker that lazily loads `codec.wasm`, decodes `.jxl`
+  files with `blxl_decode`, browser-decodes PNG/JPEG/WebP with `createImageBitmap` +
+  `OffscreenCanvas` and encodes with `blxl_encode`, and reports the codec-only `elapsedMs`
+- `vendor/van-1.5.2.js` — vendored VanJS 1.5.2 (4,864 B, single ES module, zero
+  dependencies)
+- `vendor/LICENSE` — VanJS MIT license
+- `codec.wasm` — the JPEG XL codec from `jxl_wasm` (exports `blxl_decode` / `blxl_encode`)
 - `samples/` — `gradient_lossless.jxl` (159 B), `gradient_lossy.jxl` (458 B),
   `orientation2_flip_horizontal.jxl` (52 B), `has_permutation.jxl` (2295 B), copied from
   `testdata/`
 - `.nojekyll`
 
-Measured sizes (current build, `surface.wasm` 904,517 B, `codec.wasm` 604,079 B):
-initial `index.html` + `site.js` + copied UI JS + `ui.wgsl` is **171,907 B (167.9 KiB)**,
-above the 150 KiB initial-load budget in SITE_SPEC.md §8. The overage comes from the copied
-`pkg/ui/web` browser host (`abi.js`, `trap.js`, `host.js`, `window.js`, `render.js`,
-`editor.js` = 122,845 B) plus `ui.wgsl` (34,210 B); these files cannot be trimmed without
-patching the upstream host. `surface.wasm` is 904,517 B (≤ 1 MiB) and `codec.wasm` is
-604,079 B (≤ 800 KiB).
+Measured sizes (current build; `codec.wasm` is built from the current `jxl_wasm`):
 
-Generator options: `blood run site.main -- --out DIR --wasm FILE --codec FILE`
-(defaults: `site/dist`, `bin/surface.wasm`, `bin/codec.wasm`). The generator fails loudly if a
-fetched host file, shader, sample, wasm or source file is missing.
+| File | Bytes | Notes |
+|---|---:|---|
+| `index.html` | 561 | initial load |
+| `style.css` | 17,886 | initial load |
+| `site.js` | 38,674 | initial load |
+| `vendor/van-1.5.2.js` | 4,864 | initial load |
+| `codec-worker.js` | 7,942 | loaded only when a conversion starts |
+| `codec.wasm` | 1,131,005 | loaded lazily by the worker on first conversion |
+
+Initial page load (`index.html` + `style.css` + `site.js` + `vendor/van-1.5.2.js`) is
+**61,985 B (60.5 KiB)**, well under the 150 KiB initial-load budget in SITE_SPEC.md §8.
+`codec.wasm` is 1,131,005 B (~1.08 MiB), above the earlier 604,079 B / 800 KiB budget from
+the old build; it is loaded lazily inside the worker and is not part of the initial page.
+No `surface.wasm` is built or shipped.
+
+Generator options: `blood run site.main -- --out DIR --codec FILE` (defaults: `site/dist`,
+`bin/codec.wasm`). The generator clears the output directory and fails loudly (exit 1 with
+an `error: ...` stderr line) if a source asset, sample, wasm or write fails.
 
 ## Verify locally
 
@@ -72,18 +81,18 @@ Serve `site/dist` with any static file server, e.g.:
 
 ```sh
 cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
+# open http://127.0.0.1:8765
 ```
 
-The page draws the whole showcase with Blood UI (`ui.Theme.dark()`, `ui.tokens`, `ui.kit`)
-and runs the converter:
+The converter works as follows:
 
 - `.jxl` input → file bytes are transferred to the codec worker → `blxl_decode` → decoded
-  pixels are drawn to the preview canvas and downloadable as PNG.
+  samples become a PNG preview `<img>` and a downloadable PNG.
 - PNG/JPEG/WebP input → the worker browser-decodes the image and transfers RGBA pixels to
-  `blxl_encode` → lossless `.jxl` download.
+  `blxl_encode` → lossless `.jxl` download and an RGBA preview.
 - There is no size limit in the converter: it accepts any image the browser can decode and
-  the wasm memory can hold (this is a test to see how far the codec can be pushed). The
-  only bound is available browser/wasm memory.
+  the wasm memory can hold (this is a test to see how far the codec can be pushed). The only
+  bound is available browser/wasm memory.
 - `converting…` is shown while the worker runs; the reported `Time` measures only the final
   wasm `blxl_decode` / `blxl_encode` call inside the worker (excluding file read, transfer,
   image decode, memory copies, canvas, PNG encoding, Blob/URL and UI work).
@@ -92,9 +101,19 @@ The wasm ABI is documented at the top of `jxl_wasm/main.blood`.
 
 ## Tests
 
-`site/site_tests.blood` covers the pure model and text helpers (`format_bytes`, `format_ms`,
-`output_name`, status strings, `apply_result`). Run with `blood test` (or
-`blood test site/site_tests.blood`).
+`site/site_tests.blood` checks the static assets: the HTML shell, Blood palette, VanJS usage,
+worker-only codec calls, timing placement, absence of size-limit strings, the vendored
+library and the generator's file contract. `site/site_crip_tests.blood` uses crip v0.6.0 to
+fault-inject the generator over `std.sys.MemFs` (`Foe.Fs` and `Foe.Stdio`), asserting no
+trap, correct outputs on success and a clean error code on failure. crip runs on the native
+engine (default, not `--engine vm` / `--fuzz`).
+
+Run the full suite with:
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test
+# ok listed=0 picked=346 executed=346 passed=346 failed=0 skipped=0 refused=0
+```
 
 ## GitHub Actions: automatic rebuild and Pages deploy
 
@@ -105,10 +124,8 @@ The wasm ABI is documented at the top of `jxl_wasm/main.blood`.
   `workflow_dispatch`.
 - **build job:** installs Blood 0.0.22 with `tools/install/install.sh --version 0.0.22`,
   installs `clang` + `lld`, sets `BLOOD_WASM_LD=/usr/bin/wasm-ld`, builds
-  `./bin/codec.wasm` (`blood build jxl_wasm.root ...`) and `./bin/surface.wasm`
-  (`blood build site.ui ...`), runs
-  `blood run site.main -- --wasm ./bin/surface.wasm --codec ./bin/codec.wasm --out site/dist`,
-  then uploads:
+  `./bin/codec.wasm` (`blood build jxl_wasm.root ...`), runs
+  `blood run site.main -- --codec ./bin/codec.wasm --out site/dist`, then uploads:
   - the `site-dist` artifact (`actions/upload-artifact@v4`) containing the rebuilt
     `site/dist/` — available even when Pages is not enabled;
   - the GitHub Pages artifact (`actions/upload-pages-artifact@v3`) for `site/dist`.

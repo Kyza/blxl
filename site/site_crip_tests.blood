@@ -1,144 +1,116 @@
 namespace site
 
-// Fault injection over the site generator's service boundaries: it reads its sources and
-// writes the generated site through std.sys.Fs and reports through std.sys.Stdio. Every attack
-// must end in a clean Option/bool/status and never trap or claim success for a wrong file.
+// Fault-injection tests for the site generator's Blood service use, using crip
+// (https://github.com/drj613/crip). The generator is run over std.sys.MemFs with every
+// source and sample file preloaded, and attacked through the Fs and Stdio rivals.
+//
+// Rules checked:
+// - the generator never traps (crip fails the test if it does);
+// - a generator success (0) means every output file is present with the exact bytes and
+//   stale output files were cleared;
+// - a generator failure (1) is a clean error code (and prints an error when Stdio is not
+//   itself under attack);
+// - anything else is a failure.
 
-@derive(Copy, crip.FsRival, crip.EnvRival, crip.StdioRival) priv struct Foe {}
+@derive(Copy, crip.FsRival, crip.StdioRival)
+priv struct Foe {}
 
-priv fn setup_file(path: str, text: str) needs { std.sys.Fs } {
+const EXPECTED: [(str, str); 15] = [
+    ("site/dist/index.html", "INDEX"),
+    ("site/dist/style.css", "STYLE"),
+    ("site/dist/site.js", "SITE_JS"),
+    ("site/dist/codec-worker.js", "WORKER_JS"),
+    ("site/dist/vendor/van-1.5.2.js", "VAN_JS"),
+    ("site/dist/vendor/LICENSE", "VAN_LICENSE"),
+    ("site/dist/.nojekyll", ""),
+    ("site/dist/codec.wasm", "CODEC"),
+    ("site/dist/samples/gradient_lossless.jxl", "SAMPLE0"),
+    ("site/dist/samples/gradient_lossy.jxl", "SAMPLE1"),
+    ("site/dist/samples/orientation2_flip_horizontal.jxl", "SAMPLE2"),
+    ("site/dist/samples/has_permutation.jxl", "SAMPLE3"),
+    ("testdata/gradient_lossless.jxl", "SAMPLE0"),
+    ("testdata/gradient_lossy.jxl", "SAMPLE1"),
+    ("testdata/jxl-rs/orientation2_flip_horizontal.jxl", "SAMPLE2"),
+]
+
+priv fn seed(path: str, text: str) needs { std.sys.Fs } {
     std.sys.Fs.write(path, std.bytes.of_str(text)) ?? ()
 }
 
-// ---- read_text ----
+priv fn seed_site() needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("site/vendor") ?? ()
+    std.sys.Fs.make_dir_all("testdata/jxl-rs") ?? ()
+    std.sys.Fs.make_dir_all("site/dist") ?? ()
+    std.sys.Fs.make_dir_all("bin") ?? ()
+    seed("site/dist/stale.txt", "STALE")
+    seed("site/index.html", "INDEX")
+    seed("site/style.css", "STYLE")
+    seed("site/site.js", "SITE_JS")
+    seed("site/codec-worker.js", "WORKER_JS")
+    seed("site/vendor/van-1.5.2.js", "VAN_JS")
+    seed("site/vendor/LICENSE", "VAN_LICENSE")
+    seed("bin/codec.wasm", "CODEC")
+    seed("testdata/gradient_lossless.jxl", "SAMPLE0")
+    seed("testdata/gradient_lossy.jxl", "SAMPLE1")
+    seed("testdata/jxl-rs/orientation2_flip_horizontal.jxl", "SAMPLE2")
+    seed("testdata/jxl-rs/has_permutation.jxl", "SAMPLE3")
+}
 
-priv fn read_scene() -> Option<str> needs { crip.Plot, std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl } {
-    let got: Option<str> = read_text("/src/index.html")
-    let err1: str = std.sys.Stdio.Capture.stderr_text() ?? ""
-    std.sys.Stdio.Capture.clear_stderr()
-    let missing: Option<str> = read_text("/src/missing.html")
-    let err2: str = std.sys.Stdio.Capture.stderr_text() ?? ""
-    crip.Plot.restart()
-    let attacked: bool = crip.Plot.plan() != "no attack"
-    crip.Plot.truce()
-    if crip.Plot.crashed() { return .None }
-    if got is .Some(text) {
-        if text != "hello" { return .Some("read_text returned \"${text}\"") }
-    } else {
-        if !attacked { return .Some("untouched read_text returned None") }
-        if err1.len() == 0 { return .Some("read_text failed quietly") }
+priv fn push_args() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.push_arg("site.main")
+    std.sys.Env.Test.push_arg("--out")
+    std.sys.Env.Test.push_arg("site/dist")
+    std.sys.Env.Test.push_arg("--codec")
+    std.sys.Env.Test.push_arg("bin/codec.wasm")
+}
+
+priv fn check_outputs(rc: u8) -> Option<str> needs { std.sys.Fs } {
+    if rc != 0 && rc != 1 { return .Some("unexpected exit code ${rc}") }
+    if rc == 0 {
+        if std.sys.Fs.exists("site/dist/stale.txt") ?? false {
+            return .Some("a stale output file survived a successful run")
+        }
+        for (path, want) in EXPECTED {
+            let got: str = std.sys.Fs.read_text(path) ?? ""
+            if got != want { return .Some("wrong or missing output ${path}") }
+        }
     }
-    if missing is .Some(_) { return .Some("read_text read a missing file") }
-    if err2.len() == 0 { return .Some("read_text on a missing path failed quietly") }
     .None
 }
 
-test "a fault at read_text never traps and failures are reported" {
+test "site generator survives filesystem faults over memfs" {
     provide { crip.Plot.Live } {
-        let report = crip.assault("read_text", .{ max_runs: 400 }) {
-            provide { std.sys.MemFs, std.sys.Stdio.Capture } {
-                std.sys.Fs.make_dir_all("/src") ?? ()
-                setup_file("/src/index.html", "hello")
+        crip.assault("site generator fs faults", .{}) {
+            provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+                push_args()
+                seed_site()
                 provide { Foe.Fs } {
-                    read_scene()
-                }
-            }
-        }
-        report.assert_survived()
-    }
-}
-
-// ---- write_text ----
-
-priv fn write_scene() -> Option<str> needs { crip.Plot, std.sys.Fs, std.sys.Stdio } {
-    let ok: bool = write_text("/out", "index.html", "hello")
-    crip.Plot.restart()
-    let attacked: bool = crip.Plot.plan() != "no attack"
-    crip.Plot.truce()
-    if crip.Plot.crashed() { return .None }
-    let exists: bool = std.sys.Fs.exists("/out/index.html") ?? false
-    let text: str = if exists { std.sys.Fs.read_text("/out/index.html") ?? "" } else { "" }
-    if ok {
-        if !exists || text != "hello" { return .Some("write_text said ok but the file is \"${text}\"") }
-        .None
-    } else if !attacked {
-        .Some("untouched write_text returned false")
-    } else if exists && text != "hello" {
-        .Some("a failed write_text left \"${text}\"")
-    } else {
-        .None
-    }
-}
-
-test "a fault at write_text never claims success for a wrong file" {
-    provide { crip.Plot.Live } {
-        let report = crip.assault("write_text", .{ max_runs: 400 }) {
-            provide { std.sys.MemFs, std.sys.Stdio.Capture } {
-                std.sys.Fs.make_dir_all("/out") ?? ()
-                provide { Foe.Fs, Foe.Stdio } {
-                    write_scene()
-                }
-            }
-        }
-        report.assert_survived()
-    }
-}
-
-// ---- find_pkg_dir ----
-
-priv fn pkg_scene() -> Option<str> needs { crip.Plot, std.sys.Fs } {
-    let found: Option<str> = find_pkg_dir("ui.web")
-    let missing: Option<str> = find_pkg_dir("nope")
-    crip.Plot.restart()
-    let attacked: bool = crip.Plot.plan() != "no attack"
-    crip.Plot.truce()
-    if crip.Plot.crashed() { return .None }
-    if found is .Some(dir) {
-        if dir != ".blood/pkgs/abc" { return .Some("find_pkg_dir returned ${dir}") }
-    } else if !attacked {
-        return .Some("untouched find_pkg_dir returned None")
-    }
-    if missing is .Some(_) { return .Some("find_pkg_dir found a missing package") }
-    .None
-}
-
-test "a fault at find_pkg_dir never finds the wrong package" {
-    provide { crip.Plot.Live } {
-        let report = crip.assault("find_pkg_dir", .{ max_runs: 600 }) {
-            provide { std.sys.MemFs } {
-                std.sys.Fs.make_dir_all(".blood/pkgs/abc") ?? ()
-                std.sys.Fs.make_dir_all(".blood/pkgs/def") ?? ()
-                setup_file(".blood/pkgs/abc/package.blood", "Package {\n    name: \"ui.web\"\n}\n")
-                setup_file(".blood/pkgs/def/package.blood", "Package {\n    name: \"ui\"\n}\n")
-                provide { Foe.Fs } {
-                    pkg_scene()
-                }
-            }
-        }
-        report.assert_survived()
-    }
-}
-
-// ---- site.main failure path ----
-
-test "a fault at site.main without its sources returns an error and never traps" {
-    provide { crip.Plot.Live } {
-        let report = crip.assault("site.main", .{ max_runs: 400 }) {
-            provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
-                provide { Foe.Fs, Foe.Stdio, Foe.Env } {
-                    let rc: u8 = main()
-                    crip.Plot.restart()
+                    let rc: u8 = site.main()
                     crip.Plot.truce()
-                    if crip.Plot.crashed() {
-                        .None
-                    } else if rc != 1 {
-                        .Some("site.main returned ${rc} without its sources")
+                    let err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+                    if rc == 1 && err.is_empty() {
+                        .Some("generator returned 1 without printing an error")
                     } else {
-                        .None
+                        check_outputs(rc)
                     }
                 }
             }
-        }
-        report.assert_survived()
+        }.assert_survived()
+    }
+}
+
+test "site generator survives stdio faults over memfs" {
+    provide { crip.Plot.Live } {
+        crip.assault("site generator stdio faults", .{}) {
+            provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+                push_args()
+                seed_site()
+                provide { Foe.Stdio } {
+                    let rc: u8 = site.main()
+                    crip.Plot.truce()
+                    check_outputs(rc)
+                }
+            }
+        }.assert_survived()
     }
 }

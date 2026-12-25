@@ -1,119 +1,132 @@
 namespace site
 
-// Tests for the pure helpers and model update of the showcase site.
+// Tests for the static showcase assets and the Blood site generator.
+// The codec itself is covered by the jxl/jxl_wasm suites; these tests guard the page,
+// the worker boundary and the generated file set contract.
 
-test "output_name swaps the last extension" {
-    assert output_name("photo.jxl", true) == "photo.png"
-    assert output_name("photo.png", false) == "photo.jxl"
-    assert output_name("archive.tar.gz", false) == "archive.tar.jxl"
-    assert output_name("noext", false) == "noext.jxl"
-    assert output_name("noext", true) == "noext.png"
-    assert output_name(".jxl", true) == ".png"
+priv fn read_asset(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    try { std.sys.Fs.read_text(path)? } catch { e => {
+        std.sys.Stdio.eprintln("error: cannot read ${path}")
+        fail e
+    } }
 }
 
-test "format_bytes prints B, KB and MB" {
-    assert format_bytes(0u64) == "0 B"
-    assert format_bytes(512u64) == "512 B"
-    assert format_bytes(1023u64) == "1023 B"
-    assert format_bytes(1024u64) == "1.0 KB"
-    assert format_bytes(1536u64) == "1.5 KB"
-    assert format_bytes(102400u64) == "100.0 KB"
-    assert format_bytes(1048576u64) == "1.00 MB"
-    assert format_bytes(1572864u64) == "1.50 MB"
-    assert format_bytes(1101004u64) == "1.05 MB"
-}
-
-test "format_ms prints one decimal" {
-    assert format_ms(0u64) == "0.0 ms"
-    assert format_ms(123u64) == "12.3 ms"
-    assert format_ms(1005u64) == "100.5 ms"
-}
-
-test "status text derives from dimensions" {
-    assert status_decoded(640u64, 480u64, 3u64) == "decoded 640 × 480 (3 channels)"
-    assert status_encoded(64u64, 48u64) == "encoded 64 × 48 lossless"
-}
-
-test "bytes_to_text reads UTF-8 file names" {
-    let bytes: Vec<u8> = std.bytes.of_str("café.jxl")
-    assert bytes_to_text(bytes.view_of()) == "café.jxl"
-}
-
-test "apply_result stores a decoded result" {
-    let m = Model {}
-    apply_result(mut m, KIND_DECODED, 640u32, 480u32, 3u32, "photo.jxl", 1000u64, 5000u64, 123u64, "")
-    assert m.has_result
-    assert !m.status_error
-    assert m.kind == KIND_DECODED
-    assert m.status_text == "decoded 640 × 480 (3 channels)"
-    assert m.file_name == "photo.jxl"
-    assert m.output_name == "photo.png"
-    assert m.input_len == 1000u64
-    assert m.output_len == 5000u64
-    assert m.elapsed_tenths_ms == 123u64
-}
-
-test "apply_result stores an encoded result" {
-    let m = Model {}
-    apply_result(mut m, KIND_ENCODED, 64u32, 48u32, 4u32, "photo.png", 2048u64, 512u64, 7u64, "")
-    assert m.has_result
-    assert !m.status_error
-    assert m.kind == KIND_ENCODED
-    assert m.status_text == "encoded 64 × 48 lossless"
-    assert m.output_name == "photo.jxl"
-}
-
-test "apply_result shows converting and clears a previous result" {
-    let m = Model {}
-    apply_result(mut m, KIND_DECODED, 640u32, 480u32, 3u32, "photo.jxl", 1000u64, 5000u64, 123u64, "")
-    apply_result(mut m, KIND_WORKING, 0u32, 0u32, 0u32, "", 0u64, 0u64, 0u64, "")
-    assert m.status_text == "converting…"
-    assert !m.status_error
-    assert !m.has_result
-    assert m.file_name == ""
-    assert m.output_name == ""
-}
-
-test "apply_result records an error and clears the result" {
-    let m = Model {}
-    apply_result(mut m, KIND_DECODED, 640u32, 480u32, 3u32, "photo.jxl", 1000u64, 5000u64, 123u64, "")
-    apply_result(mut m, KIND_ERROR, 0u32, 0u32, 0u32, "", 0u64, 0u64, 0u64, "the decoder could not read this jpeg xl file")
-    assert m.status_error
-    assert !m.has_result
-    assert m.status_text == "the decoder could not read this jpeg xl file"
-    assert m.file_name == ""
-    assert m.output_name == ""
-    assert m.input_len == 0u64
-    assert m.output_len == 0u64
-    assert m.elapsed_tenths_ms == 0u64
-}
-
-test "apply_result falls back for an empty error message" {
-    let m = Model {}
-    apply_result(mut m, KIND_ERROR, 0u32, 0u32, 0u32, "", 0u64, 0u64, 0u64, "")
-    assert m.status_error
-    assert m.status_text == "conversion failed"
-}
-
-test "apply_result handles a single-pixel result" {
-    let m = Model {}
-    apply_result(mut m, KIND_DECODED, 1u32, 1u32, 1u32, "a.jxl", 1u64, 1u64, 0u64, "")
-    assert m.status_text == "decoded 1 × 1 (1 channels)"
-    assert m.output_name == "a.png"
-}
-
-test "render.js patches apply to the fetched ui.web host" {
+test "site shell loads the vendored VanJS module" {
     provide { std.sys.Host } {
-        let dir: str = find_pkg_dir("ui.web") ?? ""
-        assert dir.len() > 0
-        let text: str = read_text(std.path.join(dir, "js/render.js")) ?? ""
-        let step1: str = patch_once(text, RENDER_ADAPTER_FROM, RENDER_ADAPTER_TO) ?? ""
-        let step2: str = patch_once(step1, RENDER_FALLBACK_FROM, RENDER_FALLBACK_TO) ?? ""
-        let step3: str = patch_once(step2, RENDER_RETURN_FROM, RENDER_RETURN_TO) ?? ""
-        assert step3.contains("requestAdapter({ powerPreference: 'low-power' })")
-        assert step3.contains("addEventListener?.('uncapturederror'")
-        assert step3.contains("switchTo2d")
-        assert step3.contains("function renderer2d(back, overlay) {")
-        assert step3.contains("return renderer2d(back, overlay)")
+        let html: str = read_asset("site/index.html")?
+        assert html.contains("id=\"app\"")
+        assert html.contains("href=\"./style.css\"")
+        assert html.contains("src=\"./site.js\"")
+        assert html.contains("id=\"file\"")
+        assert html.contains("accept=\".jxl,.png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp\"")
+        assert !html.contains("canvas")
+        assert !html.contains("surface.wasm")
+        assert !html.contains("host.js")
+    }
+}
+
+test "stylesheet uses the Blood dark palette and not Catppuccin" {
+    provide { std.sys.Host } {
+        let css: str = read_asset("site/style.css")?
+        assert css.contains("--bg: #111113")
+        assert css.contains("--surface: #18181b")
+        assert css.contains("--border: #27272a")
+        assert css.contains("--text: #f4f4f5")
+        assert css.contains("--muted: #a1a1aa")
+        assert css.contains("--subtle: #71717a")
+        assert css.contains("--accent: #dc2626")
+        assert !css.contains("#1e1e2e")
+        assert !css.contains("#181825")
+        assert !css.contains("#f38ba8")
+        assert css.contains("border: 1px dashed")
+        assert css.contains("@media (max-width: 999px)")
+        assert css.contains("@media (max-width: 520px)")
+    }
+}
+
+test "page uses VanJS state and keeps codec calls in the worker" {
+    provide { std.sys.Host } {
+        let js: str = read_asset("site/site.js")?
+        assert js.contains("import van from './vendor/van-1.5.2.js'")
+        assert js.contains("van.tags")
+        assert js.contains("state(")
+        assert js.contains("derive(")
+        assert js.contains("new Worker('./codec-worker.js', { type: 'module' })")
+        assert js.contains(".postMessage(job, transfer)")
+        assert js.contains("'waiting for a file'")
+        assert js.contains("'converting…'")
+        assert js.contains("'conversion failed'")
+        assert js.contains("'the codec failed to load'")
+        assert js.contains("Image preview")
+        assert js.contains("choose a file to preview it here.")
+        assert js.contains("id: 'preview'")
+        assert js.contains("samples/")
+        assert !js.contains("blxl_decode")
+        assert !js.contains("blxl_encode")
+        assert !js.contains("surface.wasm")
+        assert !js.contains("host.js")
+        assert !js.contains("setInterval")
+        assert !js.contains("requestAnimationFrame")
+        assert !js.contains("too large")
+    }
+}
+
+test "codec worker measures around the codec call and sets no size limits" {
+    provide { std.sys.Host } {
+        let w: str = read_asset("site/codec-worker.js")?
+        assert w.contains("let t0 = performance.now()\n  let rc = ex.blxl_decode(inPtr, inLen, outPtr, outSize) >>> 0\n  let t1 = performance.now()")
+        assert w.contains("t0 = performance.now()\n    rc = ex.blxl_decode(inPtr, inLen, outPtr, outSize) >>> 0\n    t1 = performance.now()")
+        assert w.contains("let t0 = performance.now()\n  let rc = ex.blxl_encode(inPtr, inSize, outPtr, outSize) >>> 0\n  let t1 = performance.now()")
+        assert w.contains("t0 = performance.now()\n    rc = ex.blxl_encode(inPtr, inSize, outPtr, outSize) >>> 0\n    t1 = performance.now()")
+        assert w.contains("createImageBitmap")
+        assert w.contains("OffscreenCanvas")
+        assert w.contains("'the decoder could not read this jpeg xl file'")
+        assert w.contains("'the encoder could not encode this image'")
+        assert w.contains("'the browser could not decode this image'")
+        assert w.contains("'the codec failed to load'")
+        assert w.contains("'conversion failed'")
+        assert !w.contains("1024")
+        assert !w.contains("too large")
+        assert !w.contains("surface.wasm")
+    }
+}
+
+test "vendored VanJS is the single-file MIT ES module" {
+    provide { std.sys.Host } {
+        let van_js: str = read_asset("site/vendor/van-1.5.2.js")?
+        assert van_js.contains("export default {")
+        assert van_js.contains("tags:")
+        assert van_js.contains("state,")
+        assert van_js.contains("derive,")
+        assert !van_js.contains("import ")
+        let license: str = read_asset("site/vendor/LICENSE")?
+        assert license.contains("MIT License")
+        assert license.contains("VanJS")
+    }
+}
+
+test "generator copies the HTML, VanJS, worker and codec assets" {
+    provide { std.sys.Host } {
+        let main: str = read_asset("site/main.blood")?
+        assert main.contains("site/index.html")
+        assert main.contains("site/style.css")
+        assert main.contains("site/site.js")
+        assert main.contains("site/codec-worker.js")
+        assert main.contains("site/vendor/van-1.5.2.js")
+        assert main.contains("site/vendor/LICENSE")
+        assert main.contains("\"vendor\"")
+        assert main.contains("\"van-1.5.2.js\"")
+        assert main.contains("\"style.css\"")
+        assert main.contains("\"codec.wasm\"")
+        assert main.contains("\".nojekyll\"")
+        assert main.contains("samples")
+        assert main.contains("--out")
+        assert main.contains("--codec")
+        assert main.contains("site/dist")
+        assert main.contains("bin/codec.wasm")
+        assert !main.contains("surface.wasm")
+        assert !main.contains("ui.web")
+        assert !main.contains("find_pkg_dir")
+        assert !main.contains("patch_once")
     }
 }
