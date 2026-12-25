@@ -454,3 +454,324 @@ test "cjxl_run rejects alpha on the VarDCT path and expands grayscale" {
         assert gimg.width == 2 && gimg.height == 2 && gimg.channels == 3
     }
 }
+// ── Feature parity regression tests (G5, G7, G8, G22, G23, G24, G25, G26, G30) ─────────────
+
+/// Reads a file from the reference conformance checkout, or None when it is not present.
+priv fn read_reference_conformance(rel: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let path: str = "/home/kyza/Projects/.reference/conformance/testcases/${rel}"
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Reads a file from the optional fetched corpus, or None when it is not fetched.
+priv fn read_corpus(rel: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let path: str = testdata_path(std.path.join("corpus/jxl", rel))
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Builds an ISOBMFF box: 4-byte big-endian size, 4-char type, payload.
+priv fn test_box(ty: str, payload: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8 + payload.len())
+    b.push_u32_be((8 + payload.len()).to_u32())
+    b.push_str(ty)
+    b.push_bytes(payload)
+    b.into_vec()
+}
+
+/// Builds a container with the given boxes followed by a `jxlc` box holding `cs`.
+priv fn container_with(cs: [u8], boxes: Vec<Vec<u8>>) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sig: [u8; 12] = [0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a]
+    b.push_bytes(sig)
+    for bx in boxes { b.push_bytes(bx.view_of()) }
+    b.push_bytes(test_box("jxlc", cs).view_of())
+    b.into_vec()
+}
+
+test "djxl_run --norender_spotcolors skips spot colour rendering" {
+    let spot_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } { read_reference_conformance("spot/input.jxl") }
+    if spot_opt is .None {
+        let _ = dbg("skipping djxl spot colours test: reference conformance fixture not found")
+        return
+    }
+    let spot: Vec<u8> = spot_opt ?? Vec.new()
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Fs.write("/spot.jxl", spot) ?? ()
+        assert djxl_run(["--quiet", "--norender_spotcolors", "/spot.jxl", "/nospot.npy"]) == 0
+        assert djxl_run(["--quiet", "/spot.jxl", "/spot.npy"]) == 0
+        let nospot: Vec<u8> = std.sys.Fs.read("/nospot.npy") ?? Vec.new()
+        let with_spot: Vec<u8> = std.sys.Fs.read("/spot.npy") ?? Vec.new()
+        assert nospot.len() > 0
+        assert nospot.len() == with_spot.len()
+        let check: u64 = if nospot.len() < 1024 { nospot.len() } else { 1024 }
+        let differs: bool = false
+        for i in 0..check {
+            if nospot[i] != with_spot[i] { differs = true }
+        }
+        assert differs
+    }
+}
+
+test "djxl_run decompresses brob metadata and strips the Exif offset" {
+    let cs: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient_lossless.jxl")? }
+    // brob box: inner type "Exif" + Brotli stream of "EXIFDATA1234".
+    let brob_payload: [u8; 20] = [0x45, 0x78, 0x69, 0x66, 0x8b, 0x05, 0x80, 0x45, 0x58, 0x49, 0x46, 0x44, 0x41, 0x54, 0x41, 0x31, 0x32, 0x33, 0x34, 0x03]
+    // Exif box: 4-byte offset 0 followed by a TIFF header and extra data.
+    let exif_payload: [u8; 20] = [0, 0, 0, 0, 0x49, 0x49, 0x2a, 0x00, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        let boxes: Vec<Vec<u8>> = Vec.new()
+        boxes.push(test_box("brob", brob_payload))
+        std.sys.Fs.write("/brob.jxl", container_with(cs.view_of(), boxes)) ?? ()
+        assert djxl_run(["--quiet", "--output_format=exif", "/brob.jxl", "/brob.exif"]) == 0
+        let got: Vec<u8> = std.sys.Fs.read("/brob.exif") ?? Vec.new()
+        assert got.len() == 12
+        assert std.text.from_utf8_lossy(got.view_of()) == "EXIFDATA1234"
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Warning: invalid Exif length: 12")
+        std.sys.Stdio.Capture.clear_stderr()
+        let boxes2: Vec<Vec<u8>> = Vec.new()
+        boxes2.push(test_box("Exif", exif_payload))
+        std.sys.Fs.write("/exif.jxl", container_with(cs.view_of(), boxes2)) ?? ()
+        assert djxl_run(["--quiet", "--output_format=exif", "/exif.jxl", "/exif.bin"]) == 0
+        let got2: Vec<u8> = std.sys.Fs.read("/exif.bin") ?? Vec.new()
+        assert got2.len() == 16
+        let expected: [u8; 16] = [0x49, 0x49, 0x2a, 0x00, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        for i in 0..16u64 { assert got2[i] == expected[i] }
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == ""
+    }
+}
+
+test "strip_exif_offset validates the Exif offset and TIFF header" {
+    provide { std.sys.Stdio.Capture } {
+        let valid: Vec<u8> = [0u8, 0, 0, 0, 0x49, 0x49, 0x2a, 0x00, 0, 1, 2, 3, 4, 5, 6, 7]
+        let out: Vec<u8> = strip_exif_offset(valid)
+        assert out.len() == 12
+        assert out[0] == 0x49 && out[1] == 0x49 && out[2] == 0x2a && out[3] == 0x00
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == ""
+        std.sys.Stdio.Capture.clear_stderr()
+        // Non-zero offset and big-endian TIFF header.
+        let offset4: Vec<u8> = [0u8, 0, 0, 4, 0xde, 0xad, 0xbe, 0xef, 0x4d, 0x4d, 0x00, 0x2a, 0, 0, 0, 8, 0, 0, 0, 0]
+        let out4: Vec<u8> = strip_exif_offset(offset4)
+        assert out4.len() == 12
+        assert out4[0] == 0x4d && out4[1] == 0x4d && out4[2] == 0x00 && out4[3] == 0x2a
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == ""
+        std.sys.Stdio.Capture.clear_stderr()
+        let short: Vec<u8> = [1u8, 2, 3]
+        let out_short: Vec<u8> = strip_exif_offset(short)
+        assert out_short.len() == 3
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Warning: invalid Exif length: 3\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_offset: Vec<u8> = [0u8, 0, 0, 100, 0x49, 0x49, 0x2a, 0x00, 0, 1, 2, 3, 4, 5, 6, 7]
+        let out_bo: Vec<u8> = strip_exif_offset(bad_offset)
+        assert out_bo.len() == 16
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Warning: invalid Exif offset: 100\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_hdr: Vec<u8> = [0u8, 0, 0, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 6, 7]
+        let out_bh: Vec<u8> = strip_exif_offset(bad_hdr)
+        assert out_bh.len() == 16
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Warning: invalid TIFF header in Exif\n"
+    }
+}
+
+test "pfm_bytes_interleaved writes big-endian floats with scale 1.0" {
+    let data: [f32; 2] = [0.5f32, 0.25f32]
+    let bytes: Vec<u8> = pfm_bytes_interleaved(2, 1, 1, data)
+    let expected: [u8; 19] = [0x50, 0x66, 0x0a, 0x32, 0x20, 0x31, 0x0a, 0x31, 0x2e, 0x30, 0x0a, 0x3f, 0x00, 0x00, 0x00, 0x3e, 0x80, 0x00, 0x00]
+    assert bytes.len() == 19
+    for i in 0..19u64 { assert bytes[i] == expected[i] }
+    // Rows are stored bottom-up; 3-channel data is big-endian.
+    let rgb: [f32; 6] = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]
+    let pf: Vec<u8> = pfm_bytes_interleaved(1, 2, 3, rgb)
+    assert pf.len() == 11 + 24
+    let hdr: str = std.text.from_utf8_lossy(pf.view_of()[0..11])
+    assert hdr == "PF\n1 2\n1.0\n"
+    let expected_pixels: [u8; 24] = [
+        0x40, 0x80, 0x00, 0x00, 0x40, 0xa0, 0x00, 0x00, 0x40, 0xc0, 0x00, 0x00,
+        0x3f, 0x80, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x40, 0x40, 0x00, 0x00,
+    ]
+    for i in 0..24u64 { assert pf[11 + i] == expected_pixels[i] }
+    let jf: jxl.File = provide { std.sys.SystemFs } {
+        let cs: Vec<u8> = read_test("gradient_lossy.jxl")?
+        jxl.parse_jxl_file(cs.view_of())?
+    }
+    let img: jxl.DecodedImageF32 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { jxl.decode_codestream_f32(jf.codestream.view_of())? }
+    let cli: Vec<u8> = pfm_bytes_interleaved(img.width, img.height, 3, extract_channels(img, 3).view_of())
+    assert cli.len() == 13 + 64 * 48 * 3 * 4
+    assert std.text.from_utf8_lossy(cli.view_of()[0..13]) == "PF\n64 48\n1.0\n"
+}
+
+test "speed_stats_line matches libjxl SpeedStats formatting" {
+    let empty: Vec<f64> = Vec.new()
+    assert speed_stats_line(64, 48, empty, 24) == ""
+    let one: Vec<f64> = [1.0]
+    assert speed_stats_line(64, 48, one, 24) == "64 x 48, 0.003 MP/s, 24 threads."
+    let two: Vec<f64> = [0.5, 0.25]
+    assert speed_stats_line(64, 48, two, 24) == "64 x 48, second: 0.012 MP/s [0.006, 0.012], 2 reps, 24 threads."
+    let three: Vec<f64> = [0.5, 0.25, 0.25]
+    assert speed_stats_line(64, 48, three, 24) == "64 x 48, geomean: 0.012 MP/s [0.006, 0.012], 3 reps, 24 threads."
+}
+
+test "djxl_run --num_reps decodes N times and prints the summary" {
+    let data: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient_lossy.jxl")? }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Fs.write("/in.jxl", data) ?? ()
+        assert djxl_run(["/in.jxl", "/one.npy"]) == 0
+        let one_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert one_err.contains("64 x 48, ")
+        assert !one_err.contains(" reps")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--num_reps=2", "/in.jxl", "/two.npy"]) == 0
+        let two_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert two_err.contains("64 x 48, second: ")
+        assert two_err.contains(" MP/s [")
+        assert two_err.contains("], 2 reps, ")
+        assert two_err.contains(" threads.\n")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--num_reps=3", "/in.jxl", "/three.npy"]) == 0
+        let three_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert three_err.contains("64 x 48, geomean: ")
+        assert three_err.contains("], 3 reps, ")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--num_reps=0", "/in.jxl", "/zero.npy"]) == 1
+        let zero_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert zero_err.contains("Decoded to pixels.\nEncode failed\n")
+        assert !(std.sys.Fs.exists("/zero.npy") ?? false)
+        let d1: Vec<u8> = std.sys.Fs.read("/one.npy") ?? Vec.new()
+        let d2: Vec<u8> = std.sys.Fs.read("/two.npy") ?? Vec.new()
+        let d3: Vec<u8> = std.sys.Fs.read("/three.npy") ?? Vec.new()
+        assert d1.len() > 0 && d1.len() == d2.len() && d1.len() == d3.len()
+        for i in 0..d1.len() {
+            assert d1[i] == d2[i] && d1[i] == d3[i]
+        }
+    }
+}
+
+test "alpha_blend_image clamps integer-output colours and keeps float output unclamped" {
+    let data: Vec<f32> = [-0.5f32, 1.5, 0.25, 0.5, 0.2, 0.4, 0.6, 1.0]
+    let img: jxl.DecodedImageF32 = jxl.DecodedImageF32 {
+        width: 2,
+        height: 1,
+        channels: 4,
+        num_frames: 1,
+        bit_depth: 8,
+        data,
+        icc: Vec.new(),
+        frames: Vec.new(),
+        alpha_premultiplied: false,
+        bytes_read: 0,
+    }
+    let clamped: jxl.DecodedImageF32 = alpha_blend_image(img, 3, 3, [1.0, 0.0, 0.0], true)
+    assert clamped.width == 2 && clamped.height == 1 && clamped.channels == 3
+    assert (clamped.data[0] - 0.5).abs() < 1e-6
+    assert (clamped.data[1] - 0.5).abs() < 1e-6
+    assert (clamped.data[2] - 0.125).abs() < 1e-6
+    assert (clamped.data[3] - 0.2).abs() < 1e-6
+    assert (clamped.data[4] - 0.4).abs() < 1e-6
+    assert (clamped.data[5] - 0.6).abs() < 1e-6
+    let float_out: jxl.DecodedImageF32 = alpha_blend_image(img, 3, 3, [1.0, 0.0, 0.0], false)
+    assert (float_out.data[0] - 0.25).abs() < 1e-6
+    assert (float_out.data[1] - 0.75).abs() < 1e-6
+    assert (float_out.data[2] - 0.125).abs() < 1e-6
+}
+
+test "djxl_run prints Encoding decoded image only at -v -v" {
+    let data: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient_lossy.jxl")? }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/in.jxl", data) ?? ()
+        assert djxl_run(["-v", "/in.jxl", "/v1.npy"]) == 0
+        let v1: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert v1.contains("Decoded to pixels.\nWrote output to /v1.npy\n")
+        assert !v1.contains("Encoding decoded image")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["-v", "-v", "/in.jxl", "/v2.npy"]) == 0
+        let v2: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert v2.contains("Decoded to pixels.\nEncoding decoded image\nWrote output to /v2.npy\n")
+    }
+}
+
+test "pgx_from_image writes libjxl headers and big-endian samples" {
+    let data: Vec<f32> = [0.5f32, 1.0]
+    let img: jxl.DecodedImageF32 = jxl.DecodedImageF32 {
+        width: 2,
+        height: 1,
+        channels: 1,
+        num_frames: 1,
+        bit_depth: 8,
+        data,
+        icc: Vec.new(),
+        frames: Vec.new(),
+        alpha_premultiplied: false,
+        bytes_read: 0,
+    }
+    let out8: Vec<u8> = pgx_from_image(img, 8)
+    assert out8.len() == 14 + 2
+    assert std.text.from_utf8_lossy(out8.view_of()[0..14]) == "PG ML + 8 2 1\n"
+    assert out8[14] == jxl.float_to_u8(0.5f32, 0, 0, 0) && out8[15] == jxl.float_to_u8(1.0f32, 1, 0, 0)
+    let out16: Vec<u8> = pgx_from_image(img, 16)
+    assert out16.len() == 15 + 4
+    assert std.text.from_utf8_lossy(out16.view_of()[0..15]) == "PG ML + 16 2 1\n"
+    assert out16[15] == 0x80 && out16[16] == 0x00
+    assert out16[17] == 0xff && out16[18] == 0xff
+    let bad: Vec<u8> = pgx_from_image(img, 10)
+    assert bad.len() == 0
+}
+
+test "djxl_run writes PGX for grayscale and keeps libjxl errors for color and EXR" {
+    let gray: Vec<u8> = provide { std.sys.SystemFs } { read_test("jxl-rs/gray_alpha_lossless.jxl")? }
+    let color: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient_lossy.jxl")? }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/gray.jxl", gray) ?? ()
+        std.sys.Fs.write("/color.jxl", color) ?? ()
+        assert djxl_run(["--quiet", "/gray.jxl", "/gray.pgx"]) == 0
+        let pgx: Vec<u8> = std.sys.Fs.read("/gray.pgx") ?? Vec.new()
+        assert pgx.len() == 16 + 64 * 64
+        assert std.text.from_utf8_lossy(pgx.view_of()[0..16]) == "PG ML + 8 64 64\n"
+        assert djxl_run(["--quiet", "--output_format=pgx", "/gray.jxl", "/gray2.pgx"]) == 0
+        let pgx2: Vec<u8> = std.sys.Fs.read("/gray2.pgx") ?? Vec.new()
+        assert pgx.len() == pgx2.len()
+        for i in 0..pgx.len() { assert pgx[i] == pgx2[i] }
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--quiet", "/color.jxl", "/color.pgx"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "SelectFormat failed\nDecompressJxlToPackedPixelFile failed\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--quiet", "/color.jxl", "/out.exr"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "can't decode to the file extension '.exr'.\n"
+    }
+}
+
+test "debug_command describes modular headers of multi-group streams" {
+    let samples: Vec<u8> = Vec.filled(300 * 2, 7u8)
+    let encoded: Vec<u8> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        jxl.encode_modular_lossless(300, 2, 1, samples.view_of())?
+    }
+    let small_samples: Vec<u8> = Vec.filled(64 * 48, 9u8)
+    let small: Vec<u8> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        jxl.encode_modular_lossless(64, 48, 1, small_samples.view_of())?
+    }
+    let ref_mg_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } { read_corpus("edge-cases/squeeze_edge.jxl") }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/mg.jxl", encoded) ?? ()
+        assert debug_command("/mg.jxl") == 0
+        let mg_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert !mg_err.contains("modular header error")
+        assert mg_err.contains("  modular group header: ")
+        assert mg_err.contains("TOC entries: ")
+        std.sys.Stdio.Capture.clear_stderr()
+        std.sys.Fs.write("/sg.jxl", small) ?? ()
+        assert debug_command("/sg.jxl") == 0
+        let sg_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert !sg_err.contains("modular header error")
+        assert sg_err.contains("  modular group header: ")
+        if ref_mg_opt is .Some(ref_mg) {
+            std.sys.Stdio.Capture.clear_stderr()
+            std.sys.Fs.write("/ref_mg.jxl", ref_mg) ?? ()
+            assert debug_command("/ref_mg.jxl") == 0
+            let ref_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+            assert !ref_err.contains("modular header error")
+            assert ref_err.contains("  modular group header: ")
+            assert ref_err.contains("transform 0: Palette begin=0")
+        }
+    }
+}

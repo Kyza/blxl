@@ -118,6 +118,25 @@ priv fn parse_jxl_file_impl(data: [u8], allow_partial: bool) -> File fails { Err
             jumbf.push_bytes(data[payload_start..payload_start + avail_payload])
         } else if box_type_is(ty, "jxll") {
             if avail_payload == 1 { level = data[payload_start].to_u32() }
+        } else if box_type_is(ty, "brob") {
+            // Brotli-compressed box: 4-byte inner type followed by the compressed payload
+            // (libjxl DecompressBrobBoxes / jxt_decompress_brob_boxes).
+            if avail_payload < 4 { fail Error.InvalidBox }
+            let inner: [u8; 4] = [data[payload_start], data[payload_start + 1], data[payload_start + 2], data[payload_start + 3]]
+            let dec: Vec<u8> = try {
+                brotli.decompress(data[payload_start + 4..payload_start + avail_payload], brotli.DEFAULT_MAX_OUT)?
+            } catch { e => fail Error.InvalidBox }
+            if box_type_is(inner, "jxll") {
+                if dec.len() == 1 { level = dec[0].to_u32() }
+            } else if box_type_is(inner, "jbrd") {
+                jbrd.push_bytes(dec.view_of())
+            } else if box_type_is(inner, "Exif") {
+                exif.push_bytes(dec.view_of())
+            } else if box_type_is(inner, "xml ") {
+                xmp.push_bytes(dec.view_of())
+            } else if box_type_is(inner, "jumb") {
+                jumbf.push_bytes(dec.view_of())
+            }
         }
         pos = payload_start + avail_payload
         if truncated_box { break }
@@ -234,4 +253,30 @@ test "input_is_truncated recognizes incomplete signatures" {
     assert !input_is_truncated(bad)
     let rand: [u8; 5] = ['h', 'e', 'l', 'l', 'o']
     assert !input_is_truncated(rand)
+}
+
+test "parse brob box decompresses metadata" {
+    let sig: [u8; 12] = [0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a]
+    // brob box (size 28) wrapping a Brotli-compressed Exif payload "EXIFDATA1234".
+    let brob: [u8; 28] = [0, 0, 0, 0x1c, 0x62, 0x72, 0x6f, 0x62, 0x45, 0x78, 0x69, 0x66, 0x8b, 0x05, 0x80, 0x45, 0x58, 0x49, 0x46, 0x44, 0x41, 0x54, 0x41, 0x31, 0x32, 0x33, 0x34, 0x03]
+    let jxlc: [u8; 10] = [0, 0, 0, 10, 0x6a, 0x78, 0x6c, 0x63, 0xff, 0x0a]
+    let data: Vec<u8> = Vec.with_capacity(50)
+    data.push_bytes(sig)
+    data.push_bytes(brob)
+    data.push_bytes(jxlc)
+    let f: File = parse_jxl_file(data.view_of())?
+    assert f.is_container
+    assert f.exif.len() == 12
+    assert std.text.from_utf8_lossy(f.exif.view_of()) == "EXIFDATA1234"
+    // A brob box shorter than its 4-byte inner type is rejected.
+    let bad_box: [u8; 10] = [0, 0, 0, 10, 0x62, 0x72, 0x6f, 0x62, 0x45, 0x78]
+    let bad: Vec<u8> = Vec.with_capacity(32)
+    bad.push_bytes(sig)
+    bad.push_bytes(bad_box)
+    bad.push_bytes(jxlc)
+    let failed: bool = try {
+        let _ = parse_jxl_file(bad.view_of())?
+        false
+    } catch { Error.InvalidBox => true, e => fail e }
+    assert failed
 }

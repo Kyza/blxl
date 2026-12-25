@@ -42,7 +42,7 @@ test "parse_pfm reads little-endian RGB and flips bottom-up rows" {
         0.5, 0.5, 0.5,
     ]
     let bytes: Vec<u8> = pfm_build(true, 2, 2, false, top.view_of())
-    let img: PfmImage = parse_pfm(bytes.view_of())?
+    let img: PfmImage = provide { std.sys.Stdio.Capture } { parse_pfm(bytes.view_of())? }
     assert img.width == 2
     assert img.height == 2
     assert img.channels == 3
@@ -52,7 +52,7 @@ test "parse_pfm reads little-endian RGB and flips bottom-up rows" {
 test "parse_pfm reads big-endian grayscale" {
     let top: Vec<f32> = [1.0, 0.0, 0.5, -0.25]
     let bytes: Vec<u8> = pfm_build(false, 2, 2, true, top.view_of())
-    let img: PfmImage = parse_pfm(bytes.view_of())?
+    let img: PfmImage = provide { std.sys.Stdio.Capture } { parse_pfm(bytes.view_of())? }
     assert img.width == 2
     assert img.height == 2
     assert img.channels == 1
@@ -70,7 +70,7 @@ test "parse_pfm accepts blank separators and ignores trailing bytes" {
     }
     bytes.push(255)
     bytes.push(1)
-    let img: PfmImage = parse_pfm(bytes.view_of())?
+    let img: PfmImage = provide { std.sys.Stdio.Capture } { parse_pfm(bytes.view_of())? }
     assert img.width == 1
     assert img.height == 1
     assert img.channels == 3
@@ -80,31 +80,31 @@ test "parse_pfm accepts blank separators and ignores trailing bytes" {
 test "parse_pfm rejects malformed headers and truncated data" {
     let bad_magic_bytes: Vec<u8> = [80u8, 88, 10, 49, 32, 49, 10, 45, 49, 46, 48, 10]
     let bad_magic: bool = try {
-        let _ = parse_pfm(bad_magic_bytes.view_of())?
+        let _ = provide { std.sys.Stdio.Capture } { parse_pfm(bad_magic_bytes.view_of())? }
         false
     } catch { Error.InvalidSignature => true, e => fail e }
     assert bad_magic
     let empty: bool = try {
         let empty_bytes: Vec<u8> = []
-        let _ = parse_pfm(empty_bytes.view_of())?
+        let _ = provide { std.sys.Stdio.Capture } { parse_pfm(empty_bytes.view_of())? }
         false
     } catch { Error.InvalidSignature => true, e => fail e }
     assert empty
     let bad_scale_bytes: Vec<u8> = [80u8, 70, 10, 49, 32, 49, 10, 50, 46, 48, 10]
     let bad_scale: bool = try {
-        let _ = parse_pfm(bad_scale_bytes.view_of())?
+        let _ = provide { std.sys.Stdio.Capture } { parse_pfm(bad_scale_bytes.view_of())? }
         false
     } catch { Error.Unsupported => true, e => fail e }
     assert bad_scale
     let zero_width_bytes: Vec<u8> = [80u8, 70, 10, 48, 32, 49, 10, 45, 49, 46, 48, 10]
     let zero_width: bool = try {
-        let _ = parse_pfm(zero_width_bytes.view_of())?
+        let _ = provide { std.sys.Stdio.Capture } { parse_pfm(zero_width_bytes.view_of())? }
         false
     } catch { Error.InvalidImageSize => true, e => fail e }
     assert zero_width
     let too_big_bytes: Vec<u8> = [80u8, 70, 10, 49, 48, 48, 48, 48, 48, 48, 48, 48, 48, 49, 32, 49, 10, 45, 49, 46, 48, 10]
     let too_big: bool = try {
-        let _ = parse_pfm(too_big_bytes.view_of())?
+        let _ = provide { std.sys.Stdio.Capture } { parse_pfm(too_big_bytes.view_of())? }
         false
     } catch { Error.InvalidImageSize => true, e => fail e }
     assert too_big
@@ -113,7 +113,7 @@ test "parse_pfm rejects malformed headers and truncated data" {
         let bytes: Vec<u8> = pfm_build(true, 2, 2, false, zeros.view_of())
         let cut: Vec<u8> = Vec.with_capacity(bytes.len() - 4)
         for i in 0..(bytes.len() - 4) { cut.push(bytes[i]) }
-        let _ = parse_pfm(cut.view_of())?
+        let _ = provide { std.sys.Stdio.Capture } { parse_pfm(cut.view_of())? }
         false
     } catch { Error.OutOfBounds { .. } => true, e => fail e }
     assert truncated
@@ -124,7 +124,7 @@ test "parse_pfm rejects malformed headers and truncated data" {
 @derive(Copy, crip.FsRival)
 priv struct PfmFoe {}
 
-priv fn pfm_scene() -> Option<str> needs { std.sys.Fs, crip.Plot } {
+priv fn pfm_scene() -> Option<str> needs { std.sys.Fs, std.sys.Stdio, crip.Plot } {
     let rgb_top: Vec<f32> = [0.0, 0.25, 0.5, 0.75, 1.0, -0.5, 2.0, -2.0, 0.125, 0.5, 0.5, 0.5]
     let gray_top: Vec<f32> = [1.0, 0.0, 0.5, -0.25]
     let rgb_bytes: Vec<u8> = pfm_build(true, 2, 2, false, rgb_top.view_of())
@@ -213,10 +213,38 @@ priv fn pfm_scene() -> Option<str> needs { std.sys.Fs, crip.Plot } {
 test "read_pfm matches the file or fails cleanly under filesystem faults" {
     provide { crip.Plot.Live } {
         crip.assault("read_pfm", .{}) {
-            provide { std.sys.MemFs } {
+            provide { std.sys.MemFs, std.sys.Stdio.Capture } {
                 pfm_scene()
             }
         }.assert_survived()
     }
 }
 
+
+test "parse_pfm prints the libjxl-tiny parser diagnostics" {
+    provide { std.sys.Stdio.Capture } {
+        let bad_scale: [u8; 11] = [80u8, 70, 10, 49, 32, 49, 10, 50, 46, 48, 10]
+        let bad_scale_failed: bool = try {
+            let _ = parse_pfm(bad_scale)?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert bad_scale_failed
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "PFM: bad scale factor value.\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        let eof_number: [u8; 3] = [80u8, 70, 10]
+        let eof_number_failed: bool = try {
+            let _ = parse_pfm(eof_number)?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert eof_number_failed
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "PNM: reached end before number.\n"
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad_magic: [u8; 6] = [80u8, 88, 10, 49, 32, 49]
+        let bad_magic_failed: bool = try {
+            let _ = parse_pfm(bad_magic)?
+            false
+        } catch { Error.InvalidSignature => true, e => fail e }
+        assert bad_magic_failed
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == ""
+    }
+}

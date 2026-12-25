@@ -177,8 +177,9 @@ pub fn jxt_validate_cli(mut o: JxltranOptions) -> bool needs { std.sys.Stdio } {
 priv fn jxt_apply_opsin_phase(o: JxltranOptions, mut cs: JxtParsedCodestream, mut undo: JxtUndoState) -> bool needs { std.sys.Stdio } {
     if !jxt_needs_opsin_adjust(o) { return true }
     let op: JxtOpsinAdjustParams = jxt_opsin_params_from_options(o)
-    let (ok, _changed) = jxt_apply_opsin_adjust(mut cs, op)
+    let (ok, changed) = jxt_apply_opsin_adjust(mut cs, op)
     if !ok { return false }
+    if changed { undo.wrote_anything = true }
     if jxt_needs_opsin_slider_args(o) && !o.opsin_inverse {
         undo.opsin_undo = true
         undo.opsin_set_exp = o.opsin_exposure_set
@@ -235,6 +236,7 @@ priv fn jxt_apply_photon_phase(o: JxltranOptions, mut cs: JxtParsedCodestream, m
         jxt_apply_photon_noise_weights(mut cs, o, o.photon_weights)
     }
     if !ok { return false }
+    undo.wrote_anything = true
     for fi in 0..cs.frames.len() {
         let fu: JxtFramedUnit = cs.frames[fi]
         if !fu.photon_noise_edit { continue }
@@ -315,23 +317,28 @@ priv fn jxt_apply_lf_phase(o: JxltranOptions, mut cs: JxtParsedCodestream, mut u
             undo.has_any = true
         }
     }
+    if o.lf_dc_quant_mul_set || o.lf_global_scale_set { undo.wrote_anything = true }
     true
 }
 
 /// Frame reordering, frame type, blend, spline-clear/trim and frame metadata phase.
 priv fn jxt_apply_frame_structure_phase(o: JxltranOptions, mut cs: JxtParsedCodestream, original: [u8], mut undo: JxtUndoState) -> bool needs { std.sys.Stdio } {
     if o.group_order == GROUP_ORDER_0 {
-        let (ok, _changed) = jxt_apply_group_order_0(mut cs, o, original, mut undo, false)
+        let (ok, changed) = jxt_apply_group_order_0(mut cs, o, original, mut undo, false)
         if !ok { return false }
+        if changed { undo.wrote_anything = true }
     } else if o.group_order == GROUP_ORDER_PROGRESSIVE {
-        let (ok, _changed) = jxt_apply_group_order_0(mut cs, o, original, mut undo, true)
+        let (ok, changed) = jxt_apply_group_order_0(mut cs, o, original, mut undo, true)
         if !ok { return false }
+        if changed { undo.wrote_anything = true }
     } else if o.group_order == GROUP_ORDER_1 {
-        let (ok, _changed) = jxt_apply_group_order_center(mut cs, o, original, mut undo, false)
+        let (ok, changed) = jxt_apply_group_order_center(mut cs, o, original, mut undo, false)
         if !ok { return false }
+        if changed { undo.wrote_anything = true }
     } else if o.group_order == GROUP_ORDER_CUSTOM {
-        let (ok, _changed) = jxt_apply_group_order_center(mut cs, o, original, mut undo, true)
+        let (ok, changed) = jxt_apply_group_order_center(mut cs, o, original, mut undo, true)
         if !ok { return false }
+        if changed { undo.wrote_anything = true }
     }
     if o.set_frame_types_set {
         for ch in o.set_frame_types {
@@ -354,6 +361,7 @@ priv fn jxt_apply_frame_structure_phase(o: JxltranOptions, mut cs: JxtParsedCode
             undo.has_any = true
         }
         if !jxt_apply_set_frame_types(mut cs, o.set_frame_types) { return false }
+        undo.wrote_anything = true
         if o.keep_listed_frames { undo.cs_ok = false }
     }
     let keep_order_sel: Vec<u32> = if o.keep_frames_set { o.keep_frames_ordered.clone() } else { o.frames_ordered.clone() }
@@ -362,28 +370,35 @@ priv fn jxt_apply_frame_structure_phase(o: JxltranOptions, mut cs: JxtParsedCode
         if !jxt_apply_keep_listed_frames(mut cs, keep_order_sel, mut undo) { return false }
         // Remap blend overrides through the keep order.
         if !jxt_remap_frame_blends_for_keep_order(mut cs, o.set_frame_blends, keep_order_sel, mut undo) { return false }
+        undo.wrote_anything = true
     }
     if jxt_needs_set_frame_blends(o) && !keep_and_blends {
         if !jxt_apply_frame_blends(mut cs, o.set_frame_blends, mut undo) { return false }
+        undo.wrote_anything = true
     }
     if o.clear_splines_frames_set {
         if !jxt_apply_clear_splines_on_frames(mut cs, o.clear_splines_frames) { return false }
+        undo.wrote_anything = true
         if !o.lf_chunk0_tail_trim_set { undo.cs_ok = false }
     }
     if o.lf_chunk0_tail_trim_set {
         for tr in o.lf_chunk0_tail_trims {
             if !jxt_apply_lf_global_chunk0_tail_trim(mut cs, tr.frame_index, tr.bytes) { return false }
         }
+        undo.wrote_anything = true
     }
     if jxt_needs_set_frame_durations(o) {
         if !jxt_apply_frame_durations(mut cs, o.set_frame_durations) { return false }
+        undo.wrote_anything = true
         undo.cs_ok = false
     }
     if o.keep_listed_frames && !keep_and_blends {
         if !jxt_apply_keep_listed_frames(mut cs, keep_order_sel, mut undo) { return false }
+        undo.wrote_anything = true
     }
     if jxt_needs_set_frame_names(o) {
         if !jxt_apply_frame_names(mut cs, o.set_frame_names, mut undo) { return false }
+        undo.wrote_anything = true
     }
     if o.set_frame_types_set {
         if !jxt_validate_frame_types_decodable(cs) { return false }
@@ -396,6 +411,8 @@ pub fn jxt_apply_codestream_transforms(o: JxltranOptions, mut cs: JxtParsedCodes
     let input_orient: u32 = if cs.image.metadata.orientation < 1 || cs.image.metadata.orientation > 8 { 1 } else { cs.image.metadata.orientation }
     let input_sw: u32 = cs.image.size.width
     let input_sh: u32 = cs.image.size.height
+    // Reference `wrote_anything` starts as NeedsHeaderMod() and only gates the final write.
+    undo.wrote_anything = jxt_needs_header_mod(o)
     if jxt_needs_header_mod(o) {
         if !jxt_apply_header_mod(o, mut cs, mut undo) { return false }
     }
@@ -404,6 +421,7 @@ pub fn jxt_apply_codestream_transforms(o: JxltranOptions, mut cs: JxtParsedCodes
         for pr in o.set_frame_regions {
             if !jxt_apply_set_frame_region(mut cs, pr.frame_index, input_orient, pr.x, pr.y, pr.w, pr.h, mut undo) { return false }
         }
+        undo.wrote_anything = true
     }
     if o.crop_set {
         let crop_x: i32 = o.crop_x
@@ -422,22 +440,27 @@ pub fn jxt_apply_codestream_transforms(o: JxltranOptions, mut cs: JxtParsedCodes
         let crop_noop: bool = crop_w == input_sw && crop_h == input_sh && crop_x == 0 && crop_y == 0
         if !crop_noop {
             if !jxt_apply_crop(mut cs, crop_x, crop_y, crop_w, crop_h, mut undo) { return false }
+            undo.wrote_anything = true
         }
     }
     if jxt_gab_option_count(o) > 0 {
         let gopt: Option<JxtGabArgs> = jxt_parse_gab_args(o)
         if gopt is .None { return false }
         if !jxt_apply_gab_args(mut cs, o, gopt ?? JxtGabArgs {}, mut undo) { return false }
+        undo.wrote_anything = true
     }
     if jxt_needs_epf_iters(o) {
         if !jxt_apply_epf_iters(mut cs, o, o.epf_iters, mut undo) { return false }
+        undo.wrote_anything = true
     }
     if jxt_needs_epf_amp(o) {
         if !jxt_apply_epf_amp_scale(mut cs, o, o.epf_amp, mut undo) { return false }
+        undo.wrote_anything = true
     }
     if jxt_needs_epf_uniformity(o) {
-        let (ok, _changed) = jxt_apply_epf_sharp_uniformity(mut cs, o, o.epf_uniform, mut undo)
+        let (ok, changed) = jxt_apply_epf_sharp_uniformity(mut cs, o, o.epf_uniform, mut undo)
         if !ok { return false }
+        if changed { undo.wrote_anything = true }
     }
     if o.set_splines_from_set {
         let sum_opt: Option<JxtSplinesApplySummary> = jxt_apply_splines_from_file(mut cs, o, o.set_splines_from)
@@ -451,6 +474,7 @@ pub fn jxt_apply_codestream_transforms(o: JxltranOptions, mut cs: JxtParsedCodes
             }
             undo.has_any = true
         }
+        undo.wrote_anything = true
     }
     if !jxt_apply_photon_phase(o, mut cs, mut undo) { return false }
     if !jxt_apply_lf_phase(o, mut cs, mut undo) { return false }
@@ -867,6 +891,13 @@ pub fn jxltran_transform_codestream(o: JxltranOptions, original: [u8]) -> Option
     let cs: JxtParsedCodestream = parsed_opt ?? JxtParsedCodestream { image: jxt_empty_image_header(), frames: Vec.new() }
     let undo: JxtUndoState = jxt_undo_capture_pre(cs)
     if !jxt_apply_codestream_transforms(o, mut cs, original, mut undo) { return .None }
+    // When no transform actually changed the codestream, copy the input verbatim like the
+    // reference (`if (!wrote_anything) return true;` in src/jxltran.cc) and emit no write trace.
+    if !undo.wrote_anything {
+        let same: Vec<u8> = Vec.with_capacity(original.len())
+        same.push_bytes(original)
+        return .Some(JxtCodestreamEdit { bytes: same, undo })
+    }
     try {
         let bytes: Vec<u8> = write_jxt_codestream_traced(cs, original, o.verbose)?
         .Some(JxtCodestreamEdit { bytes, undo })

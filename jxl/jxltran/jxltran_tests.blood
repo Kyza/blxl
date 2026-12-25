@@ -1125,3 +1125,23 @@ test "set-frame-types, check_reversible and verbose trace match the reference" {
         }
     }
 }
+
+test "single-group no-op group_order copies the input verbatim and matches the reference trace" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = read_fixture("testdata/jxl-rs/lz77_copy_at_start.jxl")?
+        let in_hash: str = sha256_hex(data.view_of())
+        assert in_hash == "ca7173c3ed6d31d04e4350175c9627d764cf9fc3e6fe259f8383287f174a13d3"
+        let r: CliResult = run_case(data.view_of(), args_of(["--group_order=1", "-v"]))
+        assert r.code == 0
+        assert r.out_hash == in_hash
+        assert r.stdout == ""
+        assert !r.stderr.contains("write.")
+        assert sha256_hex(std.bytes.of_str(r.stderr)) == "abc4dfb1c72e26384f6125c805d2f2e265bc11bc71cbe99f4a475f17c460b2ce"
+        // A multi-group reorder still rewrites (reference bytes).
+        let multi: Vec<u8> = read_fixture("testdata/jxl-rs/has_permutation.jxl")?
+        let rm: CliResult = run_case(multi.view_of(), args_of(["--group_order=1"]))
+        assert rm.code == 0
+        assert rm.out_hash == "8535268e3c78254947e49d17924c2458514d0ff5c3c973c4db888c88372493ef"
+        assert rm.out_hash != sha256_hex(multi.view_of())
+    }
+}

@@ -206,19 +206,36 @@ pub fn extract_channels(img: jxl.DecodedImageF32, out_channels: u64) -> Vec<f32>
     out
 }
 
-/// PFM (bottom-up rows, little-endian floats) for 1 or 3 interleaved channels.
+/// PFM (bottom-up rows, big-endian floats) for 1 or 3 interleaved channels, matching
+/// libjxl `PFMEncoder::EncodeImage` (lib/extras/enc/pnm.cc): big-endian format with scale 1.0.
 pub fn pfm_bytes_interleaved(width: u64, height: u64, channels: u64, data: [f32]) -> Vec<u8> {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32 + data.len() * 4)
     let magic: str = if channels == 1 { "Pf" } else { "PF" }
-    b.push_str("${magic}\n${width} ${height}\n-1.0\n")
+    b.push_str("${magic}\n${width} ${height}\n1.0\n")
     for row in 0..height {
         let y: u64 = height - 1 - row
         for x in 0..(width * channels) {
             let v: f32 = data[y * width * channels + x]
-            b.push_u32_le(v.to_bits())
+            b.push_u32_be(v.to_bits())
         }
     }
     b.into_vec()
+}
+
+/// PGX (big-endian, grayscale only) matching libjxl `EncodeImagePGX` (lib/extras/enc/pgx.cc).
+/// Returns empty bytes when the bit depth is neither 8 nor 16 (libjxl `EncodeHeader` failure).
+pub fn pgx_from_image(img: jxl.DecodedImageF32, bits: u64) -> Vec<u8> {
+    if bits != 8 && bits != 16 { return Vec.new() }
+    let header: str = "PG ML + ${bits} ${img.width} ${img.height}\n"
+    let pixels: Vec<u8> = if bits == 8 {
+        to_u8_out(img, 255, 1)
+    } else {
+        to_u16_out(img, 65535, 1)
+    }
+    let out: Vec<u8> = Vec.with_capacity(header.len() + pixels.len())
+    out.push_bytes(std.bytes.of_str(header).view_of())
+    out.push_bytes(pixels.view_of())
+    out
 }
 
 pub fn png_from_image(img: jxl.DecodedImageF32, bits: u32) -> Vec<u8> {
@@ -506,9 +523,42 @@ pub fn extract_channel(img: jxl.DecodedImageF32, channel: u64, bit_depth: u32) -
     }
 }
 
+/// True when `data` starts with a valid TIFF header at an Exif offset (libjxl `IsExif`,
+/// lib/jxl/base/exif.h).
+priv fn exif_has_tiff_header(data: [u8]) -> bool {
+    if data.len() < 12 { return false }
+    let le: u32 = data[0].to_u32() | (data[1].to_u32() << 8) | (data[2].to_u32() << 16) | (data[3].to_u32() << 24)
+    le == 0x2A004D4D || le == 0x002A4949
+}
+
+/// Strips the 4-byte Exif offset prefix and validates the TIFF header, matching libjxl
+/// `DecodeImageJXL` (lib/extras/dec/jxl.cc). Prints libjxl's warnings for invalid boxes.
+pub fn strip_exif_offset(exif: Vec<u8>) -> Vec<u8> needs { std.sys.Stdio } {
+    if exif.len() == 0 { return exif.clone() }
+    if exif.len() < 16 {
+        std.sys.Stdio.eprintln("Warning: invalid Exif length: ${exif.len()}")
+        return exif.clone()
+    }
+    let offset: u32 = (exif[0].to_u32() << 24) | (exif[1].to_u32() << 16) | (exif[2].to_u32() << 8) | exif[3].to_u32()
+    if offset.to_u64() > exif.len() - 16 {
+        std.sys.Stdio.eprintln("Warning: invalid Exif offset: ${offset}")
+        return exif.clone()
+    }
+    let start: u64 = 4 + offset.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(exif.len() - start)
+    out.push_bytes(exif[start..exif.len()])
+    if !exif_has_tiff_header(out.view_of()) {
+        std.sys.Stdio.eprintln("Warning: invalid TIFF header in Exif")
+        return exif.clone()
+    }
+    out
+}
+
 /// Blends the first alpha extra channel onto `background` and drops it, matching libjxl
-/// `AlphaBlend` (lib/extras/alpha_blend.cc): `c * a + bg * (1 - a)`.
-pub fn alpha_blend_image(img: jxl.DecodedImageF32, color_channels: u64, alpha_ch: u64, background: [f32; 3]) -> jxl.DecodedImageF32 {
+/// `AlphaBlend` (lib/extras/alpha_blend.cc): `c * a + bg * (1 - a)`. When `clamp_color` is
+/// set (integer output formats), colour samples are clamped to [0, 1] before blending like
+/// libjxl's 16-bit PackedImage path; float outputs (`npy`, `pfm`) keep the unclamped values.
+pub fn alpha_blend_image(img: jxl.DecodedImageF32, color_channels: u64, alpha_ch: u64, background: [f32; 3], clamp_color: bool) -> jxl.DecodedImageF32 {
     let out_channels: u64 = img.channels - 1
     let pixels: u64 = img.width * img.height
     let out: Vec<f32> = Vec.filled(pixels * img.num_frames * out_channels, 0.0)
@@ -526,7 +576,8 @@ pub fn alpha_blend_image(img: jxl.DecodedImageF32, color_channels: u64, alpha_ch
                 let v: f32 = img.data[s + c]
                 if c < color_channels {
                     let bg: f32 = if color_channels == 1 { background[0] } else { background[c] }
-                    out[d + oc] = v * a + bg * one_minus
+                    let vc: f32 = if clamp_color { v.clamp(0.0, 1.0) } else { v }
+                    out[d + oc] = vc * a + bg * one_minus
                 } else {
                     out[d + oc] = v
                 }
@@ -724,9 +775,13 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     let is_exr: bool = extension == ".exr"
     let is_pgx: bool = extension == ".pgx"
 
-    let supported: bool = is_png || is_pnm || is_npy || is_exif || is_xmp || is_jumbf
+    let supported: bool = is_png || is_pnm || is_npy || is_exif || is_xmp || is_jumbf || is_pgx
     if options.have_out && !options.disable_output && !supported {
-        if is_jpeg || is_exr || is_pgx {
+        if is_exr {
+            std.sys.Stdio.eprintln("can't decode to the file extension '${extension}'.")
+            return 1
+        }
+        if is_jpeg {
             std.sys.Stdio.eprintln("Error: this output format is not supported yet: ${extension}")
             return 1
         }
@@ -738,21 +793,44 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         return 1
     }
 
-    // Decode.
-    let t0: u64 = std.perf.now_ns()
+    // `--num_reps=0` decodes nothing; libjxl then fails to encode the empty image.
+    if options.num_reps == 0 {
+        if !options.quiet { std.sys.Stdio.eprintln("Decoded to pixels.") }
+        if options.print_read_bytes { std.sys.Stdio.eprintln("Decoded bytes: 0") }
+        if options.have_out && !options.disable_output {
+            std.sys.Stdio.eprintln("Encode failed")
+            return 1
+        }
+        return 0
+    }
+
+    // Decode (`--num_reps=N` decodes N times, like libjxl's SpeedStats loop).
     // Like libjxl, tolerate a trailing box cut short: a complete codestream still decodes,
     // while an incomplete codestream fails in the decoder and is reported as truncated.
     let jf: jxl.File = try { jxl.parse_jxl_file_partial(compressed.view_of())? } catch { e => {
         report_decode_failure(options.allow_partial_files, compressed.view_of(), e)
         return 1
     } }
-    let img: jxl.DecodedImageF32 = try { jxl.decode_codestream_f32_with_options(jf.codestream.view_of(), jxl.DecodeOptions { num_threads: options.num_threads })? } catch { e => {
+    jf.exif = strip_exif_offset(jf.exif)
+    let elapsed: Vec<f64> = Vec.with_capacity(options.num_reps)
+    let t0: u64 = std.perf.now_ns()
+    let img: jxl.DecodedImageF32 = try { jxl.decode_codestream_f32_with_options(jf.codestream.view_of(), jxl.DecodeOptions { num_threads: options.num_threads, render_spotcolors: options.render_spotcolors })? } catch { e => {
         report_decode_failure(options.allow_partial_files, compressed.view_of(), e)
         return 1
     } }
     let t1: u64 = std.perf.now_ns()
+    if t1 > t0 { elapsed.push((t1 - t0).to_f64() * 1e-9) }
+    for _ in 1..options.num_reps {
+        let tr0: u64 = std.perf.now_ns()
+        let _img_rep: jxl.DecodedImageF32 = try { jxl.decode_codestream_f32_with_options(jf.codestream.view_of(), jxl.DecodeOptions { num_threads: options.num_threads, render_spotcolors: options.render_spotcolors })? } catch { e => {
+            report_decode_failure(options.allow_partial_files, compressed.view_of(), e)
+            return 1
+        } }
+        let tr1: u64 = std.perf.now_ns()
+        if tr1 > tr0 { elapsed.push((tr1 - tr0).to_f64() * 1e-9) }
+    }
 
-    if extension == ".pgm" && img.channels >= 3 {
+    if (extension == ".pgm" || extension == ".pgx") && img.channels >= 3 {
         std.sys.Stdio.eprintln("SelectFormat failed")
         std.sys.Stdio.eprintln("DecompressJxlToPackedPixelFile failed")
         return 1
@@ -771,7 +849,6 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         let read_bytes: u64 = if jf.is_container { compressed.len() } else { img.bytes_read }
         std.sys.Stdio.eprintln("Decoded bytes: ${read_bytes}")
     }
-
     // Write the output.
     if options.have_out && !options.disable_output {
         let color_channels: u64 = color_channel_count(file_header)
@@ -787,7 +864,8 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
                 [0.0, 0.0, 0.0]
             }
             if alpha_idx >= 0 {
-                img = alpha_blend_image(img, color_channels, color_channels + alpha_idx.to_u64(), background)
+                let float_out: bool = extension == ".npy" || extension == ".pfm"
+                img = alpha_blend_image(img, color_channels, color_channels + alpha_idx.to_u64(), background, !float_out)
                 ecs = extra_channels_without(ecs, alpha_idx.to_u64())
             }
         }
@@ -812,6 +890,9 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         }
         let num_frames: u64 = if split_frames { img.num_frames } else { 1 }
 
+        if !options.quiet && options.verbosity >= 2 {
+            std.sys.Stdio.eprintln("Encoding decoded image")
+        }
         for layer in 0..num_layers {
             for f in 0..num_frames {
                 let out_name: str = output_filename(options.file_out, extension, layer, f, num_layers, num_frames)
@@ -901,16 +982,75 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     }
 
     if !options.quiet {
-        if t1 > t0 {
-            let mp: f64 = img.width.to_f64() * img.height.to_f64() * 1e-6
-            let secs: f64 = (t1 - t0).to_f64() * 1e-9
-            let mps: f64 = mp / secs
-            std.sys.Stdio.eprintln("${img.width} x ${img.height}, ${fmt_f3(mps)} MP/s, ${threads} threads.")
-        } else {
-            std.sys.Stdio.eprintln("${img.width} x ${img.height}, 0.000 MP/s, ${threads} threads.")
-        }
+        let line: str = speed_stats_line(img.width, img.height, elapsed, threads)
+        if line.len() > 0 { std.sys.Stdio.eprintln(line) }
     }
     0
+}
+
+/// Formats the decode speed line like libjxl `SpeedStats::Print` (tools/speed_stats.cc).
+/// `elapsed` holds the per-rep decode times in seconds; returns "" when no rep was timed.
+pub fn speed_stats_line(width: u64, height: u64, elapsed: Vec<f64>, threads: u64) -> str {
+    if elapsed.len() == 0 { return "" }
+    let min: f64 = elapsed[0]
+    let max: f64 = elapsed[0]
+    for e in elapsed {
+        if e < min { min = e }
+        if e > max { max = e }
+    }
+    let kind: str = ""
+    let central: f64 = elapsed[0]
+    let variability: f64 = 0.0
+    let use_median: bool = false
+    if elapsed.len() == 2 {
+        central = elapsed[1]
+        kind = "second: "
+    } else if elapsed.len() > 2 {
+        let n: u64 = elapsed.len()
+        if elapsed[0].pow(n.to_f64()) < 1e100 {
+            let product: f64 = 1.0
+            for i in 1..n { product *= elapsed[i] }
+            let geo: f64 = product.pow(1.0 / (n - 1).to_f64())
+            if geo.is_finite() && geo != 0.0 && geo.abs() >= 2.2250738585072014e-308 {
+                central = geo
+                kind = "geomean: "
+            } else {
+                use_median = true
+            }
+        } else {
+            use_median = true
+        }
+    }
+    if use_median {
+        let sorted: Vec<f64> = elapsed.clone()
+        sorted.sort()
+        central = sorted[sorted.len() / 2]
+        let stdev: f64 = 0.0
+        for t in sorted {
+            let diff: f64 = t - central
+            stdev += diff * diff
+        }
+        variability = stdev.sqrt()
+        kind = "median: "
+    }
+    let value: f64 = width.to_f64() * height.to_f64() * 1e-6
+    let mps_stats: str = if value == 0.0 {
+        ""
+    } else {
+        let range: str = if min != max {
+            " [${fmt_f3(value / max)}, ${fmt_f3(value / min)}]"
+        } else {
+            ""
+        }
+        let variability_str: str = if variability != 0.0 {
+            " (stdev ${fmt_f3(value / variability)})"
+        } else {
+            ""
+        }
+        ", ${kind}${fmt_f3(value / central)} MP/s${range}${variability_str}"
+    }
+    let reps_str: str = if elapsed.len() > 1 { ", ${elapsed.len()} reps" } else { "" }
+    "${width} x ${height}${mps_stats}${reps_str}, ${threads} threads."
 }
 
 /// Encodes the decoded image in the output format named by `extension`.
@@ -945,6 +1085,18 @@ pub fn encode_output(options: blxl_cli.DjxlOptions, img: jxl.DecodedImageF32, jf
         let ch: u64 = if img.channels == 1 || img.channels == 2 { 1 } else { 3 }
         let data: Vec<f32> = extract_channels(img, ch)
         return pfm_bytes_interleaved(img.width, img.height, ch, data.view_of())
+    }
+    if extension == ".pgx" {
+        let bits: u64 = if options.bits_per_sample == 0 {
+            img.bit_depth.to_u64()
+        } else if options.bits_per_sample > 0 {
+            options.bits_per_sample.to_u64()
+        } else if img.bit_depth <= 8 {
+            8
+        } else {
+            16
+        }
+        return pgx_from_image(img, bits)
     }
     if extension == ".npy" {
         return npy_bytes_f32(img.width, img.height, img.channels, img.num_frames, img.data.view_of())
