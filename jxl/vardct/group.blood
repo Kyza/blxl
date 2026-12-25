@@ -50,6 +50,17 @@ pub fn adjust_quant_bias(quant_i: i32, bias_c: f32, bias_num: f32) -> f32 {
 
 // ── Coefficient decoding ──────────────────────────────────────────────────────────────────────
 
+/// Applies one decoded nonzero coefficient and returns the updated `(nz_left, nz_context)`.
+@overflow(wrap)
+@inline(always)
+priv fn apply_coeff(mut current_coeffs: [i32], permutation: [u32], k: u64, coeff: i32, nz_left_in: u64, log_num_blocks: u64, histo_offset: u64) -> (u64, u64) {
+    let coeff_index: u64 = permutation[k].to_u64()
+    current_coeffs[coeff_index] = current_coeffs[coeff_index].wrapping_add(coeff)
+    let nz_left: u64 = nz_left_in - 1
+    let nz_ctx: u64 = histo_offset + COEFF_NUM_NONZERO_CONTEXT[shrc(nz_left, log_num_blocks) & 63]
+    (nz_left, nz_ctx)
+}
+
 /// Specialized nonzero-coefficient loop for the common ANS, no-LZ77 histograms: keeps the
 /// codes variant, context map and uint configs hoisted out of the per-coefficient loop.
 @overflow(wrap)
@@ -57,7 +68,7 @@ priv fn decode_channel_coeffs_ans(mut current_coeffs: [i32], permutation: [u32],
     let nonzeros: u64 = nonzeros_in
     let prev_var: u64 = if nonzeros > num_coeffs / 16 { 0 } else { 1 }
     let nz_ctx_var: u64 = histo_offset + COEFF_NUM_NONZERO_CONTEXT[shrc(nonzeros, log_num_blocks) & 63]
-    let nz_left: u64 = nonzeros
+    let nz_left: u64 = nonzeros_in
     let state: u32 = reader.ans_reader.state
     let cm_len: u64 = context_map.len()
     let uc_len: u64 = uint_configs.len()
@@ -79,12 +90,11 @@ priv fn decode_channel_coeffs_ans(mut current_coeffs: [i32], permutation: [u32],
         }
         let u: u32 = uint.read(pair.0, mut br)?
         let coeff: i32 = unpack_signed(u) << shift_i32
-        let coeff_index: u64 = permutation[k].to_u64()
-        current_coeffs[coeff_index] = current_coeffs[coeff_index].wrapping_add(coeff)
-        nz_left -= 1
+        let (left, ctx_var) = apply_coeff(mut current_coeffs, permutation, k, coeff, nz_left, log_num_blocks, histo_offset)
+        nz_left = left
         if nz_left == 0 { break }
         prev_var = 1
-        nz_ctx_var = histo_offset + COEFF_NUM_NONZERO_CONTEXT[shrc(nz_left, log_num_blocks) & 63]
+        nz_ctx_var = ctx_var
     }
     reader.ans_reader.state = state
     if nz_left != 0 { fail Error.EndOfBlockResidualNonZeros }
@@ -117,12 +127,11 @@ pub fn decode_channel_coeffs(mut current_coeffs: [i32], permutation: [u32], num_
             prev_var = 0
             continue
         }
-        let coeff_index: u64 = permutation[k].to_u64()
-        current_coeffs[coeff_index] = current_coeffs[coeff_index].wrapping_add(coeff)
-        nz_left -= 1
+        let (left, ctx_var) = apply_coeff(mut current_coeffs, permutation, k, coeff, nz_left, log_num_blocks, histo_offset)
+        nz_left = left
         if nz_left == 0 { break }
         prev_var = 1
-        nz_ctx_var = histo_offset + COEFF_NUM_NONZERO_CONTEXT[shrc(nz_left, log_num_blocks) & 63]
+        nz_ctx_var = ctx_var
     }
     if nz_left != 0 { fail Error.EndOfBlockResidualNonZeros }
 }

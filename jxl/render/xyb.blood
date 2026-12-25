@@ -131,6 +131,83 @@ pub fn xyb_to_linear_rgb(p: XybParams, x: f32, y: f32, b: f32) -> [f32; 3] {
     [r, g, b2]
 }
 
+/// Transfer-function dispatch kind: 0 = sRGB, 1 = BT.709, 2 = gamma 1.0, 3 = generic scalar TF.
+priv fn tf_kind_of(info: OutputColorInfo) -> u32 {
+    match info.tf {
+        .Srgb => 0u32,
+        .Bt709 => 1u32,
+        .Gamma { g } => if g == 1.0 { 2u32 } else { 3u32 },
+        .Pq { .. } => 3u32,
+        .Hlg { .. } => 3u32,
+    }
+}
+
+/// Splatted per-frame XYB constants for the 8-wide vector loop.
+priv struct XybSimd {
+    bias0: simd<f32, 8>,
+    bias1: simd<f32, 8>,
+    bias2: simd<f32, 8>,
+    iscale: simd<f32, 8>,
+    sb0: simd<f32, 8>,
+    sb1: simd<f32, 8>,
+    sb2: simd<f32, 8>,
+    mat0: simd<f32, 8>,
+    mat1: simd<f32, 8>,
+    mat2: simd<f32, 8>,
+    mat3: simd<f32, 8>,
+    mat4: simd<f32, 8>,
+    mat5: simd<f32, 8>,
+    mat6: simd<f32, 8>,
+    mat7: simd<f32, 8>,
+    mat8: simd<f32, 8>,
+}
+
+priv fn XybSimd.new(params: XybParams) -> XybSimd {
+    XybSimd {
+        bias0: std.simd.f32x8.splat(params.bias_cbrt[0]),
+        bias1: std.simd.f32x8.splat(params.bias_cbrt[1]),
+        bias2: std.simd.f32x8.splat(params.bias_cbrt[2]),
+        iscale: std.simd.f32x8.splat(params.intensity_scale),
+        sb0: std.simd.f32x8.splat(params.scaled_bias[0]),
+        sb1: std.simd.f32x8.splat(params.scaled_bias[1]),
+        sb2: std.simd.f32x8.splat(params.scaled_bias[2]),
+        mat0: std.simd.f32x8.splat(params.mat[0]),
+        mat1: std.simd.f32x8.splat(params.mat[1]),
+        mat2: std.simd.f32x8.splat(params.mat[2]),
+        mat3: std.simd.f32x8.splat(params.mat[3]),
+        mat4: std.simd.f32x8.splat(params.mat[4]),
+        mat5: std.simd.f32x8.splat(params.mat[5]),
+        mat6: std.simd.f32x8.splat(params.mat[6]),
+        mat7: std.simd.f32x8.splat(params.mat[7]),
+        mat8: std.simd.f32x8.splat(params.mat[8]),
+    }
+}
+
+/// Converts 8 XYB pixels to linear RGB and applies the transfer-function dispatch.
+@overflow(wrap)
+@inline(always)
+priv fn xyb_rgb_x8(p: XybSimd, xv: simd<f32, 8>, yv: simd<f32, 8>, bv: simd<f32, 8>, tf_kind: u32) -> [simd<f32, 8>; 3] {
+    let l0 = (yv + xv) - p.bias0
+    let m0 = (yv - xv) - p.bias1
+    let s0 = bv - p.bias2
+    let l2 = l0 * l0
+    let m2 = m0 * m0
+    let s2 = s0 * s0
+    let sl = l0 * p.iscale
+    let sm = m0 * p.iscale
+    let ss = s0 * p.iscale
+    let l = std.simd.f32x8.fma(l2, sl, p.sb0)
+    let m = std.simd.f32x8.fma(m2, sm, p.sb1)
+    let s = std.simd.f32x8.fma(s2, ss, p.sb2)
+    let r = std.simd.f32x8.fma(p.mat0, l, std.simd.f32x8.fma(p.mat1, m, p.mat2 * s))
+    let g = std.simd.f32x8.fma(p.mat3, l, std.simd.f32x8.fma(p.mat4, m, p.mat5 * s))
+    let b = std.simd.f32x8.fma(p.mat6, l, std.simd.f32x8.fma(p.mat7, m, p.mat8 * s))
+    let out_r = if tf_kind == 0 { linear_to_srgb_x8(r) } else if tf_kind == 1 { linear_to_bt709_x8(r) } else { r }
+    let out_g = if tf_kind == 0 { linear_to_srgb_x8(g) } else if tf_kind == 1 { linear_to_bt709_x8(g) } else { g }
+    let out_b = if tf_kind == 0 { linear_to_srgb_x8(b) } else if tf_kind == 1 { linear_to_bt709_x8(b) } else { b }
+    [out_r, out_g, out_b]
+}
+
 /// Converts pixels `start..start + len` of the three XYB channels into flattened
 /// `[c0 band][c1 band][c2 band]` output. With `start` and `len` multiples of 8, every pixel
 /// takes the same SIMD/scalar path as the full-frame pass.
@@ -139,47 +216,15 @@ priv fn xyb_band_flat(channels: Vec<ImageF32>, start: u64, len: u64, params: Xyb
     let flat: Vec<f32> = Vec.filled(3 * len, 0.0)
     let x: u64 = 0
     if tf_kind != 3 {
-        let bias0 = std.simd.f32x8.splat(params.bias_cbrt[0])
-        let bias1 = std.simd.f32x8.splat(params.bias_cbrt[1])
-        let bias2 = std.simd.f32x8.splat(params.bias_cbrt[2])
-        let iscale = std.simd.f32x8.splat(params.intensity_scale)
-        let sb0 = std.simd.f32x8.splat(params.scaled_bias[0])
-        let sb1 = std.simd.f32x8.splat(params.scaled_bias[1])
-        let sb2 = std.simd.f32x8.splat(params.scaled_bias[2])
-        let mat0 = std.simd.f32x8.splat(params.mat[0])
-        let mat1 = std.simd.f32x8.splat(params.mat[1])
-        let mat2 = std.simd.f32x8.splat(params.mat[2])
-        let mat3 = std.simd.f32x8.splat(params.mat[3])
-        let mat4 = std.simd.f32x8.splat(params.mat[4])
-        let mat5 = std.simd.f32x8.splat(params.mat[5])
-        let mat6 = std.simd.f32x8.splat(params.mat[6])
-        let mat7 = std.simd.f32x8.splat(params.mat[7])
-        let mat8 = std.simd.f32x8.splat(params.mat[8])
+        let p: XybSimd = XybSimd.new(params)
         while x + 8 <= len {
             let xv = std.simd.f32x8.load_slice(channels[0].data, start + x)
             let yv = std.simd.f32x8.load_slice(channels[1].data, start + x)
             let bv = std.simd.f32x8.load_slice(channels[2].data, start + x)
-            let l0 = (yv + xv) - bias0
-            let m0 = (yv - xv) - bias1
-            let s0 = bv - bias2
-            let l2 = l0 * l0
-            let m2 = m0 * m0
-            let s2 = s0 * s0
-            let sl = l0 * iscale
-            let sm = m0 * iscale
-            let ss = s0 * iscale
-            let l = std.simd.f32x8.fma(l2, sl, sb0)
-            let m = std.simd.f32x8.fma(m2, sm, sb1)
-            let s = std.simd.f32x8.fma(s2, ss, sb2)
-            let r = std.simd.f32x8.fma(mat0, l, std.simd.f32x8.fma(mat1, m, mat2 * s))
-            let g = std.simd.f32x8.fma(mat3, l, std.simd.f32x8.fma(mat4, m, mat5 * s))
-            let b = std.simd.f32x8.fma(mat6, l, std.simd.f32x8.fma(mat7, m, mat8 * s))
-            let out_r = if tf_kind == 0 { linear_to_srgb_x8(r) } else if tf_kind == 1 { linear_to_bt709_x8(r) } else { r }
-            let out_g = if tf_kind == 0 { linear_to_srgb_x8(g) } else if tf_kind == 1 { linear_to_bt709_x8(g) } else { g }
-            let out_b = if tf_kind == 0 { linear_to_srgb_x8(b) } else if tf_kind == 1 { linear_to_bt709_x8(b) } else { b }
-            std.simd.f32x8.store_slice(out_r, mut flat, x)
-            std.simd.f32x8.store_slice(out_g, mut flat, len + x)
-            std.simd.f32x8.store_slice(out_b, mut flat, 2 * len + x)
+            let rgb: [simd<f32, 8>; 3] = xyb_rgb_x8(p, xv, yv, bv, tf_kind)
+            std.simd.f32x8.store_slice(rgb[0], mut flat, x)
+            std.simd.f32x8.store_slice(rgb[1], mut flat, len + x)
+            std.simd.f32x8.store_slice(rgb[2], mut flat, 2 * len + x)
             x += 8
         }
     }
@@ -201,47 +246,15 @@ priv fn xyb_convert_inplace(mut c0: [f32], mut c1: [f32], mut c2: [f32], params:
     let len: u64 = c0.len()
     let x: u64 = 0
     if tf_kind != 3 {
-        let bias0 = std.simd.f32x8.splat(params.bias_cbrt[0])
-        let bias1 = std.simd.f32x8.splat(params.bias_cbrt[1])
-        let bias2 = std.simd.f32x8.splat(params.bias_cbrt[2])
-        let iscale = std.simd.f32x8.splat(params.intensity_scale)
-        let sb0 = std.simd.f32x8.splat(params.scaled_bias[0])
-        let sb1 = std.simd.f32x8.splat(params.scaled_bias[1])
-        let sb2 = std.simd.f32x8.splat(params.scaled_bias[2])
-        let mat0 = std.simd.f32x8.splat(params.mat[0])
-        let mat1 = std.simd.f32x8.splat(params.mat[1])
-        let mat2 = std.simd.f32x8.splat(params.mat[2])
-        let mat3 = std.simd.f32x8.splat(params.mat[3])
-        let mat4 = std.simd.f32x8.splat(params.mat[4])
-        let mat5 = std.simd.f32x8.splat(params.mat[5])
-        let mat6 = std.simd.f32x8.splat(params.mat[6])
-        let mat7 = std.simd.f32x8.splat(params.mat[7])
-        let mat8 = std.simd.f32x8.splat(params.mat[8])
+        let p: XybSimd = XybSimd.new(params)
         while x + 8 <= len {
             let xv = std.simd.f32x8.load_slice(c0, x)
             let yv = std.simd.f32x8.load_slice(c1, x)
             let bv = std.simd.f32x8.load_slice(c2, x)
-            let l0 = (yv + xv) - bias0
-            let m0 = (yv - xv) - bias1
-            let s0 = bv - bias2
-            let l2 = l0 * l0
-            let m2 = m0 * m0
-            let s2 = s0 * s0
-            let sl = l0 * iscale
-            let sm = m0 * iscale
-            let ss = s0 * iscale
-            let l = std.simd.f32x8.fma(l2, sl, sb0)
-            let m = std.simd.f32x8.fma(m2, sm, sb1)
-            let s = std.simd.f32x8.fma(s2, ss, sb2)
-            let r = std.simd.f32x8.fma(mat0, l, std.simd.f32x8.fma(mat1, m, mat2 * s))
-            let g = std.simd.f32x8.fma(mat3, l, std.simd.f32x8.fma(mat4, m, mat5 * s))
-            let b = std.simd.f32x8.fma(mat6, l, std.simd.f32x8.fma(mat7, m, mat8 * s))
-            let out_r = if tf_kind == 0 { linear_to_srgb_x8(r) } else if tf_kind == 1 { linear_to_bt709_x8(r) } else { r }
-            let out_g = if tf_kind == 0 { linear_to_srgb_x8(g) } else if tf_kind == 1 { linear_to_bt709_x8(g) } else { g }
-            let out_b = if tf_kind == 0 { linear_to_srgb_x8(b) } else if tf_kind == 1 { linear_to_bt709_x8(b) } else { b }
-            std.simd.f32x8.store_slice(out_r, mut c0, x)
-            std.simd.f32x8.store_slice(out_g, mut c1, x)
-            std.simd.f32x8.store_slice(out_b, mut c2, x)
+            let rgb: [simd<f32, 8>; 3] = xyb_rgb_x8(p, xv, yv, bv, tf_kind)
+            std.simd.f32x8.store_slice(rgb[0], mut c0, x)
+            std.simd.f32x8.store_slice(rgb[1], mut c1, x)
+            std.simd.f32x8.store_slice(rgb[2], mut c2, x)
             x += 8
         }
     }
@@ -260,47 +273,15 @@ priv fn xyb_convert_inplace(mut c0: [f32], mut c1: [f32], mut c2: [f32], params:
 pub fn xyb_interleave_range(mut dst: [f32], c0: [f32], c1: [f32], c2: [f32], start: u64, len: u64, params: XybParams, tf_kind: u32, info: OutputColorInfo) {
     let x: u64 = 0
     if tf_kind != 3 {
-        let bias0 = std.simd.f32x8.splat(params.bias_cbrt[0])
-        let bias1 = std.simd.f32x8.splat(params.bias_cbrt[1])
-        let bias2 = std.simd.f32x8.splat(params.bias_cbrt[2])
-        let iscale = std.simd.f32x8.splat(params.intensity_scale)
-        let sb0 = std.simd.f32x8.splat(params.scaled_bias[0])
-        let sb1 = std.simd.f32x8.splat(params.scaled_bias[1])
-        let sb2 = std.simd.f32x8.splat(params.scaled_bias[2])
-        let mat0 = std.simd.f32x8.splat(params.mat[0])
-        let mat1 = std.simd.f32x8.splat(params.mat[1])
-        let mat2 = std.simd.f32x8.splat(params.mat[2])
-        let mat3 = std.simd.f32x8.splat(params.mat[3])
-        let mat4 = std.simd.f32x8.splat(params.mat[4])
-        let mat5 = std.simd.f32x8.splat(params.mat[5])
-        let mat6 = std.simd.f32x8.splat(params.mat[6])
-        let mat7 = std.simd.f32x8.splat(params.mat[7])
-        let mat8 = std.simd.f32x8.splat(params.mat[8])
+        let p: XybSimd = XybSimd.new(params)
         while x + 8 <= len {
             let xv = std.simd.f32x8.load_slice(c0, start + x)
             let yv = std.simd.f32x8.load_slice(c1, start + x)
             let bv = std.simd.f32x8.load_slice(c2, start + x)
-            let l0 = (yv + xv) - bias0
-            let m0 = (yv - xv) - bias1
-            let s0 = bv - bias2
-            let l2 = l0 * l0
-            let m2 = m0 * m0
-            let s2 = s0 * s0
-            let sl = l0 * iscale
-            let sm = m0 * iscale
-            let ss = s0 * iscale
-            let l = std.simd.f32x8.fma(l2, sl, sb0)
-            let m = std.simd.f32x8.fma(m2, sm, sb1)
-            let s = std.simd.f32x8.fma(s2, ss, sb2)
-            let r = std.simd.f32x8.fma(mat0, l, std.simd.f32x8.fma(mat1, m, mat2 * s))
-            let g = std.simd.f32x8.fma(mat3, l, std.simd.f32x8.fma(mat4, m, mat5 * s))
-            let b = std.simd.f32x8.fma(mat6, l, std.simd.f32x8.fma(mat7, m, mat8 * s))
-            let out_r = if tf_kind == 0 { linear_to_srgb_x8(r) } else if tf_kind == 1 { linear_to_bt709_x8(r) } else { r }
-            let out_g = if tf_kind == 0 { linear_to_srgb_x8(g) } else if tf_kind == 1 { linear_to_bt709_x8(g) } else { g }
-            let out_b = if tf_kind == 0 { linear_to_srgb_x8(b) } else if tf_kind == 1 { linear_to_bt709_x8(b) } else { b }
-            let ra: [f32; 8] = std.simd.f32x8.to_array(out_r)
-            let ga: [f32; 8] = std.simd.f32x8.to_array(out_g)
-            let ba: [f32; 8] = std.simd.f32x8.to_array(out_b)
+            let rgb: [simd<f32, 8>; 3] = xyb_rgb_x8(p, xv, yv, bv, tf_kind)
+            let ra: [f32; 8] = std.simd.f32x8.to_array(rgb[0])
+            let ga: [f32; 8] = std.simd.f32x8.to_array(rgb[1])
+            let ba: [f32; 8] = std.simd.f32x8.to_array(rgb[2])
             for j in 0..8u64 {
                 let d: u64 = (x + j) * 3
                 dst[d] = ra[j]
@@ -330,13 +311,7 @@ pub fn xyb_to_interleaved_rgb(channels: Vec<ImageF32>, info: OutputColorInfo, bi
     let h: u64 = channels[0].height
     let n: u64 = w * h
     let params: XybParams = XybParams.new(info.opsin, info.intensity_target)
-    let tf_kind: u32 = match info.tf {
-        .Srgb => 0u32,
-        .Bt709 => 1u32,
-        .Gamma { g } => if g == 1.0 { 2u32 } else { 3u32 },
-        .Pq { .. } => 3u32,
-        .Hlg { .. } => 3u32,
-    }
+    let tf_kind: u32 = tf_kind_of(info)
     let data: Vec<f32> = Vec.filled(n * 3, 0.0)
     let workers: u64 = std.tasks.Tasks.width()
     if n >= PARALLEL_MIN_SAMPLES && workers > 1 && w > 0 {
@@ -358,13 +333,7 @@ pub fn xyb_interleave_rows(mut dst: [f32], channels: Vec<ImageF32>, info: Output
     let w: u64 = channels[0].width
     if w == 0 { return }
     let params: XybParams = XybParams.new(info.opsin, info.intensity_target)
-    let tf_kind: u32 = match info.tf {
-        .Srgb => 0u32,
-        .Bt709 => 1u32,
-        .Gamma { g } => if g == 1.0 { 2u32 } else { 3u32 },
-        .Pq { .. } => 3u32,
-        .Hlg { .. } => 3u32,
-    }
+    let tf_kind: u32 = tf_kind_of(info)
     let c0: [f32] = channels[0].data
     let c1: [f32] = channels[1].data
     let c2: [f32] = channels[2].data
@@ -397,13 +366,7 @@ pub fn xyb_color_convert(mut channels: Vec<ImageF32>, info: OutputColorInfo) -> 
     let n: u64 = w * h
 
     // 0 = sRGB, 1 = BT.709, 2 = gamma 1.0 (identity), 3 = generic scalar TF.
-    let tf_kind: u32 = match info.tf {
-        .Srgb => 0u32,
-        .Bt709 => 1u32,
-        .Gamma { g } => if g == 1.0 { 2u32 } else { 3u32 },
-        .Pq { .. } => 3u32,
-        .Hlg { .. } => 3u32,
-    }
+    let tf_kind: u32 = tf_kind_of(info)
 
     let workers: u64 = std.tasks.Tasks.width()
     if n >= PARALLEL_MIN_SAMPLES && workers > 1 {

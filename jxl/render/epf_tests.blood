@@ -2,6 +2,47 @@ namespace jxl
 
 // EPF scalar stage tests.
 
+// One scalar pixel for step 1 / step 2 (borders, tails and non-vectorized widths).
+@overflow(wrap)
+@inline(always)
+priv fn epf_scalar_pixel(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, x: u64, y: u64, w: u64, h: u64, sm: f32, bsm: f32, channel_scale: [f32; 3], sigma: SigmaSource, sw: u64, sh: u64, is_step2: bool, dst_y0: u64) {
+    let s_val: f32 = epf_sigma_at(sigma, x, y, sw, sh)
+    let dst_row: u64 = (y - dst_y0) * w
+    if s_val < MIN_SIGMA {
+        for c in 0..3 {
+            channels[c].data[dst_row + x] = src[c].data[y * w + x]
+        }
+        return
+    }
+    let sad_mul: f32 = if ((y & 7) == 0) || ((y & 7) == 7) || ((x & 7) == 0) || ((x & 7) == 7) { bsm } else { sm }
+    let inv_sigma: f32 = s_val * sad_mul
+    let row_0: u64 = y * w
+    let row_m1: u64 = mirror_index(y.to_i64() - 1, h) * w
+    let row_p1: u64 = mirror_index(y.to_i64() + 1, h) * w
+    let row_m2: u64 = mirror_index(y.to_i64() - 2, h) * w
+    let row_p2: u64 = mirror_index(y.to_i64() + 2, h) * w
+    let xm2: u64 = mirror_index(x.to_i64() - 2, w)
+    let xm1: u64 = mirror_index(x.to_i64() - 1, w)
+    let xp1: u64 = mirror_index(x.to_i64() + 1, w)
+    let xp2: u64 = mirror_index(x.to_i64() + 2, w)
+    let s0: [f32; 4] = if is_step2 {
+        epf_step2_sads(src[0].data, row_m1, row_0, row_p1, xm1, x, xp1)
+    } else {
+        epf_step1_sads(src[0].data, row_m2, row_m1, row_0, row_p1, row_p2, xm2, xm1, x, xp1, xp2)
+    }
+    let s1: [f32; 4] = if is_step2 {
+        epf_step2_sads(src[1].data, row_m1, row_0, row_p1, xm1, x, xp1)
+    } else {
+        epf_step1_sads(src[1].data, row_m2, row_m1, row_0, row_p1, row_p2, xm2, xm1, x, xp1, xp2)
+    }
+    let s2: [f32; 4] = if is_step2 {
+        epf_step2_sads(src[2].data, row_m1, row_0, row_p1, xm1, x, xp1)
+    } else {
+        epf_step1_sads(src[2].data, row_m2, row_m1, row_0, row_p1, row_p2, xm2, xm1, x, xp1, xp2)
+    }
+    epf_apply4(mut channels, src, row_m1, row_0, row_p1, xm1, x, xp1, dst_row, [s0, s1, s2], channel_scale, inv_sigma)
+}
+
 test "epf stage smooths a gradient with constant sigma" {
     let ch: Vec<ImageF32> = Vec.new()
     for c in 0..3u64 {
@@ -43,4 +84,42 @@ test "plus sad on a gradient" {
     for y in 0..4u64 { for x in 0..4u64 { p.data[y * 4 + x] = x.to_f32() * 0.01 } }
     assert (plus_sad(p, 0, 0, 0, 1) - 0.04).abs() < 1e-6
     assert plus_sad(p, 0, 0, 1, 0) == 0.0
+}
+
+test "epf stage 1/2 simd matches scalar across widths" {
+    verify.property(name: "epf_stage1_simd_matches_scalar", seed: 0x4550_4631u64, trials: 12u64) { mut t =>
+        let w: u64 = t.uint_span(1u64, 40u64)
+        let h: u64 = t.uint_span(1u64, 140u64)
+        let input: Vec<ImageF32> = Vec.with_capacity(3)
+        for _ in 0..3 {
+            let plane: ImageF32 = ImageF32.new(w, h)
+            for i in 0..w * h {
+                let r: i32 = (t.draw<u32>() % 2001).to_i32() - 1000
+                plane.data[i] = r.to_f32() / 1000.0
+            }
+            input.push(plane)
+        }
+        let sigma: SigmaSource = SigmaSource.constant(1.5)
+        let channel_scale: [f32; 3] = [40.0, 5.0, 3.5]
+        let sm: f32 = 1.65
+        let bsm: f32 = sm * 0.6666667
+        for step in [1u32, 2u32] {
+            let expected: Vec<ImageF32> = Vec.with_capacity(3)
+            for _ in 0..3 { expected.push(ImageF32.new(w, h)) }
+            for y in 0..h {
+                for x in 0..w {
+                    epf_scalar_pixel(mut expected, input, x, y, w, h, sm, bsm, channel_scale, sigma, 1, 1, step == 2, 0)
+                }
+            }
+            let actual: Vec<ImageF32> = Vec.with_capacity(3)
+            for c in 0..3 { actual.push(input[c].clone()) }
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } { epf_stage(mut actual, step, 1.0, 0.6666667, channel_scale, sigma)? }
+            for c in 0..3 {
+                for i in 0..w * h {
+                    if actual[c].data[i].to_bits() != expected[c].data[i].to_bits() { return false }
+                }
+            }
+        }
+        true
+    }
 }

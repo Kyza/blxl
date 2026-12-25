@@ -125,15 +125,10 @@ priv fn noise_hsum_row(raw: [u16], row_base: u64, width: u64, mut dst: [i32]) {
     }
 }
 
-/// 5x5 noise convolution: `fma(sum_5x5, 0.16/65536, center * (-4.0/65536))`,
-/// with mirrored edges of radius 2. Writes `width * height` values into `out`.
-pub fn convolve_noise_into(raw: [u16], width: u64, height: u64, mut out: Vec<f32>) {
-    if width == 0 || height == 0 { return }
-    // Sliding ring of horizontal sums for the last five raw rows.
-    let ring: Vec<i32> = Vec.filled(5 * width, 0)
-    let next_row: u64 = 0
-    let dst: [f32] = out.view_of_mut()
-    for y in 0..height {
+/// Fills convolution rows `y0..y0+rows` into `dst` (row `y` at `dst[(y - y0) * width ..]`).
+@overflow(wrap)
+priv fn noise_convolve_rows(raw: [u16], width: u64, height: u64, y0: u64, rows: u64, mut ring: Vec<i32>, mut next_row: u64, mut dst: [f32]) {
+    for y in y0..y0 + rows {
         let target: u64 = if y + 2 < height { y + 2 } else { height - 1 }
         while next_row <= target {
             let base: u64 = next_row * width
@@ -141,8 +136,19 @@ pub fn convolve_noise_into(raw: [u16], width: u64, height: u64, mut out: Vec<f32
             noise_hsum_row(raw, base, width, mut ring.items.slice_mut(slot * width, slot * width + width))
             next_row += 1
         }
-        noise_fill_row(raw, ring.view_of(), width, y, height, mut dst, y)
+        noise_fill_row(raw, ring.view_of(), width, y, height, mut dst, y - y0)
     }
+}
+
+/// 5x5 noise convolution: `fma(sum_5x5, 0.16/65536, center * (-4.0/65536))`,
+/// with mirrored edges of radius 2. Writes `width * height` values into `out`.
+pub fn convolve_noise_into(raw: [u16], width: u64, height: u64, mut out: Vec<f32>) {
+    if width == 0 || height == 0 { return }
+    // Sliding ring of horizontal sums for the last five raw rows.
+    let ring: Vec<i32> = Vec.filled(5 * width, 0)
+    let dst: [f32] = out.view_of_mut()
+    let next_row: u64 = 0
+    noise_convolve_rows(raw, width, height, 0, height, mut ring, mut next_row, mut dst)
 }
 
 /// Writes convolution row `y` into `dst[out_row*width .. (out_row+1)*width]`.
@@ -185,16 +191,7 @@ pub fn convolve_noise_parallel(raw: [u16], width: u64, height: u64) -> Vec<f32> 
         let rows: u64 = if dst.len() / width < height - y0 { dst.len() / width } else { height - y0 }
         let ring: Vec<i32> = Vec.filled(5 * width, 0)
         let next_row: u64 = if y0 > 2 { y0 - 2 } else { 0 }
-        for y in y0..y0 + rows {
-            let target: u64 = if y + 2 < height { y + 2 } else { height - 1 }
-            while next_row <= target {
-                let base: u64 = next_row * width
-                let slot: u64 = next_row % 5
-                noise_hsum_row(raw, base, width, mut ring.items.slice_mut(slot * width, slot * width + width))
-                next_row += 1
-            }
-            noise_fill_row(raw, ring.view_of(), width, y, height, mut dst, y - y0)
-        }
+        noise_convolve_rows(raw, width, height, y0, rows, mut ring, mut next_row, mut dst)
     })
     out
 }
