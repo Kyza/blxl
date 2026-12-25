@@ -226,8 +226,7 @@ than `jxl_cli`'s.
       image against the decoded/round-tripped image, used for the bundled samples and uploaded rasters
 - [ ] Site visuals and animations closer to Blood's official site (adapted to the static VanJS site,
       no transpiler, local assets only, respects `prefers-reduced-motion`, 0 idle DOM mutations)
-- [ ] Site copy cut way down: "less words, more visuals" — terse labels, tables, diagrams, charts,
-      revealer and motion instead of prose paragraphs across every band
+- [ ] Site copy cut way down: "less words, more visuals" — measured in headless Helium: blxl site at `c4dafe0` had 1,677 visible words / 1,120 prose words (excluding pre/code/svg) across 10 areas; Blood's live site (https://blood-lang.org/) has 1,580 visible words / 966 prose words across 14 sections. Target: initial visible words ≤ Blood's (~1,580 or less), prose ≤ ~900, max ~1 short sentence per band, full cjxl/djxl option reference in compact collapsible rows, examples in code panels
 - [ ] Audit every site claim against current trunk: no "cleanroom" claim (blxl is a Blood port of
       jxl-rs under ISO/IEC 18181, libjxl `djxl` is the black-box output oracle), and current
       benchmark numbers show blxl faster than both references on all four bench images
