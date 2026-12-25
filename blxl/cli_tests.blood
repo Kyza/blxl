@@ -1313,3 +1313,85 @@ test "djxl_run --display_nits tone maps HDR files" {
         assert srgb_changed
     }
 }
+
+test "cjxl_run --codestream_level writes jxll and rejects invalid levels" {
+    let ppm: Vec<u8> = [80, 54, 10, 50, 32, 50, 10, 50, 53, 53, 10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/in.ppm", ppm) ?? ()
+        assert cjxl_run(["/in.ppm", "/l10.jxl", "-d", "0", "--codestream_level=10", "--quiet"]) == 0
+        let d10: Vec<u8> = std.sys.Fs.read("/l10.jxl") ?? Vec.new()
+        let f10: jxl.File = jxl.parse_jxl_file(d10.view_of())?
+        assert f10.is_container
+        assert f10.level == 10
+        assert f10.boxes.len() == 3
+        assert f10.boxes[0].type_name() == "ftyp"
+        assert f10.boxes[1].type_name() == "jxll"
+        assert f10.boxes[2].type_name() == "jxlc"
+        let img10: jxl.DecodedImageF32 = jxl.decode_codestream_f32(f10.codestream.view_of())?
+        assert img10.width == 2 && img10.height == 2 && img10.channels == 3
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/l5.jxl", "-d", "0", "--container=0", "--codestream_level=5", "--quiet"]) == 0
+        let d5: Vec<u8> = std.sys.Fs.read("/l5.jxl") ?? Vec.new()
+        let f5: jxl.File = jxl.parse_jxl_file(d5.view_of())?
+        assert f5.is_container
+        assert f5.level == 5
+        assert f5.boxes[1].type_name() == "jxll"
+
+        // Invalid level matches libjxl's stderr and exit code.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "-d", "0", "--codestream_level=2", "--quiet"]) == 1
+        let bad_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert bad_err == "Setting --codestream_level failed.\nEncodeImageJXL() failed.\n"
+        assert !(std.sys.Fs.exists("/bad.jxl") ?? false)
+    }
+}
+
+test "cjxl_run --premultiply sets alpha_associated and validates alpha inputs" {
+    let pam: Vec<u8> = [
+        'P','7','\n','W','I','D','T','H',' ','2','\n','H','E','I','G','H','T',' ','1','\n',
+        'D','E','P','T','H',' ','4','\n','M','A','X','V','A','L',' ','2','5','5','\n',
+        'T','U','P','L','T','Y','P','E',' ','R','G','B','_','A','L','P','H','A','\n',
+        'E','N','D','H','D','R','\n',
+        10, 20, 30, 128, 40, 50, 60, 255,
+    ]
+    let ppm: Vec<u8> = [80, 54, 10, 49, 32, 49, 10, 50, 53, 53, 10, 10, 20, 30]
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/in.pam", pam) ?? ()
+        std.sys.Fs.write("/in.ppm", ppm) ?? ()
+        // --premultiply=1 marks the alpha extra channel as associated.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.pam", "/pm1.jxl", "-d", "0", "--premultiply=1", "--quiet"]) == 0
+        let d1: Vec<u8> = std.sys.Fs.read("/pm1.jxl") ?? Vec.new()
+        let h1: jxl.FileHeader = cjxl_test_file_header(d1.view_of())?
+        assert h1.image_metadata.extra_channel_info.len() == 1
+        assert h1.image_metadata.extra_channel_info[0].alpha_associated
+        let img1: jxl.DecodedImage = jxl.decode_codestream(d1.view_of())?
+        assert img1.channels == 4
+        assert img1.alpha_premultiplied
+
+        // --premultiply=0 and the default leave it clear.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.pam", "/pm0.jxl", "-d", "0", "--premultiply=0", "--quiet"]) == 0
+        let d0: Vec<u8> = std.sys.Fs.read("/pm0.jxl") ?? Vec.new()
+        let h0: jxl.FileHeader = cjxl_test_file_header(d0.view_of())?
+        assert !h0.image_metadata.extra_channel_info[0].alpha_associated
+        let img0: jxl.DecodedImage = jxl.decode_codestream(d0.view_of())?
+        assert !img0.alpha_premultiplied
+        assert cjxl_run(["/in.pam", "/pmdef.jxl", "-d", "0", "--quiet"]) == 0
+        let ddef: Vec<u8> = std.sys.Fs.read("/pmdef.jxl") ?? Vec.new()
+        assert ddef.len() == d0.len()
+        for i in 0..d0.len() { assert ddef[i] == d0[i] }
+
+        // Invalid value on an alpha input matches libjxl's stderr and exit code.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.pam", "/bad.jxl", "-d", "0", "--premultiply=2", "--quiet"]) == 1
+        let bad_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert bad_err == "premultiply must be one of: -1, 0, 1.\nEncodeImageJXL() failed.\n"
+        assert !(std.sys.Fs.exists("/bad.jxl") ?? false)
+
+        // Invalid value on an RGB input is ignored, like libjxl (no alpha channel).
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/rgb.jxl", "-d", "0", "--premultiply=2", "--quiet"]) == 0
+    }
+}
