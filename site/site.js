@@ -92,14 +92,16 @@ const SAMPLES = [
   { name: 'has_permutation.jxl', size: '2295 B', note: '2143 × 1050' },
 ]
 
+// The seven files that were over the 6.1e-5 tolerance before the final parity pass; all are
+// now within it with 0 samples over.
 const CORPUS_DIFFS = [
-  { file: 'candle.jxl', error: '0.00128174', samples: '602' },
-  { file: 'tirr_photo.jxl', error: '0.00042462', samples: '18314' },
-  { file: 'multiple_layers_noise_spline.jxl', error: '0.000348091', samples: '4458' },
-  { file: 'conformance_test_images/bike.jxl', error: '0.000248387', samples: '3' },
-  { file: 'conformance_test_images/bike_5.jxl', error: '0.000248387', samples: '3' },
-  { file: 'conformance_test_images/animation_spline.jxl', error: '7.7337e-05', samples: '29' },
-  { file: 'conformance_test_images/animation_spline_5.jxl', error: '7.7337e-05', samples: '29' },
+  { file: 'candle.jxl', error: '1.33514e-05', samples: '0' },
+  { file: 'tirr_photo.jxl', error: '5.9773e-05', samples: '0' },
+  { file: 'multiple_layers_noise_spline.jxl', error: '2.6226e-06', samples: '0' },
+  { file: 'conformance_test_images/bike.jxl', error: '1.37091e-05', samples: '0' },
+  { file: 'conformance_test_images/bike_5.jxl', error: '1.37091e-05', samples: '0' },
+  { file: 'conformance_test_images/animation_spline.jxl', error: '1.19209e-06', samples: '0' },
+  { file: 'conformance_test_images/animation_spline_5.jxl', error: '1.19209e-06', samples: '0' },
 ]
 
 // Option reference data, captured from docs/reference/cjxl-help.txt and djxl-help.txt
@@ -112,7 +114,7 @@ const CJXL_OPTIONS = [
     name: "--distance",
     short: "-d",
     status: "partial",
-    note: "0 = lossless; >0 warns, writes lossless modular",
+    note: "0 = lossless modular; >0 VarDCT lossy (wasm converter stays lossless modular)",
     token: "--distance=1.0",
     example: "./cjxl photo.png photo.jxl --distance=1.0",
     desc: "Target visual distance in JND units, range: 0.0 .. 25.0. 0.0 = mathematically lossless, default for JPEG/GIF input. 1.0 = visually lossless, default for other input. Recommended range: 0.5 .. 3.0. Higher values allow more distortion. Mutually exclusive with --quality.",
@@ -134,7 +136,7 @@ const CJXL_OPTIONS = [
     name: "--effort",
     short: "-e",
     status: "partial",
-    note: "validated 1..10, echoed; no encoder effect",
+    note: "validated 1..10; honored by VarDCT",
     token: "--effort=7",
     example: "./cjxl photo.png photo.jxl --effort=7",
     desc: "Encoder effort, range: 1 .. 10, default = 7. Higher values allow more computation, generally achieving smaller output at same quality. For lossy encoding, higher effort should achieve more accurate quality.",
@@ -255,7 +257,7 @@ const CJXL_OPTIONS = [
     name: "--modular",
     short: "-m",
     status: "partial",
-    note: "1 = modular lossless; 0 = VarDCT (falls back to lossless)",
+    note: "1 = modular lossless; 0 = encoder chooses (wasm converter stays modular lossless)",
     token: "--modular=1",
     example: "./cjxl photo.png photo.jxl --modular=1",
     desc: "0 = use VarDCT mode. 1 = use modular mode. Default = encoder chooses.",
@@ -651,7 +653,7 @@ const CJXL_OPTIONS = [
     name: "--allow_expert_options",
     short: "",
     status: "partial",
-    note: "allows --effort=11; encoder ignores effort",
+    note: "allows --effort=11",
     token: "--allow_expert_options",
     example: "./cjxl photo.png photo.jxl --allow_expert_options --effort=11",
     desc: "Allow setting effort to 11 for somewhat denser lossless compression at an extreme compute cost.",
@@ -786,7 +788,7 @@ const DJXL_OPTIONS = [
     name: "--output_format",
     short: "",
     status: "partial",
-    note: "png/apng, pnm family, npy, exif/xmp/jumbf; jpg/exr/pgx rejected",
+    note: "png/apng, pnm family, pgx, npy, exif/xmp/jumbf; jpg rejected",
     token: "--output_format=png",
     example: "./djxl in.jxl out.png --output_format=png",
     desc: "Set the output format. This overrides the output format detected from a potential file extension in the OUTPUT filename. Must be one of png, apng, jpg, jpeg, npy, pgx, pam, pgm, ppm, pnm, pfm, exr, exif, xmp, xml, jumb, jumbf when converted to lower case.",
@@ -874,7 +876,7 @@ const DJXL_OPTIONS = [
     name: "--downsampling",
     short: "-s",
     status: "partial",
-    note: "wasm converter: output downsampling 1/2/4/8; native libjxl uses it as a progressive-pass hint",
+    note: "wasm converter: output downsampling 1/2/4/8; native djxl: parsed, ignored (libjxl progressive-pass hint)",
     token: "--downsampling=2",
     example: "./djxl in.jxl out.png --downsampling=2",
     desc: "If the input JXL stream contains hints for target downsampling ratios, only decode what is needed to produce an image intended for this downsampling ratio. In the wasm converter this applies as real output downsampling (1/2/4/8); native libjxl uses it as a progressive-pass hint.",
@@ -885,7 +887,7 @@ const DJXL_OPTIONS = [
     name: "--allow_partial_files",
     short: "",
     status: "partial",
-    note: "tolerates truncated trailing box; no partial preview",
+    note: "tolerates truncated trailing box; real partial decode not implemented",
     token: "--allow_partial_files",
     example: "./djxl in.jxl out.png --allow_partial_files",
     desc: "Allow decoding of truncated files.",
@@ -939,8 +941,8 @@ const DJXL_OPTIONS = [
     syntax: "--num_reps=N",
     name: "--num_reps",
     short: "",
-    status: "ignored",
-    note: "parsed, ignored",
+    status: "supported",
+    note: "decodes N times (default 1)",
     token: "--num_reps=2",
     example: "./djxl in.jxl out.png --num_reps=2",
     desc: "Sets the number of times to decompress the image. Useful for benchmarking. Default is 1.",
@@ -994,8 +996,8 @@ const DJXL_OPTIONS = [
     syntax: "--norender_spotcolors",
     name: "--norender_spotcolors",
     short: "",
-    status: "ignored",
-    note: "parsed, ignored",
+    status: "supported",
+    note: "disables spot-colour rendering",
     token: "--norender_spotcolors",
     example: "./djxl in.jxl out.png --norender_spotcolors",
     desc: "Disables rendering of spot colors.",
@@ -1103,6 +1105,8 @@ const DECODER_FEATURES = [
 
 const ENCODER_FACTS = [
   'lossless modular · 1–16 bit · 1/2/3/4 channels · multi-group',
+  'VarDCT lossy: cjxl -d > 0 · distance, --effort, --container; -d 0 stays lossless modular',
+  'VarDCT alpha not supported; use --modular=1 or -d 0 for modular lossless',
   'ANS entropy · MA-tree contexts · 14 predictors · RCT · palette · squeeze',
   'ISOBMFF container · --container=0|1',
   'metadata boxes: ICC / Exif / XMP (library API)',
@@ -1110,23 +1114,22 @@ const ENCODER_FACTS = [
 ]
 
 const LIMITATIONS = [
-  ['encoder', 'VarDCT lossy encoder: not yet. cjxl -d > 0 warns → lossless modular.'],
-  ['decoder', '7/120 corpus > 6.1e-5 (max 0.00128). CMS/ICC · JPEG reconstruction · incremental API: not yet.'],
+  ['encoder', 'VarDCT lossy uses the libjxl-tiny-derived encoder; VarDCT does not support alpha → use -d 0 or --modular=1 for modular lossless.'],
+  ['decoder', '120/120 corpus within 6.1e-5 (max 5.9773e-05). CMS/ICC · JPEG reconstruction · incremental API · partial decode · downsampling hint: not yet.'],
   ['cli', '--num_threads is honored by djxl and cjxl (caps decode/render and encode workers). Ignored flags: see option suites. cjxl -vvvv modular flags: rejected.'],
   ['performance', 'Per-row decoder/encoder winners are highlighted in the benchmark tables; blxl is not fastest on every image.'],
   ['site', 'no size cap; bounded by browser memory.'],
 ]
 
 const ROADMAP = [
-  'VarDCT lossy encoder.',
   'jxltran --brob=compress (Blood brotli has no encoder).',
-  'CMS/ICC transforms · JPEG reconstruction · incremental API · 7 corpus files.',
+  'CMS/ICC transforms · JPEG reconstruction · incremental API · partial decode · downsampling hint · remaining djxl flags.',
 ]
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=515 executed=515 passed=515 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
-  'bandage → no findings in 157 files',
+  'blood test → picked=542 executed=542 passed=542 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'bandage → no findings in 158 files · 0.9% duplicated, 25 suppressed',
   'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',
 ]
 
@@ -1907,11 +1910,11 @@ function hero() {
           p({ class: 'pitch' }, 'a JPEG XL codec written in Blood.'),
           div({ class: 'badges' },
             span({ class: 'badge accent' }, 'pre-alpha'),
-            span({ class: 'badge' }, 'decoder: full feature set'),
-            span({ class: 'badge warn' }, 'encoder: lossless modular only'),
+            span({ class: 'badge' }, 'decoder: modular + VarDCT'),
+            span({ class: 'badge' }, 'encoder: modular + VarDCT'),
             span({ class: 'badge blood' }, 'Blood 0.0.22'),
           ),
-          p({ class: 'caveat' }, 'VarDCT lossy encode: not yet.'),
+          p({ class: 'caveat' }, 'VarDCT lossy: libjxl-tiny-derived; alpha requires modular lossless.'),
           heroToolChips(),
         ),
         div({ class: 'hero-card' },
@@ -1928,7 +1931,7 @@ function hero() {
       ),
       div({ class: 'hero-stats' },
         statTile('decoded', '120 / 120'),
-        statTile('within 6.1e-5', '113 / 120'),
+        statTile('within 6.1e-5', '120 / 120'),
         statTile('conformance decoded', '38 / 38'),
         statTile('conformance match', '34 / 38'),
       ),
@@ -2182,7 +2185,7 @@ function resultsBand() {
     '',
     div({ class: 'stat-grid' },
       statTile('corpus decode', '120 / 120'),
-      statTile('within 6.1e-5', '113 / 120'),
+      statTile('within 6.1e-5', '120 / 120'),
       statTile('shape mismatches', '0'),
       statTile('conformance decode', '38 / 38'),
       statTile('conformance match', '34 / 38'),
@@ -2201,8 +2204,8 @@ function resultsBand() {
         ))),
       ),
     ),
-    p({ class: 'muted small' }, 'Rust jxl-rs jxl_cli also differs (candle 0.00128, tirr_photo 0.2718, bike 0.000248, multiple_layers 0.000366, animation_spline 0.000154).'),
-    p({ class: 'muted small' }, 'tolerance 6.1e-5 · 2026-12-24 · ./jxl_tools compare FILE.jxl'),
+    p({ class: 'muted small' }, 'Rust jxl-rs jxl_cli also differs (candle 0.00128, tirr_photo 0.2718, bike 0.000248, multiple_layers_noise_spline 0.000366, animation_spline 0.000154).'),
+    p({ class: 'muted small' }, 'tolerance 6.1e-5 · 2026-12-25 · ./jxl_tools compare FILE.jxl'),
     statusPanel('gates', [
       'blood check && blood test',
       'bandage',
@@ -3058,7 +3061,7 @@ function decoderBand() {
     ),
     div({ class: 'callout warn' },
       span({ class: 'callout-title' }, 'not yet'),
-      'CMS/ICC transforms · JPEG reconstruction · incremental API · 7 files outside 6.1e-5.',
+      'CMS/ICC transforms · JPEG reconstruction · incremental API · partial decode · downsampling hint.',
     ),
     codePanel('Blood · blxl commands', [
       './blxl info FILE.jxl',
@@ -3079,14 +3082,15 @@ function encoderBand() {
   return band(
     'encoder',
     'ENCODER',
-    'Blood · blxl encoder (jxl_wasm) · lossless modular · round-trips Blood · C++ libjxl · Rust jxl-rs.',
+    'Blood · blxl encoder (jxl_wasm) · modular + VarDCT · round-trips Blood · C++ libjxl · Rust jxl-rs.',
     '',
     ul({ class: 'list' }, ...ENCODER_FACTS.map((f) => li(f))),
     div({ class: 'callout danger' },
-      span({ class: 'callout-title' }, 'lossless modular only'),
-      'cjxl -d > 0 warns and writes lossless modular. VarDCT lossy encode: not yet.',
+      span({ class: 'callout-title' }, 'modular + VarDCT'),
+      'cjxl -d > 0 writes VarDCT (libjxl-tiny-derived); -d 0 or --modular=1 stays lossless modular. VarDCT does not support alpha.',
     ),
     codePanel('Blood · blxl commands', [
+      './cjxl photo.png photo.jxl -d 1',
       './cjxl photo.png photo.jxl -d 0',
       './blxl decode photo.jxl out.png',
       './djxl photo.jxl out.png',
@@ -3163,8 +3167,8 @@ function interfacesBand() {
       ...([
         ['jxl library', 'namespace jxl'],
         ['blxl CLI', 'info, decode, debug, djxl, cjxl, version, help'],
-        ['djxl drop-in', 'png/pnm/npy/exif/xmp/jumbf + option suite'],
-        ['cjxl drop-in', 'lossless modular, --container=0/1'],
+        ['djxl drop-in', 'png/pnm/pgx/npy/exif/xmp/jumbf + option suite'],
+        ['cjxl drop-in', 'modular lossless + VarDCT lossy, --container=0/1'],
         ['jxl_wasm', `wasm32 cdylib exports ${ABI_DECODE_ARGS}, ${ABI_ENCODE_ARGS} (legacy ${ABI_DECODE}, ${ABI_ENCODE})`],
         ['site', 'HTML + VanJS 1.5.2 + codec wasm worker'],
       ]).map(([name, text]) => div({ class: 'feature-card' },
@@ -3174,7 +3178,7 @@ function interfacesBand() {
     ),
     codePanel('djxl flags', [
       '--preview_out --orig_icc_out --alpha_blend --background --output_extra_channels',
-      '--output_frames --allow_partial_files --print_read_bytes',
+      '--output_frames --allow_partial_files --print_read_bytes --num_reps --norender_spotcolors',
     ]),
     codePanel('encoder metadata boxes (library API)', [
       'jxl.MetadataBox · jxl.wrap_jxl_container_with_boxes · jxl.encode_modular_lossless_with_boxes',
