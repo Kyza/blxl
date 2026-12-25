@@ -173,150 +173,100 @@ pub fn jxt_validate_cli(mut o: JxltranOptions) -> bool needs { std.sys.Stdio } {
     true
 }
 
-/// Applies codestream transforms in the reference order. `cs` is the parsed codestream.
-pub fn jxt_apply_codestream_transforms(o: JxltranOptions, mut cs: JxtParsedCodestream, original: [u8], mut undo: JxtUndoState) -> bool needs { std.sys.Stdio, std.sys.Fs } {
-    let input_orient: u32 = if cs.image.metadata.orientation < 1 || cs.image.metadata.orientation > 8 { 1 } else { cs.image.metadata.orientation }
-    let input_sw: u32 = cs.image.size.width
-    let input_sh: u32 = cs.image.size.height
-    if jxt_needs_header_mod(o) {
-        if !jxt_apply_header_mod(o, mut cs, mut undo) { return false }
+/// Opsin adjust phase of `jxt_apply_codestream_transforms`.
+priv fn jxt_apply_opsin_phase(o: JxltranOptions, mut cs: JxtParsedCodestream, mut undo: JxtUndoState) -> bool needs { std.sys.Stdio } {
+    if !jxt_needs_opsin_adjust(o) { return true }
+    let op: JxtOpsinAdjustParams = jxt_opsin_params_from_options(o)
+    let (ok, _changed) = jxt_apply_opsin_adjust(mut cs, op)
+    if !ok { return false }
+    if jxt_needs_opsin_slider_args(o) && !o.opsin_inverse {
+        undo.opsin_undo = true
+        undo.opsin_set_exp = o.opsin_exposure_set
+        undo.opsin_set_temp = o.opsin_temperature_set
+        undo.opsin_set_tint = o.opsin_tint_set
+        undo.opsin_set_hue = o.opsin_hue_set
+        undo.opsin_ev = o.opsin_exposure
+        undo.opsin_temp = o.opsin_temperature
+        undo.opsin_tint = o.opsin_tint
+        undo.opsin_hue = o.opsin_hue
+        undo.has_any = true
     }
-    if jxt_needs_opsin_adjust(o) {
-        let op: JxtOpsinAdjustParams = jxt_opsin_params_from_options(o)
-        let (ok, _changed) = jxt_apply_opsin_adjust(mut cs, op)
-        if !ok { return false }
-        if jxt_needs_opsin_slider_args(o) && !o.opsin_inverse {
-            undo.opsin_undo = true
-            undo.opsin_set_exp = o.opsin_exposure_set
-            undo.opsin_set_temp = o.opsin_temperature_set
-            undo.opsin_set_tint = o.opsin_tint_set
-            undo.opsin_set_hue = o.opsin_hue_set
-            undo.opsin_ev = o.opsin_exposure
-            undo.opsin_temp = o.opsin_temperature
-            undo.opsin_tint = o.opsin_tint
-            undo.opsin_hue = o.opsin_hue
-            undo.has_any = true
-        }
-        if !o.opsin_inverse && (o.opsin_bias_x_set || o.opsin_bias_y_set || o.opsin_bias_b_set) {
-            let set_bias: [bool; 3] = [o.opsin_bias_x_set, o.opsin_bias_y_set, o.opsin_bias_b_set]
-            let ub: [f32; 3] = jxt_compute_opsin_bias_undo_to_implicit_default(cs.image.metadata, set_bias)
-            undo.opsin_bias_undo = true
-            undo.opsin_bias_set = set_bias
-            undo.opsin_bias_val = ub
-            undo.has_any = true
-        }
-        if !o.opsin_inverse && (o.opsin_quant_bias_0_set || o.opsin_quant_bias_1_set || o.opsin_quant_bias_2_set || o.opsin_quant_bias_3_set) {
-            let set_q: [bool; 4] = [o.opsin_quant_bias_0_set, o.opsin_quant_bias_1_set, o.opsin_quant_bias_2_set, o.opsin_quant_bias_3_set]
-            let uq: [f32; 4] = jxt_compute_quant_bias_undo_to_implicit_default(cs.image.metadata, set_q)
-            undo.opsin_quant_bias_undo = true
-            undo.opsin_quant_bias_set = set_q
-            undo.opsin_quant_bias_val = uq
-            undo.has_any = true
-        }
+    if !o.opsin_inverse && (o.opsin_bias_x_set || o.opsin_bias_y_set || o.opsin_bias_b_set) {
+        let set_bias: [bool; 3] = [o.opsin_bias_x_set, o.opsin_bias_y_set, o.opsin_bias_b_set]
+        let ub: [f32; 3] = jxt_compute_opsin_bias_undo_to_implicit_default(cs.image.metadata, set_bias)
+        undo.opsin_bias_undo = true
+        undo.opsin_bias_set = set_bias
+        undo.opsin_bias_val = ub
+        undo.has_any = true
     }
-    if jxt_needs_set_frame_regions(o) {
-        for pr in o.set_frame_regions {
-            if !jxt_apply_set_frame_region(mut cs, pr.frame_index, input_orient, pr.x, pr.y, pr.w, pr.h, mut undo) { return false }
-        }
+    if !o.opsin_inverse && (o.opsin_quant_bias_0_set || o.opsin_quant_bias_1_set || o.opsin_quant_bias_2_set || o.opsin_quant_bias_3_set) {
+        let set_q: [bool; 4] = [o.opsin_quant_bias_0_set, o.opsin_quant_bias_1_set, o.opsin_quant_bias_2_set, o.opsin_quant_bias_3_set]
+        let uq: [f32; 4] = jxt_compute_quant_bias_undo_to_implicit_default(cs.image.metadata, set_q)
+        undo.opsin_quant_bias_undo = true
+        undo.opsin_quant_bias_set = set_q
+        undo.opsin_quant_bias_val = uq
+        undo.has_any = true
     }
-    if o.crop_set {
-        let crop_x: i32 = o.crop_x
-        let crop_y: i32 = o.crop_y
-        let crop_w: u32 = o.crop_w
-        let crop_h: u32 = o.crop_h
-        if input_orient != 1 {
-            let conv: Option<(i32, i32, u32, u32)> = jxt_display_crop_to_storage_canvas_checked(input_orient, input_sw, input_sh, o.crop_x, o.crop_y, o.crop_w, o.crop_h)
-            if conv is .None { return false }
-            let c = conv ?? (0, 0, 0, 0)
-            crop_x = c.0
-            crop_y = c.1
-            crop_w = c.2
-            crop_h = c.3
-        }
-        let crop_noop: bool = crop_w == input_sw && crop_h == input_sh && crop_x == 0 && crop_y == 0
-        if !crop_noop {
-            if !jxt_apply_crop(mut cs, crop_x, crop_y, crop_w, crop_h, mut undo) { return false }
-        }
-    }
-    if jxt_gab_option_count(o) > 0 {
-        let gopt: Option<JxtGabArgs> = jxt_parse_gab_args(o)
-        if gopt is .None { return false }
-        if !jxt_apply_gab_args(mut cs, o, gopt ?? JxtGabArgs {}, mut undo) { return false }
-    }
-    if jxt_needs_epf_iters(o) {
-        if !jxt_apply_epf_iters(mut cs, o, o.epf_iters, mut undo) { return false }
-    }
-    if jxt_needs_epf_amp(o) {
-        if !jxt_apply_epf_amp_scale(mut cs, o, o.epf_amp, mut undo) { return false }
-    }
-    if jxt_needs_epf_uniformity(o) {
-        let (ok, _changed) = jxt_apply_epf_sharp_uniformity(mut cs, o, o.epf_uniform, mut undo)
-        if !ok { return false }
-    }
-    if o.set_splines_from_set {
-        let sum_opt: Option<JxtSplinesApplySummary> = jxt_apply_splines_from_file(mut cs, o, o.set_splines_from)
-        if sum_opt is .None { return false }
-        let sum: JxtSplinesApplySummary = sum_opt ?? JxtSplinesApplySummary { added_on_spline_free: Vec.new(), replaced_existing_splines: false }
-        if sum.replaced_existing_splines {
-            undo.cs_ok = false
-        } else if sum.added_on_spline_free.len() > 0 {
-            for en in sum.added_on_spline_free {
-                undo.spline_add_undos.push(JxtSplineAddUndo { frame_index: en.0, forward_body_delta_bits: en.1, trim_bytes: 0 })
-            }
-            undo.has_any = true
-        }
-    }
-    if jxt_needs_photon_noise_any(o) {
-        let photon_before: Vec<JxtPhotonBeforeSnap> = Vec.with_capacity(cs.frames.len())
-        for fi in 0..cs.frames.len() {
-            let sn: JxtPhotonBeforeSnap = JxtPhotonBeforeSnap {}
-            let fu: JxtFramedUnit = cs.frames[fi]
-            let ft: u32 = fu.frame.frame_type
-            if ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY || (ft != JXT_FRAME_TYPE_REGULAR && ft != JXT_FRAME_TYPE_SKIP_PROG) || fu.body_bit_length == 0 {
-                photon_before.push(sn)
-                continue
-            }
-            sn.had_noise = (fu.frame.flags & JXT_FLAG_NOISE) != 0
-            if sn.had_noise && fu.lf_global_noise_raw_valid {
-                sn.raw_valid = true
-                sn.raw_bytes = fu.lf_global_noise_raw_bytes
-            }
+    true
+}
+
+/// Photon-noise phase of `jxt_apply_codestream_transforms`.
+priv fn jxt_apply_photon_phase(o: JxltranOptions, mut cs: JxtParsedCodestream, mut undo: JxtUndoState) -> bool needs { std.sys.Stdio } {
+    if !jxt_needs_photon_noise_any(o) { return true }
+    let photon_before: Vec<JxtPhotonBeforeSnap> = Vec.with_capacity(cs.frames.len())
+    for fi in 0..cs.frames.len() {
+        let sn: JxtPhotonBeforeSnap = JxtPhotonBeforeSnap {}
+        let fu: JxtFramedUnit = cs.frames[fi]
+        let ft: u32 = fu.frame.frame_type
+        if ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY || (ft != JXT_FRAME_TYPE_REGULAR && ft != JXT_FRAME_TYPE_SKIP_PROG) || fu.body_bit_length == 0 {
             photon_before.push(sn)
+            continue
         }
-        let ok: bool = if o.photon_iso_set {
-            jxt_apply_photon_noise_iso(mut cs, o, o.photon_iso)
-        } else {
-            jxt_apply_photon_noise_weights(mut cs, o, o.photon_weights)
+        sn.had_noise = (fu.frame.flags & JXT_FLAG_NOISE) != 0
+        if sn.had_noise && fu.lf_global_noise_raw_valid {
+            sn.raw_valid = true
+            sn.raw_bytes = fu.lf_global_noise_raw_bytes
         }
-        if !ok { return false }
-        for fi in 0..cs.frames.len() {
-            let fu: JxtFramedUnit = cs.frames[fi]
-            if !fu.photon_noise_edit { continue }
-            if fi >= photon_before.len() {
-                undo.cs_ok = false
-                continue
-            }
-            let snap: JxtPhotonBeforeSnap = photon_before[fi]
-            if fu.photon_noise_delta_bytes == 10 {
-                undo.photon_undos.push(JxtPhotonUndo { frame_index: fi, forward_kind: 0, prior_bytes: [0; 10] })
-            } else if fu.photon_noise_delta_bytes == -10 {
-                if !snap.had_noise || !snap.raw_valid {
-                    undo.cs_ok = false
-                } else {
-                    undo.photon_undos.push(JxtPhotonUndo { frame_index: fi, forward_kind: 1, prior_bytes: snap.raw_bytes })
-                }
-            } else if fu.photon_noise_delta_bytes == 0 {
-                if !snap.had_noise || !snap.raw_valid {
-                    undo.cs_ok = false
-                } else {
-                    undo.photon_undos.push(JxtPhotonUndo { frame_index: fi, forward_kind: 2, prior_bytes: snap.raw_bytes })
-                }
-            } else {
-                undo.cs_ok = false
-            }
-        }
-        if undo.photon_undos.len() > 0 { undo.has_any = true }
+        photon_before.push(sn)
     }
+    let ok: bool = if o.photon_iso_set {
+        jxt_apply_photon_noise_iso(mut cs, o, o.photon_iso)
+    } else {
+        jxt_apply_photon_noise_weights(mut cs, o, o.photon_weights)
+    }
+    if !ok { return false }
+    for fi in 0..cs.frames.len() {
+        let fu: JxtFramedUnit = cs.frames[fi]
+        if !fu.photon_noise_edit { continue }
+        if fi >= photon_before.len() {
+            undo.cs_ok = false
+            continue
+        }
+        let snap: JxtPhotonBeforeSnap = photon_before[fi]
+        if fu.photon_noise_delta_bytes == 10 {
+            undo.photon_undos.push(JxtPhotonUndo { frame_index: fi, forward_kind: 0, prior_bytes: [0; 10] })
+        } else if fu.photon_noise_delta_bytes == -10 {
+            if !snap.had_noise || !snap.raw_valid {
+                undo.cs_ok = false
+            } else {
+                undo.photon_undos.push(JxtPhotonUndo { frame_index: fi, forward_kind: 1, prior_bytes: snap.raw_bytes })
+            }
+        } else if fu.photon_noise_delta_bytes == 0 {
+            if !snap.had_noise || !snap.raw_valid {
+                undo.cs_ok = false
+            } else {
+                undo.photon_undos.push(JxtPhotonUndo { frame_index: fi, forward_kind: 2, prior_bytes: snap.raw_bytes })
+            }
+        } else {
+            undo.cs_ok = false
+        }
+    }
+    if undo.photon_undos.len() > 0 { undo.has_any = true }
+    true
+}
+
+/// LF-global DC and global-scale phase of `jxt_apply_codestream_transforms`.
+priv fn jxt_apply_lf_phase(o: JxltranOptions, mut cs: JxtParsedCodestream, mut undo: JxtUndoState) -> bool needs { std.sys.Stdio } {
     if o.lf_dc_quant_mul_set {
         let mul: [f32; 3] = [o.lf_dc_mul_x, o.lf_dc_mul_y, o.lf_dc_mul_b]
         let any_mul_change: bool = (mul[0] - 1.0f32).abs() > 1e-5f32 || (mul[1] - 1.0f32).abs() > 1e-5f32 || (mul[2] - 1.0f32).abs() > 1e-5f32
@@ -325,9 +275,7 @@ pub fn jxt_apply_codestream_transforms(o: JxltranOptions, mut cs: JxtParsedCodes
             for fi in 0..cs.frames.len() {
                 if !jxt_frame_selected(o, fi) { continue }
                 let fu: JxtFramedUnit = cs.frames[fi]
-                let ft: u32 = fu.frame.frame_type
-                if ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY { continue }
-                if ft != JXT_FRAME_TYPE_REGULAR && ft != JXT_FRAME_TYPE_SKIP_PROG { continue }
+                if !jxt_frame_type_has_editable_lf_global(fu.frame.frame_type) { continue }
                 if !fu.lf_global_prefix_valid || fu.spline_edit { continue }
                 let old_len: u64 = fu.lf_global_dc_quant_old_len_bits
                 if old_len != 1 && old_len != 49 { continue }
@@ -348,9 +296,7 @@ pub fn jxt_apply_codestream_transforms(o: JxltranOptions, mut cs: JxtParsedCodes
         for fi in 0..cs.frames.len() {
             if !jxt_frame_selected(o, fi) { continue }
             let fu: JxtFramedUnit = cs.frames[fi]
-            let ft: u32 = fu.frame.frame_type
-            if ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY { continue }
-            if ft != JXT_FRAME_TYPE_REGULAR && ft != JXT_FRAME_TYPE_SKIP_PROG { continue }
+            if !jxt_frame_type_has_editable_lf_global(fu.frame.frame_type) { continue }
             if fu.frame.encoding == JXT_ENC_MODULAR { continue }
             if !fu.lf_global_quantizer_parsed { continue }
             if o.lf_global_scale == fu.lf_global_global_scale { continue }
@@ -369,6 +315,11 @@ pub fn jxt_apply_codestream_transforms(o: JxltranOptions, mut cs: JxtParsedCodes
             undo.has_any = true
         }
     }
+    true
+}
+
+/// Frame reordering, frame type, blend, spline-clear/trim and frame metadata phase.
+priv fn jxt_apply_frame_structure_phase(o: JxltranOptions, mut cs: JxtParsedCodestream, original: [u8], mut undo: JxtUndoState) -> bool needs { std.sys.Stdio } {
     if o.group_order == GROUP_ORDER_0 {
         let (ok, _changed) = jxt_apply_group_order_0(mut cs, o, original, mut undo, false)
         if !ok { return false }
@@ -437,6 +388,73 @@ pub fn jxt_apply_codestream_transforms(o: JxltranOptions, mut cs: JxtParsedCodes
     if o.set_frame_types_set {
         if !jxt_validate_frame_types_decodable(cs) { return false }
     }
+    true
+}
+
+/// Applies codestream transforms in the reference order. `cs` is the parsed codestream.
+pub fn jxt_apply_codestream_transforms(o: JxltranOptions, mut cs: JxtParsedCodestream, original: [u8], mut undo: JxtUndoState) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    let input_orient: u32 = if cs.image.metadata.orientation < 1 || cs.image.metadata.orientation > 8 { 1 } else { cs.image.metadata.orientation }
+    let input_sw: u32 = cs.image.size.width
+    let input_sh: u32 = cs.image.size.height
+    if jxt_needs_header_mod(o) {
+        if !jxt_apply_header_mod(o, mut cs, mut undo) { return false }
+    }
+    if !jxt_apply_opsin_phase(o, mut cs, mut undo) { return false }
+    if jxt_needs_set_frame_regions(o) {
+        for pr in o.set_frame_regions {
+            if !jxt_apply_set_frame_region(mut cs, pr.frame_index, input_orient, pr.x, pr.y, pr.w, pr.h, mut undo) { return false }
+        }
+    }
+    if o.crop_set {
+        let crop_x: i32 = o.crop_x
+        let crop_y: i32 = o.crop_y
+        let crop_w: u32 = o.crop_w
+        let crop_h: u32 = o.crop_h
+        if input_orient != 1 {
+            let conv: Option<(i32, i32, u32, u32)> = jxt_display_crop_to_storage_canvas_checked(input_orient, input_sw, input_sh, o.crop_x, o.crop_y, o.crop_w, o.crop_h)
+            if conv is .None { return false }
+            let c = conv ?? (0, 0, 0, 0)
+            crop_x = c.0
+            crop_y = c.1
+            crop_w = c.2
+            crop_h = c.3
+        }
+        let crop_noop: bool = crop_w == input_sw && crop_h == input_sh && crop_x == 0 && crop_y == 0
+        if !crop_noop {
+            if !jxt_apply_crop(mut cs, crop_x, crop_y, crop_w, crop_h, mut undo) { return false }
+        }
+    }
+    if jxt_gab_option_count(o) > 0 {
+        let gopt: Option<JxtGabArgs> = jxt_parse_gab_args(o)
+        if gopt is .None { return false }
+        if !jxt_apply_gab_args(mut cs, o, gopt ?? JxtGabArgs {}, mut undo) { return false }
+    }
+    if jxt_needs_epf_iters(o) {
+        if !jxt_apply_epf_iters(mut cs, o, o.epf_iters, mut undo) { return false }
+    }
+    if jxt_needs_epf_amp(o) {
+        if !jxt_apply_epf_amp_scale(mut cs, o, o.epf_amp, mut undo) { return false }
+    }
+    if jxt_needs_epf_uniformity(o) {
+        let (ok, _changed) = jxt_apply_epf_sharp_uniformity(mut cs, o, o.epf_uniform, mut undo)
+        if !ok { return false }
+    }
+    if o.set_splines_from_set {
+        let sum_opt: Option<JxtSplinesApplySummary> = jxt_apply_splines_from_file(mut cs, o, o.set_splines_from)
+        if sum_opt is .None { return false }
+        let sum: JxtSplinesApplySummary = sum_opt ?? JxtSplinesApplySummary { added_on_spline_free: Vec.new(), replaced_existing_splines: false }
+        if sum.replaced_existing_splines {
+            undo.cs_ok = false
+        } else if sum.added_on_spline_free.len() > 0 {
+            for en in sum.added_on_spline_free {
+                undo.spline_add_undos.push(JxtSplineAddUndo { frame_index: en.0, forward_body_delta_bits: en.1, trim_bytes: 0 })
+            }
+            undo.has_any = true
+        }
+    }
+    if !jxt_apply_photon_phase(o, mut cs, mut undo) { return false }
+    if !jxt_apply_lf_phase(o, mut cs, mut undo) { return false }
+    if !jxt_apply_frame_structure_phase(o, mut cs, original, mut undo) { return false }
     true
 }
 
