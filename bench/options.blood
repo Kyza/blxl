@@ -1,0 +1,235 @@
+namespace bench
+
+// Command-line parsing for the benchmark harness.
+//
+// Modes: FILE.jxl / DIR (decode or corpus), --encode FILE, --corpus [DIR], --sizes,
+// --conformance [DIR], --all, --tiny [PFM], --transcode FILE.
+
+pub const ALL_RUNS_DEFAULT: u64 = 5
+pub const ALL_WARMUP_DEFAULT: u64 = 2
+
+@derive(Copy, std.Eq)
+pub enum Mode {
+    Decode,
+    Encode,
+    Corpus,
+    Sizes,
+    Conformance,
+    All,
+    Tiny,
+    Transcode,
+}
+
+pub struct Options {
+    pub mode: Mode = .Decode,
+    /// Input file, corpus directory, conformance directory or cjxl_tiny PFM path.
+    pub file: str = ""
+    pub blxl: str = ""
+    pub djxl: str = ""
+    pub cjxl: str = ""
+    pub jxl_cli: str = ""
+    pub our_cjxl: str = ""
+    pub our_djxl: str = ""
+    pub jxltran: str = ""
+    pub cjxl_tiny: str = ""
+    pub ref_jxltran: str = ""
+    pub ref_cjxl_tiny: str = ""
+    pub codec_wasm: str = ""
+    pub surface_wasm: str = ""
+    pub hyperfine: str = "hyperfine"
+    pub json_out: str = ""
+    /// cjxl_tiny `-d` value, forwarded verbatim after validation.
+    pub depth: str = "1.0"
+    /// Corpus cache root for `--all` (also accepts `BLXL_CORPUS_DIR` when empty).
+    pub corpus_dir: str = ""
+    /// `--conformance` iterates every testcase directory instead of main_level5.txt.
+    pub conformance_all: bool = false
+    pub runs: u64 = 0
+    pub warmup: u64 = 0
+    pub runs_set: bool = false
+    pub warmup_set: bool = false
+    pub threads: ThreadSelection = .Both
+}
+
+pub struct ParseResult {
+    pub ok: bool,
+    pub error: str,
+    pub options: Options,
+}
+
+pub fn default_options() -> Options {
+    Options {}
+}
+
+pub fn parse_depth(text: str) -> Option<f64> {
+    try {
+        let v: f64 = std.num.parse_f64(text)?
+        if v < 0.0 { return .None }
+        .Some(v)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn parse_error(options: Options, message: str) -> ParseResult {
+    ParseResult { ok: false, error: message.clone(), options: options.clone() }
+}
+
+priv fn value_at(args: [str], i: u64) -> Option<str> {
+    if i + 1 >= args.len() { return .None }
+    .Some(args[i + 1].clone())
+}
+
+priv fn is_string_flag(flag: str) -> bool {
+    flag == "--blxl" || flag == "--djxl" || flag == "--cjxl" || flag == "--jxl-cli"
+        || flag == "--our-cjxl" || flag == "--our-djxl" || flag == "--jxltran"
+        || flag == "--cjxl-tiny" || flag == "--ref-jxltran" || flag == "--ref-cjxl-tiny"
+        || flag == "--codec-wasm" || flag == "--surface-wasm" || flag == "--hyperfine"
+        || flag == "--json" || flag == "--depth" || flag == "--corpus"
+}
+
+/// Parses the whole command line. `error` is empty when the usage should be printed with no
+/// specific message (no arguments at all).
+pub fn parse_bench_args(args: [str]) -> ParseResult {
+    let options: Options = default_options()
+    if args.len() < 1 {
+        return ParseResult { ok: false, error: "", options }
+    }
+    let first: str = args[0]
+    let start: u64 = 1
+    if first == "--encode" {
+        if args.len() < 2 || args[1].starts_with("--") {
+            return parse_error(options, "--encode requires an input file")
+        }
+        options.mode = .Encode
+        options.file = args[1].clone()
+        start = 2
+    } else if first == "--corpus" {
+        options.mode = .Corpus
+        if args.len() >= 2 && !args[1].starts_with("--") {
+            options.file = args[1].clone()
+            start = 2
+        } else {
+            options.file = "testdata/corpus/jxl"
+        }
+    } else if first == "--sizes" {
+        options.mode = .Sizes
+    } else if first == "--conformance" {
+        options.mode = .Conformance
+        if args.len() >= 2 && !args[1].starts_with("--") {
+            options.file = args[1].clone()
+            start = 2
+        }
+    } else if first == "--all" {
+        options.mode = .All
+    } else if first == "--tiny" {
+        options.mode = .Tiny
+        if args.len() >= 2 && !args[1].starts_with("--") {
+            options.file = args[1].clone()
+            start = 2
+        }
+    } else if first == "--transcode" {
+        if args.len() < 2 || args[1].starts_with("--") {
+            return parse_error(options, "--transcode requires an input file")
+        }
+        options.mode = .Transcode
+        options.file = args[1].clone()
+        start = 2
+    } else {
+        options.mode = .Decode
+        options.file = first.clone()
+    }
+
+    let i: u64 = start
+    while i < args.len() {
+        let flag: str = args[i]
+        if is_string_flag(flag) {
+            let value: Option<str> = value_at(args, i)
+            if value is .None { return parse_error(options, "${flag} requires a value") }
+            let v: str = value ?? ""
+            if flag == "--blxl" {
+                options.blxl = v
+            } else if flag == "--djxl" {
+                options.djxl = v
+            } else if flag == "--cjxl" {
+                options.cjxl = v
+            } else if flag == "--jxl-cli" {
+                options.jxl_cli = v
+            } else if flag == "--our-cjxl" {
+                options.our_cjxl = v
+            } else if flag == "--our-djxl" {
+                options.our_djxl = v
+            } else if flag == "--jxltran" {
+                options.jxltran = v
+            } else if flag == "--cjxl-tiny" {
+                options.cjxl_tiny = v
+            } else if flag == "--ref-jxltran" {
+                options.ref_jxltran = v
+            } else if flag == "--ref-cjxl-tiny" {
+                options.ref_cjxl_tiny = v
+            } else if flag == "--codec-wasm" {
+                options.codec_wasm = v
+            } else if flag == "--surface-wasm" {
+                options.surface_wasm = v
+            } else if flag == "--hyperfine" {
+                options.hyperfine = v
+            } else if flag == "--json" {
+                options.json_out = v
+            } else if flag == "--depth" {
+                if parse_depth(v) is .None {
+                    return parse_error(options, "invalid value for --depth: ${v} (expected a non-negative number)")
+                }
+                options.depth = v
+            } else if flag == "--corpus" {
+                options.corpus_dir = v
+            }
+            i += 2
+        } else if flag == "--runs" || flag == "--reps" {
+            let value: Option<str> = value_at(args, i)
+            if value is .None { return parse_error(options, "${flag} requires a value") }
+            let v: str = value ?? ""
+            let parsed: Option<u64> = parse_count(v)
+            if parsed is .None {
+                return parse_error(options, "invalid value for ${flag}: ${v} (expected a positive integer)")
+            }
+            if (parsed ?? 0) == 0 { return parse_error(options, "${flag} must be at least 1") }
+            options.runs = parsed ?? 0
+            options.runs_set = true
+            i += 2
+        } else if flag == "--warmup" {
+            let value: Option<str> = value_at(args, i)
+            if value is .None { return parse_error(options, "--warmup requires a value") }
+            let v: str = value ?? ""
+            let parsed: Option<u64> = parse_count(v)
+            if parsed is .None {
+                return parse_error(options, "invalid value for --warmup: ${v} (expected a non-negative integer)")
+            }
+            options.warmup = parsed ?? 0
+            options.warmup_set = true
+            i += 2
+        } else if flag == "--threads" {
+            let value: Option<str> = value_at(args, i)
+            if value is .None { return parse_error(options, "--threads requires a value") }
+            let v: str = value ?? ""
+            let parsed: Option<ThreadSelection> = parse_thread_selection(v)
+            if parsed is .None {
+                return parse_error(options, "invalid value for --threads: ${v} (expected 1, max or both)")
+            }
+            options.threads = parsed ?? options.threads
+            i += 2
+        } else if flag == "--all-cases" {
+            options.conformance_all = true
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+
+    if !options.runs_set {
+        options.runs = if options.mode == .All { ALL_RUNS_DEFAULT } else { RUNS_DEFAULT }
+    }
+    if !options.warmup_set {
+        options.warmup = if options.mode == .All { ALL_WARMUP_DEFAULT } else { WARMUP_DEFAULT }
+    }
+    ParseResult { ok: true, error: "", options }
+}

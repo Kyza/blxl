@@ -165,6 +165,16 @@ test "ratio and row formatting" {
     assert header.len() == row.len()
 }
 
+test "tool header matches the decoder header width" {
+    let header: str = format_tool_header()
+    let decoder_header: str = format_header()
+    assert header.len() == decoder_header.len()
+    assert header.contains("tool")
+    assert header.contains("ratio vs ours")
+    assert header.contains("rss mean (MiB)")
+    assert decoder_header.contains("ratio vs blxl")
+}
+
 test "row formatting prints dashes when peak memory is missing" {
     let stats: Stats = Stats { mean: 0.5, stddev: 0.1, min: 0.4, max: 0.6, median: 0.5 }
     let row: str = format_row("blxl (Blood)", stats, .None, 1.0, 1.0, true)
@@ -397,4 +407,530 @@ test "encode rows build both encoders and skip missing binaries" {
     let ref_only: Vec<Row> = build_encode_rows(cfg, .One, "/tmp", "tag", false, true)
     assert ref_only.len() == 1
     assert ref_only[0].name == "cjxl"
+}
+
+// ── Sizes, options, conformance, tiny/transcode and --all report ──────────────────────────────
+
+priv fn size_entry(name: str, kind: str, bytes: Option<u64>, reference: str, reference_bytes: Option<u64>) -> SizeEntry {
+    SizeEntry { name: name.clone(), kind: kind.clone(), path: "bin/${name}", bytes, reference: reference.clone(), reference_bytes }
+}
+
+priv fn rgb8(width: u64, height: u64, samples: Vec<u8>) -> blxl.InputImage {
+    blxl.InputImage { width, height, channels: 3, samples: samples.clone(), samples16: Vec.new(), bits: 8 }
+}
+
+priv fn rgb16(width: u64, height: u64, samples: Vec<u32>) -> blxl.InputImage {
+    blxl.InputImage { width, height, channels: 3, samples: Vec.new(), samples16: samples.clone(), bits: 16 }
+}
+
+priv fn f32_vec(items: [f32]) -> Vec<f32> {
+    let v: Vec<f32> = Vec.new()
+    for x in items { v.push(x) }
+    v
+}
+
+priv fn u8_vec(items: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    for x in items { v.push(x) }
+    v
+}
+
+priv fn u32_vec(items: [u32]) -> Vec<u32> {
+    let v: Vec<u32> = Vec.new()
+    for x in items { v.push(x) }
+    v
+}
+
+test "size formatting uses bytes, KiB, ratios and totals" {
+    assert bytes_to_kib(1048576.0) == 1024.0
+    assert fmt_kib(0) == "0.00"
+    assert fmt_kib(1048576) == "1024.00"
+    assert fmt_kib(1841896) == "1798.73"
+
+    let entries: Vec<SizeEntry> = Vec.new()
+    entries.push(size_entry("blxl", "ours", .Some(500000), "ref djxl", .Some(250000)))
+    entries.push(size_entry("ref djxl", "reference", .Some(250000), "", .None))
+    entries.push(size_entry("jxl_cli", "reference", .Some(1000000), "", .None))
+
+    let header: str = format_sizes_header()
+    assert header.contains("bytes")
+    assert header.contains("KiB")
+    assert header.contains("ratio")
+    assert header.contains("path")
+
+    let row: str = format_size_entry(entries[0])
+    assert row.contains("500000")
+    assert row.contains("488.28")
+    assert row.contains("2.00x")
+    assert row.contains("ref djxl")
+    assert row.contains("bin/blxl")
+
+    let missing: str = format_size_entry(size_entry("jxltran", "ours", .None, "ref jxltran", .Some(10)))
+    assert missing.contains("jxltran")
+    assert missing.contains("-")
+    assert count_present(entries.view_of()) == 3
+
+    let totals: SizeTotals = compute_size_totals(entries.view_of())
+    assert totals.ours_bytes == 500000
+    assert totals.ours_count == 1
+    assert totals.reference_bytes == 250000
+    assert totals.reference_count == 1
+    assert totals.extra_bytes == 1000000
+    assert totals.extra_count == 1
+
+    let totals_line: str = format_size_totals(entries.view_of())
+    assert totals_line.contains("ours 1 binaries 500000 bytes")
+    assert totals_line.contains("references 1 binaries 250000 bytes")
+    assert totals_line.contains("ratio 2.00x")
+    assert totals_line.contains("jxl_cli 1000000 bytes")
+}
+
+test "sizes JSON carries binaries, ratios and totals" {
+    let entries: Vec<SizeEntry> = Vec.new()
+    entries.push(size_entry("blxl", "ours", .Some(500000), "ref djxl", .Some(250000)))
+    entries.push(size_entry("ref djxl", "reference", .Some(250000), "", .None))
+    entries.push(size_entry("jxltran", "ours", .None, "ref jxltran", .None))
+    let text: str = sizes_json(entries.view_of())
+    assert text.contains("\"name\":\"blxl\"")
+    assert text.contains("\"bytes\":500000")
+    assert text.contains("\"ratio\":2.0")
+    assert text.contains("\"bytes\":null")
+    assert text.contains("\"ours_bytes\":500000")
+    assert text.contains("\"reference_bytes\":250000")
+    assert text.contains("\"jxl_cli_bytes\":0")
+    let root: std.json.Value = std.json.Value.parse(text)?
+    let bins_len: u64 = match root.get_view("binaries") {
+        .Some(v) => v.len(),
+        .None => 0,
+    }
+    assert bins_len == 3
+    let ratio_ok: bool = match root.get_view("totals") {
+        .Some(t) => match t.get_view("ratio") {
+            .Some(v) => (v.as_f64() ?? 0.0) == 2.0,
+            .None => false,
+        },
+        .None => false,
+    }
+    assert ratio_ok
+}
+
+test "expand_home and path resolution expand ~ and leave other paths alone" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        assert expand_home("~/a/b") == "/home/tester/a/b"
+        assert expand_home("~") == "/home/tester"
+        assert expand_home("./bin/x") == "./bin/x"
+        assert expand_home("/usr/sbin/djxl") == "/usr/sbin/djxl"
+        assert resolve_ours("~/custom/blxl", "./bin/blxl") == "/home/tester/custom/blxl"
+        assert resolve_ours("", "./bin/blxl") == "./bin/blxl"
+        assert resolve_file("", "~/bin/codec.wasm") == "/home/tester/bin/codec.wasm"
+        assert resolve_binary("~/explicit/djxl", "/usr/sbin/djxl", "djxl") == "/home/tester/explicit/djxl"
+        // No such binary in the empty test PATH: keep the default path so the note names it.
+        assert resolve_binary("", "/nonexistent/blxl-no-such", "blxl_no_such_tool_12345") == "/nonexistent/blxl-no-such"
+    }
+}
+
+test "argument parser picks modes and per-mode default runs" {
+    let no_args: Vec<str> = Vec.new()
+    let empty: ParseResult = parse_bench_args(no_args.view_of())
+    assert !empty.ok
+    assert empty.error.len() == 0
+
+    let plain: ParseResult = parse_bench_args(["photo.jxl"])
+    assert plain.ok
+    assert plain.options.mode == .Decode
+    assert plain.options.file == "photo.jxl"
+    assert plain.options.runs == 10
+    assert plain.options.warmup == 3
+
+    let encode: ParseResult = parse_bench_args(["--encode", "in.png"])
+    assert encode.ok
+    assert encode.options.mode == .Encode
+    assert encode.options.file == "in.png"
+    assert encode.options.runs == 10
+
+    let encode_missing: ParseResult = parse_bench_args(["--encode"])
+    assert !encode_missing.ok
+    assert encode_missing.error == "--encode requires an input file"
+
+    let corpus_default: ParseResult = parse_bench_args(["--corpus"])
+    assert corpus_default.ok
+    assert corpus_default.options.mode == .Corpus
+    assert corpus_default.options.file == "testdata/corpus/jxl"
+
+    let corpus_dir: ParseResult = parse_bench_args(["--corpus", "/tmp/corpus"])
+    assert corpus_dir.options.mode == .Corpus
+    assert corpus_dir.options.file == "/tmp/corpus"
+
+    let sizes: ParseResult = parse_bench_args(["--sizes"])
+    assert sizes.ok
+    assert sizes.options.mode == .Sizes
+
+    let all: ParseResult = parse_bench_args(["--all"])
+    assert all.ok
+    assert all.options.mode == .All
+    assert all.options.runs == 5
+    assert all.options.warmup == 2
+
+    let conformance: ParseResult = parse_bench_args(["--conformance"])
+    assert conformance.options.mode == .Conformance
+    assert conformance.options.file == ""
+
+    let conformance_dir: ParseResult = parse_bench_args(["--conformance", "/tmp/testcases", "--all-cases", "--json", "out.json"])
+    assert conformance_dir.options.mode == .Conformance
+    assert conformance_dir.options.file == "/tmp/testcases"
+    assert conformance_dir.options.conformance_all
+    assert conformance_dir.options.json_out == "out.json"
+
+    let tiny: ParseResult = parse_bench_args(["--tiny"])
+    assert tiny.options.mode == .Tiny
+    assert tiny.options.file == ""
+    assert tiny.options.depth == "1.0"
+
+    let tiny_pfm: ParseResult = parse_bench_args(["--tiny", "in.pfm", "--depth", "0.5", "--runs", "2"])
+    assert tiny_pfm.options.mode == .Tiny
+    assert tiny_pfm.options.file == "in.pfm"
+    assert tiny_pfm.options.depth == "0.5"
+    assert tiny_pfm.options.runs == 2
+
+    let transcode_missing: ParseResult = parse_bench_args(["--transcode"])
+    assert !transcode_missing.ok
+    assert transcode_missing.error == "--transcode requires an input file"
+
+    let transcode: ParseResult = parse_bench_args(["--transcode", "in.jxl", "--jxltran", "/bin/ours"])
+    assert transcode.ok
+    assert transcode.options.mode == .Transcode
+    assert transcode.options.file == "in.jxl"
+    assert transcode.options.jxltran == "/bin/ours"
+}
+
+test "argument parser validates values and keeps the existing error messages" {
+    let zero: ParseResult = parse_bench_args(["--all", "--runs", "0"])
+    assert !zero.ok
+    assert zero.error == "--runs must be at least 1"
+
+    let bad_runs: ParseResult = parse_bench_args(["photo.jxl", "--runs", "nope"])
+    assert !bad_runs.ok
+    assert bad_runs.error == "invalid value for --runs: nope (expected a positive integer)"
+
+    let bad_warmup: ParseResult = parse_bench_args(["photo.jxl", "--warmup", "x"])
+    assert !bad_warmup.ok
+    assert bad_warmup.error == "invalid value for --warmup: x (expected a non-negative integer)"
+
+    let bad_threads: ParseResult = parse_bench_args(["photo.jxl", "--threads", "2"])
+    assert !bad_threads.ok
+    assert bad_threads.error == "invalid value for --threads: 2 (expected 1, max or both)"
+
+    let missing_value: ParseResult = parse_bench_args(["--sizes", "--blxl"])
+    assert !missing_value.ok
+    assert missing_value.error == "--blxl requires a value"
+
+    let bad_depth: ParseResult = parse_bench_args(["--tiny", "--depth", "x"])
+    assert !bad_depth.ok
+    assert bad_depth.error == "invalid value for --depth: x (expected a non-negative number)"
+
+    let threads: ParseResult = parse_bench_args(["photo.jxl", "--threads", "1", "--reps", "7", "--warmup", "0"])
+    assert threads.ok
+    assert threads.options.threads == .One
+    assert threads.options.runs == 7
+    assert threads.options.warmup == 0
+    assert parse_depth("0.5") == .Some(0.5)
+    assert parse_depth("1.0") == .Some(1.0)
+    assert parse_depth("-1") == .None
+    assert parse_depth("x") == .None
+}
+
+test "argument parser accepts every new override flag" {
+    let parsed: ParseResult = parse_bench_args([
+        "--sizes", "--blxl", "/b/blxl", "--our-cjxl", "/b/cjxl", "--our-djxl", "/b/djxl",
+        "--djxl", "/r/djxl", "--cjxl", "/r/cjxl", "--jxl-cli", "/r/jxl_cli",
+        "--jxltran", "/b/jxltran", "--ref-jxltran", "/r/jxltran",
+        "--cjxl-tiny", "/b/cjxl_tiny", "--ref-cjxl-tiny", "/r/cjxl_tiny",
+        "--codec-wasm", "/b/codec.wasm", "--surface-wasm", "/b/surface.wasm",
+        "--hyperfine", "/usr/bin/hyperfine", "--json", "sizes.json",
+    ])
+    assert parsed.ok
+    assert parsed.options.blxl == "/b/blxl"
+    assert parsed.options.our_cjxl == "/b/cjxl"
+    assert parsed.options.our_djxl == "/b/djxl"
+    assert parsed.options.djxl == "/r/djxl"
+    assert parsed.options.cjxl == "/r/cjxl"
+    assert parsed.options.jxl_cli == "/r/jxl_cli"
+    assert parsed.options.jxltran == "/b/jxltran"
+    assert parsed.options.ref_jxltran == "/r/jxltran"
+    assert parsed.options.cjxl_tiny == "/b/cjxl_tiny"
+    assert parsed.options.ref_cjxl_tiny == "/r/cjxl_tiny"
+    assert parsed.options.codec_wasm == "/b/codec.wasm"
+    assert parsed.options.surface_wasm == "/b/surface.wasm"
+    assert parsed.options.hyperfine == "/usr/bin/hyperfine"
+    assert parsed.options.json_out == "sizes.json"
+
+    let all: ParseResult = parse_bench_args(["--all", "--corpus", "/tmp/corpus-cache"])
+    assert all.options.corpus_dir == "/tmp/corpus-cache"
+}
+
+test "conformance case list skips blank lines and comments" {
+    let cases: Vec<str> = parse_case_list("bike_5\n\n# a comment\n  cafe_5  \ngrayscale_5\n")
+    assert cases.len() == 3
+    assert cases[0] == "bike_5"
+    assert cases[1] == "cafe_5"
+    assert cases[2] == "grayscale_5"
+}
+
+test "conformance limits come from frames[0] of test.json" {
+    let root: std.json.Value = std.json.Value.parse("{\"frames\":[{\"name\":\"\",\"rms_error\":0.02,\"peak_error\":0.06}]}")?
+    let limits: ConformanceLimits = conformance_limits(root)
+    assert limits.peak == 0.06
+    assert limits.rms == 0.02
+    let empty: std.json.Value = std.json.Value.parse("{}")?
+    let none: ConformanceLimits = conformance_limits(empty)
+    assert none.peak == 0.0
+    assert none.rms == 0.0
+}
+
+test "conformance comparison matches 8-bit RGB pixels exactly" {
+    let samples: Vec<u8> = u8_vec([0, 128, 255, 255, 0, 64])
+    let ref: blxl.InputImage = rgb8(2, 1, samples)
+    let data: Vec<f32> = f32_vec([0.0, 128.0f32 / 255.0f32, 1.0, 1.0, 0.0, 64.0f32 / 255.0f32])
+    let cmp: PixelCompare = compare_ref_image(data.view_of(), 2, 1, 3, ref, 1.0 / 65535.0)
+    assert cmp.max_abs_error < 1e-7
+    assert cmp.rmse < 1e-7
+    assert cmp.mismatch_count == 0
+    assert cmp.total_samples == 6
+    assert cmp.ref_channels == 3
+    assert cmp.ref_bits == 8
+    assert cmp.clamped == 0
+}
+
+test "conformance comparison reports the peak error, rmse and mismatch count" {
+    let samples: Vec<u8> = u8_vec([0, 0, 0, 0, 0, 0])
+    let ref: blxl.InputImage = rgb8(2, 1, samples)
+    let data: Vec<f32> = f32_vec([0.0, 0.5, 0.0, 0.0, 0.0, 0.0])
+    let cmp: PixelCompare = compare_ref_image(data.view_of(), 2, 1, 3, ref, 0.1)
+    assert (cmp.max_abs_error - 0.5).abs() < 1e-9
+    assert cmp.mismatch_count == 1
+    assert cmp.rmses.len() == 3
+    assert (cmp.rmses[1] - 0.35355339).abs() < 1e-6
+    assert (cmp.rmse - cmp.rmses[1]).abs() < 1e-9
+    assert cmp.clamped == 0
+}
+
+test "conformance comparison reads 16-bit refs and clamps out-of-range samples" {
+    let samples: Vec<u32> = u32_vec([0, 32768, 65535])
+    let ref: blxl.InputImage = rgb16(1, 1, samples)
+    let data: Vec<f32> = f32_vec([0.0, 32768.0f32 / 65535.0f32, 1.0])
+    let cmp: PixelCompare = compare_ref_image(data.view_of(), 1, 1, 3, ref, 1.0)
+    assert cmp.max_abs_error < 1e-7
+    assert cmp.ref_bits == 16
+    assert cmp.clamped == 0
+    let over: Vec<f32> = f32_vec([0.0, 32768.0f32 / 65535.0f32, 1.5])
+    let clamped: PixelCompare = compare_ref_image(over.view_of(), 1, 1, 3, ref, 1.0)
+    assert clamped.clamped == 1
+    assert (clamped.max_abs_error - 0.0).abs() < 1e-9
+    let negative: Vec<f32> = f32_vec([-0.25, 32768.0f32 / 65535.0f32, 1.0])
+    let low: PixelCompare = compare_ref_image(negative.view_of(), 1, 1, 3, ref, 1.0)
+    assert low.clamped == 1
+    assert (low.max_abs_error - 0.0).abs() < 1e-9
+}
+
+test "conformance comparison ignores extra decoded channels beyond the PNG's" {
+    let samples: Vec<u8> = u8_vec([10, 20, 30, 40, 50, 60])
+    let ref: blxl.InputImage = rgb8(2, 1, samples)
+    let data: Vec<f32> = f32_vec([
+        10.0f32 / 255.0f32, 20.0f32 / 255.0f32, 30.0f32 / 255.0f32, 1.0,
+        40.0f32 / 255.0f32, 50.0f32 / 255.0f32, 60.0f32 / 255.0f32, 0.5,
+    ])
+    let cmp: PixelCompare = compare_ref_image(data.view_of(), 2, 1, 4, ref, 1.0)
+    assert cmp.max_abs_error < 1e-7
+    assert cmp.channel_mismatch
+    assert cmp.ref_channels == 3
+    let fewer: Vec<f32> = f32_vec([10.0f32 / 255.0f32, 40.0f32 / 255.0f32])
+    let short: PixelCompare = compare_ref_image(fewer.view_of(), 2, 1, 1, ref, 1.0)
+    assert short.channel_mismatch
+    assert short.ref_channels == 3
+    assert short.max_abs_error < 1.0
+}
+
+priv fn conformance_case_for(img_channels: u64, cmp: PixelCompare, limits: ConformanceLimits) -> ConformanceCase {
+    let img: jxl.DecodedImageF32 = jxl.DecodedImageF32 {
+        width: 2,
+        height: 1,
+        channels: img_channels,
+        num_frames: 1,
+        bit_depth: 8,
+        data: Vec.new(),
+        icc: Vec.new(),
+    }
+    compare_case("case_a", img, limits, cmp)
+}
+
+test "conformance cases pass, fail on tolerance and fail on channel count" {
+    let samples: Vec<u8> = u8_vec([0, 0, 0, 0, 0, 0])
+    let ref: blxl.InputImage = rgb8(2, 1, samples)
+    let data: Vec<f32> = f32_vec([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    let ok_cmp: PixelCompare = compare_ref_image(data.view_of(), 2, 1, 3, ref, 0.01)
+    let limits: ConformanceLimits = ConformanceLimits { peak: 0.01, rms: 0.01 }
+    let pass: ConformanceCase = conformance_case_for(3, ok_cmp, limits)
+    assert pass.status == "PASS"
+    assert pass.compared
+    assert pass.ref_channels == 3
+
+    let bad_data: Vec<f32> = f32_vec([0.0, 0.5, 0.0, 0.0, 0.0, 0.0])
+    let bad_cmp: PixelCompare = compare_ref_image(bad_data.view_of(), 2, 1, 3, ref, 0.01)
+    let fail: ConformanceCase = conformance_case_for(3, bad_cmp, limits)
+    assert fail.status == "FAIL"
+    assert fail.message.starts_with("Peak error too large:")
+    assert fail.mismatch_count == 1
+
+    let short_data: Vec<f32> = f32_vec([0.0, 0.0])
+    let short_cmp: PixelCompare = compare_ref_image(short_data.view_of(), 2, 1, 1, ref, 0.01)
+    let short: ConformanceCase = conformance_case_for(1, short_cmp, limits)
+    assert short.status == "FAIL"
+    assert short.message.contains("channel count mismatch")
+}
+
+test "conformance rows, json and summary format every status" {
+    let pass: ConformanceCase = ConformanceCase {
+        test_id: "bike_5",
+        status: "PASS",
+        message: "",
+        compared: true,
+        skipped: false,
+        num_frames: 1,
+        width: 2,
+        height: 1,
+        channels: 3,
+        ref_channels: 3,
+        ref_bits: 8,
+        max_abs_error: 0.000008,
+        rmse: 0.000004,
+        rmses: u32_to_f64s([4, 3, 2]),
+        peak_limit: 0.06,
+        rms_limit: 0.02,
+        mismatch_count: 0,
+        total_samples: 6,
+        clamped: 0,
+    }
+    let pass_row: str = format_conformance_row(pass)
+    assert pass_row.starts_with("PASS bike_5")
+    assert pass_row.contains("max_abs=0.000008")
+    assert pass_row.contains("rmse=0.000004")
+    assert pass_row.contains("mismatches=0/6")
+    assert pass_row.contains("ref_bits=8")
+    assert pass_row.contains("channels=3/3")
+
+    let skip: ConformanceCase = skipped_case("animation", "no ref.png")
+    assert skip.status == "SKIP"
+    assert skip.skipped
+    assert format_conformance_row(skip) == "${pad_right("SKIP", 4)} ${pad_right("animation", 32)} no ref.png"
+
+    let fail: ConformanceCase = failed_case("broken", "decode error: bad")
+    let fail_row: str = format_conformance_row(fail)
+    assert fail_row.contains("FAIL broken")
+    assert fail_row.contains("decode error: bad")
+
+    let outcome: ConformanceOutcome = ConformanceOutcome { passed: 1, failed: 1, skipped: 1, cases: Vec.new() }
+    assert format_conformance_summary(outcome) == "conformance summary: 1 passed, 1 failed, 1 skipped (3 cases)"
+
+    let json_text: str = conformance_json([pass])
+    assert json_text.contains("\"test_id\":\"bike_5\"")
+    assert json_text.contains("\"frame0_compare_npy\":{\"success\":true")
+    let root: std.json.Value = std.json.Value.parse(json_text)?
+    assert root.len() == 1
+    let success_ok: bool = match root.at_view(0) {
+        .Some(entry) => match entry.get_view("success") {
+            .Some(v) => v.as_bool() ?? false,
+            .None => false,
+        },
+        .None => false,
+    }
+    assert success_ok
+    let rmse_ok: bool = match root.at_view(0) {
+        .Some(entry) => match entry.get_view("frame0_compare_npy") {
+            .Some(frame) => match frame.get_view("actual_rmse") {
+                .Some(v) => (v.as_f64() ?? 0.0) == 0.000004,
+                .None => false,
+            },
+            .None => false,
+        },
+        .None => false,
+    }
+    assert rmse_ok
+}
+
+priv fn u32_to_f64s(items: [u64]) -> Vec<f64> {
+    let v: Vec<f64> = Vec.new()
+    for x in items { v.push(x.to_f64() / 1000000.0) }
+    v
+}
+
+test "fmt_f6 prints six decimals and pads small fractions" {
+    assert fmt_f6(0.0) == "0.000000"
+    assert fmt_f6(0.998535) == "0.998535"
+    assert fmt_f6(0.000008) == "0.000008"
+    assert fmt_f6(0.06) == "0.060000"
+    assert fmt_f6(1.0) == "1.000000"
+    assert fmt_f6(12.345678) == "12.345678"
+}
+
+test "suite helpers format commands, parse summary lines and build sample PFMs" {
+    assert tiny_command(TinyCommand { binary: "./bin/cjxl_tiny", input: "/tmp/in.pfm", output: "/tmp/out.jxl", depth: "1.0" }) == "'./bin/cjxl_tiny' '/tmp/in.pfm' '/tmp/out.jxl' -d 1.0"
+    assert transcode_command("./bin/jxltran", "/tmp/in.jxl", "/tmp/out.jxl") == "'./bin/jxltran' '/tmp/in.jxl' '/tmp/out.jxl' --container=no"
+    let summary: str = "files: 184  total: 5082.44 ms  mean: 27.62 ms  median: 22.10 ms  total MP: 353.63  mean speed: 69.579 MP/s"
+    assert parse_total_ms(summary) == .Some(5082.44)
+    assert parse_total_ms("error: no .jxl files") is .None
+    assert parse_total_ms("total: notanumber ms") is .None
+    let pfm: Vec<u8> = pfm_sample_bytes(4, 3)
+    assert pfm_size(pfm.view_of()) == .Some((4u64, 3u64))
+    assert pfm.len() == 12 + 4 * 3 * 3 * 4
+    assert pfm_size(pfm.view_of()[0..4]) is .None
+    let no_newline: Vec<u8> = u8_vec([80, 70])
+    assert pfm_size(no_newline.view_of()) is .None
+    let bad_header: Vec<u8> = u8_vec([80, 70, 10, 120, 32, 49, 10])
+    assert pfm_size(bad_header.view_of()) is .None
+    let samples: Vec<str> = sample_jxl_files("testdata/corpus")
+    assert samples.len() == 4
+    assert samples[0] == "testdata/corpus/jxl/photographic/zoltan_tasi_unsplash.jxl"
+    assert samples[3] == "testdata/gradient_lossless.jxl"
+    let pngs: Vec<str> = sample_encode_pngs("testdata/corpus")
+    assert pngs.len() == 2
+    assert pngs[0] == "testdata/corpus/gb82/flowers-lossless.png"
+    assert exit_code(std.sys.Exit.Code { code: 3 }) == 3
+    assert exit_code(std.sys.Exit.Signal { number: 9 }) == 128
+    assert exit_code(std.sys.Exit.Unknown) == 255
+}
+
+test "suite JSON report combines sizes, conformance and section statuses" {
+    let entries: Vec<SizeEntry> = Vec.new()
+    entries.push(size_entry("blxl", "ours", .Some(500000), "ref djxl", .Some(250000)))
+    entries.push(size_entry("ref djxl", "reference", .Some(250000), "", .None))
+    let cases: Vec<ConformanceCase> = Vec.new()
+    cases.push(skipped_case("animation", "no ref.png"))
+    let sections: AllSections = AllSections {
+        decode: "ok",
+        corpus: "ok",
+        encode: "skipped",
+        sizes: "ok",
+        conformance: "skipped",
+        tiny: "skipped",
+        transcode: "skipped",
+    }
+    let text: str = all_report_json(5, 2, "testdata/corpus", sections, entries.view_of(), cases.view_of())
+    assert text.contains("\"runs\":5")
+    assert text.contains("\"warmup\":2")
+    assert text.contains("\"corpus_dir\":\"testdata/corpus\"")
+    assert text.contains("\"decode\":\"ok\"")
+    assert text.contains("\"encode\":\"skipped\"")
+    assert text.contains("\"conformance\":\"skipped\"")
+    assert text.contains("\"sizes\":{\"binaries\":[")
+    assert text.contains("\"test_id\":\"animation\"")
+    let root: std.json.Value = std.json.Value.parse(text)?
+    let decode_ok: bool = match root.get_view("sections") {
+        .Some(s) => match s.get_view("decode") {
+            .Some(v) => (v.as_str() ?? "") == "ok",
+            .None => false,
+        },
+        .None => false,
+    }
+    assert decode_ok
 }

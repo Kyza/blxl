@@ -188,6 +188,34 @@ If the directory is missing it prints
 decode print `error: <file>: <message>` and are excluded from the summary (the command still
 exits 0 when at least one file was benchmarked).
 
+## One-command benchmark suite, sizes and conformance
+
+`bench/main.blood` also has these modes (flags and full examples: [docs/BENCH.md](BENCH.md)):
+
+- `./bin/bench --sizes` prints both the Blood and reference binaries in bytes and KiB
+  (`bytes / 1024`) with `ours / reference` ratios and a totals line. Missing binaries are
+  listed with `-` and a `note: <name> not found: <path> (skipped)` line.
+- `./bin/bench --all [--runs N] [--warmup N] [--corpus DIR] [--json OUT]` is the
+  one-command full suite. It loads `testdata/corpus.json` and calls the same pinned
+  `jxl_tools.corpus_fetch` (so a missing corpus is downloaded, sha256-verified and
+  extracted automatically), then runs: decode benchmarks on the sample files, the corpus
+  sweep serial + parallel, encode benchmarks on gb82 samples, the binary-size table, the
+  conformance report, and `cjxl_tiny`/`jxltran` benchmarks when those binaries exist.
+  Defaults are `--runs 5 --warmup 2`; missing optional tools are reported as skipped, not
+  failures.
+- `./bin/bench --conformance [DIR] [--all-cases] [--json OUT]` decodes the
+  libjxl/conformance testcases (default `~/Projects/.reference/conformance/testcases`,
+  `main_level5.txt` unless `--all-cases`) with the Blood decoder, compares each frame
+  against `ref.png` with the `test.json` peak/RMSE limits, prints PASS/FAIL/SKIP rows and
+  a summary, and writes a libjxl/bench-compatible JSON dump (`docs/index.html` schema).
+- `./bin/bench --tiny [PFM]` and `./bin/bench --transcode FILE` benchmark
+  `./bin/cjxl_tiny` and `./bin/jxltran` against their references with hyperfine; they
+  print a clear `skipped: ... not found` line until those binaries are built.
+
+`bench/package.blood` shares the corpus fetch code through a dependency on the `jxl_tools`
+package, and adds `crip` v0.6.0 as a `test_deps` entry for fault-injection tests in
+`bench/bench_crip_tests.blood`.
+
 ## CI caching
 
 Cache the gitignored corpus directory with `actions/cache`; `corpus fetch` then becomes a

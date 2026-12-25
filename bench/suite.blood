@@ -1,0 +1,604 @@
+namespace bench
+
+// One-command full benchmark suite (`--all`), plus the cjxl_tiny and jxltran benchmark modes.
+
+pub struct AllSections {
+    pub decode: str,
+    pub corpus: str,
+    pub encode: str,
+    pub sizes: str,
+    pub conformance: str,
+    pub tiny: str,
+    pub transcode: str,
+}
+
+pub struct TinyConfig {
+    pub pfm: str = ""
+    pub ours_path: str = ""
+    pub ref_path: str = ""
+    pub hyperfine_path: str = "hyperfine"
+    pub runs: u64 = RUNS_DEFAULT
+    pub warmup: u64 = WARMUP_DEFAULT
+    pub depth: str = "1.0"
+}
+
+pub struct TranscodeConfig {
+    pub file: str = ""
+    pub ours_path: str = ""
+    pub ref_path: str = ""
+    pub hyperfine_path: str = "hyperfine"
+    pub runs: u64 = RUNS_DEFAULT
+    pub warmup: u64 = WARMUP_DEFAULT
+}
+
+/// Writes `text` to stdout; returns false when the write fails (for example a closed pipe).
+pub fn write_stdout_text(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(text))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn exit_code(status: std.sys.Exit) -> u64 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_u64(),
+        std.sys.Exit.Signal { .. } => 128,
+        std.sys.Exit.Unknown => 255,
+    }
+}
+
+pub fn self_binary() -> str needs { std.sys.Process } {
+    try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => "./bin/bench" }
+}
+
+/// `total: <N> ms` out of a `bench --corpus` summary line.
+pub fn parse_total_ms(line: str) -> Option<f64> {
+    let key: str = "total: "
+    let at: u64 = try { line.find(key)? } catch { std.NotFound { .. } => return .None }
+    let rest: str = line[at + key.len()..]
+    let end: u64 = try { rest.find(" ms")? } catch { std.NotFound { .. } => return .None }
+    try { .Some(std.num.parse_f64(rest[0..end])?) } catch { std.Malformed { .. } => .None }
+}
+
+pub struct TinyCommand {
+    pub binary: str,
+    pub input: str,
+    pub output: str,
+    pub depth: str,
+}
+
+/// The cjxl_tiny command line: `cjxl_tiny <in.pfm> <out.jxl> -d <depth>`.
+pub fn tiny_command(cmd: TinyCommand) -> str {
+    "${std.os.shell_quote(cmd.binary)} ${std.os.shell_quote(cmd.input)} ${std.os.shell_quote(cmd.output)} -d ${cmd.depth}"
+}
+
+/// The jxltran command line: `jxltran <in.jxl> <out.jxl> --container=no`.
+pub fn transcode_command(binary: str, input: str, output: str) -> str {
+    "${std.os.shell_quote(binary)} ${std.os.shell_quote(input)} ${std.os.shell_quote(output)} --container=no"
+}
+
+/// Width and height from a PFM header (`PF\n<w> <h>\n<scale>\n`); ignores the float payload so
+/// arbitrary binary bytes are never decoded as text.
+pub fn pfm_size(data: [u8]) -> Option<(u64, u64)> {
+    let pos: u64 = 0
+    while pos < data.len() && data[pos] != '\n' { pos += 1 }
+    if pos >= data.len() { return .None }
+    pos += 1
+    while pos < data.len() && (data[pos] == ' ' || data[pos] == '\t') { pos += 1 }
+    let w_start: u64 = pos
+    while pos < data.len() && data[pos] >= '0' && data[pos] <= '9' { pos += 1 }
+    if pos == w_start { return .None }
+    let w_text: str = try { std.bytes.to_str(data[w_start..pos])? } catch { std.Malformed { .. } => return .None }
+    let w: u64 = std.num.parse_u64(w_text) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    while pos < data.len() && (data[pos] == ' ' || data[pos] == '\t') { pos += 1 }
+    let h_start: u64 = pos
+    while pos < data.len() && data[pos] >= '0' && data[pos] <= '9' { pos += 1 }
+    if pos == h_start { return .None }
+    let h_text: str = try { std.bytes.to_str(data[h_start..pos])? } catch { std.Malformed { .. } => return .None }
+    let h: u64 = std.num.parse_u64(h_text) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some((w, h))
+}
+
+/// Deterministic RGB gradient PFM (bottom-up rows, little-endian f32) for the tiny encoder.
+pub fn pfm_sample_bytes(width: u64, height: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32 + width * height * 12)
+    b.push_str("PF\n${width} ${height}\n-1.0\n")
+    for row in 0..height {
+        let y: u64 = height - 1 - row
+        for x in 0..width {
+            let r: f32 = x.to_f32() / width.to_f32()
+            let g: f32 = y.to_f32() / height.to_f32()
+            let blue: f32 = ((x + y) % 256).to_f32() / 255.0
+            b.push_u32_le(r.to_bits())
+            b.push_u32_le(g.to_bits())
+            b.push_u32_le(blue.to_bits())
+        }
+    }
+    b.into_vec()
+}
+
+pub fn write_pfm_sample(path: str, width: u64, height: u64) -> bool needs { std.sys.Fs } {
+    let bytes: Vec<u8> = pfm_sample_bytes(width, height)
+    try {
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Mean speed of the `ours` row in MP/s (0.0 when its wall-clock stats are missing).
+priv fn ours_speed_of(run: HyperfineRun, rows: [Row], megapixels: f64) -> f64 {
+    let ours_speed: f64 = 0.0
+    for i in 0..rows.len() {
+        if rows[i].name == "ours" {
+            if run.stats[i] is .Some(s) { ours_speed = speed_mps(megapixels, s.mean) }
+        }
+    }
+    ours_speed
+}
+
+pub fn bench_tiny(config: TinyConfig) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !(std.sys.which(config.hyperfine_path, std.sys.WhichMode.BinaryOnly) is .Some(_)) {
+        std.sys.Stdio.eprintln("error: hyperfine not found: ${config.hyperfine_path} (install with: sudo pacman -S hyperfine)")
+        return 1
+    }
+    let ours: str = if config.ours_path.len() > 0 { expand_home(config.ours_path) } else { DEFAULT_CJXL_TINY.clone() }
+    let reference: str = if config.ref_path.len() > 0 { expand_home(config.ref_path) } else { expand_home(DEFAULT_REF_CJXL_TINY) }
+    if !path_exists(ours) {
+        std.sys.Stdio.eprintln("skipped: cjxl_tiny not found: ${ours}")
+        return 0
+    }
+    if !path_exists(reference) {
+        std.sys.Stdio.eprintln("skipped: reference cjxl_tiny not found: ${reference}")
+        return 0
+    }
+    let tmp_dir: str = benchmark_temp_dir()
+    let tag: str = std.text.show(std.sys.Process.pid())
+    let pfm: str = if config.pfm.len() > 0 {
+        expand_home(config.pfm)
+    } else {
+        std.path.join(tmp_dir, "blxl_bench_${tag}_tiny.pfm")
+    }
+    if config.pfm.len() > 0 {
+        if !path_exists(pfm) {
+            std.sys.Stdio.eprintln("error: PFM input not found: ${pfm}")
+            return 1
+        }
+    } else if !write_pfm_sample(pfm, 256, 192) {
+        std.sys.Stdio.eprintln("error: cannot write sample PFM ${pfm}")
+        return 1
+    }
+    let pfm_bytes: Vec<u8> = try { std.sys.Fs.read(pfm)? } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("error: cannot read ${pfm}")
+        return 1
+    } }
+    let dims: (u64, u64) = pfm_size(pfm_bytes.view_of()) ?? (256, 192)
+    std.sys.Stdio.eprintln("pfm: ${pfm}")
+    std.sys.Stdio.eprintln("mode: cjxl_tiny (PFM input, -d ${config.depth}), runs: ${config.runs}, warmup: ${config.warmup}, tool: ${hyperfine_version(config.hyperfine_path)}")
+
+    let ours_out: str = std.path.join(tmp_dir, "blxl_bench_${tag}_tiny_ours.jxl")
+    let ref_out: str = std.path.join(tmp_dir, "blxl_bench_${tag}_tiny_ref.jxl")
+    let rows: Vec<Row> = Vec.new()
+    rows.push(Row { name: "ours", label: "cjxl_tiny (Blood)", command: tiny_command(TinyCommand { binary: ours.clone(), input: pfm.clone(), output: ours_out.clone(), depth: config.depth.clone() }) })
+    rows.push(Row { name: "ref", label: "libjxl (cjxl_tiny)", command: tiny_command(TinyCommand { binary: reference.clone(), input: pfm.clone(), output: ref_out.clone(), depth: config.depth.clone() }) })
+    let json_path: str = std.path.join(tmp_dir, "blxl_bench_${tag}_tiny.json")
+    let run_opt: Option<HyperfineRun> = run_rows_hyperfine(config.hyperfine_path, config.runs, config.warmup, json_path, rows.view_of())
+    if run_opt is .None { return 1 }
+    let run: HyperfineRun = run_opt ?? HyperfineRun { stats: Vec.new(), memory: Vec.new(), missing_memory: Vec.new() }
+
+    let size_ours: Option<u64> = file_size(ours_out)
+    let size_ref: Option<u64> = file_size(ref_out)
+    let width: u64 = dims.0
+    let height: u64 = dims.1
+    let megapixels: f64 = megapixels_of(width, height)
+    let ours_speed: f64 = ours_speed_of(run, rows.view_of(), megapixels)
+    std.sys.Stdio.eprintln(format_encode_header())
+    let size_list: Vec<Option<u64>> = Vec.new()
+    size_list.push(size_ours)
+    size_list.push(size_ref)
+    for i in 0..rows.len() {
+        if run.stats[i] is .Some(s) {
+            std.sys.Stdio.eprintln(format_encode_row(rows[i].label, s, run.memory[i], megapixels, ours_speed, ours_speed > 0.0, size_list[i], width, height, size_ours))
+        }
+    }
+    for name in run.missing_memory {
+        std.sys.Stdio.eprintln("note: peak RSS unavailable for ${name}: hyperfine output has no memory_peak_resident summary")
+    }
+    0
+}
+
+pub fn bench_transcode(config: TranscodeConfig) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !(std.sys.which(config.hyperfine_path, std.sys.WhichMode.BinaryOnly) is .Some(_)) {
+        std.sys.Stdio.eprintln("error: hyperfine not found: ${config.hyperfine_path} (install with: sudo pacman -S hyperfine)")
+        return 1
+    }
+    let input: str = expand_home(config.file)
+    if !path_exists(input) {
+        std.sys.Stdio.eprintln("error: transcode input not found: ${input}")
+        return 1
+    }
+    let ours: str = if config.ours_path.len() > 0 { expand_home(config.ours_path) } else { DEFAULT_JXLTRAN.clone() }
+    let reference: str = if config.ref_path.len() > 0 { expand_home(config.ref_path) } else { expand_home(DEFAULT_REF_JXLTRAN) }
+    if !path_exists(ours) {
+        std.sys.Stdio.eprintln("skipped: jxltran not found: ${ours}")
+        return 0
+    }
+    if !path_exists(reference) {
+        std.sys.Stdio.eprintln("skipped: reference jxltran not found: ${reference}")
+        return 0
+    }
+    let tmp_dir: str = benchmark_temp_dir()
+    let tag: str = std.text.show(std.sys.Process.pid())
+    let megapixels: f64 = match read_image_size(input) {
+        .Some(d) => megapixels_of(d.0, d.1),
+        .None => 0.0,
+    }
+    std.sys.Stdio.eprintln("file: ${input}")
+    std.sys.Stdio.eprintln("mode: transcode (--container=no), runs: ${config.runs}, warmup: ${config.warmup}, tool: ${hyperfine_version(config.hyperfine_path)}")
+    let ours_out: str = std.path.join(tmp_dir, "blxl_bench_${tag}_tran_ours.jxl")
+    let ref_out: str = std.path.join(tmp_dir, "blxl_bench_${tag}_tran_ref.jxl")
+    let rows: Vec<Row> = Vec.new()
+    rows.push(Row { name: "ours", label: "jxltran (Blood)", command: transcode_command(ours, input, ours_out) })
+    rows.push(Row { name: "ref", label: "reference jxltran", command: transcode_command(reference, input, ref_out) })
+    let json_path: str = std.path.join(tmp_dir, "blxl_bench_${tag}_tran.json")
+    let run_opt: Option<HyperfineRun> = run_rows_hyperfine(config.hyperfine_path, config.runs, config.warmup, json_path, rows.view_of())
+    if run_opt is .None { return 1 }
+    let run: HyperfineRun = run_opt ?? HyperfineRun { stats: Vec.new(), memory: Vec.new(), missing_memory: Vec.new() }
+    let ours_speed: f64 = ours_speed_of(run, rows.view_of(), megapixels)
+    std.sys.Stdio.eprintln(format_tool_header())
+    for i in 0..rows.len() {
+        if run.stats[i] is .Some(s) {
+            std.sys.Stdio.eprintln(format_row(rows[i].label, s, run.memory[i], megapixels, ours_speed, ours_speed > 0.0))
+        }
+    }
+    for name in run.missing_memory {
+        std.sys.Stdio.eprintln("note: peak RSS unavailable for ${name}: hyperfine output has no memory_peak_resident summary")
+    }
+    0
+}
+
+pub fn sample_jxl_files(corpus_root: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push(std.path.join(std.path.join(corpus_root, "jxl"), "photographic/zoltan_tasi_unsplash.jxl"))
+    out.push(std.path.join(std.path.join(corpus_root, "jxl"), "features/green_queen_vardct_e3.jxl"))
+    out.push("testdata/gradient_lossy.jxl")
+    out.push("testdata/gradient_lossless.jxl")
+    out
+}
+
+pub fn sample_encode_pngs(corpus_root: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push(std.path.join(std.path.join(corpus_root, "gb82"), "flowers-lossless.png"))
+    out.push(std.path.join(std.path.join(corpus_root, "gb82"), "night-lossless.png"))
+    out
+}
+
+pub fn pick_transcode_sample(corpus_root: str) -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = sample_jxl_files(corpus_root)
+    for i in 0..candidates.len() {
+        if path_exists(candidates[i]) { return candidates[i].clone() }
+    }
+    ""
+}
+
+pub fn all_report_json(runs: u64, warmup: u64, corpus_dir: str, sections: AllSections, entries: [SizeEntry], conformance_cases: [ConformanceCase]) -> str {
+    let out: str = "{\"runs\":${runs},\"warmup\":${warmup},\"corpus_dir\":"
+    out.push(std.json.encode(corpus_dir))
+    out.push(",\"sections\":{\"decode\":")
+    out.push(std.json.encode(sections.decode))
+    out.push(",\"corpus\":")
+    out.push(std.json.encode(sections.corpus))
+    out.push(",\"encode\":")
+    out.push(std.json.encode(sections.encode))
+    out.push(",\"sizes\":")
+    out.push(std.json.encode(sections.sizes))
+    out.push(",\"conformance\":")
+    out.push(std.json.encode(sections.conformance))
+    out.push(",\"tiny\":")
+    out.push(std.json.encode(sections.tiny))
+    out.push(",\"transcode\":")
+    out.push(std.json.encode(sections.transcode))
+    out.push("},\"sizes\":")
+    out.push(sizes_json(entries))
+    out.push(",\"conformance\":")
+    out.push(conformance_json(conformance_cases))
+    out.push("}")
+    out
+}
+
+/// Runs the corpus sweep in a child process so `BLOOD_THREADS=1` takes effect, returning its
+/// `files:` summary line.
+priv fn run_corpus_sweep(bench_bin: str, jxl_dir: str, serial: bool) -> Option<str> needs { std.sys.Stdio, std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("env")
+    if serial { std.sys.arg(mut cmd, "BLOOD_THREADS=1") }
+    std.sys.arg(mut cmd, bench_bin)
+    std.sys.arg(mut cmd, "--corpus")
+    std.sys.arg(mut cmd, jxl_dir)
+    std.sys.arg(mut cmd, "--runs")
+    std.sys.arg(mut cmd, "1")
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("error: cannot run ${bench_bin}")
+        return .None
+    } }
+    for line in out.stderr.lines() {
+        if line.starts_with("error:") || line.starts_with("note:") {
+            std.sys.Stdio.eprintln("  ${line}")
+        }
+    }
+    let code: u64 = exit_code(out.status)
+    if code != 0 {
+        std.sys.Stdio.eprintln("error: corpus sweep exited with code ${code}")
+        return .None
+    }
+    for line in out.stderr.lines() {
+        if line.starts_with("files:") { return .Some(line.clone()) }
+    }
+    .None
+}
+
+pub fn run_all(options: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let runs: u64 = options.runs
+    let warmup: u64 = options.warmup
+    let threads_label: str = match options.threads {
+        .One => "1",
+        .Max => "max",
+        .Both => "both",
+    }
+    std.sys.Stdio.eprintln("bench --all (runs: ${runs}, warmup: ${warmup}, threads: ${threads_label})")
+
+    let manifest_opt: Option<jxl_tools.CorpusManifest> = jxl_tools.load_corpus_manifest(jxl_tools.CORPUS_MANIFEST)
+    if manifest_opt is .None { return 1 }
+    let manifest: jxl_tools.CorpusManifest = manifest_opt ?? jxl_tools.CorpusManifest { source: "", release: "", base_url: "", cache_dir: "", total_archive_bytes: 0, suites: Vec.new() }
+    let cache: str = jxl_tools.resolve_corpus_cache(manifest, options.corpus_dir)
+    std.sys.Stdio.eprintln("corpus: ${cache}")
+    let fetch_rc: u8 = jxl_tools.corpus_fetch(manifest, cache, "")
+    if fetch_rc != 0 {
+        std.sys.Stdio.eprintln("error: corpus fetch failed")
+        return 1
+    }
+
+    // 1. Decode benchmark on the official sample files.
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("== decode (sample files) ==")
+    let decode_samples: Vec<str> = sample_jxl_files(cache)
+    let blxl_path: str = if options.blxl.len() > 0 { expand_home(options.blxl) } else { "./bin/blxl" }
+    let djxl_path: str = if options.djxl.len() > 0 { expand_home(options.djxl) } else { "djxl" }
+    let jxl_cli_path: str = if options.jxl_cli.len() > 0 { expand_home(options.jxl_cli) } else { resolve_binary("", DEFAULT_REF_JXL_CLI, "jxl_cli") }
+    let decode_config: CompareConfig = CompareConfig {
+        file: "",
+        blxl_path: blxl_path.clone(),
+        djxl_path: djxl_path.clone(),
+        jxl_cli_path: jxl_cli_path.clone(),
+        hyperfine_path: options.hyperfine.clone(),
+        runs,
+        warmup,
+        threads: options.threads,
+    }
+    let decode_rc: u8 = 0
+    let decode_ran: u64 = 0
+    let decode_available: bool = path_exists(blxl_path)
+    if decode_available {
+        for i in 0..decode_samples.len() {
+            let sample: str = decode_samples[i].clone()
+            if !path_exists(sample) {
+                std.sys.Stdio.eprintln("note: sample file missing: ${sample} (skipped)")
+                continue
+            }
+            decode_ran += 1
+            decode_config.file = sample.clone()
+            let rc: u8 = bench_compare(decode_config)
+            if rc != 0 { decode_rc = rc }
+        }
+    }
+    let decode_status: str = if !decode_available {
+        std.sys.Stdio.eprintln("note: our decoder not found: ${blxl_path} (skipped; build with: blood build blxl.main -o ./bin/blxl)")
+        "skipped"
+    } else if decode_ran == 0 {
+        std.sys.Stdio.eprintln("note: no sample .jxl files present (skipped)")
+        "skipped"
+    } else if decode_rc != 0 {
+        "fail"
+    } else {
+        "ok"
+    }
+
+    // 2. Corpus sweep: serial (BLOOD_THREADS=1) + parallel (machine default).
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("== corpus (blxl in-process, 1 rep per file) ==")
+    let jxl_dir: str = std.path.join(cache, "jxl")
+    let corpus_status: str = "ok"
+    if !is_directory(jxl_dir) {
+        std.sys.Stdio.eprintln("error: corpus directory missing: ${jxl_dir}")
+        corpus_status = "fail"
+    } else {
+        let bench_bin: str = self_binary()
+        std.sys.Stdio.eprintln("serial: BLOOD_THREADS=1 ${bench_bin} --corpus ${jxl_dir} --runs 1")
+        let serial_line: Option<str> = run_corpus_sweep(bench_bin, jxl_dir, true)
+        let serial_text: str = serial_line ?? ""
+        if serial_text.len() > 0 {
+            std.sys.Stdio.eprintln("  ${serial_text}")
+        } else {
+            corpus_status = "fail"
+        }
+        std.sys.Stdio.eprintln("parallel: ${bench_bin} --corpus ${jxl_dir} --runs 1")
+        let parallel_line: Option<str> = run_corpus_sweep(bench_bin, jxl_dir, false)
+        let parallel_text: str = parallel_line ?? ""
+        if parallel_text.len() > 0 {
+            std.sys.Stdio.eprintln("  ${parallel_text}")
+        } else {
+            corpus_status = "fail"
+        }
+        if serial_text.len() > 0 && parallel_text.len() > 0 {
+            let s_ms: f64 = parse_total_ms(serial_text) ?? 0.0
+            let p_ms: f64 = parse_total_ms(parallel_text) ?? 0.0
+            if s_ms > 0.0 && p_ms > 0.0 {
+                std.sys.Stdio.eprintln("corpus speedup (serial / parallel): ${fmt_f2(s_ms / p_ms)}x")
+            }
+        }
+    }
+
+    // 3. Encode benchmark on gb82 sample PNGs.
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("== encode (gb82 samples, -d 0) ==")
+    let encode_samples: Vec<str> = sample_encode_pngs(cache)
+    let ours_encoder: str = if options.our_cjxl.len() > 0 { expand_home(options.our_cjxl) } else { "./bin/cjxl" }
+    let cjxl_path: str = if options.cjxl.len() > 0 { expand_home(options.cjxl) } else { "cjxl" }
+    let encode_config: EncodeConfig = EncodeConfig {
+        file: "",
+        ours_path: ours_encoder.clone(),
+        cjxl_path: cjxl_path.clone(),
+        hyperfine_path: options.hyperfine.clone(),
+        runs,
+        warmup,
+        threads: options.threads,
+    }
+    let encode_rc: u8 = 0
+    let encode_ran: u64 = 0
+    let encode_available: bool = path_exists(ours_encoder)
+    if encode_available {
+        for i in 0..encode_samples.len() {
+            let png: str = encode_samples[i].clone()
+            if !path_exists(png) {
+                std.sys.Stdio.eprintln("note: sample PNG missing: ${png} (skipped)")
+                continue
+            }
+            encode_ran += 1
+            encode_config.file = png.clone()
+            let rc: u8 = bench_encode(encode_config)
+            if rc != 0 { encode_rc = rc }
+        }
+    }
+    let encode_status: str = if !encode_available {
+        std.sys.Stdio.eprintln("note: our encoder not found: ${ours_encoder} (skipped; build with: blood build cjxl.main -o ./bin/cjxl)")
+        "skipped"
+    } else if encode_ran == 0 {
+        std.sys.Stdio.eprintln("note: no sample PNGs present (skipped)")
+        "skipped"
+    } else if encode_rc != 0 {
+        "fail"
+    } else {
+        "ok"
+    }
+
+    // 4. Binary sizes.
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("== binary sizes ==")
+    let entries: Vec<SizeEntry> = collect_size_entries(options)
+    print_sizes(entries.view_of())
+    let sizes_status: str = if count_present(entries.view_of()) == 0 { "fail" } else { "ok" }
+
+    // 5. Conformance report.
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("== conformance (libjxl/conformance) ==")
+    let conformance_cases: Vec<ConformanceCase> = Vec.new()
+    let conformance_status: str = "skipped"
+    let prepared: Option<(str, Vec<str>)> = prepare_conformance_cases("", options.conformance_all)
+    if prepared is .Some(_) {
+        let (corpus_dir, cases) = prepared ?? ("", Vec.new())
+        std.sys.Stdio.eprintln("conformance testcases: ${corpus_dir} (${cases.len()} cases)")
+        let outcome: ConformanceOutcome = run_conformance_cases(corpus_dir, cases.view_of())
+        let failed: u64 = outcome.failed
+        conformance_cases = outcome.cases
+        conformance_status = if failed > 0 { "fail" } else { "ok" }
+    } else {
+        std.sys.Stdio.eprintln("note: conformance skipped (testcases not available)")
+    }
+
+    // 6. Tiny encoder and transcode benchmarks (skipped until the binaries exist).
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("== tiny encoder (cjxl_tiny, PFM input) ==")
+    let tiny_cfg: TinyConfig = TinyConfig {
+        pfm: "",
+        ours_path: options.cjxl_tiny.clone(),
+        ref_path: options.ref_cjxl_tiny.clone(),
+        hyperfine_path: options.hyperfine.clone(),
+        runs,
+        warmup,
+        depth: options.depth.clone(),
+    }
+    let tiny_rc: u8 = bench_tiny(tiny_cfg)
+    let tiny_path: str = if options.cjxl_tiny.len() > 0 { expand_home(options.cjxl_tiny) } else { DEFAULT_CJXL_TINY.clone() }
+    let tiny_status: str = if !path_exists(tiny_path) {
+        "skipped"
+    } else if tiny_rc != 0 {
+        "fail"
+    } else {
+        "ok"
+    }
+
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("== transcode (jxltran) ==")
+    let transcode_input: str = pick_transcode_sample(cache)
+    let transcode_cfg: TranscodeConfig = TranscodeConfig {
+        file: transcode_input.clone(),
+        ours_path: options.jxltran.clone(),
+        ref_path: options.ref_jxltran.clone(),
+        hyperfine_path: options.hyperfine.clone(),
+        runs,
+        warmup,
+    }
+    let transcode_rc: u8 = if transcode_input.len() == 0 {
+        std.sys.Stdio.eprintln("skipped: no sample .jxl file for transcode")
+        0
+    } else {
+        bench_transcode(transcode_cfg)
+    }
+    let jxltran_path: str = if options.jxltran.len() > 0 { expand_home(options.jxltran) } else { DEFAULT_JXLTRAN.clone() }
+    let transcode_status: str = if transcode_input.len() == 0 || !path_exists(jxltran_path) {
+        "skipped"
+    } else if transcode_rc != 0 {
+        "fail"
+    } else {
+        "ok"
+    }
+
+    let sections: AllSections = AllSections {
+        decode: decode_status.clone(),
+        corpus: corpus_status.clone(),
+        encode: encode_status.clone(),
+        sizes: sizes_status.clone(),
+        conformance: conformance_status.clone(),
+        tiny: tiny_status.clone(),
+        transcode: transcode_status.clone(),
+    }
+    std.sys.Stdio.eprintln("")
+    std.sys.Stdio.eprintln("== summary ==")
+    std.sys.Stdio.eprintln("decode=${decode_status} corpus=${corpus_status} encode=${encode_status} sizes=${sizes_status} conformance=${conformance_status} tiny=${tiny_status} transcode=${transcode_status}")
+
+    let failed_sections: u64 = 0
+    if decode_status == "fail" { failed_sections += 1 }
+    if corpus_status == "fail" { failed_sections += 1 }
+    if encode_status == "fail" { failed_sections += 1 }
+    if sizes_status == "fail" { failed_sections += 1 }
+    if conformance_status == "fail" { failed_sections += 1 }
+    if tiny_status == "fail" { failed_sections += 1 }
+    if transcode_status == "fail" { failed_sections += 1 }
+
+    if options.json_out.len() > 0 {
+        // `--json -` prints the report to stdout; any other value is a file path.
+        let report: str = all_report_json(runs, warmup, cache, sections, entries.view_of(), conformance_cases.view_of())
+        if options.json_out == "-" {
+            if !write_stdout_text("${report}\n") {
+                std.sys.Stdio.eprintln("error: cannot write report to stdout")
+                return 1
+            }
+        } else {
+            try { std.sys.write_text(options.json_out, report)? } catch { std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("error: cannot write ${options.json_out}: ${std.sys.IoKind.message(kind)}")
+                return 1
+            } }
+            std.sys.Stdio.eprintln("wrote report: ${options.json_out}")
+        }
+    }
+    if failed_sections > 0 { return 1 }
+    0
+}

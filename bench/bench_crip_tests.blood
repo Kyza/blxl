@@ -1,0 +1,281 @@
+namespace bench
+
+// Fault-injection tests (crip) for the benchmark harness's calls into Blood's sys services.
+// Every scene runs on fakes: MemFs, Env.Test, Stdio.Capture and a scripted Process layer.
+// The point is that the harness never traps and never reports a success it did not verify:
+// a refused/short/failed service call turns into a `None`, an empty list, `false` or a skip.
+
+@derive(Copy, crip.FsRival, crip.EnvRival, crip.ProcessRival, crip.StdioRival)
+priv struct Foe {}
+
+priv const CRIP_HYPERFINE_JSON: str = """
+{
+  "schema_version": 2,
+  "metadata": { "hyperfine_version": "2.0.0" },
+  "primary_metric": "time_wall_clock",
+  "results": [
+    {
+      "command": "true",
+      "name": "blxl",
+      "measurements": [],
+      "summary": {
+        "time_wall_clock": {
+          "unit": "second", "count": 1, "mean": 0.01, "stddev": 0.0,
+          "median": 0.01, "min": 0.01, "max": 0.01
+        },
+        "memory_peak_resident": {
+          "unit": "byte", "count": 1, "mean": 1000.0, "stddev": 0.0,
+          "median": 1000.0, "min": 1000.0, "max": 1000.0
+        }
+      }
+    }
+  ]
+}
+"""
+
+/// Answers `hyperfine --version` and writes the sample hyperfine JSON to `--export-json`.
+/// Everything else exits 1.
+priv layer FakeHyperfine: std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program != "hyperfine" {
+            return std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "not hyperfine" }
+        }
+        if cmd.args.len() > 0 && cmd.args[0] == "--version" {
+            return std.sys.Output { status: .Code { code: 0 }, stdout: "hyperfine 2.0.0\n", stderr: "" }
+        }
+        let export_path: str = ""
+        for i in 0..cmd.args.len() {
+            if cmd.args[i] == "--export-json" && i + 1 < cmd.args.len() {
+                export_path = cmd.args[i + 1].clone()
+            }
+        }
+        if export_path.len() > 0 {
+            let written: bool = try {
+                std.sys.write_text(export_path, CRIP_HYPERFINE_JSON)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            if !written {
+                return std.sys.Output { status: .Code { code: 1 }, stdout: "", stderr: "fake hyperfine: cannot write json" }
+            }
+        }
+        std.sys.Output { status: .Code { code: 0 }, stdout: "", stderr: "" }
+    }
+
+    fn self_path() -> str fails { std.sys.IoError } { "/bin/bench" }
+    fn pid() -> u32 { 7 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv fn check_corpus_listing(files: Vec<str>, size: Option<u64>) -> Option<str> needs { std.sys.Fs } {
+    for i in 0..files.len() {
+        let p: str = files[i].clone()
+        if !p.ends_with(".jxl") { return .Some("non-jxl listed: ${p}") }
+        if !p.starts_with("/corpus/") { return .Some("listed outside the root: ${p}") }
+        if !path_exists(p) { return .Some("listed a file that is not there: ${p}") }
+    }
+    if size is .Some(n) {
+        if n != 3 { return .Some("wrong size ${n} for /corpus/a.jxl") }
+    }
+    if path_exists("/corpus/missing.jxl") { return .Some("path_exists reported a missing file") }
+    .None
+}
+
+priv fn check_tiny_write(ok: bool) -> Option<str> needs { std.sys.Fs } {
+    if !ok { return .None }
+    let data: Vec<u8> = try { std.sys.Fs.read("/tmp/sample.pfm")? } catch { std.sys.IoError { .. } => {
+        return .Some("write_pfm_sample said success but the file cannot be read")
+    } }
+    if pfm_size(data.view_of()) != .Some((4u64, 3u64)) {
+        return .Some("write_pfm_sample said success but the PFM is invalid or incomplete")
+    }
+    .None
+}
+
+priv fn check_hyperfine_root(root: Option<std.json.Value>) -> Option<str> {
+    if root is .Some(value) {
+        if hyperfine_stats(value, "blxl") is .None {
+            return .Some("hyperfine returned a document without the blxl wall-clock summary")
+        }
+    }
+    .None
+}
+
+test "benchmark_temp_dir never returns an empty path under env faults" {
+    provide { crip.Plot.Live } {
+        crip.assault("benchmark_temp_dir", .{}) {
+            provide { std.sys.Env.Test, Foe.Env } {
+                std.sys.Env.Test.set("TMPDIR", "/tmp/blxl-crip")
+                let dir: str = benchmark_temp_dir()
+                crip.Plot.truce()
+                if dir.len() == 0 {
+                    .Some("benchmark_temp_dir returned an empty string")
+                } else if dir != "/tmp/blxl-crip" && dir != "/tmp" {
+                    .Some("unexpected temp dir '${dir}'")
+                } else {
+                    .None
+                }
+            }
+        }.assert_survived()
+    }
+}
+
+test "expand_home never expands to the filesystem root when HOME is faulted" {
+    provide { crip.Plot.Live } {
+        crip.assault("expand_home", .{}) {
+            provide { std.sys.Env.Test, Foe.Env } {
+                std.sys.Env.Test.set("HOME", "/home/tester")
+                let path: str = expand_home("~/pictures")
+                crip.Plot.truce()
+                if path == "/pictures" {
+                    .Some("empty HOME expanded to the filesystem root")
+                } else if path != "/home/tester/pictures" && path != "~/pictures" {
+                    .Some("unexpected expansion '${path}'")
+                } else {
+                    .None
+                }
+            }
+        }.assert_survived()
+    }
+}
+
+test "resolve_binary keeps explicit paths and never returns an empty fallback" {
+    provide { crip.Plot.Live } {
+        crip.assault("resolve_binary", .{}) {
+            provide { std.sys.MemFs, std.sys.Env.Test, Foe.Fs, Foe.Env } {
+                std.sys.Env.Test.set("HOME", "/home/tester")
+                let explicit: str = resolve_binary("~/custom/tool", "/usr/sbin/tool", "tool")
+                let fallback: str = resolve_binary("", "/usr/sbin/tool", "tool_no_such_12345")
+                crip.Plot.truce()
+                if explicit.len() == 0 {
+                    .Some("explicit path is empty")
+                } else if explicit == "/custom/tool" {
+                    .Some("empty HOME expanded to the filesystem root")
+                } else if explicit != "/home/tester/custom/tool" && explicit != "~/custom/tool" {
+                    .Some("unexpected explicit path '${explicit}'")
+                } else if fallback.len() == 0 {
+                    .Some("fallback path is empty")
+                } else {
+                    .None
+                }
+            }
+        }.assert_survived()
+    }
+}
+
+test "file_size and collect_jxl_files survive filesystem faults" {
+    provide { crip.Plot.Live } {
+        crip.assault("corpus listing", .{}) {
+            provide { std.sys.MemFs } {
+                std.sys.Fs.make_dir_all("/corpus/sub") ?? ()
+                std.sys.Fs.write("/corpus/a.jxl", std.bytes.of_str("aaa")) ?? ()
+                std.sys.Fs.write("/corpus/sub/b.jxl", std.bytes.of_str("bb")) ?? ()
+                std.sys.Fs.write("/corpus/notes.txt", std.bytes.of_str("x")) ?? ()
+                provide { Foe.Fs } {
+                    let size: Option<u64> = file_size("/corpus/a.jxl")
+                    let files: Vec<str> = collect_jxl_files("/corpus")
+                    crip.Plot.truce()
+                    check_corpus_listing(files, size)
+                }
+            }
+        }.assert_survived()
+    }
+}
+
+test "write_pfm_sample reports success only for a complete PFM" {
+    provide { crip.Plot.Live } {
+        crip.assault("write_pfm_sample", .{}) {
+            provide { std.sys.MemFs } {
+                provide { Foe.Fs } {
+                    let ok: bool = write_pfm_sample("/tmp/sample.pfm", 4, 3)
+                    crip.Plot.truce()
+                    check_tiny_write(ok)
+                }
+            }
+        }.assert_survived()
+    }
+}
+
+test "read_image_size returns None or the real dimensions under filesystem faults" {
+    let fixture: Vec<u8> = provide { std.sys.SystemFs } {
+        try { std.sys.Fs.read("testdata/gradient_lossless.jxl")? } catch { std.sys.IoError { .. } => Vec.new() }
+    }
+    assert fixture.len() > 0
+    provide { crip.Plot.Live } {
+        crip.assault("read_image_size", .{}) {
+            provide { std.sys.Stdio.Capture, std.sys.MemFs } {
+                std.sys.Fs.write("/tmp/gradient.jxl", fixture.clone()) ?? ()
+                provide { Foe.Fs } {
+                    let dims: Option<(u64, u64)> = read_image_size("/tmp/gradient.jxl")
+                    let missing: Option<(u64, u64)> = read_image_size("/tmp/missing.jxl")
+                    crip.Plot.truce()
+                    if dims is .Some(d) {
+                        if d.0 != 64 || d.1 != 48 { return .Some("wrong dimensions ${d.0}x${d.1}") }
+                    }
+                    if missing is .Some(_) { .Some("read_image_size invented dimensions for a missing file") } else { .None }
+                }
+            }
+        }.assert_survived()
+    }
+}
+
+test "hyperfine_version stays non-empty under process faults" {
+    provide { crip.Plot.Live } {
+        crip.assault("hyperfine_version", .{}) {
+            provide { std.sys.MemFs, FakeHyperfine, Foe.Process } {
+                let version: str = hyperfine_version("hyperfine")
+                crip.Plot.truce()
+                if version.len() == 0 {
+                    .Some("hyperfine_version returned an empty string")
+                } else if !version.starts_with("hyperfine") {
+                    .Some("unexpected version '${version}'")
+                } else {
+                    .None
+                }
+            }
+        }.assert_survived()
+    }
+}
+
+test "run_hyperfine_json returns None or a valid hyperfine document under process faults" {
+    let rows: Vec<Row> = Vec.new()
+    rows.push(Row { name: "blxl", label: "blxl (Blood)", command: "true" })
+    provide { crip.Plot.Live } {
+        crip.assault("run_hyperfine_json", .{}) {
+            provide { std.sys.Stdio.Capture } {
+                provide { std.sys.MemFs, FakeHyperfine, Foe.Process } {
+                    let root: Option<std.json.Value> = run_hyperfine_json("hyperfine", 1, 0, "/tmp/hyperfine.json", rows.view_of())
+                    crip.Plot.truce()
+                    check_hyperfine_root(root)
+                }
+            }
+        }.assert_survived()
+    }
+}
+
+test "write_stdout_text only reports success for the complete text under stdio faults" {
+    provide { crip.Plot.Live } {
+        crip.assault("write_stdout_text", .{}) {
+            provide { std.sys.Stdio.Capture, Foe.Stdio } {
+                let ok: bool = write_stdout_text("hello\n")
+                crip.Plot.truce()
+                if !ok {
+                    .None
+                } else {
+                    let written: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+                    let text: str = try { std.bytes.to_str(written.view_of())? } catch { std.Malformed { .. } => {
+                        return .Some("stdout capture is not valid UTF-8")
+                    } }
+                    if text != "hello\n" {
+                        .Some("write_stdout_text said success but stdout is '${text}'")
+                    } else {
+                        .None
+                    }
+                }
+            }
+        }.assert_survived()
+    }
+}
