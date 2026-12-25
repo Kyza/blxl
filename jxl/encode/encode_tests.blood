@@ -365,6 +365,42 @@ test "encode multi-group rgb round-trips" {
     }
 }
 
+test "multi-group rct leaves no entropy stream in an empty LfGlobal" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    let width: u64 = 1500
+    let height: u64 = 1200
+    let samples: Vec<u8> = rgb_gradient(width, height)
+    let encoded: Vec<u8> = encode_modular_lossless(width, height, 3, samples.view_of())?
+    let br: BitReader = BitReader.new(encoded.view_of())
+    let file: FileHeader = read_file_header(mut br)?
+    let ctx: FrameHeaderContext = frame_header_context(file, false)
+    let fh: FrameHeader = read_frame_header(mut br, ctx)?
+    postprocess_frame_header(mut fh, ctx)
+    assert fh.num_groups() > 1
+    let spans: Vec<SectionSpan> = read_frame_sections(encoded.view_of(), mut br, fh)?
+    let section: [u8] = encoded[spans[0].start..spans[0].start + spans[0].len]
+    let sbr: BitReader = BitReader.new(section)
+    let _lf_quant: LfQuantFactors = read_lf_quant_factors(mut sbr)?
+    assert sbr.read(1)? == 1 // global tree present
+    let area: u64 = fh.width.to_u64() * fh.height.to_u64()
+    let channels: u64 = 3 + file.image_metadata.extra_channel_info.len()
+    let lim: u64 = 1024 + area * channels / 16
+    let size_limit: u64 = if lim < (1u64 << 22) { lim } else { 1u64 << 22 }
+    let lz77: Vec<u32> = Vec.new()
+    let _tree: Tree = read_tree(mut sbr, size_limit, true, mut lz77)?
+    let gh: GroupHeader = read_group_header(mut sbr)?
+    assert gh.transforms.len() == 1
+    assert gh.transforms[0].transform.id is .Rct
+    // ISO/IEC 18181-1 H.2: no entropy-coded stream follows GroupHeader when the modular
+    // sub-bitstream decodes no non-empty channels; only zero padding remains in the section.
+    let remaining: u64 = sbr.total_bits_available()
+    assert remaining < 8
+    for _ in 0..remaining {
+        assert sbr.read(1)? == 0
+    }
+    }
+}
+
 test "encode multi-group 16-bit gray round-trips" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
     let width: u64 = 1030
