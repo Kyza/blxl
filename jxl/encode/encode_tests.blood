@@ -840,3 +840,211 @@ test "ans writer round-trips with multiple segments and histograms" {
     }
     reader.check_final_state(hist, mut br)?
 }
+
+// ── VarDCT encoder (jxl/encode/vardct.blood) ────────────────────────────────────────────────
+
+/// Smooth sRGB RGB samples of `width` x `height` at `bits` bits, interleaved.
+priv fn vardct_smooth_srgb(width: u64, height: u64, bits: u32) -> Vec<u32> {
+    let maxv: u64 = (1u64 << bits) - 1
+    let denom: u64 = if width + height > 2 { width + height - 2 } else { 1 }
+    let out: Vec<u32> = Vec.with_capacity(width * height * 3)
+    for y in 0..height {
+        for x in 0..width {
+            let r: u64 = if width > 1 { x * maxv / (width - 1) } else { maxv / 2 }
+            let g: u64 = if height > 1 { y * maxv / (height - 1) } else { maxv / 4 }
+            let b: u64 = (x + y) * maxv / denom
+            out.push(r.to_u32())
+            out.push(g.to_u32())
+            out.push(b.to_u32())
+        }
+    }
+    out
+}
+
+priv fn vardct_frame_header(codestream: [u8]) -> FrameHeader fails { Error } {
+    let br: BitReader = BitReader.new(codestream)
+    let file: FileHeader = read_file_header(mut br)?
+    let ctx: FrameHeaderContext = frame_header_context(file, false)
+    read_frame_header(mut br, ctx)?
+}
+
+@derive(Copy)
+priv struct VardctRoundtrip {
+    bytes: u64,
+    max_err: f32,
+    mean_err: f64,
+}
+
+/// Encodes a smooth 8-bit sRGB image with `encode_vardct_srgb`, checks the frame is VarDCT,
+/// decodes it and measures the per-sample error against the original samples.
+priv fn vardct_roundtrip(width: u64, height: u64, distance: f32, effort: u64) -> VardctRoundtrip needs { std.tasks.Tasks } fails { Error } {
+    let samples: Vec<u32> = vardct_smooth_srgb(width, height, 8)
+    let encoded: Vec<u8> = encode_vardct_srgb(width, height, samples.view_of(), 8, distance, VardctOptions {
+        effort: effort,
+        container: false,
+        bits_per_sample: 8,
+        srgb: true,
+    })?
+    assert encoded.len() >= 2 && encoded[0] == 0xff && encoded[1] == 0x0a
+    let fh: FrameHeader = vardct_frame_header(encoded.view_of())?
+    assert fh.encoding is .VarDCT
+    let img: DecodedImageF32 = decode_codestream_f32(encoded.view_of())?
+    assert img.width == width && img.height == height && img.channels == 3
+    assert img.bit_depth == 8
+    assert img.data.len() == samples.len()
+    let max_err: f32 = 0.0
+    let sum_err: f64 = 0.0
+    for i in 0..samples.len() {
+        let expected: f32 = samples[i].to_f32() / 255.0
+        let e: f32 = (img.data[i] - expected).abs()
+        if e > max_err { max_err = e }
+        sum_err += e.to_f64()
+    }
+    VardctRoundtrip { bytes: encoded.len(), max_err: max_err, mean_err: sum_err / samples.len().to_f64() }
+}
+
+test "vardct encoder round-trips 1x1, 8x8, 64x48 and non-multiple-of-8 sizes" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let one: VardctRoundtrip = vardct_roundtrip(1, 1, 1.0, 7)?
+        assert one.max_err <= 0.1
+        let eight: VardctRoundtrip = vardct_roundtrip(8, 8, 1.0, 7)?
+        assert eight.max_err <= 0.35 && eight.mean_err <= 0.05
+        let full: VardctRoundtrip = vardct_roundtrip(64, 48, 1.0, 7)?
+        assert full.max_err <= 0.35 && full.mean_err <= 0.05
+        let odd: VardctRoundtrip = vardct_roundtrip(63, 47, 1.0, 7)?
+        assert odd.max_err <= 0.35 && odd.mean_err <= 0.05
+        let small: VardctRoundtrip = vardct_roundtrip(7, 5, 1.0, 7)?
+        assert small.max_err <= 0.35 && small.mean_err <= 0.05
+    }
+}
+
+test "vardct encoder distance trades size for error" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let low: VardctRoundtrip = vardct_roundtrip(64, 48, 0.5, 7)?
+        let mid: VardctRoundtrip = vardct_roundtrip(64, 48, 1.0, 7)?
+        let high: VardctRoundtrip = vardct_roundtrip(64, 48, 2.0, 7)?
+        assert high.bytes < mid.bytes
+        assert mid.bytes < low.bytes
+        assert low.mean_err < mid.mean_err
+        assert mid.mean_err < high.mean_err
+    }
+}
+
+test "vardct encoder effort changes quant field and epf iterations" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let samples: Vec<u32> = vardct_smooth_srgb(64, 48, 8)
+        let low: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 1,
+            container: false,
+            bits_per_sample: 8,
+            srgb: true,
+        })?
+        let high: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7,
+            container: false,
+            bits_per_sample: 8,
+            srgb: true,
+        })?
+        assert low.len() != high.len()
+        let fh_low: FrameHeader = vardct_frame_header(low.view_of())?
+        let fh_high: FrameHeader = vardct_frame_header(high.view_of())?
+        assert fh_low.encoding is .VarDCT
+        assert fh_high.encoding is .VarDCT
+        assert fh_low.restoration_filter.epf_iters == 0
+        assert fh_high.restoration_filter.epf_iters == 1
+        let dec_low: DecodedImageF32 = decode_codestream_f32(low.view_of())?
+        let dec_high: DecodedImageF32 = decode_codestream_f32(high.view_of())?
+        assert dec_low.width == 64 && dec_high.width == 64
+        assert dec_low.bit_depth == 8 && dec_high.bit_depth == 8
+    }
+}
+
+test "vardct encoder wraps containers and writes 16-bit metadata" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let samples: Vec<u32> = vardct_smooth_srgb(64, 48, 8)
+        let bare: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7,
+            container: false,
+            bits_per_sample: 8,
+            srgb: true,
+        })?
+        let wrapped: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7,
+            container: true,
+            bits_per_sample: 8,
+            srgb: true,
+        })?
+        assert !is_container(bare.view_of())
+        assert is_container(wrapped.view_of())
+        let file: File = parse_jxl_file(wrapped.view_of())?
+        assert file.is_container
+        assert file.codestream.len() == bare.len()
+        for i in 0..bare.len() { assert file.codestream[i] == bare[i] }
+        let fh: FrameHeader = vardct_frame_header(file.codestream.view_of())?
+        assert fh.encoding is .VarDCT
+        let img: DecodedImageF32 = decode_codestream_f32(file.codestream.view_of())?
+        assert img.width == 64 && img.height == 48 && img.channels == 3 && img.bit_depth == 8
+        // 16-bit input keeps 16-bit metadata.
+        let samples16: Vec<u32> = vardct_smooth_srgb(32, 24, 16)
+        let encoded16: Vec<u8> = encode_vardct_srgb(32, 24, samples16.view_of(), 16, 1.0, VardctOptions {
+            effort: 7,
+            container: false,
+            bits_per_sample: 16,
+            srgb: true,
+        })?
+        let fh16: FrameHeader = vardct_frame_header(encoded16.view_of())?
+        assert fh16.encoding is .VarDCT
+        let img16: DecodedImageF32 = decode_codestream_f32(encoded16.view_of())?
+        assert img16.width == 32 && img16.height == 24 && img16.channels == 3
+        assert img16.bit_depth == 16
+        assert img16.data.len() == samples16.len()
+    }
+}
+
+test "vardct encoder rejects invalid inputs and clamps small distances" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let samples: Vec<u32> = vardct_smooth_srgb(4, 4, 8)
+        let zero_dist: bool = try {
+            let _ = encode_vardct_srgb(4, 4, samples.view_of(), 8, 0.0, VardctOptions {})?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert zero_dist
+        let effort_zero: bool = try {
+            let _ = encode_vardct_srgb(4, 4, samples.view_of(), 8, 1.0, VardctOptions { effort: 0 })?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert effort_zero
+        let effort_high: bool = try {
+            let _ = encode_vardct_srgb(4, 4, samples.view_of(), 8, 1.0, VardctOptions { effort: 12 })?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert effort_high
+        let bad_bits: bool = try {
+            let _ = encode_vardct_srgb(4, 4, samples.view_of(), 0, 1.0, VardctOptions {})?
+            false
+        } catch { Error.InvalidBitsPerSample { .. } => true, e => fail e }
+        assert bad_bits
+        let bad_bits_high: bool = try {
+            let _ = encode_vardct_srgb(4, 4, samples.view_of(), 17, 1.0, VardctOptions {})?
+            false
+        } catch { Error.InvalidBitsPerSample { .. } => true, e => fail e }
+        assert bad_bits_high
+        let too_large: bool = try {
+            let over: Vec<u32> = [256u32, 0, 0]
+            let _ = encode_vardct_srgb(1, 1, over.view_of(), 8, 1.0, VardctOptions {})?
+            false
+        } catch { Error.IntegerTooLarge => true, e => fail e }
+        assert too_large
+        let short_samples: bool = try {
+            let few: Vec<u32> = [0u32, 1, 2]
+            let _ = encode_vardct_srgb(4, 4, few.view_of(), 8, 1.0, VardctOptions {})?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert short_samples
+        // Distances below 0.03 are clamped, producing identical output.
+        let a: Vec<u8> = encode_vardct_srgb(8, 8, vardct_smooth_srgb(8, 8, 8).view_of(), 8, 0.01, VardctOptions {})?
+        let b: Vec<u8> = encode_vardct_srgb(8, 8, vardct_smooth_srgb(8, 8, 8).view_of(), 8, 0.03, VardctOptions {})?
+        assert a.len() == b.len()
+        for i in 0..a.len() { assert a[i] == b[i] }
+    }
+}

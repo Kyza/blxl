@@ -5,9 +5,10 @@ namespace blxl
 // (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
 //
 // Encoding uses the modular lossless encoder (jxl.encode_modular_lossless_samples /
-// jxl.encode_modular_lossless): 8/16-bit input, images of any size (multi-group above
-// 1024x1024), RCT for color and optional ISOBMFF container output. The VarDCT encoder
-// is not implemented yet.
+// jxl.encode_modular_lossless) for `-d 0`/`--modular=1`, and the VarDCT encoder
+// (jxl.encode_vardct_srgb) for lossy distances: 8/16-bit input, images of any size
+// (multi-group above 256x256), RCT for color and optional ISOBMFF container output.
+// Alpha channels are rejected on the VarDCT path (the encoder writes no extra channels).
 
 pub const CJXL_VERSION: str = "v0.1.0 (blxl, Blood 0.0.22)"
 
@@ -118,16 +119,22 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         let cont: str = if options.container == 1 { "Container | " } else { "" }
         std.sys.Stdio.eprintln("Encoding [${cont}${mode}, ${dist_str}, effort: ${options.effort}]")
     }
-    if !lossless {
-        std.sys.Stdio.eprintln("Warning: VarDCT encoding is not implemented yet; writing a lossless modular image instead.")
-    }
-
-    // Encode (modular lossless).
+    // Encode (modular lossless or VarDCT depending on the distance/modular flags).
     let width: u64 = img.width
     let height: u64 = img.height
     let channels: u64 = img.channels
     let bits: u32 = img.bits
     let use_container: bool = options.container == 1
+    if !lossless {
+        if channels == 2 || channels == 4 {
+            std.sys.Stdio.eprintln("Error: VarDCT encoding does not support alpha channels; use --modular=1 or -d 0 to encode with modular lossless instead.")
+            return 1
+        }
+        if channels != 1 && channels != 3 {
+            std.sys.Stdio.eprintln("Error: VarDCT encoding supports only RGB input.")
+            return 1
+        }
+    }
     let samples32: Vec<u32> = if bits > 8 {
         img.samples16
     } else {
@@ -139,9 +146,11 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     let encoded: Vec<u8> = try {
         if options.num_threads >= 0 {
             let limit: u64 = jxl.effective_worker_limit(options.num_threads, pool_width)
-            provide { jxl.LimitedTasks(limit) } { jxl.encode_modular_lossless_container(width, height, channels, samples32.view_of(), bits, use_container)? }
+            provide { jxl.LimitedTasks(limit) } {
+                encode_cjxl_image(lossless, width, height, channels, bits, samples32.view_of(), options.distance.to_f32(), options.effort, use_container)?
+            }
         } else {
-            jxl.encode_modular_lossless_container(width, height, channels, samples32.view_of(), bits, use_container)?
+            encode_cjxl_image(lossless, width, height, channels, bits, samples32.view_of(), options.distance.to_f32(), options.effort, use_container)?
         }
     } catch { e => {
         std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
@@ -159,10 +168,11 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     if !options.quiet {
         let compressed_size: u64 = encoded.len()
         let pixels: u64 = width * height
+        let container_note: str = if use_container { " including container" } else { "" }
         if compressed_size < 100000 {
-            std.sys.Stdio.eprintln("Compressed to ${compressed_size} bytes (${fmt_f3(compressed_size.to_f64() * 8.0 / pixels.to_f64())} bpp).")
+            std.sys.Stdio.eprintln("Compressed to ${compressed_size} bytes${container_note} (${fmt_f3(compressed_size.to_f64() * 8.0 / pixels.to_f64())} bpp).")
         } else {
-            std.sys.Stdio.eprintln("Compressed to ${fmt_f1(compressed_size.to_f64() * 0.001)} kB (${fmt_f3(compressed_size.to_f64() * 8.0 / pixels.to_f64())} bpp).")
+            std.sys.Stdio.eprintln("Compressed to ${fmt_f1(compressed_size.to_f64() * 0.001)} kB${container_note} (${fmt_f3(compressed_size.to_f64() * 8.0 / pixels.to_f64())} bpp).")
         }
         if t1 > t0 {
             let mp: f64 = width.to_f64() * height.to_f64() * 1e-6
@@ -171,4 +181,29 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         }
     }
     0
+}
+
+/// Encodes one image as modular lossless (`lossless`) or lossy VarDCT. Grayscale RGB input
+/// is expanded to RGB for VarDCT; alpha channels are rejected by the caller.
+priv fn encode_cjxl_image(lossless: bool, width: u64, height: u64, channels: u64, bits: u32, samples32: [u32], distance: f32, effort: u64, use_container: bool) -> Vec<u8> needs { std.tasks.Tasks } fails { jxl.Error } {
+    if lossless {
+        return jxl.encode_modular_lossless_container(width, height, channels, samples32, bits, use_container)?
+    }
+    let vardct_options: jxl.VardctOptions = jxl.VardctOptions {
+        effort: effort,
+        container: use_container,
+        bits_per_sample: bits,
+        srgb: true,
+    }
+    if channels == 1 {
+        let rgb32: Vec<u32> = Vec.with_capacity(width * height * 3)
+        for i in 0..(width * height) {
+            let v: u32 = samples32[i]
+            rgb32.push(v)
+            rgb32.push(v)
+            rgb32.push(v)
+        }
+        return jxl.encode_vardct_srgb(width, height, rgb32.view_of(), bits, distance, vardct_options)?
+    }
+    jxl.encode_vardct_srgb(width, height, samples32, bits, distance, vardct_options)?
 }
