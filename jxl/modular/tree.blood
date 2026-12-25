@@ -34,13 +34,21 @@ pub struct Tree {
     pub flat_targets: Vec<u32>,
 }
 
+/// One flattened BFS entry: the split condition of a node, its children's split conditions
+/// and the index of the first of the four child entries (high bit set for a leaf entry).
+@derive(Copy)
+pub struct FlatNode {
+    pub properties: [u8; 3],
+    pub splitvals: [i32; 3],
+    pub target: u32,
+}
+
 /// A tree pruned for one (channel, stream) pair with leaf ids remapped to cluster ids, plus
 /// matcher data for the remaining dynamic properties.
 pub struct PrunedTree {
     pub nodes: Vec<TreeNode>,
-    pub flat_properties: Vec<[u8; 3]>,
-    pub flat_splitvals: Vec<[i32; 3]>,
-    pub flat_targets: Vec<u32>,
+    /// Flattened BFS form (see `FlatNode`).
+    pub flat_nodes: Vec<FlatNode>,
     /// Distinct dynamic split properties (0 and 1 resolved); empty for a single leaf.
     pub fast_props: Vec<u8>,
     /// For a single-property tree: leaf node index for values clamped to [-1024, 1023].
@@ -49,6 +57,19 @@ pub struct PrunedTree {
     /// 1 = WP-only LUT (property 15, all Weighted, offset 0, multiplier 1),
     /// 2 = gradient-only LUT (property 9, all Gradient, offset 0, multiplier 1).
     pub fast_kind: u64,
+    /// Bitset matcher (port of jxl-rs `specialized_trees/bitset_tree.rs`): when `bs_buckets > 0`
+    /// this tree has one LUT per dynamic property mapping each value to an interval index and
+    /// per-(property, interval) leaf bitmasks, so a pixel's leaf is the AND of one mask per
+    /// property. `0` = not built.
+    pub bs_buckets: u64,
+    /// Property id per lane (8 lanes; unused lanes hold 0 and read a constant all-ones mask).
+    pub bs_props: [u8; 8],
+    /// `8 * 2048` entries: `[lane * 2048 + value + 1024]` = interval index.
+    pub bs_luts: Vec<u8>,
+    /// `8 * 256 * 4` u64 leaf bitmasks, indexed `[((lane * 256) + interval) * buckets + bucket]`.
+    pub bs_masks: Vec<u64>,
+    /// Leaf payloads indexed by the leaf bit index.
+    pub bs_leaves: Vec<TreeNode>,
 }
 
 /// Builds the flattened BFS traversal arrays for `Tree.walk` (jxl-rs `flat_tree.rs`).
@@ -99,6 +120,154 @@ pub fn build_flat_tree(tree: [TreeNode]) -> (Vec<[u8; 3]>, Vec<[i32; 3]>, Vec<u3
         }
     }
     (properties, splitvals, targets)
+}
+
+/// Builds the flattened BFS form of `tree` as `FlatNode` entries.
+pub fn build_flat_nodes(tree: [TreeNode]) -> Vec<FlatNode> {
+    let flat: Vec<FlatNode> = Vec.with_capacity(tree.len())
+    let queue: Vec<u32> = Vec.with_capacity(tree.len())
+    if tree.len() == 0 { return flat }
+    queue.push(0)
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur: u64 = queue[head].to_u64()
+        head += 1
+        match tree[cur] {
+            .Leaf { .. } => {
+                flat.push(FlatNode { properties: [0u8, 0u8, 0u8], splitvals: [0, 0, 0], target: 0x8000_0000u32 | cur.to_u32() })
+            },
+            .Split { property, val, left, right } => {
+                let child_id: u32 = (flat.len() + (queue.len() - head) + 1).to_u32()
+                let props: [u8; 3] = [property, 0u8, 0u8]
+                let vals: [i32; 3] = [val, 0, 0]
+                let children: [u32; 2] = [left, right]
+                for ci in 0..2u64 {
+                    let child: u64 = children[ci].to_u64()
+                    match tree[child] {
+                        .Leaf { .. } => {
+                            queue.push(children[ci])
+                            queue.push(children[ci])
+                        },
+                        .Split { property: cp, val: cv, left: cl, right: cr } => {
+                            props[ci + 1] = cp
+                            vals[ci + 1] = cv
+                            queue.push(cl)
+                            queue.push(cr)
+                        },
+                    }
+                }
+                flat.push(FlatNode { properties: props, splitvals: vals, target: child_id })
+            },
+        }
+    }
+    flat
+}
+
+/// Stack entry while building the bitset matcher: the node and the LUT range [start, end)
+/// per property slot.
+@derive(Copy)
+pub struct BitsetStackEntry {
+    pub node: u32,
+    pub starts: [u16; 8],
+    pub ends: [u16; 8],
+}
+
+/// Slot of `property` in the distinct property list `props`.
+priv fn bitset_prop_slot(props: [u8], property: u8) -> u64 {
+    for i in 0..props.len() {
+        if props[i] == property { return i }
+    }
+    0
+}
+
+/// Builds the bitset matcher for a pruned tree (jxl-rs `specialized_trees/bitset_tree.rs`).
+/// Returns `(buckets, luts, offsets, masks, leaves)`; `buckets == 0` when the tree is not
+/// eligible (more than 8 distinct dynamic properties, more than 256 leaves, or a split value
+/// outside [-1024, 1022]).
+pub fn build_bitset_matcher(nodes: [TreeNode], props: [u8]) -> (u64, Vec<u8>, Vec<u64>, Vec<TreeNode>) {
+    let empty_u8: Vec<u8> = Vec.new()
+    let empty_u64: Vec<u64> = Vec.new()
+    let empty_leaves: Vec<TreeNode> = Vec.new()
+    let k: u64 = props.len()
+    if k == 0 || k > 8 || nodes.len() > 511 { return (0, empty_u8, empty_u64, empty_leaves) }
+    let nleaves: u64 = 0
+    let eligible: bool = true
+    for node in nodes {
+        match node {
+            .Split { property, val, .. } => {
+                if val < -1024 || val > 1022 { eligible = false }
+                if bitset_prop_slot(props, property) == 0 && props[0] != property { eligible = false }
+            },
+            .Leaf { .. } => { nleaves += 1 },
+        }
+    }
+    if !eligible || nleaves == 0 { return (0, empty_u8, empty_u64, empty_leaves) }
+
+    let luts: Vec<u8> = Vec.filled(8 * 2048, 0u8)
+    for node in nodes {
+        match node {
+            .Split { property, val, .. } => {
+                let slot: u64 = bitset_prop_slot(props, property)
+                let pos: u64 = (val.to_i64() + 1 + 1024).to_u64()
+                luts[slot * 2048 + pos] = 1u8
+            },
+            .Leaf { .. } => {},
+        }
+    }
+    for p in 0..k {
+        let cur: u64 = 0
+        for i in 0..2048u64 {
+            if luts[p * 2048 + i] != 0 { cur += 1 }
+            luts[p * 2048 + i] = cur.to_u8()
+        }
+    }
+
+    let buckets: u64 = (nleaves + 63) / 64
+    let masks: Vec<u64> = Vec.filled(8 * 256 * 4, 0u64)
+    // Unused property lanes read interval 0; give them an all-ones mask.
+    for p in k..8u64 {
+        for b in 0..buckets {
+            masks[(p * 256) * buckets + b] = 0xffff_ffff_ffff_ffffu64
+        }
+    }
+    let leaves: Vec<TreeNode> = Vec.with_capacity(nleaves)
+    let stack: Vec<BitsetStackEntry> = Vec.with_capacity(nodes.len())
+    stack.push(BitsetStackEntry { node: 0u32, starts: [0u16; 8], ends: [2048u16; 8] })
+    while stack.len() > 0 {
+        let e: BitsetStackEntry = stack.pop() ?? BitsetStackEntry { node: 0u32, starts: [0u16; 8], ends: [2048u16; 8] }
+        let node: TreeNode = nodes[e.node.to_u64()]
+        match node {
+            .Leaf { .. } => {
+                let leaf_idx: u64 = leaves.len()
+                leaves.push(node)
+                let bucket: u64 = leaf_idx / 64
+                let bit: u64 = 1u64 << (leaf_idx % 64)
+                for p in 0..k {
+                    let s: u64 = e.starts[p].to_u64()
+                    let en: u64 = e.ends[p].to_u64()
+                    let start_interval: u64 = p * 256 + luts[p * 2048 + s].to_u64()
+                    let end_interval: u64 = p * 256 + luts[p * 2048 + en - 1].to_u64()
+                    for j in start_interval..=end_interval {
+                        let mi: u64 = j * buckets + bucket
+                        masks[mi] = masks[mi] | bit
+                    }
+                }
+            },
+            .Split { property, val, left, right } => {
+                let slot: u64 = bitset_prop_slot(props, property)
+                let first_left: u16 = (val.to_i64() + 1 + 1024).to_u16()
+                let left_entry: BitsetStackEntry = e
+                left_entry.starts[slot] = first_left
+                left_entry.node = left
+                let right_entry: BitsetStackEntry = e
+                right_entry.ends[slot] = first_left
+                right_entry.node = right
+                stack.push(right_entry)
+                stack.push(left_entry)
+            },
+        }
+    }
+    (buckets, luts, masks, leaves)
 }
 
 /// A leaf or split plus the weighted predictor's prediction.
@@ -318,8 +487,26 @@ pub fn compute_properties(data: PredictionData, mut wp_state: WeightedPredictorS
         wp_prop = prop
     }
     property_buffer[15] = wp_prop
-    for i in 0..num_ref_props {
-        property_buffer[16 + i] = references[x * num_ref_props + i]
+    if num_ref_props == 4u64 {
+        let base: u64 = x * 4u64
+        property_buffer[16] = references[base]
+        property_buffer[17] = references[base + 1]
+        property_buffer[18] = references[base + 2]
+        property_buffer[19] = references[base + 3]
+    } else if num_ref_props == 8u64 {
+        let base: u64 = x * 8u64
+        property_buffer[16] = references[base]
+        property_buffer[17] = references[base + 1]
+        property_buffer[18] = references[base + 2]
+        property_buffer[19] = references[base + 3]
+        property_buffer[20] = references[base + 4]
+        property_buffer[21] = references[base + 5]
+        property_buffer[22] = references[base + 6]
+        property_buffer[23] = references[base + 7]
+    } else {
+        for i in 0..num_ref_props {
+            property_buffer[16 + i] = references[x * num_ref_props + i]
+        }
     }
     wp_pred
 }
@@ -443,7 +630,6 @@ pub fn prune_tree(tree: Tree, channel: u64, stream: u64) -> PrunedTree {
             }
         }
     }
-    let (flat_properties, flat_splitvals, flat_targets) = build_flat_tree(nodes.view_of())
     let fast_kind: u64 = 0
     if fast_props.len() == 1 && fast_lut.len() == 2048 {
         let prop: u8 = fast_props[0]
@@ -479,7 +665,27 @@ pub fn prune_tree(tree: Tree, channel: u64, stream: u64) -> PrunedTree {
             }
         }
     }
-    PrunedTree { nodes, flat_properties, flat_splitvals, flat_targets, fast_props, fast_lut, fast_kind }
+    let bs_buckets: u64 = 0
+    let bs_luts: Vec<u8> = Vec.new()
+    let bs_masks: Vec<u64> = Vec.new()
+    let bs_leaves: Vec<TreeNode> = Vec.new()
+    if fast_kind == 0 && !(fast_props.len() == 1 && fast_lut.len() == 2048) {
+        let (b, l, m, lf) = build_bitset_matcher(nodes.view_of(), fast_props.view_of())
+        bs_buckets = b
+        bs_luts = l
+        bs_masks = m
+        bs_leaves = lf
+    }
+    let bs_props: [u8; 8] = [0u8; 8]
+    for i in 0..fast_props.len() {
+        if i < 8u64 { bs_props[i] = fast_props[i] }
+    }
+    let flat_nodes: Vec<FlatNode> = if fast_kind != 0 || fast_lut.len() == 2048 || bs_buckets > 0 {
+        Vec.new()
+    } else {
+        build_flat_nodes(nodes.view_of())
+    }
+    PrunedTree { nodes, flat_nodes, fast_props, fast_lut, fast_kind, bs_buckets, bs_props, bs_luts, bs_masks, bs_leaves }
 }
 
 pub fn pruned_tree_needs_weighted_predictor(t: PrunedTree) -> bool {
@@ -495,6 +701,30 @@ pub fn PrunedTree.uses_reference_properties(t: PrunedTree) -> bool {
         }
     }
     false
+}
+
+/// Walks a flattened BFS tree (`FlatNode` entries) for a fixed 256-entry property buffer.
+@inline(always)
+@overflow(wrap)
+pub fn walk_flat_nodes(nodes: [TreeNode], flat: [FlatNode], properties: [i32; 256]) -> TreeNode {
+    let idx: u64 = 0
+    loop {
+        let node: FlatNode = flat[idx]
+        let target: u32 = node.target
+        if (target & 0x8000_0000u32) != 0 {
+            return nodes[(target & 0x7fff_ffffu32).to_u64()]
+        }
+        let p: [u8; 3] = node.properties
+        let sv: [i32; 3] = node.splitvals
+        let p0: bool = properties[p[0].to_u64()] > sv[0]
+        let p1: bool = properties[p[1].to_u64()] > sv[1]
+        let p2: bool = properties[p[2].to_u64()] > sv[2]
+        if p0 {
+            idx = (target + (if p1 { 0u32 } else { 1u32 })).to_u64()
+        } else {
+            idx = (target + 2u32 + (if p2 { 0u32 } else { 1u32 })).to_u64()
+        }
+    }
 }
 
 /// Walks a flattened tree (BFS arrays) for `properties`.
@@ -520,8 +750,66 @@ pub fn walk_flat(nodes: [TreeNode], props: [[u8; 3]], vals: [[i32; 3]], targets:
     }
 }
 
+/// Number of trailing zero bits in a u64 (64 when zero).
+@inline(always)
+pub fn trailing_zeros_u64(x: u64) -> u64 {
+    x.trailing_zeros()
+}
+
+/// Clamps a context property value to the bitset LUT's [-1024, 1023] range.
+@inline(always)
+priv fn bitset_lut_index(v: i32) -> u64 {
+    if v < -1024 { return 0 }
+    if v > 1023 { return 2047 }
+    (v.to_i64() + 1024).to_u64()
+}
+
+/// Walks a pruned tree with its bitset matcher: one LUT lookup and one mask AND per
+/// dynamic property; the single set bit of the intersection is the leaf.
+@inline(always)
+pub fn walk_bitset(t: PrunedTree, properties: [i32; 256]) -> TreeNode requires t.bs_luts.len() >= 16384 && t.bs_masks.len() >= 8192 && t.bs_buckets <= 4 {
+    let buckets: u64 = t.bs_buckets
+    let m0: u64 = 0xffff_ffff_ffff_ffffu64
+    let m1: u64 = 0xffff_ffff_ffff_ffffu64
+    let m2: u64 = 0xffff_ffff_ffff_ffffu64
+    let m3: u64 = 0xffff_ffff_ffff_ffffu64
+    if buckets == 1 {
+        let k: u64 = t.fast_props.len()
+        for i in 0..k {
+            let pv: i32 = properties[t.bs_props[i].to_u64()]
+            let interval: u64 = t.bs_luts[i * 2048 + bitset_lut_index(pv)].to_u64()
+            m0 &= t.bs_masks[(i * 256 + interval) * 1]
+        }
+        return t.bs_leaves[trailing_zeros_u64(m0)]
+    }
+    if buckets == 2 {
+        for i in 0..8u64 {
+            let pv: i32 = properties[t.bs_props[i].to_u64()]
+            let interval: u64 = t.bs_luts[i * 2048 + bitset_lut_index(pv)].to_u64()
+            let slot: u64 = (i * 256 + interval) * 2
+            m0 &= t.bs_masks[slot]
+            m1 &= t.bs_masks[slot + 1]
+        }
+        if m0 != 0 { return t.bs_leaves[trailing_zeros_u64(m0)] }
+        return t.bs_leaves[64 + trailing_zeros_u64(m1)]
+    }
+    for i in 0..8u64 {
+        let pv: i32 = properties[t.bs_props[i].to_u64()]
+        let interval: u64 = t.bs_luts[i * 2048 + bitset_lut_index(pv)].to_u64()
+        let slot: u64 = (i * 256 + interval) * buckets
+        m0 &= t.bs_masks[slot]
+        m1 &= t.bs_masks[slot + 1]
+        if buckets > 2 { m2 &= t.bs_masks[slot + 2] }
+        if buckets > 3 { m3 &= t.bs_masks[slot + 3] }
+    }
+    if m0 != 0 { return t.bs_leaves[trailing_zeros_u64(m0)] }
+    if m1 != 0 { return t.bs_leaves[64 + trailing_zeros_u64(m1)] }
+    if buckets > 2 && m2 != 0 { return t.bs_leaves[128 + trailing_zeros_u64(m2)] }
+    t.bs_leaves[192 + trailing_zeros_u64(m3)]
+}
+
 /// Predicts one pixel with a pruned tree; `mode` 0 = single leaf, 1 = single-property LUT,
-/// 2 = flat walk.
+/// 2 = flat walk, 3 = WP LUT, 4 = gradient LUT, 5 = bitset matcher.
 @inline(always)
 @overflow(wrap)
 pub fn predict_pruned(t: PrunedTree, data: PredictionData, mut wp_state: WeightedPredictorState, needs_wp: bool, x: u64, y: u64, references: [i32], num_ref_props: u64, mut property_buffer: [i32; 256], mode: u64) -> PredictionResult {
@@ -542,7 +830,16 @@ pub fn predict_pruned(t: PrunedTree, data: PredictionData, mut wp_state: Weighte
     }
     if mode == 2u64 {
         wp_pred = compute_properties(data, mut wp_state, needs_wp, x, y, references, num_ref_props, mut property_buffer)
-        let leaf: TreeNode = walk_flat(t.nodes.view_of(), t.flat_properties.view_of(), t.flat_splitvals.view_of(), t.flat_targets.view_of(), property_buffer[0..256])
+        let leaf: TreeNode = if t.flat_nodes.len() == 0 {
+            walk_bitset(t, property_buffer)
+        } else {
+            walk_flat_nodes(t.nodes.view_of(), t.flat_nodes.view_of(), property_buffer)
+        }
+        return leaf_prediction(leaf, data, wp_pred)
+    }
+    if mode == 5u64 {
+        wp_pred = compute_properties(data, mut wp_state, needs_wp, x, y, references, num_ref_props, mut property_buffer)
+        let leaf: TreeNode = walk_bitset(t, property_buffer)
         return leaf_prediction(leaf, data, wp_pred)
     }
     if mode == 0u64 {
