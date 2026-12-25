@@ -961,23 +961,6 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         return 0
     }
 
-    // Lossless JPEG reconstruction from the `jbrd` box is not implemented yet; with `-J`
-    // this is a hard error (libjxl prints the same line when reconstruction fails).
-    if options.reconstruct_jpeg {
-        std.sys.Stdio.eprintln("Error: could not decode losslessly to JPEG.")
-        return 1
-    }
-
-    // Without -j/-q, libjxl first tries lossless reconstruction and falls back to pixel
-    // decode with this warning. Reconstruction is not implemented, so we always fall back.
-    // `--use_sjpeg` only selects libjxl's alternative JPEG encoder; `pkg/image` has none,
-    // so both settings use the normal encoder.
-    if jpeg_output && !options.pixels_to_jpeg && !options.jpeg_quality_matched {
-        if !options.quiet {
-            std.sys.Stdio.eprintln("Warning: could not decode losslessly to JPEG. Retrying with --pixels_to_jpeg...")
-        }
-    }
-
     // Decode (`--num_reps=N` decodes N times, like libjxl's SpeedStats loop).
     // Like libjxl, tolerate a trailing box cut short: a complete codestream still decodes,
     // while an incomplete codestream fails in the decoder and is reported as truncated.
@@ -985,6 +968,37 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         report_decode_failure(options.allow_partial_files, compressed.view_of(), e)
         return 1
     } }
+
+    // Lossless JPEG reconstruction from the `jbrd` box (libjxl `DecompressJxlReconstructJPEG`).
+    // Without -j/-q a failed attempt falls back to pixel decode with a warning.
+    let reconstruct_attempt: bool = options.reconstruct_jpeg
+        || (jpeg_output && !options.pixels_to_jpeg && !options.jpeg_quality_matched)
+    if reconstruct_attempt {
+        let recon_result: Result<Vec<u8>, jxl.Error> = try jxl.reconstruct_jpeg_file(jf)
+        let reconstructed: Vec<u8> = match recon_result {
+            .Ok(bytes) => bytes,
+            .Err(_) => Vec.new(),
+        }
+        if reconstructed.len() > 0 {
+            if !options.quiet {
+                std.sys.Stdio.eprintln("Reconstructed to JPEG.")
+            }
+            if options.have_out && !options.disable_output {
+                if !write_output_bytes(options.file_out, reconstructed) {
+                    return 1
+                }
+            }
+            return 0
+        }
+        if options.reconstruct_jpeg {
+            std.sys.Stdio.eprintln("Error: could not decode losslessly to JPEG.")
+            return 1
+        }
+        if !options.quiet {
+            std.sys.Stdio.eprintln("Warning: could not decode losslessly to JPEG. Retrying with --pixels_to_jpeg...")
+        }
+    }
+
     jf.exif = strip_exif_offset(jf.exif)
     jf.exif = reset_exif_orientation(jf.exif)
     let use_output_color: bool = options.color_space.len() > 0

@@ -681,6 +681,11 @@ pub struct DequantMatrices {
     /// 17 separate tables, one per QuantTable type; each holds the 3 channels
     /// (channel c at c * size .. (c + 1) * size), row-major within a channel.
     pub tables: Vec<Vec<f32>>,
+    /// Raw quantization table of mode 0 when it uses `QuantEncoding::Raw` (JPEG reconstruction);
+    /// empty otherwise.
+    pub raw_qtable: Vec<i32> = Vec.new(),
+    /// Denominator of `raw_qtable` (`qtable_den`).
+    pub raw_qtable_den: f32 = 0.0,
 }
 
 pub fn DequantMatrices.matrix(m: DequantMatrices, quant_kind: HfTransformType, c: u64) -> [f32] {
@@ -717,6 +722,8 @@ pub fn DequantMatrices.decode(
     let all_default: bool = br.read(1)? == 1
 
     let tables: Vec<Vec<f32>> = Vec.with_capacity(17)
+    let raw_qtable: Vec<i32> = Vec.new()
+    let raw_qtable_den: f32 = 0.0
     if all_default {
         for i in 0..17 {
             if (used_mask & (1u32 << i.to_u32())) == 0 {
@@ -740,6 +747,15 @@ pub fn DequantMatrices.decode(
                 global_tree,
                 mut br,
             )?
+            if i == 0 {
+                match encoding {
+                    .Raw { qtable, qtable_den: den } => {
+                        raw_qtable = qtable.clone()
+                        raw_qtable_den = den
+                    },
+                    _ => {},
+                }
+            }
             if (used_mask & (1u32 << i.to_u32())) == 0 {
                 tables.push(Vec.new())
                 continue
@@ -748,6 +764,6 @@ pub fn DequantMatrices.decode(
             tables.push(table)
         }
     }
-    DequantMatrices { tables }
+    DequantMatrices { tables, raw_qtable, raw_qtable_den }
 }
 

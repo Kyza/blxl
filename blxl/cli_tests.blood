@@ -35,6 +35,12 @@ priv fn read_feature(name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
     try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
 }
 
+/// Reads a file under testdata/corpus/jxl, or returns None when the corpus is not fetched.
+priv fn read_corpus_jxl(rel: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let path: str = testdata_path(std.path.join("corpus/jxl", rel))
+    try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
 test "djxl_run metadata_out writes frame names, durations and preview" {
     let named: Vec<u8> = provide { std.sys.SystemFs } { read_test("jxl-rs/named_frame_test.jxl")? }
     let anim_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } { read_feature("animation_distance_0_0.jxl") }
@@ -1741,6 +1747,74 @@ test "djxl_run -J validates JPEG output and fails without lossless reconstructio
         assert djxl_run(["-J", "/in.jxl", "/out.jpg"]) == 1
         assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Error: could not decode losslessly to JPEG.\n")
         assert !(std.sys.Fs.exists("/out.jpg") ?? false)
+    }
+}
+
+test "djxl_run reconstructs JPEG losslessly from jbrd" {
+    let jpeg_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } { read_feature("3x3_jpeg_recompression.jxl") }
+    if jpeg_opt is .None {
+        let _ = dbg("skipping djxl JPEG reconstruction test: testdata/corpus not fetched (run ./jxl_tools corpus fetch)")
+        return
+    }
+    let jpeg_data: Vec<u8> = jpeg_opt ?? Vec.new()
+    let cafe_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } { read_corpus_jxl("conformance/cafe.jxl") }
+    let gray_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } { read_corpus_jxl("conformance/grayscale_jpeg.jxl") }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/3x3.jxl", jpeg_data) ?? ()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["/3x3.jxl", "/default.jpg"]) == 0
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Reconstructed to JPEG.\n"
+        let default_bytes: Vec<u8> = std.sys.Fs.read("/default.jpg") ?? Vec.new()
+        assert default_bytes.len() == 332
+        assert default_bytes[0] == 0xFF && default_bytes[1] == 0xD8
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["-J", "/3x3.jxl", "/explicit.jpg"]) == 0
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Reconstructed to JPEG.\n"
+        let explicit_bytes: Vec<u8> = std.sys.Fs.read("/explicit.jpg") ?? Vec.new()
+        assert explicit_bytes.len() == default_bytes.len()
+        for i in 0..default_bytes.len() { assert explicit_bytes[i] == default_bytes[i] }
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--quiet", "--output_format=jpg", "/3x3.jxl", "/fmt.dat"]) == 0
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == ""
+        let fmt_bytes: Vec<u8> = std.sys.Fs.read("/fmt.dat") ?? Vec.new()
+        assert fmt_bytes.len() == default_bytes.len()
+        for i in 0..default_bytes.len() { assert fmt_bytes[i] == default_bytes[i] }
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--quiet", "--output_format=jpeg", "/3x3.jxl", "/fmt2.dat"]) == 0
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == ""
+        let fmt2_bytes: Vec<u8> = std.sys.Fs.read("/fmt2.dat") ?? Vec.new()
+        assert fmt2_bytes.len() == default_bytes.len()
+
+        if cafe_opt is .Some {
+            let cafe: Vec<u8> = cafe_opt ?? Vec.new()
+            std.sys.Fs.write("/cafe.jxl", cafe) ?? ()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert djxl_run(["/cafe.jxl", "/cafe.jpg"]) == 0
+            assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Reconstructed to JPEG.\n"
+            let cafe_bytes: Vec<u8> = std.sys.Fs.read("/cafe.jpg") ?? Vec.new()
+            assert cafe_bytes.len() == 436641
+        }
+
+        if gray_opt is .Some {
+            let gray: Vec<u8> = gray_opt ?? Vec.new()
+            std.sys.Fs.write("/gray.jxl", gray) ?? ()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert djxl_run(["/gray.jxl", "/gray.jpg"]) == 0
+            assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Reconstructed to JPEG.\n"
+            let gray_bytes: Vec<u8> = std.sys.Fs.read("/gray.jpg") ?? Vec.new()
+            assert gray_bytes.len() == 9218
+            // The reconstructed grayscale JPEG has one SOF component.
+            let sof_pos: i64 = -1
+            for i in 0..gray_bytes.len() - 1 {
+                if sof_pos < 0 && gray_bytes[i] == 0xFF && gray_bytes[i + 1] == 0xC0 { sof_pos = i.to_i64() }
+            }
+            assert sof_pos >= 0
+            let pos: u64 = sof_pos.to_u64()
+            assert gray_bytes[pos + 9] == 1
+        }
     }
 }
 
