@@ -10,6 +10,7 @@ blood build blxl.main -o ./blxl        # combined CLI
 blood build djxl.main -o ./djxl        # drop-in djxl
 blood build cjxl.main -o ./cjxl        # drop-in cjxl
 blood build jxltran.main -o ./jxltran  # drop-in jxltran
+blood build cjxl_tiny.main -o ./cjxl_tiny  # drop-in cjxl_tiny (tiny VarDCT encoder)
 blood run site.main                    # writes the showcase site to site/dist
 ```
 
@@ -29,8 +30,8 @@ blood run site.main                    # writes the showcase site to site/dist
   palette transform, opt-in squeeze transform and optional ISOBMFF container wrapping;
   deterministic output that round-trips pixel-exactly through the Blood decoder, `jxl_cli`
   and `djxl`.
-- **Drop-in CLIs**: `blxl`, `djxl`, `cjxl`, `jxltran` reproduce libjxl v0.13.0's help text,
-  option parsing, output formats and messages for the supported feature set.
+- **Drop-in CLIs**: `blxl`, `djxl`, `cjxl`, `jxltran`, `cjxl_tiny` reproduce libjxl v0.13.0's
+  help text, option parsing, output formats and messages for the supported feature set.
 - **Self-contained WebAssembly converter**: `jxl_wasm` exports `blxl_decode` / `blxl_encode`;
   the showcase site is a plain HTML/CSS/JS page driven by vendored VanJS 1.5.2 (single file,
   no transpiler) and runs the codec in a Web Worker (`codec-worker.js` + `codec.wasm`).
@@ -41,7 +42,8 @@ In progress / next (see `docs/CHECKLIST.md` for the full deliverable list):
 
 - **libjxl-tiny-style VarDCT encoder**: implemented in `jxl/encode/tiny.blood` with PFM input
   in `jxl/encode/pfm.blood` (PFM linear-sRGB input, no alpha; DCT8, fixed 89-node DC context
-  tree, default block contexts, ANS, multi-group); the `cjxl_tiny` drop-in CLI is next.
+  tree, default block contexts, ANS, multi-group), exposed as the `cjxl_tiny` drop-in binary
+  and `blxl cjxl_tiny`.
 - **jxltran**: Blood port in `jxl/jxltran/` exposed as `blxl jxltran` and a drop-in `jxltran`
   binary (container/box remux, `jxlp` sort/merge, metadata extract/set/strip, orientation/crop,
   frame selection/TOC order, frame blends/durations/names/regions, Gaborish/EPF). Remaining
@@ -109,10 +111,14 @@ In progress / next (see `docs/CHECKLIST.md` for the full deliverable list):
 ./blxl djxl image.jxl out.png
 ./blxl cjxl photo.png photo.jxl -d 0
 ./blxl jxltran image.jxl out.jxl --set-orientation=6
+./blxl cjxl_tiny photo.pfm photo.jxl -d 1.0
 
 # jxltran drop-in
 ./jxltran image.jxl --info
 ./jxltran image.jxl out.jxl --container=no
+
+# cjxl_tiny drop-in (PFM linear-sRGB input)
+./cjxl_tiny photo.pfm photo.jxl -d 1.0
 ```
 
 Dev tools:

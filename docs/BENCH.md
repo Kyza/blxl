@@ -77,25 +77,23 @@ known absolute path is missing. Missing binaries are listed with `-` and a
     --jxltran ./bin/jxltran --cjxl-tiny ./bin/cjxl_tiny --json sizes.json
 ```
 
-Measured on 2026-12-24 on merged trunk where `jxltran` was built and `cjxl_tiny` was not
-built yet:
+Measured on 2026-12-24 on merged trunk with `jxltran` and `cjxl_tiny` built:
 
 ```
 binary sizes (bytes, KiB = bytes / 1024, ratio = ours / reference)
 binary                 bytes           KiB       ratio  reference         path
-blxl                 2657192       2594.91       7.32x  ref djxl          ./bin/blxl
+blxl                 2762600       2697.85       7.62x  ref djxl          ./bin/blxl
 djxl                 1519656       1484.04       4.19x  ref djxl          ./bin/djxl
-cjxl                  458152        447.41       2.21x  ref cjxl          ./bin/cjxl
+cjxl                  458152        447.41       2.21x  ref cjxl           ./bin/cjxl
 jxltran              1144104       1117.29       1.16x  ref jxltran       ./bin/jxltran
-cjxl_tiny                  -             -           -  ref cjxl_tiny     ./bin/cjxl_tiny
+cjxl_tiny             582056        568.41       1.88x  ref cjxl_tiny     ./bin/cjxl_tiny
 codec.wasm           1133825       1107.25           -  -                 ./bin/codec.wasm
 ref djxl              362768        354.27           -  -                 /usr/sbin/djxl
 ref cjxl              207104        202.25           -  -                 /usr/sbin/cjxl
 ref jxltran           986664        963.54           -  -                 /home/kyza/Projects/.reference/jxltran/build/jxltran
 ref cjxl_tiny         309792        302.53           -  -                 /home/kyza/Projects/.reference/libjxl-tiny/build/encoder/cjxl_tiny
 jxl_cli             80877936      78982.36           -  -                 /home/kyza/Projects/.reference/jxl-rs/target/release/jxl_cli
-totals: ours 5 binaries 6912929 bytes (6750.91 KiB) | references 4 binaries 1866328 bytes (1822.59 KiB) | ratio 3.70x | jxl_cli 80877936 bytes (78982.36 KiB)
-note: cjxl_tiny not found: ./bin/cjxl_tiny (skipped)
+totals: ours 6 binaries 7600393 bytes (7422.26 KiB) | references 4 binaries 1866328 bytes (1822.59 KiB) | ratio 4.07x | jxl_cli 80877936 bytes (78982.36 KiB)
 ```
 
 The totals line counts every present `ours` row (including `codec.wasm`), every

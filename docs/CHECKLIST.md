@@ -179,8 +179,17 @@ than `jxl_cli`'s.
       2048x2560 PFM: reference `cjxl_tiny` 141.9 ms ± 5.0 ms / 124.7 MiB peak vs our
       `encode_tiny_f32` harness 85.5 ms ± 3.1 ms; d=1.0 output 706,653 B (max err 0.3796,
       mean 0.00883, rmse 0.01413) vs reference 623,367 B (max 0.4279, mean 0.00880, rmse 0.01524)
-- [ ] `cjxl_tiny` drop-in CLI (`blxl cjxl_tiny` + standalone `cjxl_tiny` wrapper binary)
-      matching the reference `cjxl_tiny` usage/errors, with tests
+- [x] `cjxl_tiny` drop-in CLI (`blxl cjxl_tiny` + standalone `cjxl_tiny` wrapper binary)
+      matching the reference `cjxl_tiny` usage/errors, with tests — merged at `14caac4` (commit
+      `f2f10ac`): `blxl/cjxl_tiny.blood` (`blxl.cjxl_tiny_run`), `blxl/cjxl_tiny_help.blood`,
+      dispatch + HELP line in `blxl/main.blood`, standalone `cjxl_tiny/` package in
+      `workspace.blood`, 10 tests in `blxl/cjxl_tiny_tests.blood` (including crip Fs faults).
+      Probed reference behavior matches stdout/stderr/exit code on all cases checked (no args →
+      `Missing input file.` rc 1; `-h` usage with argv0 + NOTE rc 0; missing file, wrong magic,
+      tiny PFM, `-d 0`, `-d -1`, `-d abc`, `-d` missing value, output omitted, unwritable dir);
+      only the `Compressed to N bytes.` count differs because the encoder's compression differs.
+      Output decodes with `djxl` (rc 0), `blxl decode` (rc 0) and `jxl_cli` (same pixels within
+      2.7e-06 float rounding). Gates on merged trunk: 449 tests pass, bandage 140 files, lint 0
 
 ## CLI / library API (libjxl drop-in)
 
@@ -303,12 +312,12 @@ than `jxl_cli`'s.
       max_abs/rmse to 6 decimals on every compared case; `mul_no_extra_channels` matches its
       `reference_image.npy` exactly); 4 animation/grayscale_jpeg cases have no `ref.png`
 - [x] Binary size benchmarks (`./bin/bench --sizes`, bytes/KiB/ratios/totals, `--json`) —
-      measured on merged trunk `0b9c516` after the surfaces cleanup: blxl 2,657,192 B,
-      djxl 1,519,656 B, cjxl 458,152 B, jxltran 1,144,104 B, codec.wasm 1,133,825 B vs
-      ref djxl 362,768 B, ref cjxl 207,104 B, ref jxltran 986,664 B, ref cjxl_tiny 309,792 B,
-      jxl_cli 80,877,936 B. Totals: ours 5 binaries 6,912,929 B (6,750.91 KiB) vs references
-      4 binaries 1,866,328 B (1,822.59 KiB) = 3.70x (`cjxl_tiny` row is `-` until its CLI
-      branch lands). Blood binaries are currently larger than the C++ references, as measured
+      measured on merged trunk `14caac4` after the cjxl_tiny CLI merge: blxl 2,762,600 B,
+      djxl 1,519,656 B, cjxl 458,152 B, jxltran 1,144,104 B, cjxl_tiny 582,056 B,
+      codec.wasm 1,133,825 B vs ref djxl 362,768 B, ref cjxl 207,104 B, ref jxltran 986,664 B,
+      ref cjxl_tiny 309,792 B, jxl_cli 80,877,936 B. Totals: ours 6 binaries 7,600,393 B
+      (7,422.26 KiB) vs references 4 binaries 1,866,328 B (1,822.59 KiB) = 4.07x. Blood
+      binaries are currently larger than the C++ references, as measured
 - [x] `bench --help` / `-h` / `help` prints the full usage block and exits 0 without needing
       hyperfine/jxl_cli/djxl (verified from `/tmp` with `env -i HOME=... PATH=/nonexistent`);
       parser tests added in `bench/bench_tests.blood` (bench suite now 50 tests)
@@ -329,8 +338,13 @@ than `jxl_cli`'s.
       measured on merged trunk (`4077ea4`, hyperfine `--runs 5 --warmup 2`): `gradient_lossless.jxl`
       ours 1.84 ± 0.35 ms / 3.90 MiB RSS vs reference 1.03 ± 0.17 ms / 4.67 MiB;
       `conformance/bench_oriented_brg.jxl` ours 2.40 ± 0.12 ms / 3.94 MiB vs reference
-      1.45 ± 0.35 ms / 5.00 MiB. `--tiny` waits for the `cjxl_tiny` CLI branch
-      (`sa-0-7397f10b`)
+      1.45 ± 0.35 ms / 5.00 MiB. `--tiny` measured on merged trunk (`14caac4`): default
+      synthetic PFM (`./bin/bench --tiny --runs 1 --warmup 0`) ours 2.59 ms / 4.04 MiB /
+      2,843 B vs reference 5.06 ms / 5.51 MiB / 2,458 B; real photo PFM decoded from
+      `corpus/jxl/photographic/zoltan_tasi_unsplash.jxl` (896x1080, 11,612,176 B PFM,
+      `--runs 3 --warmup 1`) ours 25.64 ± 1.83 ms / 24.76 MiB / 323,600 B vs reference
+      41.23 ± 0.69 ms / 26.31 MiB / 242,408 B (1.61x faster, less memory, 1.335x larger
+      output). jxltran transcode speed optimization is in progress (`sa-0-896fc5dc`)
 
 ## Performance (SIMD / parallelism)
 
