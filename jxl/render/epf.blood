@@ -31,7 +31,7 @@ pub fn sigma_source_for_modular(fh: FrameHeader) -> SigmaSource {
 pub fn sigma_source_for_vardct(fh: FrameHeader, quant_params: QuantizerParams, raw_quant_map: ImageI32, transform_map: ImageI32, epf_map: ImageI32) -> SigmaSource fails { Error } {
     let (sw, sh) = fh.size_blocks()
     let sigma_image: ImageF32 = ImageF32.new(sw + 2, sh)
-    let quant_scale: f32 = 1.0 / quant_params.inv_global_scale()
+    let quant_scale: f32 = quant_params.scale()
     let rf: RestorationFilter = fh.restoration_filter
     for by in 0..sh {
         for bx in 0..sw {
@@ -71,8 +71,8 @@ pub fn sigma_at(s: SigmaSource, x: u64, y: u64) -> f32 {
 @overflow(wrap)
 priv fn plus_sad(ch: ImageF32, x: u64, y: u64, dr: i64, dc: i64) -> f32 {
     let sum: f32 = 0.0
-    let ddx: [i64; 5] = [0, -1, 1, 0, 0]
-    let ddy: [i64; 5] = [0, 0, 0, -1, 1]
+    let ddx: [i64; 5] = [0, 0, -1, 0, 1]
+    let ddy: [i64; 5] = [0, -1, 0, 1, 0]
     for k in 0..5 {
         let ax: u64 = mirror_index(x.to_i64() + dc + ddx[k], ch.width)
         let ay: u64 = mirror_index(y.to_i64() + dr + ddy[k], ch.height)
@@ -84,7 +84,6 @@ priv fn plus_sad(ch: ImageF32, x: u64, y: u64, dr: i64, dc: i64) -> f32 {
     }
     sum
 }
-
 @overflow(wrap)
 @inline(always)
 priv fn epf_apply4(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, row_m1: u64, row_0: u64, row_p1: u64, xm1: u64, x: u64, xp1: u64, dst_row_0: u64, sads: [[f32; 4]; 3], channel_scale: [f32; 3], inv_sigma: f32) {
@@ -101,13 +100,12 @@ priv fn epf_apply4(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, row_m1: u64,
     for c in 0..channels.len() {
         let acc0: f32 = src[c].data[row_0 + x]
         let acc1: f32 = fma32(src[c].data[row_m1 + x], weights[0],  acc0)
-        let acc2: f32 = fma32(src[c].data[row_p1 + x], weights[1],  acc1)
-        let acc3: f32 = fma32(src[c].data[row_0 + xm1], weights[2],  acc2)
-        let acc4: f32 = fma32(src[c].data[row_0 + xp1], weights[3],  acc3)
+        let acc2: f32 = fma32(src[c].data[row_0 + xm1], weights[1],  acc1)
+        let acc3: f32 = fma32(src[c].data[row_0 + xp1], weights[2],  acc2)
+        let acc4: f32 = fma32(src[c].data[row_p1 + x], weights[3],  acc3)
         channels[c].data[dst_row_0 + x] = acc4 * inv_w
     }
 }
-
 // Step 1 (and any step other than 0/2): plus-shaped SAD over the 4 neighbor offsets
 // up, down, left, right. Reads the 5x5 neighborhood with hoisted indices.
 @overflow(wrap)
@@ -126,13 +124,12 @@ priv fn epf_step1_sads(data: [f32], row_m2: u64, row_m1: u64, row_0: u64, row_p1
     let r2: f32 = data[row_0 + xp2]
     let u2: f32 = data[row_m2 + x]
     let d2: f32 = data[row_p2 + x]
-    let s_up: f32 = ((((up - center).abs() + (up_l - left).abs()) + (up_r - right).abs()) + (u2 - up).abs()) + (center - down).abs()
-    let s_dn: f32 = ((((down - center).abs() + (dn_l - left).abs()) + (dn_r - right).abs()) + (center - up).abs()) + (d2 - down).abs()
-    let s_lf: f32 = ((((left - center).abs() + (l2 - left).abs()) + (center - right).abs()) + (up_l - up).abs()) + (dn_l - down).abs()
-    let s_rt: f32 = ((((right - center).abs() + (center - left).abs()) + (r2 - right).abs()) + (up_r - up).abs()) + (dn_r - down).abs()
-    [s_up, s_dn, s_lf, s_rt]
+    let s_up: f32 = ((((u2 - up).abs() + (up_l - left).abs()) + (center - up).abs()) + (up_r - right).abs()) + (center - down).abs()
+    let s_lf: f32 = ((((up_l - up).abs() + (l2 - left).abs()) + (left - center).abs()) + (center - right).abs()) + (dn_l - down).abs()
+    let s_rt: f32 = ((((up_r - up).abs() + (left - center).abs()) + (center - right).abs()) + (r2 - right).abs()) + (dn_r - down).abs()
+    let s_dn: f32 = ((((center - up).abs() + (dn_l - left).abs()) + (center - down).abs()) + (dn_r - right).abs()) + (d2 - down).abs()
+    [s_up, s_lf, s_rt, s_dn]
 }
-
 // Step 2: simple SAD over the 4 neighbor offsets.
 @overflow(wrap)
 @inline(always)
@@ -140,12 +137,11 @@ priv fn epf_step2_sads(data: [f32], row_m1: u64, row_0: u64, row_p1: u64, xm1: u
     let center: f32 = data[row_0 + x]
     [
         (data[row_m1 + x] - center).abs(),
-        (data[row_p1 + x] - center).abs(),
         (data[row_0 + xm1] - center).abs(),
         (data[row_0 + xp1] - center).abs(),
+        (data[row_p1 + x] - center).abs(),
     ]
 }
-
 // Step 1 SIMD: the 4 plus-shaped SADs for 8 consecutive pixels (interior, no mirroring).
 @overflow(wrap)
 @inline(always)
@@ -163,13 +159,12 @@ priv fn epf_step1_sads_x8(data: [f32], row_m2: u64, row_m1: u64, row_0: u64, row
     let r2 = std.simd.f32x8.load_slice(data, row_0 + x + 2)
     let u2 = std.simd.f32x8.load_slice(data, row_m2 + x)
     let d2 = std.simd.f32x8.load_slice(data, row_p2 + x)
-    let s_up = ((((std.simd.f32x8.abs(up - center) + std.simd.f32x8.abs(up_l - left)) + std.simd.f32x8.abs(up_r - right)) + std.simd.f32x8.abs(u2 - up)) + std.simd.f32x8.abs(center - down))
-    let s_dn = ((((std.simd.f32x8.abs(down - center) + std.simd.f32x8.abs(dn_l - left)) + std.simd.f32x8.abs(dn_r - right)) + std.simd.f32x8.abs(center - up)) + std.simd.f32x8.abs(d2 - down))
-    let s_lf = ((((std.simd.f32x8.abs(left - center) + std.simd.f32x8.abs(l2 - left)) + std.simd.f32x8.abs(center - right)) + std.simd.f32x8.abs(up_l - up)) + std.simd.f32x8.abs(dn_l - down))
-    let s_rt = ((((std.simd.f32x8.abs(right - center) + std.simd.f32x8.abs(center - left)) + std.simd.f32x8.abs(r2 - right)) + std.simd.f32x8.abs(up_r - up)) + std.simd.f32x8.abs(dn_r - down))
-    [s_up, s_dn, s_lf, s_rt]
+    let s_up = ((((std.simd.f32x8.abs(u2 - up) + std.simd.f32x8.abs(up_l - left)) + std.simd.f32x8.abs(center - up)) + std.simd.f32x8.abs(up_r - right)) + std.simd.f32x8.abs(center - down))
+    let s_lf = ((((std.simd.f32x8.abs(up_l - up) + std.simd.f32x8.abs(l2 - left)) + std.simd.f32x8.abs(left - center)) + std.simd.f32x8.abs(center - right)) + std.simd.f32x8.abs(dn_l - down))
+    let s_rt = ((((std.simd.f32x8.abs(up_r - up) + std.simd.f32x8.abs(left - center)) + std.simd.f32x8.abs(center - right)) + std.simd.f32x8.abs(r2 - right)) + std.simd.f32x8.abs(dn_r - down))
+    let s_dn = ((((std.simd.f32x8.abs(center - up) + std.simd.f32x8.abs(dn_l - left)) + std.simd.f32x8.abs(center - down)) + std.simd.f32x8.abs(dn_r - right)) + std.simd.f32x8.abs(d2 - down))
+    [s_up, s_lf, s_rt, s_dn]
 }
-
 // Step 2 SIMD: simple SAD over the 4 neighbor offsets for 8 consecutive pixels (interior).
 @overflow(wrap)
 @inline(always)
@@ -181,12 +176,11 @@ priv fn epf_step2_sads_x8(data: [f32], row_m1: u64, row_0: u64, row_p1: u64, x: 
     let right = std.simd.f32x8.load_slice(data, row_0 + x + 1)
     [
         std.simd.f32x8.abs(up - center),
-        std.simd.f32x8.abs(down - center),
         std.simd.f32x8.abs(left - center),
         std.simd.f32x8.abs(right - center),
+        std.simd.f32x8.abs(down - center),
     ]
 }
-
 // Step 0 (EPF0): plus-shaped SADs over 12 offsets on 8 consecutive pixels (interior columns).
 @overflow(wrap)
 @inline(always)
@@ -198,27 +192,27 @@ priv fn epf_step0_sads_x8(data: [f32], row_m3: u64, row_m2: u64, row_m1: u64, ro
     let cn = std.simd.f32x8.load_slice(data, row_m1 + x)
     let cs = std.simd.f32x8.load_slice(data, row_p1 + x)
     let out: [simd<f32, 8>; 12] = [zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero, zero]
-    out[0] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_m1 + x), std.simd.f32x8.load_slice(data, row_m1 + x - 1), std.simd.f32x8.load_slice(data, row_m1 + x + 1), std.simd.f32x8.load_slice(data, row_m2 + x), std.simd.f32x8.load_slice(data, row_0 + x), c0, cw, ce, cn, cs)
-    out[1] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_p1 + x), std.simd.f32x8.load_slice(data, row_p1 + x - 1), std.simd.f32x8.load_slice(data, row_p1 + x + 1), std.simd.f32x8.load_slice(data, row_0 + x), std.simd.f32x8.load_slice(data, row_p2 + x), c0, cw, ce, cn, cs)
-    out[2] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_m2 + x), std.simd.f32x8.load_slice(data, row_m2 + x - 1), std.simd.f32x8.load_slice(data, row_m2 + x + 1), std.simd.f32x8.load_slice(data, row_m3 + x), std.simd.f32x8.load_slice(data, row_m1 + x), c0, cw, ce, cn, cs)
-    out[3] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_p2 + x), std.simd.f32x8.load_slice(data, row_p2 + x - 1), std.simd.f32x8.load_slice(data, row_p2 + x + 1), std.simd.f32x8.load_slice(data, row_p1 + x), std.simd.f32x8.load_slice(data, row_p3 + x), c0, cw, ce, cn, cs)
-    out[4] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_0 + x - 1), std.simd.f32x8.load_slice(data, row_0 + x - 2), std.simd.f32x8.load_slice(data, row_0 + x), std.simd.f32x8.load_slice(data, row_m1 + x - 1), std.simd.f32x8.load_slice(data, row_p1 + x - 1), c0, cw, ce, cn, cs)
-    out[5] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_0 + x + 1), std.simd.f32x8.load_slice(data, row_0 + x), std.simd.f32x8.load_slice(data, row_0 + x + 2), std.simd.f32x8.load_slice(data, row_m1 + x + 1), std.simd.f32x8.load_slice(data, row_p1 + x + 1), c0, cw, ce, cn, cs)
-    out[6] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_0 + x - 2), std.simd.f32x8.load_slice(data, row_0 + x - 3), std.simd.f32x8.load_slice(data, row_0 + x - 1), std.simd.f32x8.load_slice(data, row_m1 + x - 2), std.simd.f32x8.load_slice(data, row_p1 + x - 2), c0, cw, ce, cn, cs)
-    out[7] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_0 + x + 2), std.simd.f32x8.load_slice(data, row_0 + x + 1), std.simd.f32x8.load_slice(data, row_0 + x + 3), std.simd.f32x8.load_slice(data, row_m1 + x + 2), std.simd.f32x8.load_slice(data, row_p1 + x + 2), c0, cw, ce, cn, cs)
-    out[8] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_m1 + x - 1), std.simd.f32x8.load_slice(data, row_m1 + x - 2), std.simd.f32x8.load_slice(data, row_m1 + x), std.simd.f32x8.load_slice(data, row_m2 + x - 1), std.simd.f32x8.load_slice(data, row_0 + x - 1), c0, cw, ce, cn, cs)
-    out[9] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_p1 + x + 1), std.simd.f32x8.load_slice(data, row_p1 + x), std.simd.f32x8.load_slice(data, row_p1 + x + 2), std.simd.f32x8.load_slice(data, row_0 + x + 1), std.simd.f32x8.load_slice(data, row_p2 + x + 1), c0, cw, ce, cn, cs)
-    out[10] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_m1 + x + 1), std.simd.f32x8.load_slice(data, row_m1 + x), std.simd.f32x8.load_slice(data, row_m1 + x + 2), std.simd.f32x8.load_slice(data, row_m2 + x + 1), std.simd.f32x8.load_slice(data, row_0 + x + 1), c0, cw, ce, cn, cs)
-    out[11] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_p1 + x - 1), std.simd.f32x8.load_slice(data, row_p1 + x - 2), std.simd.f32x8.load_slice(data, row_p1 + x), std.simd.f32x8.load_slice(data, row_0 + x - 1), std.simd.f32x8.load_slice(data, row_p2 + x - 1), c0, cw, ce, cn, cs)
+    // Neighbor offsets in libjxl EPF0Stage order:
+    // (-2,0),(-1,-1),(-1,0),(-1,1),(0,-2),(0,-1),(0,1),(0,2),(1,-1),(1,0),(1,1),(2,0).
+    out[0] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_m2 + x), std.simd.f32x8.load_slice(data, row_m3 + x), std.simd.f32x8.load_slice(data, row_m2 + x - 1), std.simd.f32x8.load_slice(data, row_m1 + x), std.simd.f32x8.load_slice(data, row_m2 + x + 1), c0, cn, cw, cs, ce)
+    out[1] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_m1 + x - 1), std.simd.f32x8.load_slice(data, row_m2 + x - 1), std.simd.f32x8.load_slice(data, row_m1 + x - 2), std.simd.f32x8.load_slice(data, row_0 + x - 1), std.simd.f32x8.load_slice(data, row_m1 + x), c0, cn, cw, cs, ce)
+    out[2] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_m1 + x), std.simd.f32x8.load_slice(data, row_m2 + x), std.simd.f32x8.load_slice(data, row_m1 + x - 1), std.simd.f32x8.load_slice(data, row_0 + x), std.simd.f32x8.load_slice(data, row_m1 + x + 1), c0, cn, cw, cs, ce)
+    out[3] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_m1 + x + 1), std.simd.f32x8.load_slice(data, row_m2 + x + 1), std.simd.f32x8.load_slice(data, row_m1 + x), std.simd.f32x8.load_slice(data, row_0 + x + 1), std.simd.f32x8.load_slice(data, row_m1 + x + 2), c0, cn, cw, cs, ce)
+    out[4] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_0 + x - 2), std.simd.f32x8.load_slice(data, row_m1 + x - 2), std.simd.f32x8.load_slice(data, row_0 + x - 3), std.simd.f32x8.load_slice(data, row_p1 + x - 2), std.simd.f32x8.load_slice(data, row_0 + x - 1), c0, cn, cw, cs, ce)
+    out[5] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_0 + x - 1), std.simd.f32x8.load_slice(data, row_m1 + x - 1), std.simd.f32x8.load_slice(data, row_0 + x - 2), std.simd.f32x8.load_slice(data, row_p1 + x - 1), std.simd.f32x8.load_slice(data, row_0 + x), c0, cn, cw, cs, ce)
+    out[6] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_0 + x + 1), std.simd.f32x8.load_slice(data, row_m1 + x + 1), std.simd.f32x8.load_slice(data, row_0 + x), std.simd.f32x8.load_slice(data, row_p1 + x + 1), std.simd.f32x8.load_slice(data, row_0 + x + 2), c0, cn, cw, cs, ce)
+    out[7] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_0 + x + 2), std.simd.f32x8.load_slice(data, row_m1 + x + 2), std.simd.f32x8.load_slice(data, row_0 + x + 1), std.simd.f32x8.load_slice(data, row_p1 + x + 2), std.simd.f32x8.load_slice(data, row_0 + x + 3), c0, cn, cw, cs, ce)
+    out[8] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_p1 + x - 1), std.simd.f32x8.load_slice(data, row_0 + x - 1), std.simd.f32x8.load_slice(data, row_p1 + x - 2), std.simd.f32x8.load_slice(data, row_p2 + x - 1), std.simd.f32x8.load_slice(data, row_p1 + x), c0, cn, cw, cs, ce)
+    out[9] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_p1 + x), std.simd.f32x8.load_slice(data, row_0 + x), std.simd.f32x8.load_slice(data, row_p1 + x - 1), std.simd.f32x8.load_slice(data, row_p2 + x), std.simd.f32x8.load_slice(data, row_p1 + x + 1), c0, cn, cw, cs, ce)
+    out[10] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_p1 + x + 1), std.simd.f32x8.load_slice(data, row_0 + x + 1), std.simd.f32x8.load_slice(data, row_p1 + x), std.simd.f32x8.load_slice(data, row_p2 + x + 1), std.simd.f32x8.load_slice(data, row_p1 + x + 2), c0, cn, cw, cs, ce)
+    out[11] = plus_sad_x8(std.simd.f32x8.load_slice(data, row_p2 + x), std.simd.f32x8.load_slice(data, row_p1 + x), std.simd.f32x8.load_slice(data, row_p2 + x - 1), std.simd.f32x8.load_slice(data, row_p3 + x), std.simd.f32x8.load_slice(data, row_p2 + x + 1), c0, cn, cw, cs, ce)
     out
 }
-
 // Sum of |a - b| over a 5-point plus in the same order as `plus_sad`.
 @inline(always)
-priv fn plus_sad_x8(a0: simd<f32, 8>, al: simd<f32, 8>, ar: simd<f32, 8>, au: simd<f32, 8>, ad: simd<f32, 8>, c0: simd<f32, 8>, cw: simd<f32, 8>, ce: simd<f32, 8>, cn: simd<f32, 8>, cs: simd<f32, 8>) -> simd<f32, 8> {
-    ((((std.simd.f32x8.abs(a0 - c0) + std.simd.f32x8.abs(al - cw)) + std.simd.f32x8.abs(ar - ce)) + std.simd.f32x8.abs(au - cn)) + std.simd.f32x8.abs(ad - cs))
+priv fn plus_sad_x8(a0: simd<f32, 8>, au: simd<f32, 8>, al: simd<f32, 8>, ad: simd<f32, 8>, ar: simd<f32, 8>, c0: simd<f32, 8>, cn: simd<f32, 8>, cw: simd<f32, 8>, cs: simd<f32, 8>, ce: simd<f32, 8>) -> simd<f32, 8> {
+    ((((std.simd.f32x8.abs(a0 - c0) + std.simd.f32x8.abs(au - cn)) + std.simd.f32x8.abs(al - cw)) + std.simd.f32x8.abs(ad - cs)) + std.simd.f32x8.abs(ar - ce))
 }
-
 @overflow(wrap)
 @inline(always)
 priv fn epf_sigma_at(sigma: SigmaSource, x: u64, y: u64, sw: u64, sh: u64) -> f32 {
@@ -338,23 +332,19 @@ priv fn epf_step0(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, y0: u64, y1: 
                         let c = std.simd.f32x8.fma(s2[i], cs2, b)
                         weights[i] = std.simd.f32x8.max(std.simd.f32x8.fma(c, inv_sigma, one), zero)
                     }
-                    let w_total = one + ((weights[0] + weights[1]) + (weights[2] + weights[3]))
-                    w_total = w_total + ((weights[4] + weights[5]) + (weights[6] + weights[7]))
-                    w_total = w_total + ((weights[8] + weights[9]) + (weights[10] + weights[11]))
+                    let w_total = one
+                    for i in 0..12 { w_total = w_total + weights[i] }
                     let inv_w = std.simd.f32x8.div(one, w_total)
+                    let neigh_rows: [u64; 12] = [row_m2, row_m1, row_m1, row_m1, row_0, row_0, row_0, row_0, row_p1, row_p1, row_p1, row_p2]
+                    let neigh_cols: [i64; 12] = [0, -1, 0, 1, -2, -1, 1, 2, -1, 0, 1, 0]
                     for c in 0..channels.len() {
                         let cdata: [f32] = src[c].data
-                        let acc0 = std.simd.f32x8.load_slice(cdata, row_0 + x)
-                        let a0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(cdata, row_m1 + x), weights[0], acc0)
-                        let a1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(cdata, row_p1 + x), weights[1], std.simd.f32x8.load_slice(cdata, row_m2 + x) * weights[2])
-                        let acc1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(cdata, row_p2 + x), weights[3], a0 + a1)
-                        let a2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(cdata, row_0 + x - 1), weights[4], acc1)
-                        let a3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(cdata, row_0 + x + 1), weights[5], std.simd.f32x8.load_slice(cdata, row_0 + x - 2) * weights[6])
-                        let acc2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(cdata, row_0 + x + 2), weights[7], a2 + a3)
-                        let b0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(cdata, row_m1 + x - 1), weights[8], acc2)
-                        let b1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(cdata, row_p1 + x + 1), weights[9], std.simd.f32x8.load_slice(cdata, row_m1 + x + 1) * weights[10])
-                        let acc3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(cdata, row_p1 + x - 1), weights[11], b0 + b1)
-                        std.simd.f32x8.store_slice(acc3 * inv_w, mut channels[c].data, out_row + x)
+                        let acc = std.simd.f32x8.load_slice(cdata, row_0 + x)
+                        for i in 0..12 {
+                            let col: u64 = (x.to_i64() + neigh_cols[i]).to_u64()
+                            acc = std.simd.f32x8.fma(std.simd.f32x8.load_slice(cdata, neigh_rows[i] + col), weights[i], acc)
+                        }
+                        std.simd.f32x8.store_slice(acc * inv_w, mut channels[c].data, out_row + x)
                     }
                 } else {
                     for c in 0..channels.len() {
@@ -373,8 +363,8 @@ priv fn epf_step0(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, y0: u64, y1: 
 @overflow(wrap)
 priv fn epf_step0_scalar_row(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, xs0: u64, xs1: u64, y: u64, w: u64, h: u64, sm: f32, bsm: f32, channel_scale: [f32; 3], sigma: SigmaSource, sw: u64, sh: u64, dst_y0: u64) {
     let out_row: u64 = (y - dst_y0) * w
-    let dr: [i64; 12] = [-1, 1, -2, 2, 0, 0, 0, 0, -1, 1, -1, 1]
-    let dc: [i64; 12] = [0, 0, 0, 0, -1, 1, -2, 2, -1, 1, 1, -1]
+    let dr: [i64; 12] = [-2, -1, -1, -1, 0, 0, 0, 0, 1, 1, 1, 2]
+    let dc: [i64; 12] = [0, -1, 0, 1, -2, -1, 1, 2, -1, 0, 1, 0]
     let y_border: bool = (y & 7) == 0 || (y & 7) == 7
     for x in xs0..xs1 {
         let s_val: f32 = epf_sigma_at(sigma, x, y, sw, sh)
@@ -402,31 +392,15 @@ priv fn epf_step0_scalar_row(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, xs
         }
 
         let w_total: f32 = 1.0
-        for g in 0..3 {
-            w_total += (weights[g * 4] + weights[g * 4 + 1]) + (weights[g * 4 + 2] + weights[g * 4 + 3])
-        }
+        for i in 0..12 { w_total += weights[i] }
         let inv_w: f32 = 1.0 / w_total
 
         for c in 0..channels.len() {
-            let base: f32 = src[c].data[y * w + x]
-            let acc: f32 = base
-            for g in 0..3 {
-                let i0: u64 = g * 4
-                let px0: u64 = mirror_index(x.to_i64() + dc[i0], w)
-                let py0: u64 = mirror_index(y.to_i64() + dr[i0], h)
-                let px1: u64 = mirror_index(x.to_i64() + dc[i0 + 1], w)
-                let py1: u64 = mirror_index(y.to_i64() + dr[i0 + 1], h)
-                let px2: u64 = mirror_index(x.to_i64() + dc[i0 + 2], w)
-                let py2: u64 = mirror_index(y.to_i64() + dr[i0 + 2], h)
-                let px3: u64 = mirror_index(x.to_i64() + dc[i0 + 3], w)
-                let py3: u64 = mirror_index(y.to_i64() + dr[i0 + 3], h)
-                let v0: f32 = src[c].data[py0 * w + px0]
-                let v1: f32 = src[c].data[py1 * w + px1]
-                let v2: f32 = src[c].data[py2 * w + px2]
-                let v3: f32 = src[c].data[py3 * w + px3]
-                let a0: f32 = fma32(v0, weights[i0],  acc)
-                let a1: f32 = fma32(v1, weights[i0 + 1],  v2 * weights[i0 + 2])
-                acc = fma32(v3, weights[i0 + 3],  a0 + a1)
+            let acc: f32 = src[c].data[y * w + x]
+            for i in 0..12 {
+                let px: u64 = mirror_index(x.to_i64() + dc[i], w)
+                let py: u64 = mirror_index(y.to_i64() + dr[i], h)
+                acc = fma32(src[c].data[py * w + px], weights[i], acc)
             }
             channels[c].data[out_row + x] = acc * inv_w
         }
@@ -499,9 +473,9 @@ priv fn epf_step12(mut out: Vec<ImageF32>, channels: Vec<ImageF32>, y0: u64, y1:
                         let cdata: [f32] = channels[c].data
                         let acc0 = std.simd.f32x8.load_slice(cdata, row_0 + x)
                         let acc1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(cdata, row_m1 + x), weights[0], acc0)
-                        let acc2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(cdata, row_p1 + x), weights[1], acc1)
-                        let acc3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(cdata, row_0 + x - 1), weights[2], acc2)
-                        let acc4 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(cdata, row_0 + x + 1), weights[3], acc3)
+                        let acc2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(cdata, row_0 + x - 1), weights[1], acc1)
+                        let acc3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(cdata, row_0 + x + 1), weights[2], acc2)
+                        let acc4 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(cdata, row_p1 + x), weights[3], acc3)
                         std.simd.f32x8.store_slice(acc4 * inv_w, mut out[c].data, out_row + x)
                     }
                 } else {
@@ -760,3 +734,64 @@ test "epf in-place banding matches full-frame for steps 0/1/2" {
 
 
 
+
+test "epf stages match libjxl order" {
+    let w: u64 = 20
+    let h: u64 = 8
+    let src: Vec<ImageF32> = Vec.with_capacity(3)
+    for c in 0..3u64 {
+        let img: ImageF32 = ImageF32.new(w, h)
+        for y in 0..h {
+            for x in 0..w {
+                img.data[y * w + x] = ((x * 3 + y * 5 + c * 7) % 11).to_f32() * 0.0625 - 0.25
+            }
+        }
+        src.push(img)
+    }
+    let sm: f32 = 1.65
+    let bsm: f32 = sm * (2.0 / 3.0)
+    let cs: [f32; 3] = [40.0, 5.0, 3.5]
+    let sigma: SigmaSource = SigmaSource.constant(1.5)
+
+    let step0_out: Vec<ImageF32> = Vec.with_capacity(3)
+    let step1_out: Vec<ImageF32> = Vec.with_capacity(3)
+    let step2_out: Vec<ImageF32> = Vec.with_capacity(3)
+    for _ in 0..3 {
+        step0_out.push(ImageF32.new(w, h))
+        step1_out.push(ImageF32.new(w, h))
+        step2_out.push(ImageF32.new(w, h))
+    }
+    epf_step0(mut step0_out, src, 0, h, sm, bsm, cs, sigma)
+    epf_step12(mut step1_out, src, 0, h, 1, sm, bsm, cs, sigma)
+    epf_step12(mut step2_out, src, 0, h, 2, sm, bsm, cs, sigma)
+
+    assert step0_out[0].data[0] == 0.04857263341546059
+    assert step0_out[0].data[20] == 0.008434104733169079
+    assert step0_out[0].data[65] == -0.02636653371155262
+    assert step0_out[0].data[68] == -0.030800748616456985
+    assert step0_out[0].data[75] == 0.061508212238550186
+    assert step0_out[0].data[79] == -0.07953575998544693
+    assert step0_out[1].data[48] == -0.02254425175487995
+    assert step0_out[2].data[70] == 0.15831075608730316
+    assert step0_out[2].data[159] == 0.02986559458076954
+
+    assert step1_out[0].data[0] == -0.07376789301633835
+    assert step1_out[0].data[20] == 0.14097757637500763
+    assert step1_out[0].data[65] == -0.08713153749704361
+    assert step1_out[0].data[68] == -0.07058441638946533
+    assert step1_out[0].data[75] == 0.06172340735793114
+    assert step1_out[0].data[79] == -0.14932961761951447
+    assert step1_out[1].data[48] == -0.09301315993070602
+    assert step1_out[2].data[70] == 0.19610054790973663
+    assert step1_out[2].data[159] == 0.012878337875008583
+
+    assert step2_out[0].data[0] == -0.002033425262197852
+    assert step2_out[0].data[20] == 0.10776612162590027
+    assert step2_out[0].data[65] == -0.11914066225290298
+    assert step2_out[0].data[68] == -0.08545316010713577
+    assert step2_out[0].data[75] == 0.060358330607414246
+    assert step2_out[0].data[79] == -0.17679554224014282
+    assert step2_out[1].data[48] == -0.06471480429172516
+    assert step2_out[2].data[70] == 0.14440962672233582
+    assert step2_out[2].data[159] == -0.06257852911949158
+}
