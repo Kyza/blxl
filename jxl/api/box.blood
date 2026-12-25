@@ -44,6 +44,16 @@ priv fn be64(data: [u8], at: u64) -> u64 {
 
 /// Splits a JPEG XL file into its codestream and metadata boxes.
 pub fn parse_jxl_file(data: [u8]) -> File fails { Error } {
+    parse_jxl_file_impl(data, false)?
+}
+
+/// Like `parse_jxl_file`, but accepts a file truncated in the middle of a box: the bytes
+/// of the last box that are present are kept and parsing stops there.
+pub fn parse_jxl_file_partial(data: [u8]) -> File fails { Error } {
+    parse_jxl_file_impl(data, true)?
+}
+
+priv fn parse_jxl_file_impl(data: [u8], allow_partial: bool) -> File fails { Error } {
     if is_bare_codestream(data) {
         let cs: Vec<u8> = Vec.with_capacity(data.len())
         cs.push_bytes(data)
@@ -62,14 +72,20 @@ pub fn parse_jxl_file(data: [u8]) -> File fails { Error } {
     let pos: u64 = 0
     let saw_codestream: bool = false
     while pos < data.len() {
-        if data.len() - pos < 8 { fail Error.InvalidBox }
+        if data.len() - pos < 8 {
+            if allow_partial { break }
+            fail Error.InvalidBox
+        }
         let size32: u32 = be32(data, pos)
         let ty: [u8; 4] = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]
         let header_len: u64 = if size32 == 1 { 16 } else { 8 }
         let size: u64 = if size32 == 0 {
             data.len() - pos
         } else if size32 == 1 {
-            if data.len() - pos < 16 { fail Error.InvalidBox }
+            if data.len() - pos < 16 {
+                if allow_partial { break }
+                fail Error.InvalidBox
+            }
             be64(data, pos + 8)
         } else {
             size32.to_u64()
@@ -77,31 +93,34 @@ pub fn parse_jxl_file(data: [u8]) -> File fails { Error } {
         let payload_start: u64 = pos + header_len
         if size < header_len { fail Error.InvalidBox }
         let payload_len: u64 = size - header_len
-        if payload_start + payload_len > data.len() { fail Error.InvalidBox }
+        let truncated_box: bool = payload_start + payload_len > data.len()
+        if truncated_box && !allow_partial { fail Error.InvalidBox }
+        let avail_payload: u64 = if truncated_box { data.len() - payload_start } else { payload_len }
 
         if box_type_is(ty, "jxlc") {
-            codestream.push_bytes(data[payload_start..payload_start + payload_len])
+            codestream.push_bytes(data[payload_start..payload_start + avail_payload])
             saw_codestream = true
         } else if box_type_is(ty, "jxlp") {
-            if payload_len < 4 { fail Error.InvalidBox }
+            if avail_payload < 4 { fail Error.InvalidBox }
             let idx_raw: u32 = be32(data, payload_start)
             let idx: u32 = idx_raw & 0x7fff_ffff
-            let payload: Vec<u8> = Vec.with_capacity(payload_len - 4)
-            payload.push_bytes(data[payload_start + 4..payload_start + payload_len])
+            let payload: Vec<u8> = Vec.with_capacity(avail_payload - 4)
+            payload.push_bytes(data[payload_start + 4..payload_start + avail_payload])
             jxlp_boxes.push((idx, move payload))
             if (idx_raw & 0x8000_0000) != 0 { saw_codestream = true }
         } else if box_type_is(ty, "jbrd") {
-            jbrd.push_bytes(data[payload_start..payload_start + payload_len])
+            jbrd.push_bytes(data[payload_start..payload_start + avail_payload])
         } else if box_type_is(ty, "Exif") {
-            exif.push_bytes(data[payload_start..payload_start + payload_len])
+            exif.push_bytes(data[payload_start..payload_start + avail_payload])
         } else if box_type_is(ty, "xml ") {
-            xmp.push_bytes(data[payload_start..payload_start + payload_len])
+            xmp.push_bytes(data[payload_start..payload_start + avail_payload])
         } else if box_type_is(ty, "jumb") {
-            jumbf.push_bytes(data[payload_start..payload_start + payload_len])
+            jumbf.push_bytes(data[payload_start..payload_start + avail_payload])
         } else if box_type_is(ty, "jxll") {
-            if payload_len == 1 { level = data[payload_start].to_u32() }
+            if avail_payload == 1 { level = data[payload_start].to_u32() }
         }
-        pos = payload_start + payload_len
+        pos = payload_start + avail_payload
+        if truncated_box { break }
     }
     // jxlp boxes may arrive out of order; concatenate them by index.
     jxlp_boxes.sort_by { a, b => a.0.cmp(b.0) }
@@ -110,6 +129,54 @@ pub fn parse_jxl_file(data: [u8]) -> File fails { Error } {
     }
     if !saw_codestream && codestream.len() == 0 { fail Error.InvalidBox }
     File { is_container: true, codestream, jbrd, exif, xmp, jumbf, level }
+}
+
+/// True when `data` is a JPEG XL file cut short: an incomplete JXL signature, a
+/// container box that extends past the end of the data, or a container with no
+/// codestream box yet. Bare codestream truncation is detected by the decoder failing.
+pub fn input_is_truncated(data: [u8]) -> bool {
+    if data.len() == 0 { return true }
+    if data.len() < 2 {
+        return data[0] == 0x00 || data[0] == 0xff
+    }
+    if is_bare_codestream(data) { return false }
+    if is_container(data) {
+        let pos: u64 = 0
+        let saw_codestream: bool = false
+        while pos < data.len() {
+            if data.len() - pos < 8 { return true }
+            let size32: u32 = be32(data, pos)
+            let ty: [u8; 4] = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]
+            let header_len: u64 = if size32 == 1 { 16 } else { 8 }
+            if data.len() - pos < header_len { return true }
+            let size: u64 = if size32 == 0 {
+                data.len() - pos
+            } else if size32 == 1 {
+                be64(data, pos + 8)
+            } else {
+                size32.to_u64()
+            }
+            if size < header_len { return false }
+            if box_type_is(ty, "jxlc") || box_type_is(ty, "jxlp") { saw_codestream = true }
+            if pos + size > data.len() { return true }
+            pos += size
+        }
+        return !saw_codestream
+    }
+    if data.len() < 12 {
+        for i in 0..data.len() {
+            if data[i] != CONTAINER_SIGNATURE[i] { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// Number of bytes libjxl reports as processed for a truncated file: 0 until the
+/// signature can be determined, otherwise the whole input.
+pub fn truncation_processed_bytes(data: [u8]) -> u64 {
+    if data.len() < 12 && !is_bare_codestream(data) { return 0 }
+    data.len()
 }
 
 test "container signature detection" {
@@ -126,4 +193,45 @@ test "parse bare codestream" {
     let f: File = parse_jxl_file(bare)?
     assert !f.is_container
     assert f.codestream.len() == 4
+}
+
+test "parse_jxl_file_partial keeps the bytes of a truncated final box" {
+    let sig: [u8; 12] = [0x00, 0x00, 0x00, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0a]
+    let ftyp: [u8; 20] = [0, 0, 0, 0x14, 0x66, 0x74, 0x79, 0x70, 0x6a, 0x78, 0x6c, 0x20, 0, 0, 0, 0, 0x6a, 0x78, 0x6c, 0x20]
+    let jxlc: [u8; 10] = [0, 0, 0, 10, 0x6a, 0x78, 0x6c, 0x63, 0xff, 0x0a]
+    // Exif box declares 10 payload bytes but only 4 are present.
+    let exif: [u8; 12] = [0, 0, 0, 18, 0x45, 0x78, 0x69, 0x66, 1, 2, 3, 4]
+    let data: Vec<u8> = Vec.with_capacity(54)
+    data.push_bytes(sig)
+    data.push_bytes(ftyp)
+    data.push_bytes(jxlc)
+    data.push_bytes(exif)
+    assert input_is_truncated(data.view_of())
+    let strict_failed: bool = try {
+        let _ = parse_jxl_file(data.view_of())?
+        false
+    } catch {
+        Error.InvalidBox => true,
+        e => fail e,
+    }
+    assert strict_failed
+    let f: File = parse_jxl_file_partial(data.view_of())?
+    assert f.is_container
+    assert f.codestream.len() == 2 && f.codestream[0] == 0xff && f.codestream[1] == 0x0a
+    assert f.exif.len() == 4 && f.exif[0] == 1 && f.exif[3] == 4
+}
+
+test "input_is_truncated recognizes incomplete signatures" {
+    assert input_is_truncated([])
+    let one: [u8; 1] = [0x00]
+    assert input_is_truncated(one)
+    let ff: [u8; 1] = [0xff]
+    assert input_is_truncated(ff)
+    let prefix: [u8; 7] = [0, 0, 0, 0x0c, 0x4a, 0x58, 0x4c]
+    assert input_is_truncated(prefix)
+    assert truncation_processed_bytes(prefix) == 0
+    let bad: [u8; 12] = [0, 0, 0, 0x0c, 0x4a, 0x58, 0x4c, 0x20, 0x0d, 0x0a, 0x87, 0x0b]
+    assert !input_is_truncated(bad)
+    let rand: [u8; 5] = ['h', 'e', 'l', 'l', 'o']
+    assert !input_is_truncated(rand)
 }

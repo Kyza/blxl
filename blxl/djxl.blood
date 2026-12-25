@@ -478,25 +478,32 @@ pub fn pnm_from_image(img: jxl.DecodedImageF32, bits: u64, mode: PnmMode) -> Vec
     pnm_bytes_16(img.width, img.height, out_ch, maxval, samples.view_of())
 }
 
-/// PAM (P7) for any channel count.
-pub fn pam_from_image(img: jxl.DecodedImageF32, bits: u64) -> Vec<u8> {
+/// PAM (P7) for any channel count. `extra_channels` are the extra channels that appear
+/// after the color/alpha channels; each adds a `TUPLTYPE` header line (libjxl
+/// `PAMEncoder::EncodeFrame`).
+pub fn pam_from_image(img: jxl.DecodedImageF32, bits: u64, extra_channels: Vec<jxl.ExtraChannelInfo>) -> Vec<u8> {
     let b: u64 = if bits < 1 { 8 } else if bits > 16 { 16 } else { bits }
     let maxval: u64 = (1u64 << b.to_u32()) - 1
-    let tupl: str = if img.channels == 1 {
+    let base_channels: u64 = img.channels - extra_channels.len()
+    let tupl: str = if base_channels == 1 {
         "GRAYSCALE"
-    } else if img.channels == 2 {
+    } else if base_channels == 2 {
         "GRAYSCALE_ALPHA"
-    } else if img.channels == 3 {
+    } else if base_channels == 3 {
         "RGB"
     } else {
         "RGB_ALPHA"
     }
+    let extra_lines: str = ""
+    for ec in extra_channels {
+        extra_lines.push("TUPLTYPE ${extra_channel_type_name(ec.ec_type)}\n")
+    }
     if b <= 8 {
         let samples: Vec<u8> = to_u8_out(img, maxval.to_u32(), img.channels)
-        return pam_bytes(img.width, img.height, img.channels, maxval, tupl, samples.view_of())
+        return pam_bytes_extra(img.width, img.height, img.channels, maxval, tupl, extra_lines, samples.view_of())
     }
     let samples: Vec<u8> = to_u16_out(img, maxval.to_u32(), img.channels)
-    pam_bytes(img.width, img.height, img.channels, maxval, tupl, samples.view_of())
+    pam_bytes_extra(img.width, img.height, img.channels, maxval, tupl, extra_lines, samples.view_of())
 }
 
 pub fn extra_channel_type_name(t: jxl.ExtraChannel) -> str {
@@ -512,37 +519,314 @@ pub fn extra_channel_type_name(t: jxl.ExtraChannel) -> str {
     }
 }
 
-/// Builds the `--metadata_out` JSON (same field order as libjxl `GenerateMetadata`).
-pub fn metadata_json(file: jxl.FileHeader, float_output: bool) -> str {
+/// Escapes a frame name as a JSON string literal, matching libjxl `JSONStringLiteral`
+/// in lib/extras/enc/npy.cc (RFC 8259 section 7 escaping).
+pub fn json_string_literal(name: [u8]) -> str {
+    let out: str = "\""
+    let text: str = std.text.from_utf8_lossy(name)
+    let hex: str = "0123456789abcdef"
+    let i: u64 = 0
+    while i < text.len() {
+        let c: u8 = text.byte(i)
+        if c == '"' {
+            out.push("\\\"")
+            i += 1
+        } else if c == '\\' {
+            out.push("\\\\")
+            i += 1
+        } else if c == 0x08 {
+            out.push("\\b")
+            i += 1
+        } else if c == 0x0c {
+            out.push("\\f")
+            i += 1
+        } else if c == 0x0a {
+            out.push("\\n")
+            i += 1
+        } else if c == 0x0d {
+            out.push("\\r")
+            i += 1
+        } else if c == 0x09 {
+            out.push("\\t")
+            i += 1
+        } else if c < 0x20 {
+            out.push("\\u00")
+            let hi: u64 = (c >> 4).to_u64()
+            let lo: u64 = (c & 15).to_u64()
+            out.push(hex[hi..hi + 1])
+            out.push(hex[lo..lo + 1])
+            i += 1
+        } else if c < 0x80 {
+            out.push_byte(c)
+            i += 1
+        } else {
+            let d: std.text.Decoded = text.decode_char(i)
+            out.push(text[i..i + d.len])
+            i += d.len
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// Builds the `--metadata_out` JSON (same field order as libjxl `GenerateMetadata`
+/// in lib/extras/enc/npy.cc).
+pub fn metadata_json(file: jxl.FileHeader, frames: Vec<jxl.FrameMetadata>, extra_channels: Vec<jxl.ExtraChannelInfo>, float_output: bool) -> str {
     let meta: jxl.ImageMetadata = file.image_metadata
-    let out: str = ""
-    out.push("{\n  \"frames\": [\n    {\n      \"name\": \"\"\n    }\n  ],\n")
+    let out: str = "{\n  \"frames\": ["
+    for i in 0..frames.len() {
+        let fr: jxl.FrameMetadata = frames[i]
+        if i > 0 { out.push(",") }
+        out.push("\n    {")
+        if meta.have_animation {
+            let dur: f32 = fr.duration.to_f32() * 1.0f32 * meta.animation.tps_denominator.to_f32() / meta.animation.tps_numerator.to_f32()
+            out.push("\n      \"duration\": ${fmt_f6(dur.to_f64())},")
+        }
+        out.push("\n      \"name\": ${json_string_literal(fr.name.view_of())}")
+        if meta.animation.have_timecodes {
+            out.push(",\n      \"timecode\": ${fr.timecode}")
+        }
+        out.push("\n    }")
+    }
+    if frames.len() > 0 { out.push("\n  ") }
+    out.push("],\n")
     out.push("  \"intensity_target\": ${fmt_f6(meta.tone_mapping.intensity_target.to_f64())},\n")
     out.push("  \"min_nits\": ${fmt_f6(meta.tone_mapping.min_nits.to_f64())},\n")
     let rel: u64 = if meta.tone_mapping.relative_to_max_display { 1 } else { 0 }
     out.push("  \"relative_to_max_display\": ${rel},\n")
     out.push("  \"linear_below\": ${fmt_f6(meta.tone_mapping.linear_below.to_f64())},\n")
-    out.push("  \"extra_channel_type\": [")
-    for i in 0..meta.extra_channel_info.len() {
-        if i > 0 { out.push(",") }
-        out.push("\n    \"${extra_channel_type_name(meta.extra_channel_info[i].ec_type)}\"")
+    if meta.have_preview {
+        out.push("  \"preview\": {},\n")
     }
-    if meta.extra_channel_info.len() > 0 { out.push("\n  ") }
+    out.push("  \"extra_channel_type\": [")
+    for i in 0..extra_channels.len() {
+        if i > 0 { out.push(",") }
+        out.push("\n    \"${extra_channel_type_name(extra_channels[i].ec_type)}\"")
+    }
+    if extra_channels.len() > 0 { out.push("\n  ") }
     out.push("],\n")
     let main_bits: u32 = if float_output { 32 } else { meta.bit_depth.bits_per_sample }
     let main_exp: u32 = if float_output { 8 } else { meta.bit_depth.exponent_bits_per_sample }
     out.push("  \"bits_per_sample\": [\n    ${main_bits}")
-    for i in 0..meta.extra_channel_info.len() {
-        let eb: u32 = if float_output { 32 } else { meta.extra_channel_info[i].bit_depth.bits_per_sample }
+    for i in 0..extra_channels.len() {
+        let eb: u32 = if float_output { 32 } else { extra_channels[i].bit_depth.bits_per_sample }
         out.push(",\n    ${eb}")
     }
     out.push("\n  ],\n")
     out.push("  \"exp_bits_per_sample\": [\n    ${main_exp}")
-    for i in 0..meta.extra_channel_info.len() {
-        let ee: u32 = if float_output { 8 } else { meta.extra_channel_info[i].bit_depth.exponent_bits_per_sample }
+    for i in 0..extra_channels.len() {
+        let ee: u32 = if float_output { 8 } else { extra_channels[i].bit_depth.exponent_bits_per_sample }
         out.push(",\n    ${ee}")
     }
     out.push("\n  ]\n}")
+    out
+}
+
+// ── Output helpers ───────────────────────────────────────────────────────────────────────────
+
+/// Parses `--background`: "black", "white" (default) or "#RRGGBB".
+/// Mirrors libjxl `ParseBackgroundColor` in tools/djxl_main.cc.
+pub fn parse_background_color(spec: str) -> Option<[f32; 3]> {
+    if spec == "black" { return .Some([0.0, 0.0, 0.0]) }
+    if spec == "white" { return .Some([1.0, 1.0, 1.0]) }
+    if spec.len() != 7 || spec.byte(0) != '#' { return .None }
+    let hex: str = "0123456789abcdef"
+    let vals: [u32; 3] = [0, 0, 0]
+    for i in 0..3 {
+        let hi: u64 = lower_hex_digit(hex, spec.byte(1 + i * 2))
+        let lo: u64 = lower_hex_digit(hex, spec.byte(2 + i * 2))
+        vals[i] = (hi * 16 + lo).to_u32()
+    }
+    .Some([vals[0].to_f32() * (1.0f32 / 255.0f32), vals[1].to_f32() * (1.0f32 / 255.0f32), vals[2].to_f32() * (1.0f32 / 255.0f32)])
+}
+
+priv fn lower_hex_digit(hex: str, c: u8) -> u64 {
+    let low: u8 = if c >= 'A' && c <= 'F' { c + 32 } else { c }
+    for i in 0..16 {
+        if hex.byte(i) == low { return i }
+    }
+    0
+}
+
+/// Index of the first alpha extra channel, or -1 when there is none.
+pub fn first_alpha_extra(metadata: jxl.ImageMetadata) -> i64 {
+    for i in 0..metadata.extra_channel_info.len() {
+        if metadata.extra_channel_info[i].ec_type is .Alpha { return i.to_i64() }
+    }
+    -1
+}
+
+/// Number of color channels in the decoded output (1 for grayscale, otherwise 3).
+pub fn color_channel_count(file: jxl.FileHeader) -> u64 {
+    if file.image_metadata.color_encoding.color_space is .Gray { 1 } else { 3 }
+}
+
+/// Formats `n` padded with leading zeroes to the width of `m - 1` (libjxl `NofM`).
+pub fn nofm(n: u64, m: u64) -> str {
+    let s: str = std.text.show(n)
+    let width: u64 = std.text.show(m - 1).len()
+    let out: str = ""
+    for _ in 0..(width - s.len()) { out.push("0") }
+    out.push(s)
+    out
+}
+
+/// Output filename for layer `layer_index` and frame `frame_index`
+/// (libjxl `Filename` in tools/djxl_main.cc).
+pub fn output_filename(filename: str, extension: str, layer_index: u64, frame_index: u64, num_layers: u64, num_frames: u64) -> str {
+    if filename == "-" { return "-" }
+    let out: str = filename.clone()
+    if num_frames > 1 {
+        out.push("-")
+        out.push(nofm(frame_index, num_frames))
+    }
+    if num_layers > 1 && layer_index > 0 {
+        out.push("-ec")
+        out.push(nofm(layer_index, num_layers))
+    }
+    if extension == ".ppm" && layer_index > 0 {
+        out.push(".pgm")
+    } else if (num_frames > 1) || (num_layers > 1 && layer_index > 0) {
+        out.push(extension)
+    }
+    out
+}
+
+/// True when the output format can carry an alpha channel in the main output.
+pub fn format_has_alpha(extension: str) -> bool {
+    extension == ".png" || extension == ".apng" || extension == ".pam"
+}
+
+/// Splits frame `f` out of a multi-frame decoded image.
+pub fn frame_at(img: jxl.DecodedImageF32, f: u64) -> jxl.DecodedImageF32 {
+    let n: u64 = img.width * img.height * img.channels
+    let data: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { data.push(img.data[f * n + i]) }
+    jxl.DecodedImageF32 {
+        width: img.width,
+        height: img.height,
+        channels: img.channels,
+        num_frames: 1,
+        bit_depth: img.bit_depth,
+        data,
+        icc: img.icc.clone(),
+        frames: Vec.new(),
+        alpha_premultiplied: img.alpha_premultiplied,
+        bytes_read: img.bytes_read,
+    }
+}
+
+/// Extracts one channel of every frame as a single-channel image.
+pub fn extract_channel(img: jxl.DecodedImageF32, channel: u64, bit_depth: u32) -> jxl.DecodedImageF32 {
+    let count: u64 = img.width * img.height * img.num_frames
+    let data: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count { data.push(img.data[i * img.channels + channel]) }
+    jxl.DecodedImageF32 {
+        width: img.width,
+        height: img.height,
+        channels: 1,
+        num_frames: img.num_frames,
+        bit_depth,
+        data,
+        icc: Vec.new(),
+        frames: Vec.new(),
+        alpha_premultiplied: false,
+        bytes_read: img.bytes_read,
+    }
+}
+
+/// Blends the first alpha extra channel onto `background` and drops it, matching libjxl
+/// `AlphaBlend` (lib/extras/alpha_blend.cc): `c * a + bg * (1 - a)`.
+pub fn alpha_blend_image(img: jxl.DecodedImageF32, color_channels: u64, alpha_ch: u64, background: [f32; 3]) -> jxl.DecodedImageF32 {
+    let out_channels: u64 = img.channels - 1
+    let pixels: u64 = img.width * img.height
+    let out: Vec<f32> = Vec.filled(pixels * img.num_frames * out_channels, 0.0)
+    for f in 0..img.num_frames {
+        let src_frame: u64 = f * pixels * img.channels
+        let dst_frame: u64 = f * pixels * out_channels
+        for i in 0..pixels {
+            let s: u64 = src_frame + i * img.channels
+            let d: u64 = dst_frame + i * out_channels
+            let a: f32 = img.data[s + alpha_ch]
+            let one_minus: f32 = 1.0 - a
+            let oc: u64 = 0
+            for c in 0..img.channels {
+                if c == alpha_ch { continue }
+                let v: f32 = img.data[s + c]
+                if c < color_channels {
+                    let bg: f32 = if color_channels == 1 { background[0] } else { background[c] }
+                    out[d + oc] = v * a + bg * one_minus
+                } else {
+                    out[d + oc] = v
+                }
+                oc += 1
+            }
+        }
+    }
+    jxl.DecodedImageF32 {
+        width: img.width,
+        height: img.height,
+        channels: out_channels,
+        num_frames: img.num_frames,
+        bit_depth: img.bit_depth,
+        data: out,
+        icc: img.icc.clone(),
+        frames: img.frames.clone(),
+        alpha_premultiplied: img.alpha_premultiplied,
+        bytes_read: img.bytes_read,
+    }
+}
+
+/// Selects the channels that libjxl puts in the main output image: the color channels,
+/// the first alpha channel when present, then any remaining extra channels.
+/// `alpha_ch` is the interleaved channel index of the alpha channel, or -1.
+pub fn select_channels(move img: jxl.DecodedImageF32, color_channels: u64, alpha_ch: i64, keep_extra: bool) -> jxl.DecodedImageF32 {
+    let order: Vec<u64> = Vec.with_capacity(img.channels)
+    for c in 0..color_channels { order.push(c) }
+    if alpha_ch >= 0 { order.push(alpha_ch.to_u64()) }
+    if keep_extra {
+        for c in color_channels..img.channels {
+            let is_alpha: bool = alpha_ch >= 0 && c == alpha_ch.to_u64()
+            if !is_alpha { order.push(c) }
+        }
+    }
+    if order.len() == img.channels {
+        let identity: bool = true
+        for i in 0..order.len() {
+            if order[i] != i { identity = false }
+        }
+        if identity { return img }
+    }
+    let pixels: u64 = img.width * img.height
+    let out: Vec<f32> = Vec.with_capacity(pixels * img.num_frames * order.len())
+    for f in 0..img.num_frames {
+        for i in 0..pixels {
+            let base: u64 = (f * pixels + i) * img.channels
+            for c in order {
+                out.push(img.data[base + c])
+            }
+        }
+    }
+    jxl.DecodedImageF32 {
+        width: img.width,
+        height: img.height,
+        channels: order.len(),
+        num_frames: img.num_frames,
+        bit_depth: img.bit_depth,
+        data: out,
+        icc: img.icc.clone(),
+        frames: img.frames.clone(),
+        alpha_premultiplied: img.alpha_premultiplied,
+        bytes_read: img.bytes_read,
+    }
+}
+
+/// Extra channel list without `idx`.
+pub fn extra_channels_without(list: Vec<jxl.ExtraChannelInfo>, idx: u64) -> Vec<jxl.ExtraChannelInfo> {
+    let out: Vec<jxl.ExtraChannelInfo> = Vec.with_capacity(list.len() - 1)
+    for i in 0..list.len() {
+        if i != idx { out.push(list[i]) }
+    }
     out
 }
 
@@ -575,8 +859,37 @@ pub fn read_input_bytes(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio 
     std.sys.Fs.read(path)?
 }
 
+/// True when a decode failure looks like a truncated input rather than corrupt data.
+pub fn decode_failure_is_truncation(data: [u8], err: jxl.Error) -> bool {
+    if jxl.input_is_truncated(data) { return true }
+    if jxl.is_bare_codestream(data) {
+        match err {
+            .OutOfBounds { .. } | .SectionTooShort => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Prints the libjxl-style decode failure diagnostics: a truncation message (or the
+/// `--allow_partial_files` no-preview message), `Failed to decode image` for corrupt
+/// inputs with a valid signature, and the trailing failure line.
+pub fn report_decode_failure(allow_partial: bool, data: [u8], err: jxl.Error) needs { std.sys.Stdio } {
+    if decode_failure_is_truncation(data, err) {
+        if allow_partial {
+            std.sys.Stdio.eprintln("Input file is truncated and there is no preview available yet.")
+        } else {
+            std.sys.Stdio.eprintln("Input file is truncated (total bytes: ${data.len()}, processed bytes: ${jxl.truncation_processed_bytes(data)}) and --allow_partial_files is not present.")
+        }
+    } else if jxl.is_bare_codestream(data) || jxl.is_container(data) {
+        std.sys.Stdio.eprintln("Failed to decode image")
+    }
+    std.sys.Stdio.eprintln("DecompressJxlToPackedPixelFile failed")
+}
+
 // ── Main ──────────────────────────────────────────────────────────────────────────────────────
 
+// bandage-ignore-next-line high-complexity -- djxl_run mirrors libjxl djxl_main.cc option and output flow
 pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
     let argv0: str = argv0_name()
     let options: DjxlOptions = DjxlOptions.default()
@@ -653,12 +966,14 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
 
     // Decode.
     let t0: u64 = std.perf.now_ns()
-    let jf: jxl.File = try { jxl.parse_jxl_file(compressed.view_of())? } catch { e => {
-        std.sys.Stdio.eprintln("DecompressJxlToPackedPixelFile failed")
+    // Like libjxl, tolerate a trailing box cut short: a complete codestream still decodes,
+    // while an incomplete codestream fails in the decoder and is reported as truncated.
+    let jf: jxl.File = try { jxl.parse_jxl_file_partial(compressed.view_of())? } catch { e => {
+        report_decode_failure(options.allow_partial_files, compressed.view_of(), e)
         return 1
     } }
     let img: jxl.DecodedImageF32 = try { jxl.decode_codestream_f32(jf.codestream.view_of())? } catch { e => {
-        std.sys.Stdio.eprintln("DecompressJxlToPackedPixelFile failed")
+        report_decode_failure(options.allow_partial_files, compressed.view_of(), e)
         return 1
     } }
     let t1: u64 = std.perf.now_ns()
@@ -678,33 +993,133 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     if !options.quiet {
         std.sys.Stdio.eprintln("Decoded to pixels.")
     }
+    if options.print_read_bytes {
+        let read_bytes: u64 = if jf.is_container { compressed.len() } else { img.bytes_read }
+        std.sys.Stdio.eprintln("Decoded bytes: ${read_bytes}")
+    }
 
     // Write the output.
     if options.have_out && !options.disable_output {
-        let out_bytes: Vec<u8> = encode_output(options, img, jf, file_header, extension)
-        if out_bytes.len() == 0 && !(is_exif || is_xmp || is_jumbf) {
-            std.sys.Stdio.eprintln("Encode failed")
-            return 1
+        let color_channels: u64 = color_channel_count(file_header)
+        let alpha_idx: i64 = first_alpha_extra(file_header.image_metadata)
+        let ecs: Vec<jxl.ExtraChannelInfo> = file_header.image_metadata.extra_channel_info.clone()
+        let alpha_blended: bool = options.alpha_blend && alpha_idx >= 0
+        if options.alpha_blend {
+            let bg_opt: Option<[f32; 3]> = parse_background_color(options.background_spec)
+            let background: [f32; 3] = if bg_opt is .Some(v) {
+                v
+            } else {
+                std.sys.Stdio.eprintln("Invalid background color ${options.background_spec}")
+                [0.0, 0.0, 0.0]
+            }
+            if alpha_idx >= 0 {
+                img = alpha_blend_image(img, color_channels, color_channels + alpha_idx.to_u64(), background)
+                ecs = extra_channels_without(ecs, alpha_idx.to_u64())
+            }
         }
-        if !write_output_bytes(options.file_out, out_bytes) {
-            return 1
+        // Extra channels written as separate files (layer_index > 0 in libjxl).
+        let separate_ecs: Vec<u64> = Vec.with_capacity(ecs.len())
+        if options.output_extra_channels {
+            for i in 0..ecs.len() {
+                let in_main: bool = !alpha_blended && format_has_alpha(extension) && alpha_idx >= 0 && i == alpha_idx.to_u64()
+                if !in_main { separate_ecs.push(i) }
+            }
         }
-        if !options.quiet && options.verbosity >= 1 {
-            std.sys.Stdio.eprintln("Wrote output to ${options.file_out}")
+        let num_layers: u64 = 1 + separate_ecs.len()
+        let split_frames: bool = if !options.output_frames || img.num_frames <= 1 {
+            false
+        } else if extension == ".npy" || is_exif || is_xmp || is_jumbf {
+            false
+        } else if extension == ".png" || extension == ".apng" {
+            // libjxl's APNG encoder keeps an animation in a single APNG bitstream.
+            !file_header.image_metadata.have_animation
+        } else {
+            true
         }
-    }
+        let num_frames: u64 = if split_frames { img.num_frames } else { 1 }
 
-    if options.icc_out.len() > 0 {
-        if img.icc.len() > 0 {
+        for layer in 0..num_layers {
+            for f in 0..num_frames {
+                let out_name: str = output_filename(options.file_out, extension, layer, f, num_layers, num_frames)
+                let out_bytes: Vec<u8> = if layer == 0 {
+                    let use_img: jxl.DecodedImageF32 = if num_frames > 1 { frame_at(img, f) } else { img }
+                    let alpha_in_main: i64 = if !alpha_blended && alpha_idx >= 0 && format_has_alpha(extension) {
+                        (color_channels + alpha_idx.to_u64()).to_i64()
+                    } else {
+                        -1
+                    }
+                    let main_img: jxl.DecodedImageF32 = if extension == ".png" || extension == ".apng" {
+                        select_channels(move use_img, color_channels, alpha_in_main, false)
+                    } else if extension == ".pam" {
+                        select_channels(move use_img, color_channels, alpha_in_main, true)
+                    } else {
+                        use_img
+                    }
+                    let main_ecs: Vec<jxl.ExtraChannelInfo> = if extension == ".pam" && alpha_in_main >= 0 {
+                        extra_channels_without(ecs, alpha_idx.to_u64())
+                    } else {
+                        ecs
+                    }
+                    let b: Vec<u8> = encode_output(options, main_img, jf, file_header, main_ecs, extension)
+                    if b.len() == 0 && !(is_exif || is_xmp || is_jumbf) {
+                        std.sys.Stdio.eprintln("Encode failed")
+                        return 1
+                    }
+                    b
+                } else {
+                    let ec_i: u64 = separate_ecs[layer - 1]
+                    if extension == ".pam" {
+                        // libjxl's PAM encoder emits empty extra channel bitstreams.
+                        Vec.new()
+                    } else {
+                        let plane_all: jxl.DecodedImageF32 = extract_channel(img, color_channels + ec_i, ecs[ec_i].bit_depth.bits_per_sample)
+                        let plane: jxl.DecodedImageF32 = if num_frames > 1 { frame_at(plane_all, f) } else { plane_all }
+                        let ec_ext: str = if extension == ".ppm" { ".pgm" } else { extension }
+                        let b: Vec<u8> = encode_output(options, plane, jf, file_header, Vec.new(), ec_ext)
+                        if b.len() == 0 {
+                            std.sys.Stdio.eprintln("Encode failed")
+                            return 1
+                        }
+                        b
+                    }
+                }
+                if !write_output_bytes(out_name, out_bytes) {
+                    return 1
+                }
+                if !options.quiet && options.verbosity >= 1 {
+                    std.sys.Stdio.eprintln("Wrote output to ${out_name}")
+                }
+            }
+        }
+
+        // Optional outputs (libjxl `WriteOptionalOutput`: empty bytes -> no file written).
+        if options.preview_out.len() > 0 && extension == ".npy" && file_header.image_metadata.have_preview {
+            let preview: jxl.DecodedImageF32 = try { jxl.decode_preview_f32(jf.codestream.view_of())? } catch { e => {
+                std.sys.Stdio.eprintln("DecompressJxlToPackedPixelFile failed")
+                return 1
+            } }
+            let preview_bytes: Vec<u8> = encode_output(options, preview, jf, file_header, Vec.new(), extension)
+            if preview_bytes.len() > 0 {
+                if !write_output_bytes(options.preview_out, preview_bytes) {
+                    return 1
+                }
+            }
+        }
+        if options.icc_out.len() > 0 && img.icc.len() > 0 {
             if !write_output_bytes(options.icc_out, img.icc) {
                 return 1
             }
         }
-    }
-    if options.metadata_out.len() > 0 && extension == ".npy" {
-        let mj: str = metadata_json(file_header, true)
-        if !write_output_bytes(options.metadata_out, std.bytes.of_str(mj)) {
-            return 1
+        if options.orig_icc_out.len() > 0 && img.icc.len() > 0 {
+            if !write_output_bytes(options.orig_icc_out, img.icc) {
+                return 1
+            }
+        }
+        if options.metadata_out.len() > 0 && extension == ".npy" {
+            let mj: str = metadata_json(file_header, img.frames, ecs, true)
+            if !write_output_bytes(options.metadata_out, std.bytes.of_str(mj)) {
+                return 1
+            }
         }
     }
 
@@ -723,7 +1138,7 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
 }
 
 /// Encodes the decoded image in the output format named by `extension`.
-pub fn encode_output(options: DjxlOptions, img: jxl.DecodedImageF32, jf: jxl.File, file_header: jxl.FileHeader, extension: str) -> Vec<u8> {
+pub fn encode_output(options: DjxlOptions, img: jxl.DecodedImageF32, jf: jxl.File, file_header: jxl.FileHeader, extra_channels: Vec<jxl.ExtraChannelInfo>, extension: str) -> Vec<u8> {
     if extension == ".png" || extension == ".apng" {
         let bits: u32 = if options.bits_per_sample >= 0 {
             options.bits_per_sample.to_u32()
@@ -748,7 +1163,7 @@ pub fn encode_output(options: DjxlOptions, img: jxl.DecodedImageF32, jf: jxl.Fil
     }
     if extension == ".pam" {
         let bits: u64 = if options.bits_per_sample > 0 { options.bits_per_sample.to_u64() } else { img.bit_depth.to_u64() }
-        return pam_from_image(img, bits)
+        return pam_from_image(img, bits, extra_channels)
     }
     if extension == ".pfm" {
         let ch: u64 = if img.channels == 1 || img.channels == 2 { 1 } else { 3 }
@@ -773,4 +1188,13 @@ pub fn encode_output(options: DjxlOptions, img: jxl.DecodedImageF32, jf: jxl.Fil
 test "lower_ascii folds ASCII letters and keeps other bytes" {
     assert lower_ascii("AbC.PNG") == "abc.png"
     assert lower_ascii("CAFÉ/日本語") == "cafÉ/日本語"
+}
+
+test "json_string_literal escapes like libjxl" {
+    assert json_string_literal(std.bytes.of_str("")) == "\"\""
+    assert json_string_literal(std.bytes.of_str("TestFrameName")) == "\"TestFrameName\""
+    assert json_string_literal(std.bytes.of_str("a\"b\\c")) == "\"a\\\"b\\\\c\""
+    assert json_string_literal(std.bytes.of_str("x\ny\tz")) == "\"x\\ny\\tz\""
+    let ctrl: [u8] = [0x01, 0x1f]
+    assert json_string_literal(ctrl) == "\"\\u0001\\u001f\""
 }

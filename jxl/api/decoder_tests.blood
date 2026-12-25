@@ -2,6 +2,72 @@ namespace jxl
 
 // Decoder tests against real codestreams.
 
+test "decode exposes frame name and duration metadata" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let named: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/jxl-rs/named_frame_test.jxl")?
+        let named_file: File = parse_jxl_file(named.view_of())?
+        let img: DecodedImageF32 = decode_codestream_f32(named_file.codestream.view_of())?
+        assert img.frames.len() == 1
+        assert img.frames[0].name.len() == 13
+        assert std.text.from_utf8_slice(img.frames[0].name.view_of())? == "TestFrameName"
+        assert img.frames[0].duration == 0
+        let anim: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/corpus/jxl/features/animation_distance_0_0.jxl")?
+        let anim_file: File = parse_jxl_file(anim.view_of())?
+        let anim_img: DecodedImageF32 = decode_codestream_f32(anim_file.codestream.view_of())?
+        assert anim_img.num_frames == 4
+        assert anim_img.frames.len() == 4
+        let expected: [u32; 4] = [300, 100, 300, 100]
+        for i in 0..4 {
+            assert anim_img.frames[i].duration == expected[i]
+            assert anim_img.frames[i].name.len() == 0
+        }
+    }
+}
+
+test "decode exposes premultiplied alpha and matches djxl samples" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/corpus/jxl/conformance/alpha_premultiplied.jxl")?
+        let file: File = parse_jxl_file(data.view_of())?
+        let img: DecodedImageF32 = decode_codestream_f32(file.codestream.view_of())?
+        assert img.alpha_premultiplied
+        assert img.width == 1024 && img.height == 1024 && img.channels == 4
+        // libjxl djxl --output_format=npy sample at (512, 512).
+        let base: u64 = (512 * 1024 + 512) * 4
+        let expected: [f32; 4] = [0.4993153512477875, 0.2505645751953125, 0.2489539235830307, 0.5001296997070312]
+        for c in 0..4u64 {
+            assert (img.data[base + c] - expected[c]).abs() < 1e-5
+        }
+        let u8img: DecodedImage = decoded_f32_to_u8(img)
+        // libjxl djxl --bits_per_sample=8 sample at (512, 512) and (100, 200).
+        let p: u64 = (512 * 1024 + 512) * 4
+        assert u8img.data[p] == 127 && u8img.data[p + 1] == 64 && u8img.data[p + 2] == 63 && u8img.data[p + 3] == 128
+        let q: u64 = (100 * 1024 + 200) * 4
+        assert u8img.data[q] == 9 && u8img.data[q + 1] == 5 && u8img.data[q + 2] == 5 && u8img.data[q + 3] == 24
+        let plain: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/corpus/jxl/conformance/alpha_nonpremultiplied.jxl")?
+        let plain_file: File = parse_jxl_file(plain.view_of())?
+        let plain_img: DecodedImageF32 = decode_codestream_f32(plain_file.codestream.view_of())?
+        assert !plain_img.alpha_premultiplied
+    }
+}
+
+test "decode can unpremultiply associated alpha on request" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/corpus/jxl/conformance/alpha_premultiplied.jxl")?
+        let file: File = parse_jxl_file(data.view_of())?
+        let premul: DecodedImageF32 = decode_codestream_f32_with_options(file.codestream.view_of(), DecodeOptions.default())?
+        assert premul.alpha_premultiplied
+        let straight: DecodedImageF32 = decode_codestream_f32_with_options(file.codestream.view_of(), DecodeOptions { unpremultiply_alpha: true })?
+        assert !straight.alpha_premultiplied
+        let base: u64 = (512 * 1024 + 512) * 4
+        // color / alpha from the libjxl djxl output at (512, 512).
+        let a: f32 = 0.5001296997070312
+        assert (straight.data[base] - premul.data[base] / a).abs() < 1e-5
+        assert (straight.data[base + 1] - premul.data[base + 1] / a).abs() < 1e-5
+        assert (straight.data[base + 2] - premul.data[base + 2] / a).abs() < 1e-5
+        assert straight.data[base + 3] == premul.data[base + 3]
+    }
+}
+
 test "decode 3x3 lossless RGB matches expected pixels" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
         let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/jxl-rs/3x3_srgb_lossless.jxl")?
@@ -80,6 +146,9 @@ test "decoded f32 to u8 simd matches scalar" {
             bit_depth: 8,
             data,
             icc: Vec.new(),
+            frames: Vec.new(),
+            alpha_premultiplied: false,
+            bytes_read: 0,
         }
         let out: DecodedImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decoded_f32_to_u8(img) }
         if out.data.len() != count { return false }

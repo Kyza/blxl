@@ -5,6 +5,14 @@ namespace jxl
 // (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors), simplified: no streaming, no
 // partial rendering.
 
+/// Metadata of one decoded (visible) frame.
+pub struct FrameMetadata {
+    /// Frame name bytes from the frame header (normally UTF-8 text).
+    pub name: Vec<u8>,
+    pub duration: u32,
+    pub timecode: u32,
+}
+
 /// A decoded image: interleaved 8-bit samples (1 = grayscale, 3 = RGB, 4 = RGBA).
 pub struct DecodedImage {
     pub width: u64,
@@ -14,6 +22,12 @@ pub struct DecodedImage {
     pub data: Vec<u8>,
     /// Embedded ICC profile, if the codestream carried one.
     pub icc: Vec<u8>,
+    /// Per visible frame metadata, in output order.
+    pub frames: Vec<FrameMetadata>,
+    /// True when the first alpha extra channel is marked premultiplied (alpha_associated).
+    pub alpha_premultiplied: bool,
+    /// Bytes of the codestream consumed by decoding (through the end of the last frame).
+    pub bytes_read: u64,
 }
 
 /// A decoded image: interleaved float samples (1 = grayscale, 3 = RGB, 4 = RGBA).
@@ -27,6 +41,39 @@ pub struct DecodedImageF32 {
     pub data: Vec<f32>,
     /// Embedded ICC profile, if the codestream carried one.
     pub icc: Vec<u8>,
+    /// Per visible frame metadata, in output order.
+    pub frames: Vec<FrameMetadata>,
+    /// True when the first alpha extra channel is marked premultiplied (alpha_associated).
+    pub alpha_premultiplied: bool,
+    /// Bytes of the codestream consumed by decoding (through the end of the last frame).
+    pub bytes_read: u64,
+}
+
+/// Index of the first alpha extra channel, or -1 when there is none.
+pub fn alpha_extra_index(metadata: ImageMetadata) -> i64 {
+    for i in 0..metadata.extra_channel_info.len() {
+        if metadata.extra_channel_info[i].ec_type is .Alpha { return i.to_i64() }
+    }
+    -1
+}
+
+/// `JxlBasicInfo.alpha_premultiplied`: the first alpha extra channel's `alpha_associated`.
+pub fn alpha_premultiplied_in(metadata: ImageMetadata) -> bool {
+    let idx: i64 = alpha_extra_index(metadata)
+    if idx < 0 { return false }
+    metadata.extra_channel_info[idx.to_u64()].alpha_associated
+}
+
+/// Decoder options (a subset of libjxl's JxlDecoder options).
+@derive(Copy)
+pub struct DecodeOptions {
+    /// Return straight (unpremultiplied) color channels when the file's first alpha
+    /// channel is marked associated (`JxlDecoderSetUnpremultiplyAlpha`).
+    pub unpremultiply_alpha: bool = false,
+}
+
+pub fn DecodeOptions.default() -> DecodeOptions {
+    DecodeOptions {}
 }
 
 /// Minimum element count before a stage splits its work across `std.tasks` workers;
@@ -124,7 +171,17 @@ pub fn decoded_f32_to_u8(img: DecodedImageF32) -> DecodedImage needs { std.tasks
             }
         }
     }
-    DecodedImage { width: img.width, height: img.height, channels: img.channels, bit_depth: img.bit_depth, data: out, icc: img.icc.clone() }
+    DecodedImage {
+        width: img.width,
+        height: img.height,
+        channels: img.channels,
+        bit_depth: img.bit_depth,
+        data: out,
+        icc: img.icc.clone(),
+        frames: img.frames.clone(),
+        alpha_premultiplied: img.alpha_premultiplied,
+        bytes_read: img.bytes_read,
+    }
 }
 
 /// Builds the FrameHeaderContext for the main image or its preview.
@@ -277,6 +334,7 @@ pub struct DecodeState {
     pub width: u64,
     pub height: u64,
     pub channels: u64,
+    pub frames: Vec<FrameMetadata>,
 }
 
 /// Decodes a bare JPEG XL codestream into 8-bit samples (first visible frame).
@@ -321,6 +379,7 @@ pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Ta
         width: 0,
         height: 0,
         channels: 0,
+        frames: Vec.with_capacity(1),
     }
 
     while true {
@@ -354,6 +413,90 @@ pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Ta
         bit_depth: file.image_metadata.bit_depth.bits_per_sample,
         data: st.data,
         icc,
+        frames: st.frames,
+        alpha_premultiplied: alpha_premultiplied_in(file.image_metadata),
+        bytes_read: (br.total_bits_read() + 7) / 8,
+    }
+}
+
+/// Unpremultiplies the color channels of `img` in place when the codestream's first alpha
+/// channel is associated (libjxl `UnpremultiplyAlpha`, lib/jxl/alpha.cc).
+pub fn unpremultiply_alpha_image(move img: DecodedImageF32, color_channels: u64, alpha_ch: u64) -> DecodedImageF32 {
+    if alpha_ch >= img.channels { return img }
+    let pixels: u64 = img.width * img.height
+    let small_alpha: f32 = 1.0f32 / (1u64 << 26).to_f32()
+    for f in 0..img.num_frames {
+        for i in 0..pixels {
+            let base: u64 = (f * pixels + i) * img.channels
+            let a: f32 = img.data[base + alpha_ch]
+            let mult: f32 = 1.0f32 / a.max(small_alpha)
+            for c in 0..color_channels {
+                img.data[base + c] = img.data[base + c] * mult
+            }
+        }
+    }
+    img.alpha_premultiplied = false
+    img
+}
+
+/// Decodes a bare JPEG XL codestream with explicit options (currently only alpha
+/// unpremultiplication, matching libjxl's default `JxlDecoderSetUnpremultiplyAlpha(false)`).
+pub fn decode_codestream_f32_with_options(data: [u8], options: DecodeOptions) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+    let img: DecodedImageF32 = decode_codestream_f32(data)?
+    if !options.unpremultiply_alpha || !img.alpha_premultiplied { return img }
+    let br: BitReader = BitReader.new(data)
+    let file: FileHeader = read_file_header(mut br)?
+    let alpha_idx: i64 = alpha_extra_index(file.image_metadata)
+    if alpha_idx < 0 { return img }
+    let color_channels: u64 = if file.image_metadata.color_encoding.color_space is .Gray { 1 } else { 3 }
+    unpremultiply_alpha_image(move img, color_channels, color_channels + alpha_idx.to_u64())
+}
+
+/// Decodes only the preview frame of a codestream (fails when the file has no preview).
+/// Preview pixel data follows the same rendering path as a full-frame image frame.
+pub fn decode_preview_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+    let br: BitReader = BitReader.new(data)
+    let file: FileHeader = read_file_header(mut br)?
+    if file.image_metadata.color_encoding.want_icc {
+        let _ = decode_icc_profile(mut br, true)?
+        br.jump_to_byte_boundary()?
+    }
+    if !file.image_metadata.have_preview { fail Error.Unsupported }
+    let pctx: FrameHeaderContext = frame_header_context(file, true)
+    let pfh: FrameHeader = read_frame_header(mut br, pctx)?
+    postprocess_frame_header(mut pfh, pctx)
+    let spans: Vec<SectionSpan> = read_frame_sections(data, mut br, pfh)?
+    let total: u64 = total_section_bytes(spans)
+    let refs: Vec<ReferenceFrame> = Vec.with_capacity(4)
+    for _ in 0..4 { refs.push(ReferenceFrame.none()) }
+    let lf_frames: Vec<Vec<ImageF32>> = Vec.with_capacity(4)
+    for _ in 0..4 { lf_frames.push(Vec.new()) }
+    let pf_refs: Vec<ReferenceFrameInfo> = if pfh.has_patches() { patch_reference_infos(refs) } else { Vec.new() }
+    let planes: FramePlanes = decode_frame_planes(data, file, pfh, spans, pf_refs, lf_frames, (1, 0))?
+    let st: DecodeState = DecodeState {
+        refs,
+        lf_frames: Vec.new(),
+        data: Vec.new(),
+        num_frames: 0,
+        width: 0,
+        height: 0,
+        channels: 0,
+        frames: Vec.with_capacity(1),
+    }
+    for _ in 0..4 { st.lf_frames.push(Vec.new()) }
+    finish_frame(file, pfh, mut planes, mut st)?
+    if st.num_frames == 0 { fail Error.Unsupported }
+    DecodedImageF32 {
+        width: st.width,
+        height: st.height,
+        channels: st.channels,
+        num_frames: st.num_frames,
+        bit_depth: file.image_metadata.bit_depth.bits_per_sample,
+        data: st.data,
+        icc: Vec.new(),
+        frames: st.frames,
+        alpha_premultiplied: alpha_premultiplied_in(file.image_metadata),
+        bytes_read: (br.total_bits_read() + total * 8 + 7) / 8,
     }
 }
 
@@ -589,7 +732,7 @@ priv fn save_pre_ct_reference(mut st: DecodeState, slot: u64, color: Vec<ImageF3
 }
 
 /// Appends one decoded frame to the coalesced output.
-priv fn append_frame_output(mut st: DecodeState, mut frame_img: DecodedImageF32) {
+priv fn append_frame_output(mut st: DecodeState, mut frame_img: DecodedImageF32, fh: FrameHeader) {
     if st.data.len() == 0 {
         st.data = std.mem.replace(mut frame_img.data, Vec.new())
     } else {
@@ -602,6 +745,7 @@ priv fn append_frame_output(mut st: DecodeState, mut frame_img: DecodedImageF32)
         }
         st.data.append_copy(frame_img.data)
     }
+    st.frames.push(FrameMetadata { name: fh.name.clone(), duration: fh.duration, timecode: fh.timecode })
     st.num_frames += 1
     st.width = frame_img.width
     st.height = frame_img.height
@@ -639,7 +783,7 @@ priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes,
         && !(metadata.color_encoding.color_space is .Gray) {
         let info: OutputColorInfo = output_color_info_from_header(file)?
         let frame_img: DecodedImageF32 = xyb_to_interleaved_rgb(planes.color, info, metadata.bit_depth.bits_per_sample)?
-        append_frame_output(mut st, mut frame_img)
+        append_frame_output(mut st, mut frame_img, fh)
         return
     }
 
@@ -665,7 +809,7 @@ priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes,
         if visible {
             apply_spot_colors(mut canvas_color, canvas_extra, metadata)?
             let frame_img: DecodedImageF32 = interleave_frame(canvas_color, canvas_extra, metadata)?
-            append_frame_output(mut st, mut frame_img)
+            append_frame_output(mut st, mut frame_img, fh)
         }
     }
 }
