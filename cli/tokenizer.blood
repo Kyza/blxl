@@ -1,0 +1,98 @@
+namespace blxl_cli
+
+/// Splits a shell-like command line into arguments: whitespace separates tokens, single and
+/// double quotes group text (an empty quoted string produces an empty token), and a backslash
+/// escapes the next character outside quotes and inside double quotes (inside single quotes it
+/// is literal). Returns an error message for an unterminated quote or a trailing backslash.
+pub fn tokenize_command_line(line: str) -> Result<Vec<str>, str> {
+    let tokens: Vec<str> = Vec.new()
+    let current: str = ""
+    let in_token: bool = false
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let c: u8 = line.byte(i)
+        if quote == 0 && is_space(c) {
+            if in_token {
+                tokens.push(current.clone())
+                current = ""
+                in_token = false
+            }
+            i += 1
+            continue
+        }
+        if quote == 0 && (c == '\'' || c == '"') {
+            quote = c
+            in_token = true
+            i += 1
+            continue
+        }
+        if quote != 0 && c == quote {
+            quote = 0
+            i += 1
+            continue
+        }
+        if c == '\\' && quote != '\'' {
+            if i + 1 >= line.len() {
+                return Result.Err("Trailing backslash at end of argument string.")
+            }
+            let next: u8 = line.byte(i + 1)
+            if next >= 128 {
+                let d: std.text.Decoded = line.decode_char(i + 1)
+                current.push(line[i + 1..i + 1 + d.len])
+                i += 1 + d.len
+            } else {
+                current.push_byte(next)
+                i += 2
+            }
+            in_token = true
+            continue
+        }
+        if c >= 128 {
+            let d: std.text.Decoded = line.decode_char(i)
+            current.push(line[i..i + d.len])
+            i += d.len
+        } else {
+            current.push_byte(c)
+            i += 1
+        }
+        in_token = true
+    }
+    if quote != 0 {
+        return Result.Err("Unterminated quote in argument string.")
+    }
+    if in_token {
+        tokens.push(current.clone())
+    }
+    Result.Ok(tokens)
+}
+
+/// Drops a leading program token from tokenized CLI arguments: `program`, a path ending in
+/// `/program` or `\program`, or a `blxl <program>` prefix.
+pub fn strip_program_token(move tokens: Vec<str>, program: str) -> Vec<str> {
+    let start: u64 = 0
+    if tokens.len() >= 1 && program_matches(tokens[0], program) {
+        start = 1
+    } else if tokens.len() >= 2 && program_matches(tokens[0], "blxl") && program_matches(tokens[1], program) {
+        start = 2
+    }
+    if start == 0 { return tokens }
+    let rest: Vec<str> = Vec.with_capacity(tokens.len() - start)
+    for i in start..tokens.len() {
+        rest.push(tokens[i].clone())
+    }
+    rest
+}
+
+priv fn is_space(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+priv fn program_matches(token: str, program: str) -> bool {
+    if token == program { return true }
+    if !token.ends_with(program) { return false }
+    let prefix_end: u64 = token.len() - program.len()
+    if prefix_end == 0 { return false }
+    let sep: u8 = token.byte(prefix_end - 1)
+    sep == '/' || sep == '\\'
+}
