@@ -81,6 +81,7 @@ priv fn point_mul(a: Point, s: f32) -> Point {
     Point { x: a.x * s, y: a.y * s }
 }
 
+@overflow(wrap)
 priv fn point_abs(p: Point) -> f32 {
     p.x.hypot(p.y)
 }
@@ -91,6 +92,7 @@ priv fn points_close(a: Point, b: Point) -> bool {
 
 // ── Math helpers (jxl-rs util/fast_math.rs) ────────────────────────────────────────────────────
 
+@overflow(wrap)
 priv fn fast_cos(x: f32) -> f32 {
     let pi2: f32 = PI_F32 * 2.0
     let pi2_inv: f32 = 0.5 / PI_F32
@@ -112,6 +114,7 @@ priv fn fast_cos(x: f32) -> f32 {
     }
 }
 
+@overflow(wrap)
 priv fn fast_erff(x: f32) -> f32 {
     let absx: f32 = x.abs()
     let denom1: f32 = fma32(absx, 7.77394369e-02,  2.05260015e-04)
@@ -126,12 +129,14 @@ priv fn fast_erff(x: f32) -> f32 {
 
 // ── Scalar saturation helpers matching Rust float `as` casts ──────────────────────────────────
 
+@overflow(wrap)
 priv fn f32_to_u64_sat(x: f32) -> u64 {
     if x.is_nan() || x <= 0.0 { return 0 }
     if x >= 18446744073709551616.0 { return std.u64.MAX }
     x.to_u64()
 }
 
+@overflow(wrap)
 priv fn f32_to_i64_sat(x: f32) -> i64 {
     if x.is_nan() { return 0 }
     if x <= -9223372036854775808.0 { return std.i64.MIN }
@@ -139,6 +144,7 @@ priv fn f32_to_i64_sat(x: f32) -> i64 {
     x.to_i64()
 }
 
+@overflow(wrap)
 priv fn f32_total_order_bits(x: f32) -> i32 {
     let bits: i32 = x.to_bits().to_i32()
     bits ^ ((bits >> 31) & 0x7fffffff)
@@ -163,6 +169,7 @@ pub struct PrecomputedCosines {
     pub values: [f32; 32],
 }
 
+@overflow(wrap)
 pub fn PrecomputedCosines.new(t: f32) -> PrecomputedCosines {
     let tandhalf: f32 = t + 0.5
     let values: [f32; 32] = [0.0; 32]
@@ -172,6 +179,7 @@ pub fn PrecomputedCosines.new(t: f32) -> PrecomputedCosines {
     PrecomputedCosines { values }
 }
 
+@overflow(wrap)
 pub fn Dct32.continuous_idct_precomputed(d: Dct32, precomputed: PrecomputedCosines) -> f32 {
     let sum: f32 = 0.0
     for i in 0..32u64 {
@@ -181,6 +189,7 @@ pub fn Dct32.continuous_idct_precomputed(d: Dct32, precomputed: PrecomputedCosin
 }
 
 /// Original continuous IDCT (used by the golden tests).
+@overflow(wrap)
 pub fn Dct32.continuous_idct(d: Dct32, t: f32) -> f32 {
     let tandhalf: f32 = t + 0.5
     let sum: f32 = 0.0
@@ -214,6 +223,7 @@ pub fn Spline.default() -> Spline {
     }
 }
 
+@overflow(wrap)
 pub fn Spline.validate_adjacent_point_coincidence(sp: Spline) -> () fails { Error } {
     if sp.control_points.len() < 2 { return }
     for index in 0..(sp.control_points.len() - 1) {
@@ -339,6 +349,7 @@ priv fn inv_adjusted_quant(adjustment: i32) -> f32 {
     }
 }
 
+@overflow(wrap)
 priv fn validate_spline_point_pos_f32(x: f32, y: f32) -> () fails { Error } {
     let xi: i32 = x.to_i32_sat()
     let yi: i32 = y.to_i32_sat()
@@ -353,6 +364,7 @@ priv fn validate_spline_point_pos_i32(x: i32, y: i32) -> () fails { Error } {
 
 priv const CHANNEL_WEIGHT: [f32; 4] = [0.0042, 0.075, 0.07, 0.3333]
 
+@overflow(wrap)
 pub fn area_limit(image_size: u64, level5_limits: bool) -> u64 {
     if level5_limits {
         let v: u64 = 8u64.saturating_mul(image_size).saturating_add(33554432)
@@ -363,6 +375,7 @@ pub fn area_limit(image_size: u64, level5_limits: bool) -> u64 {
     }
 }
 
+@overflow(wrap)
 pub fn QuantizedSpline.read(
     mut br: BitReader,
     splines_histograms: Histograms,
@@ -403,6 +416,7 @@ pub fn QuantizedSpline.read(
     QuantizedSpline { control_points, color_dct, sigma_dct }
 }
 
+@overflow(wrap)
 pub fn QuantizedSpline.dequantize(
     q: QuantizedSpline,
     starting_point: Point,
@@ -484,6 +498,7 @@ pub fn QuantizedSpline.dequantize(
 
 // ─── Spline tessellation ──────────────────────────────────────────────────────────────────────
 
+@overflow(wrap)
 pub fn draw_centripetal_catmull_rom_spline(points: Vec<Point>) -> Vec<Point> {
     let result: Vec<Point> = Vec.new()
     if points.len() == 0 { return result }
@@ -547,6 +562,7 @@ pub fn draw_centripetal_catmull_rom_spline(points: Vec<Point>) -> Vec<Point> {
 }
 
 /// jxl-rs `for_each_equally_spaced_point`, returning the collected `(point, multiplier)` list.
+@overflow(wrap)
 pub fn equally_spaced_points(points: Vec<Point>, desired_distance: f32) -> Vec<DrawPoint> {
     let out: Vec<DrawPoint> = Vec.new()
     if points.len() == 0 { return out }
@@ -580,6 +596,7 @@ pub fn equally_spaced_points(points: Vec<Point>, desired_distance: f32) -> Vec<D
 
 // ─── Draw cache ───────────────────────────────────────────────────────────────────────────────
 
+@overflow(wrap)
 pub fn Splines.add_segment(
     mut s: Splines,
     center: Point,
@@ -624,6 +641,7 @@ pub fn Splines.add_segment(
     s.segments.push(segment)
 }
 
+@overflow(wrap)
 pub fn Splines.add_segments_from_points(
     mut s: Splines,
     spline: Spline,
@@ -650,6 +668,7 @@ pub fn Splines.add_segments_from_points(
     }
 }
 
+@overflow(wrap)
 pub fn Splines.initialize_draw_cache(
     mut s: Splines,
     xsize: u64,
@@ -735,6 +754,7 @@ pub fn Splines.initialize_draw_cache(
 
 // ─── Reading ───────────────────────────────────────────────────────────────────────────────────
 
+@overflow(wrap)
 pub fn read_splines(mut br: BitReader, pixels_to_cover: u64, mut lz77_scratch: Vec<u32>) -> Splines fails { Error } {
     let splines_histograms: Histograms = Histograms.decode(NUM_SPLINE_CONTEXTS, mut br, true, mut lz77_scratch)?
     let splines_reader: SymbolReader = SymbolReader.new(splines_histograms, mut br, .None, mut lz77_scratch)?
@@ -803,6 +823,7 @@ pub fn read_splines(mut br: BitReader, pixels_to_cover: u64, mut lz77_scratch: V
 
 // ─── Drawing ───────────────────────────────────────────────────────────────────────────────────
 
+@overflow(wrap)
 priv fn spline_local_intensity(
     x: u64,
     dy2: f32,
@@ -823,6 +844,7 @@ priv fn spline_local_intensity(
     sigma_over_4_times_intensity * one_dimensional_factor * one_dimensional_factor
 }
 
+@overflow(wrap)
 pub fn Splines.draw(mut s: Splines, mut channels: Vec<ImageF32>) -> () fails { Error } {
     if channels.len() < 3 { fail Error.InvalidChannelCount }
     if s.splines.len() == 0 { return }

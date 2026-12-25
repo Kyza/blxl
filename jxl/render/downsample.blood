@@ -7,6 +7,7 @@ namespace jxl
 // `needs_full_resolution_blending`) (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
 
 /// Base-2 log of `fh.upsampling` (0..=3).
+@overflow(wrap)
 pub fn upsampling_shift(fh: FrameHeader) -> u64 {
     ceil_log2_u32(fh.upsampling).to_u64()
 }
@@ -19,6 +20,7 @@ pub fn needs_full_resolution_save(fh: FrameHeader) -> bool {
 
 /// Port of jxl-rs `FrameHeader::needs_full_resolution_blending`: alpha-weighted blending
 /// over non-associated alpha must happen at full resolution.
+@overflow(wrap)
 pub fn needs_full_resolution_blending(fh: FrameHeader, metadata: ImageMetadata) -> bool {
     if fh.num_extra_channels == 0 || !fh.needs_blending() { return false }
     if mixing_blend_needs_full_resolution(fh.blending_info, metadata) { return true }
@@ -53,6 +55,7 @@ pub fn feature_rendering_shift(fh: FrameHeader, metadata: ImageMetadata, request
 
 /// Additional downsampling applied before frame features: `feature_rendering_shift -
 /// upsampling_shift` (jxl-rs `additional_feature_shift`).
+@overflow(wrap)
 pub fn additional_feature_shift(fh: FrameHeader, metadata: ImageMetadata, requested: u64) -> u64 {
     feature_rendering_shift(fh, metadata, requested) - upsampling_shift(fh)
 }
@@ -71,6 +74,7 @@ pub fn intermediate_shift_for_frame(fh: FrameHeader, metadata: ImageMetadata, re
 
 /// Nearest-grid alignment, with ties towards positive infinity.
 /// Port of jxl-rs `image/downsample.rs` `align_origin` for signed origins.
+@overflow(wrap)
 pub fn align_origin_i64(origin: i64, shift: u64) -> i64 {
     if shift == 0 { origin } else { (origin + (1i64 << (shift - 1).to_i64())) >> shift.to_i64() }
 }
@@ -89,6 +93,7 @@ pub fn box_downsample_plane_with_alpha(p: ImageF32, alpha: ImageF32, shift: u64,
     box_downsample_weighted(p, alpha, shift, clamp)
 }
 
+@overflow(wrap)
 priv fn box_downsample_weighted(p: ImageF32, alpha: ImageF32, shift: u64, clamp: bool) -> ImageF32 {
     if shift == 0 || p.width == 0 || p.height == 0 {
         return ImageF32 { width: p.width, height: p.height, data: p.data.clone() }
@@ -131,6 +136,7 @@ priv fn box_downsample_weighted(p: ImageF32, alpha: ImageF32, shift: u64, clamp:
 }
 
 /// Box-averages every plane by 2^shift.
+@overflow(wrap)
 pub fn box_downsample_planes(planes: Vec<ImageF32>, shift: u64) -> Vec<ImageF32> {
     let out: Vec<ImageF32> = Vec.with_capacity(planes.len())
     for p in planes { out.push(box_downsample_plane(p, shift)) }
@@ -139,6 +145,7 @@ pub fn box_downsample_planes(planes: Vec<ImageF32>, shift: u64) -> Vec<ImageF32>
 
 /// Box-averages an integer modular plane by 2^shift, truncating each average towards zero like
 /// jxl-rs `box_average` on `I16`/`I32` storage (which runs before conversion to f32).
+@overflow(wrap)
 pub fn box_downsample_i32(data: Vec<i32>, width: u64, height: u64, shift: u64) -> Vec<i32> {
     if width == 0 || height == 0 { return Vec.new() }
     let out_w: u64 = shrc(width, shift)
@@ -180,6 +187,7 @@ priv fn late_downsample_alpha(info: BlendingInfo, is_alpha_channel: bool, extra:
 
 /// Downsamples a frame's colour and extra channel planes by 2^shift before the colour transform
 /// and blending, applying alpha-weighted averaging where jxl-rs `add_downsampling_stage` does.
+@overflow(wrap)
 pub fn box_downsample_frame_planes(color: Vec<ImageF32>, extra: Vec<ImageF32>, fh: FrameHeader, metadata: ImageMetadata, shift: u64) -> (Vec<ImageF32>, Vec<ImageF32>) {
     let out_color: Vec<ImageF32> = Vec.with_capacity(color.len())
     for c in 0..color.len() {

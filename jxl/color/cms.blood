@@ -10,10 +10,12 @@ namespace jxl
 
 // ── ICC helpers ────────────────────────────────────────────────────────────────────────────────
 
+@overflow(wrap)
 priv fn icc_read_u16(data: [u8], pos: u64) -> u16 {
     (data[pos].to_u16() << 8) | data[pos + 1].to_u16()
 }
 
+@overflow(wrap)
 priv fn icc_read_u32(data: [u8], pos: u64) -> u32 {
     (data[pos].to_u32() << 24)
         | (data[pos + 1].to_u32() << 16)
@@ -26,6 +28,7 @@ priv fn icc_read_s15f16(data: [u8], pos: u64) -> f32 {
     raw.to_f32() / 65536.0
 }
 
+@overflow(wrap)
 priv fn cms_icc_tag_is(data: [u8], pos: u64, tag: str) -> bool {
     if pos + 4 > data.len() { return false }
     data[pos] == tag.byte(0)
@@ -35,6 +38,7 @@ priv fn cms_icc_tag_is(data: [u8], pos: u64, tag: str) -> bool {
 }
 
 /// Locates an ICC tag's (offset, size) in the tag table.
+@overflow(wrap)
 pub fn icc_find_tag(data: [u8], tag: str) -> Option<(u64, u64)> {
     if data.len() < 132 { return .None }
     let count: u64 = icc_read_u32(data, 128).to_u64()
@@ -51,6 +55,7 @@ pub fn icc_find_tag(data: [u8], tag: str) -> Option<(u64, u64)> {
     .None
 }
 
+@overflow(wrap)
 priv fn icc_parse_xyz(data: [u8], off: u64, size: u64) -> Option<[f32; 3]> {
     if size < 20 { return .None }
     if !cms_icc_tag_is(data, off, "XYZ ") { return .None }
@@ -157,6 +162,7 @@ pub fn Trc.invert_skcms(t: Trc) -> Trc {
     inv
 }
 
+@overflow(wrap)
 pub fn Trc.eval(t: Trc, x: f32) -> f32 {
     let sign: f32 = if x < 0.0 { -1.0 } else { 1.0 }
     let v: f32 = x.abs()
@@ -189,6 +195,7 @@ pub fn Trc.eval(t: Trc, x: f32) -> f32 {
 }
 
 /// Parses an ICC `para` (parametricCurveType) tag into a canonical `Trc`.
+@overflow(wrap)
 priv fn icc_parse_para(data: [u8], off: u64, size: u64) -> Trc {
     if size < 12 { return Trc.default() }
     let ftype: u16 = icc_read_u16(data, off + 8)
@@ -220,6 +227,7 @@ priv fn icc_parse_para(data: [u8], off: u64, size: u64) -> Trc {
 }
 
 /// Parses an ICC `curv` tag into a canonical `Trc`.
+@overflow(wrap)
 priv fn icc_parse_curv(data: [u8], off: u64, size: u64) -> Trc {
     if size < 12 { return Trc.default() }
     let count: u64 = icc_read_u32(data, off + 8).to_u64()
@@ -330,6 +338,7 @@ pub fn parse_icc_profile(data: [u8]) -> IccProfile {
 // ── Tone mapping (libjxl lib/jxl/cms/tone_mapping.h) ─────────────────────────────────────────
 
 /// Rec.2408 tone mapper (libjxl `Rec2408ToneMapperBase::ToneMap`).
+@overflow(wrap)
 pub fn rec2408_tone_map(mut rgb: [f32; 3], luminances: [f32; 3], source_peak: f32, target_peak: f32) {
     let red_y: f32 = luminances[0]
     let green_y: f32 = luminances[1]
@@ -383,6 +392,7 @@ pub fn rec2408_tone_map(mut rgb: [f32; 3], luminances: [f32; 3], source_peak: f3
 }
 
 /// HLG OOTF from `source_luminance` to `target_luminance` (libjxl `HlgOOTF_Base`).
+@overflow(wrap)
 pub fn hlg_ootf(mut rgb: [f32; 3], luminances: [f32; 3], source_luminance: f32, target_luminance: f32) {
     let gamma: f32 = 1.111f32.pow((target_luminance / source_luminance).log2())
     let exponent: f32 = gamma - 1.0f32
@@ -396,6 +406,7 @@ pub fn hlg_ootf(mut rgb: [f32; 3], luminances: [f32; 3], source_luminance: f32, 
 }
 
 /// Gamut mapping (libjxl `GamutMap`/`GamutMapScalar`).
+@overflow(wrap)
 pub fn gamut_map(mut rgb: [f32; 3], luminances: [f32; 3], preserve_saturation: f32) {
     let ly: f32 = luminances[0] * rgb[0] + (luminances[1] * rgb[1] + luminances[2] * rgb[2])
     // bandage-ignore-next-line code-duplication -- same GamutMap as icc_encode.blood's hash-stable synthesis path
@@ -468,6 +479,7 @@ pub fn ToneMap.apply(t: ToneMap, rgb: [f32; 3]) -> [f32; 3] {
 }
 
 /// Builds the tone mapping for `orig_tf`/`dest_tf` (stage_tone_mapping.cc).
+@overflow(wrap)
 pub fn build_tone_mapping(orig_tf: TransferFunction, dest_tf: TransferFunction, orig_intensity_target: f32, desired_intensity_target: f32, luminances: [f32; 3]) -> ToneMap {
     let tm: ToneMap = ToneMap {
         enabled: false,
@@ -547,6 +559,7 @@ priv fn transfer_function_code(t: TransferFunction) -> u32 {
 }
 
 /// `ColorEncoding::SameColorSpace`: colour space, white point and primaries match.
+@overflow(wrap)
 pub fn cms_same_color_space(a: ColorEncoding, b: ColorEncoding) -> bool {
     if color_space_code(a.color_space) != color_space_code(b.color_space) { return false }
     if white_point_code(a.white_point) != white_point_code(b.white_point) { return false }
@@ -708,6 +721,7 @@ pub fn cms_trc_from_encoding(c: ColorEncoding) -> Trc {
     }
 }
 
+@overflow(wrap)
 priv fn cms_s15(value: f32) -> f32 {
     ((value * 65536.0f32).round()) / 65536.0f32
 }
@@ -728,6 +742,7 @@ priv fn encoding_to_xyz_d50(c: ColorEncoding) -> Matrix3x3 fails { Error } {
     cms_quantize_colorants(m)
 }
 
+@overflow(wrap)
 priv fn cms_quantize_colorants(m: Matrix3x3) -> Matrix3x3 {
     let out: Matrix3x3 = Matrix3x3.new(
         ((m.m[0].to_f32() * 65536.0f32).round() / 65536.0f32).to_f64(),
@@ -948,6 +963,7 @@ pub fn build_cms_transform(src: ColorEncoding, src_icc: [u8], dst: ColorEncoding
 /// Applies the transform to colour planes in place. When only the channel layout differs
 /// (gray <-> RGB), grayscale planes are replicated and RGB planes are left for the caller to
 /// select channel 0, matching libjxl's CMS-less mixing path.
+@overflow(wrap)
 pub fn CmsTransform.apply_planes(t: CmsTransform, mut color: Vec<ImageF32>) -> () {
     if color.len() == 0 { return }
     if t.src_channels != t.dst_channels {

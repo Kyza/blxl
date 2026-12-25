@@ -55,6 +55,7 @@ pub struct ModularImage {
 }
 
 /// True if slots[begin..begin+count] all have the same size, shift and bit depth.
+@overflow(wrap)
 priv fn slots_equivalent_range(slots: Vec<ChannelSlot>, begin: u64, count: u64) -> bool {
     if begin + count > slots.len() { return false }
     for i in 1..count {
@@ -66,6 +67,7 @@ priv fn slots_equivalent_range(slots: Vec<ChannelSlot>, begin: u64, count: u64) 
 /// Reads a modular GroupHeader and builds the channel list for the frame's modular image.
 ///
 /// `color_channels` is 1 for a grayscale modular frame, 3 for colour, 0 for VarDCT.
+@overflow(wrap)
 pub fn read_modular_image(mut br: BitReader, frame_header: FrameHeader, metadata: ImageMetadata, color_channels: u64) -> ModularImage fails { Error } {
     // jxl-rs FullModularImage::read returns early (without reading a GroupHeader) when there are
     // no modular channels at all.
@@ -123,6 +125,7 @@ pub fn read_modular_image(mut br: BitReader, frame_header: FrameHeader, metadata
 
 /// Applies the GroupHeader's meta transforms to the channel list, building `steps`, and
 /// determines which coded channels live in section 0.
+@overflow(wrap)
 pub fn build_modular_image(mut img: ModularImage) -> () fails { Error } {
     let n_transforms: u64 = img.header.transforms.len()
     for ti in 0..n_transforms {
@@ -152,6 +155,7 @@ pub fn build_modular_image(mut img: ModularImage) -> () fails { Error } {
     }
 }
 
+@overflow(wrap)
 priv fn apply_meta_rct(mut img: ModularImage, begin: u64, rct_type: u32) -> () fails { Error } {
     if begin + 3 > img.slots.len() { fail Error.InvalidChannelCount }
     if !slots_equivalent_range(img.slots, begin, 3) { fail Error.MixingDifferentChannels }
@@ -172,6 +176,7 @@ priv fn apply_meta_rct(mut img: ModularImage, begin: u64, rct_type: u32) -> () f
     img.steps.push(TransformStep.Rct { out0, out1, out2, in0: new_ids[0], in1: new_ids[1], in2: new_ids[2], op, perm })
 }
 
+@overflow(wrap)
 priv fn apply_meta_palette(mut img: ModularImage, begin: u64, num_channels: u32, num_colors: u32, num_deltas: u32, predictor_id: u32) -> () fails { Error } {
     let nc: u64 = num_channels.to_u64()
     if begin + nc > img.slots.len() { fail Error.InvalidChannelCount }
@@ -205,6 +210,7 @@ priv fn apply_meta_palette(mut img: ModularImage, begin: u64, num_channels: u32,
     img.slots = new_slots
 }
 
+@overflow(wrap)
 priv fn apply_meta_squeeze(mut img: ModularImage, sp: SqueezeParams) -> () fails { Error } {
     let begin: u64 = sp.begin_channel.to_u64()
     let nc: u64 = sp.num_channels.to_u64()
@@ -249,6 +255,7 @@ priv fn apply_meta_squeeze(mut img: ModularImage, sp: SqueezeParams) -> () fails
 }
 
 /// `default_squeeze` from jxl-rs squeeze.rs.
+@overflow(wrap)
 pub fn default_squeeze(slots: [ChannelSlot]) -> Vec<SqueezeParams> {
     let params: Vec<SqueezeParams> = Vec.new()
     if slots.len() == 0 { return params }
@@ -291,6 +298,7 @@ pub fn decode_modular_section0(mut img: ModularImage, global_tree: Option<Tree>,
 }
 
 /// Finds the slot metadata for a buffer id (0-sized fallback if not coded).
+@overflow(wrap)
 pub fn ModularImage.slot_of_buffer(img: ModularImage, bid: u64) -> ChannelSlot {
     for s in img.slots {
         if s.buffer_id == bid { return s }
@@ -300,6 +308,7 @@ pub fn ModularImage.slot_of_buffer(img: ModularImage, bid: u64) -> ChannelSlot {
 
 /// The coded channel buffer ids belonging to a group section, in bitstream order.
 /// Section 0 = meta/small channels, 1 = LF groups, 2+pass = HF groups of that pass.
+@overflow(wrap)
 pub fn modular_section_channel_ids(img: ModularImage, section: u64, pass: u64, fh: FrameHeader) -> Vec<u64> {
     if section == 0 { return img.section0.clone() }
     let min_shift: u64 = if section == 1 {
@@ -348,6 +357,7 @@ pub fn empty_tile_plan() -> ModularTilePlan {
 }
 
 /// Computes the non-empty tile rectangles of group `(group_x, group_y)`.
+@overflow(wrap)
 pub fn plan_modular_group_tiles(img: ModularImage, channel_ids: Vec<u64>, group_x: u64, group_y: u64, tile_dim: u64) -> ModularTilePlan {
     let bids: Vec<u64> = Vec.new()
     let oxs: Vec<u64> = Vec.new()
@@ -383,6 +393,7 @@ pub fn plan_modular_group_tiles(img: ModularImage, channel_ids: Vec<u64>, group_
 }
 
 /// Decodes one modular group's tiles into fresh staging buffers without writing to `img`.
+@overflow(wrap)
 pub fn decode_modular_group_to_staging(img: ModularImage, channel_ids: Vec<u64>, group_x: u64, group_y: u64, tile_dim: u64, stream_id: u64, global_tree: Option<Tree>, mut br: BitReader) -> ModularGroupStaging fails { Error } {
     let plan: ModularTilePlan = plan_modular_group_tiles(img, channel_ids, group_x, group_y, tile_dim)
     let n: u64 = plan.bids.len()
@@ -423,6 +434,7 @@ pub fn decode_modular_group_to_staging(img: ModularImage, channel_ids: Vec<u64>,
 }
 
 /// Copies a decoded group's staging tiles into the full-frame buffers of `img`.
+@overflow(wrap)
 pub fn apply_modular_group_staging(mut img: ModularImage, plan: ModularTilePlan, tiles: Vec<ModularChannel>) {
     for i in 0..plan.bids.len() {
         let bid: u64 = plan.bids[i]
@@ -453,6 +465,7 @@ pub fn decode_modular_group_tiles(mut img: ModularImage, channel_ids: Vec<u64>, 
 
 /// Applies the inverse transform steps (in reverse header order) so that the output channels hold
 /// the decoded image channels.
+@overflow(wrap)
 pub fn finish_modular_image(mut img: ModularImage) -> () {
     let i: i64 = img.steps.len().to_i64() - 1
     while i >= 0 {

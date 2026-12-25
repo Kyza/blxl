@@ -28,6 +28,7 @@ pub fn sigma_source_for_modular(fh: FrameHeader) -> SigmaSource {
 }
 
 /// SigmaSource for a VarDCT frame from the HF metadata maps (block resolution).
+@overflow(wrap)
 pub fn sigma_source_for_vardct(fh: FrameHeader, quant_params: QuantizerParams, raw_quant_map: ImageI32, transform_map: ImageI32, epf_map: ImageI32) -> SigmaSource fails { Error } {
     let (sw, sh) = fh.size_blocks()
     let sigma_image: ImageF32 = ImageF32.new(sw + 2, sh)
@@ -86,6 +87,18 @@ priv fn plus_sad(ch: ImageF32, x: u64, y: u64, dr: i64, dc: i64) -> f32 {
 }
 @overflow(wrap)
 @inline(always)
+priv fn epf_at(a: [f32], idx: u64) -> f32 {
+    if idx < a.len() { a[idx] } else { 0.0 }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn epf_set(mut a: Vec<f32>, idx: u64, v: f32) {
+    if idx < a.len() { a[idx] = v }
+}
+
+@inline(always)
+@overflow(wrap)
 priv fn epf_apply4(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, row_m1: u64, row_0: u64, row_p1: u64, xm1: u64, x: u64, xp1: u64, dst_row_0: u64, sads: [[f32; 4]; 3], channel_scale: [f32; 3], inv_sigma: f32) {
     let weights: [f32; 4] = [0.0; 4]
     for i in 0..4 {
@@ -98,32 +111,34 @@ priv fn epf_apply4(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, row_m1: u64,
     for i in 0..4 { w_total += weights[i] }
     let inv_w: f32 = 1.0 / w_total
     for c in 0..channels.len() {
-        let acc0: f32 = src[c].data[row_0 + x]
-        let acc1: f32 = fma32(src[c].data[row_m1 + x], weights[0],  acc0)
-        let acc2: f32 = fma32(src[c].data[row_0 + xm1], weights[1],  acc1)
-        let acc3: f32 = fma32(src[c].data[row_0 + xp1], weights[2],  acc2)
-        let acc4: f32 = fma32(src[c].data[row_p1 + x], weights[3],  acc3)
-        channels[c].data[dst_row_0 + x] = acc4 * inv_w
+        if c >= src.len() { continue }
+        let sd: [f32] = src[c].data.view_of()
+        let acc0: f32 = epf_at(sd, row_0 + x)
+        let acc1: f32 = fma32(epf_at(sd, row_m1 + x), weights[0],  acc0)
+        let acc2: f32 = fma32(epf_at(sd, row_0 + xm1), weights[1],  acc1)
+        let acc3: f32 = fma32(epf_at(sd, row_0 + xp1), weights[2],  acc2)
+        let acc4: f32 = fma32(epf_at(sd, row_p1 + x), weights[3],  acc3)
+        if c < channels.len() { epf_set(mut channels[c].data, dst_row_0 + x, acc4 * inv_w) }
     }
 }
 // Step 1 (and any step other than 0/2): plus-shaped SAD over the 4 neighbor offsets
 // up, down, left, right. Reads the 5x5 neighborhood with hoisted indices.
-@overflow(wrap)
 @inline(always)
+@overflow(wrap)
 priv fn epf_step1_sads(data: [f32], row_m2: u64, row_m1: u64, row_0: u64, row_p1: u64, row_p2: u64, xm2: u64, xm1: u64, x: u64, xp1: u64, xp2: u64) -> [f32; 4] {
-    let center: f32 = data[row_0 + x]
-    let left: f32 = data[row_0 + xm1]
-    let right: f32 = data[row_0 + xp1]
-    let up: f32 = data[row_m1 + x]
-    let down: f32 = data[row_p1 + x]
-    let up_l: f32 = data[row_m1 + xm1]
-    let up_r: f32 = data[row_m1 + xp1]
-    let dn_l: f32 = data[row_p1 + xm1]
-    let dn_r: f32 = data[row_p1 + xp1]
-    let l2: f32 = data[row_0 + xm2]
-    let r2: f32 = data[row_0 + xp2]
-    let u2: f32 = data[row_m2 + x]
-    let d2: f32 = data[row_p2 + x]
+    let center: f32 = epf_at(data, row_0 + x)
+    let left: f32 = epf_at(data, row_0 + xm1)
+    let right: f32 = epf_at(data, row_0 + xp1)
+    let up: f32 = epf_at(data, row_m1 + x)
+    let down: f32 = epf_at(data, row_p1 + x)
+    let up_l: f32 = epf_at(data, row_m1 + xm1)
+    let up_r: f32 = epf_at(data, row_m1 + xp1)
+    let dn_l: f32 = epf_at(data, row_p1 + xm1)
+    let dn_r: f32 = epf_at(data, row_p1 + xp1)
+    let l2: f32 = epf_at(data, row_0 + xm2)
+    let r2: f32 = epf_at(data, row_0 + xp2)
+    let u2: f32 = epf_at(data, row_m2 + x)
+    let d2: f32 = epf_at(data, row_p2 + x)
     let s_up: f32 = ((((u2 - up).abs() + (up_l - left).abs()) + (center - up).abs()) + (up_r - right).abs()) + (center - down).abs()
     let s_lf: f32 = ((((up_l - up).abs() + (l2 - left).abs()) + (left - center).abs()) + (center - right).abs()) + (dn_l - down).abs()
     let s_rt: f32 = ((((up_r - up).abs() + (left - center).abs()) + (center - right).abs()) + (r2 - right).abs()) + (dn_r - down).abs()
@@ -131,20 +146,20 @@ priv fn epf_step1_sads(data: [f32], row_m2: u64, row_m1: u64, row_0: u64, row_p1
     [s_up, s_lf, s_rt, s_dn]
 }
 // Step 2: simple SAD over the 4 neighbor offsets.
-@overflow(wrap)
 @inline(always)
+@overflow(wrap)
 priv fn epf_step2_sads(data: [f32], row_m1: u64, row_0: u64, row_p1: u64, xm1: u64, x: u64, xp1: u64) -> [f32; 4] {
-    let center: f32 = data[row_0 + x]
+    let center: f32 = epf_at(data, row_0 + x)
     [
-        (data[row_m1 + x] - center).abs(),
-        (data[row_0 + xm1] - center).abs(),
-        (data[row_0 + xp1] - center).abs(),
-        (data[row_p1 + x] - center).abs(),
+        (epf_at(data, row_m1 + x) - center).abs(),
+        (epf_at(data, row_0 + xm1) - center).abs(),
+        (epf_at(data, row_0 + xp1) - center).abs(),
+        (epf_at(data, row_p1 + x) - center).abs(),
     ]
 }
 // Step 1 SIMD: the 4 plus-shaped SADs for 8 consecutive pixels (interior, no mirroring).
-@overflow(wrap)
 @inline(always)
+@overflow(wrap)
 priv fn epf_step1_sads_x8(data: [f32], row_m2: u64, row_m1: u64, row_0: u64, row_p1: u64, row_p2: u64, x: u64) -> [simd<f32, 8>; 4] {
     let center = std.simd.f32x8.load_slice(data, row_0 + x)
     let left = std.simd.f32x8.load_slice(data, row_0 + x - 1)
@@ -166,8 +181,8 @@ priv fn epf_step1_sads_x8(data: [f32], row_m2: u64, row_m1: u64, row_0: u64, row
     [s_up, s_lf, s_rt, s_dn]
 }
 // Step 2 SIMD: simple SAD over the 4 neighbor offsets for 8 consecutive pixels (interior).
-@overflow(wrap)
 @inline(always)
+@overflow(wrap)
 priv fn epf_step2_sads_x8(data: [f32], row_m1: u64, row_0: u64, row_p1: u64, x: u64) -> [simd<f32, 8>; 4] {
     let center = std.simd.f32x8.load_slice(data, row_0 + x)
     let up = std.simd.f32x8.load_slice(data, row_m1 + x)
@@ -182,8 +197,8 @@ priv fn epf_step2_sads_x8(data: [f32], row_m1: u64, row_0: u64, row_p1: u64, x: 
     ]
 }
 // Step 0 (EPF0): plus-shaped SADs over 12 offsets on 8 consecutive pixels (interior columns).
-@overflow(wrap)
 @inline(always)
+@overflow(wrap)
 priv fn epf_step0_sads_x8(data: [f32], row_m3: u64, row_m2: u64, row_m1: u64, row_0: u64, row_p1: u64, row_p2: u64, row_p3: u64, x: u64) -> [simd<f32, 8>; 12] {
     let zero = std.simd.f32x8.splat(0.0f32)
     let c0 = std.simd.f32x8.load_slice(data, row_0 + x)
@@ -210,18 +225,19 @@ priv fn epf_step0_sads_x8(data: [f32], row_m3: u64, row_m2: u64, row_m1: u64, ro
 }
 // Sum of |a - b| over a 5-point plus in the same order as `plus_sad`.
 @inline(always)
+@overflow(wrap)
 priv fn plus_sad_x8(a0: simd<f32, 8>, au: simd<f32, 8>, al: simd<f32, 8>, ad: simd<f32, 8>, ar: simd<f32, 8>, c0: simd<f32, 8>, cn: simd<f32, 8>, cw: simd<f32, 8>, cs: simd<f32, 8>, ce: simd<f32, 8>) -> simd<f32, 8> {
     ((((std.simd.f32x8.abs(a0 - c0) + std.simd.f32x8.abs(au - cn)) + std.simd.f32x8.abs(al - cw)) + std.simd.f32x8.abs(ad - cs)) + std.simd.f32x8.abs(ar - ce))
 }
-@overflow(wrap)
 @inline(always)
+@overflow(wrap)
 priv fn epf_sigma_at(sigma: SigmaSource, x: u64, y: u64, sw: u64, sh: u64) -> f32 {
     if !sigma.is_variable {
         sigma.constant
     } else if (y >> 3) >= sh || (x >> 3) >= sw {
         0.0
     } else {
-        sigma.image.data[(y >> 3) * sw + (x >> 3)]
+        epf_at(sigma.image.data.view_of(), (y >> 3) * sw + (x >> 3))
     }
 }
 
@@ -244,7 +260,9 @@ priv fn epf_scalar_row(mut out: Vec<ImageF32>, src: Vec<ImageF32>, xs0: u64, xs1
         let s_val: f32 = epf_sigma_at(sigma, x, y, sw, sh)
         if s_val < MIN_SIGMA {
             for c in 0..out.len() {
-                out[c].data[dst_row_base + x] = src[c].data[row_0 + x]
+                if c < src.len() {
+                    epf_set(mut out[c].data, dst_row_base + x, epf_at(src[c].data.view_of(), row_0 + x))
+                }
             }
             continue
         }
@@ -275,8 +293,8 @@ priv fn epf_scalar_row(mut out: Vec<ImageF32>, src: Vec<ImageF32>, xs0: u64, xs1
 
 
 // Common SIMD constants for the EPF row loops.
-@overflow(wrap)
 @inline(always)
+@overflow(wrap)
 priv fn epf_simd_consts(channel_scale: [f32; 3]) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
     (
         std.simd.f32x8.splat(channel_scale[0]),
@@ -493,6 +511,7 @@ priv fn epf_step12(mut out: Vec<ImageF32>, channels: Vec<ImageF32>, y0: u64, y1:
 
 /// Copies a batch of band planes for channel `c` into the corresponding contiguous region of
 /// the full-frame plane. `plane` covers exactly the rows of the batch.
+@overflow(wrap)
 priv fn blit_epf_region(mut plane: [f32], bands: Vec<Vec<ImageF32>>, c: u64, w: u64, band_h: u64) -> () needs { std.tasks.Tasks } {
     if plane.len() == 0 || bands.len() == 0 { return }
     std.tasks.par_for_chunks_mut<f32>(mut plane, w * band_h, |b: u64, mut dst: [f32]| {
@@ -503,6 +522,7 @@ priv fn blit_epf_region(mut plane: [f32], bands: Vec<Vec<ImageF32>>, c: u64, w: 
 }
 
 /// Runs one EPF stage over rows `y0..y1` of `channels`, returning the three channel band planes.
+@overflow(wrap)
 priv fn epf_band_flat(channels: Vec<ImageF32>, y0: u64, y1: u64, step: u32, sm: f32, bsm: f32, channel_scale: [f32; 3], sigma: SigmaSource) -> Vec<ImageF32> {
     let w: u64 = channels[0].width
     let rows: u64 = y1 - y0

@@ -93,12 +93,14 @@ pub fn frame_dimensions(img: DecodedImageF32, f: u64) -> (u64, u64) {
 }
 
 /// Number of pixels in frame `f`.
+@overflow(wrap)
 pub fn frame_pixel_count(img: DecodedImageF32, f: u64) -> u64 {
     let (w, h) = frame_dimensions(img, f)
     w * h
 }
 
 /// Element offset of frame `f` in `img.data` (frame-major layout).
+@overflow(wrap)
 pub fn frame_data_offset(img: DecodedImageF32, f: u64) -> u64 {
     let off: u64 = 0
     for i in 0..f {
@@ -108,6 +110,7 @@ pub fn frame_data_offset(img: DecodedImageF32, f: u64) -> u64 {
 }
 
 /// Index of the first alpha extra channel, or -1 when there is none.
+@overflow(wrap)
 pub fn alpha_extra_index(metadata: ImageMetadata) -> i64 {
     for i in 0..metadata.extra_channel_info.len() {
         if metadata.extra_channel_info[i].ec_type is .Alpha { return i.to_i64() }
@@ -196,6 +199,7 @@ pub fn reported_threads(num_threads: i64, pool_width: u64) -> u64 {
 /// `--num_threads` limit to one decode without changing the process-wide pool width
 /// (`BLOOD_THREADS` still sizes the underlying pool).
 pub layer LimitedTasks(limit: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+@overflow(wrap)
     fn width() -> u64 {
         let w: u64 = std.tasks.Tasks.width()
         if limit == 0 { w } else if limit < w { limit } else { w }
@@ -316,6 +320,7 @@ pub fn decoded_f32_to_u8(img: DecodedImageF32) -> DecodedImage needs { std.tasks
 /// Converts float samples to 16-bit integer samples, matching the 16-bit CLI writer
 /// (`blxl/djxl.blood` `to_u16_out`): clamp to [0, 1], scale by `2^bits_per_sample - 1`,
 /// round ties to even.
+@overflow(wrap)
 pub fn decoded_f32_to_u16(img: DecodedImageF32, bits_per_sample: u32) -> DecodedImage16 {
     // 0 means the natural 16-bit output; >16 cannot be represented in u16.
     let bits: u32 = if bits_per_sample == 0 { 16 } else if bits_per_sample > 16 { 16 } else { bits_per_sample }
@@ -372,6 +377,7 @@ pub struct SectionSpan {
 }
 
 /// True when every section in `spans` is fully present in the input.
+@overflow(wrap)
 pub fn all_sections_present(spans: Vec<SectionSpan>) -> bool {
     for s in spans {
         if !s.present { return false }
@@ -397,6 +403,7 @@ pub fn read_frame_sections_partial(data: [u8], mut br: BitReader, fh: FrameHeade
     read_frame_sections_impl(data, mut br, fh, true)?
 }
 
+@overflow(wrap)
 priv fn read_frame_sections_impl(data: [u8], mut br: BitReader, fh: FrameHeader, allow_partial: bool) -> Vec<SectionSpan> fails { Error } {
     let num_entries: u64 = fh.num_toc_entries()
     let toc: Toc = read_toc(mut br, num_entries)?
@@ -425,6 +432,7 @@ priv fn read_frame_sections_impl(data: [u8], mut br: BitReader, fh: FrameHeader,
 }
 
 /// Total byte size of the sections in `spans`.
+@overflow(wrap)
 pub fn total_section_bytes(spans: Vec<SectionSpan>) -> u64 {
     let total: u64 = 0
     for s in spans { total += s.len }
@@ -442,6 +450,7 @@ pub struct FrameFeatures {
 }
 
 /// Reads the frame features at the start of LfGlobal (patches, splines, noise).
+@overflow(wrap)
 pub fn read_frame_features(mut br: BitReader, fh: FrameHeader, reference_frames: Vec<ReferenceFrameInfo>, additional_feature_shift: u64) -> FrameFeatures fails { Error } {
     let patches: PatchesDictionary = if fh.has_patches() {
         let (pw, ph) = fh.size_padded()
@@ -484,6 +493,7 @@ pub fn ensure_three_color(color: Vec<ImageF32>) -> Vec<ImageF32> {
 }
 
 /// Like `ensure_three_color`, but moves the already-3-channel case instead of cloning it.
+@overflow(wrap)
 pub fn ensure_three_color_owned(move color: Vec<ImageF32>) -> Vec<ImageF32> {
     if color.len() == 0 || color.len() >= 3 { return color }
     let w: u64 = color[0].width
@@ -496,6 +506,7 @@ pub fn ensure_three_color_owned(move color: Vec<ImageF32>) -> Vec<ImageF32> {
 
 /// Builds the reference frame list seen by patches: only frames saved before the colour
 /// transform can be used by patches (matching jxl-rs `PatchesDictionary::read_internal`).
+@overflow(wrap)
 pub fn patch_reference_infos(refs: Vec<ReferenceFrame>) -> Vec<ReferenceFrameInfo> {
     let out: Vec<ReferenceFrameInfo> = Vec.with_capacity(refs.len())
     for r in refs {
@@ -594,6 +605,7 @@ priv fn output_icc_profiles(file: FileHeader, embedded_icc: Vec<u8>) -> (Vec<u8>
 
 /// Skips the preview frame (header + section bytes) when the file has one. Returns whether
 /// the preview frame was visible.
+@overflow(wrap)
 priv fn skip_preview_frame(data: [u8], file: FileHeader, mut br: BitReader, allow_partial: bool) -> bool fails { Error } {
     if !file.image_metadata.have_preview { return false }
     let pctx: FrameHeaderContext = frame_header_context(file, true)
@@ -611,6 +623,7 @@ priv fn skip_preview_frame(data: [u8], file: FileHeader, mut br: BitReader, allo
 
 /// Decodes a streamable single-frame XYB codestream directly to 8-bit output, converting each
 /// interleaved row chunk in place instead of materializing the full float image.
+@overflow(wrap)
 priv fn decode_codestream_u8_streamed(data: [u8], file: FileHeader, embedded_icc: Vec<u8>, mut br: BitReader) -> Option<DecodedImage> needs { std.tasks.Tasks } fails { Error } {
     let _ = skip_preview_frame(data, file, mut br, false)?
     let ctx: FrameHeaderContext = frame_header_context(file, false)
@@ -679,6 +692,7 @@ priv fn decode_codestream_f32_shifted_ex(data: [u8], downsampling_shift: u64, re
 /// Optionally decodes the complete sections of a truncated input instead of failing with
 /// `Error.SectionTooShort`. `progressive_downsampling` limits the decoded VarDCT passes like
 /// libjxl's `djxl --downsampling=N`.
+@overflow(wrap)
 priv fn decode_codestream_f32_from_start(data: [u8], file: FileHeader, embedded_icc: Vec<u8>, mut br: BitReader, downsampling_shift: u64, render_spotcolors: bool, coalescing: bool, keep_orientation: bool, color_settings: DecodeColorSettings, allow_partial: bool, progressive_downsampling: u32) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
     let settings: DecodeColorSettings = DecodeColorSettings {
         use_output_color: color_settings.use_output_color,
@@ -780,6 +794,7 @@ priv fn decode_codestream_f32_from_start(data: [u8], file: FileHeader, embedded_
 
 /// Unpremultiplies the color channels of `img` in place when the codestream's first alpha
 /// channel is associated (libjxl `UnpremultiplyAlpha`, lib/jxl/alpha.cc).
+@overflow(wrap)
 pub fn unpremultiply_alpha_image(move img: DecodedImageF32, color_channels: u64, alpha_ch: u64) -> DecodedImageF32 {
     if alpha_ch >= img.channels { return img }
     let small_alpha: f32 = 1.0f32 / (1u64 << 26).to_f32()
@@ -803,6 +818,7 @@ pub fn unpremultiply_alpha_image(move img: DecodedImageF32, color_channels: u64,
 /// matching libjxl's default `JxlDecoderSetUnpremultiplyAlpha(false)`, a `num_threads`
 /// worker limit like `--num_threads`, output downsampling by 2^`downsampling_shift`, and
 /// spot-colour rendering like `--norender_spotcolors`).
+@overflow(wrap)
 pub fn decode_codestream_f32_with_options(data: [u8], options: DecodeOptions) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
     if options.downsampling_shift > 3 { fail Error.DownsampleTooHigh }
     let settings: DecodeColorSettings = DecodeColorSettings {
@@ -829,6 +845,7 @@ pub fn decode_codestream_f32_with_options(data: [u8], options: DecodeOptions) ->
 /// Decodes every visible frame of a bare JPEG XL codestream separately, preserving the
 /// frame order and geometry of the non-coalesced decode (`DecodeOptions.coalescing = false`).
 /// Each returned image holds one frame's samples and a single FrameMetadata entry.
+@overflow(wrap)
 pub fn decode_codestream_frames_f32(data: [u8], options: DecodeOptions) -> Vec<DecodedImageF32> needs { std.tasks.Tasks } fails { Error } {
     let frame_options: DecodeOptions = DecodeOptions {
         unpremultiply_alpha: options.unpremultiply_alpha,
@@ -887,6 +904,7 @@ pub fn decode_codestream_f32_partial(data: [u8], options: DecodeOptions) -> Deco
 
 /// Decodes only the preview frame of a codestream (fails when the file has no preview).
 /// Preview pixel data follows the same rendering path as a full-frame image frame.
+@overflow(wrap)
 pub fn decode_preview_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
     let br: BitReader = BitReader.new(data)
     let file: FileHeader = read_file_header(mut br)?
@@ -940,6 +958,7 @@ pub fn decode_preview_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks
 }
 
 /// True when the container has a box with the given 4-character type.
+@overflow(wrap)
 pub fn File.has_box(f: File, box_type: str) -> bool {
     for b in f.boxes {
         if box_type_is(b.box_type, box_type) { return true }
@@ -985,6 +1004,7 @@ pub fn stream_xyb_info(data: [u8]) -> (bool, u64, u64) fails { Error } {
 
 /// Decodes a streamable single-frame XYB codestream and feeds interleaved RGB rows to `sink`
 /// as `sink(row0, rows)`, matching `decode_codestream_f32` bit for bit.
+@overflow(wrap)
 pub fn decode_codestream_f32_xyb_rows(data: [u8], sink: |u64, [f32]| -> ()) -> () needs { std.tasks.Tasks } fails { Error } {
     let br: BitReader = BitReader.new(data)
     let (file, fh) = read_first_frame_header(data, mut br)?
@@ -1024,6 +1044,7 @@ pub fn decode_codestream_f32_xyb_rows(data: [u8], sink: |u64, [f32]| -> ()) -> (
 /// Blood closures are second-class (they cannot be stored in a struct field or local), so
 /// unlike libjxl this callback is a parameter of a decode entry point rather than a
 /// `Decoder` setting. The full decoded image is materialized before the rows are delivered.
+@overflow(wrap)
 pub fn decode_codestream_f32_with_callback(data: [u8], options: DecodeOptions, sink: |u64, [f32]| -> ()) -> () needs { std.tasks.Tasks } fails { Error } {
     let img: DecodedImageF32 = decode_codestream_f32_with_options(data, options)?
     let row_index: u64 = 0
@@ -1043,6 +1064,7 @@ pub fn decode_codestream_f32_with_callback(data: [u8], options: DecodeOptions, s
 /// Marks the HF pass sections for passes `limit..num_passes` absent so the VarDCT decoders
 /// render only the leading passes (the same path as partial decode). Section spans keep their
 /// real start/len so the caller can still skip the full frame data.
+@overflow(wrap)
 priv fn limit_frame_passes(spans: Vec<SectionSpan>, fh: FrameHeader, limit: u32) -> Vec<SectionSpan> {
     let out: Vec<SectionSpan> = spans.clone()
     let num_lf_groups: u64 = fh.num_lf_groups()
@@ -1058,6 +1080,7 @@ priv fn limit_frame_passes(spans: Vec<SectionSpan>, fh: FrameHeader, limit: u32)
 
 /// Decodes one frame's planes (after filters, before the colour transform) and dispatches on
 /// the frame encoding and the number of sections.
+@overflow(wrap)
 pub fn decode_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32), downsampling_shift: u64) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
     if fh.encoding is .Modular {
         return decode_modular_frame_planes(data, file, fh, spans, reference_frames, lf_frames, frame_counters, downsampling_shift)?
@@ -1071,6 +1094,7 @@ pub fn decode_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans:
     decode_vardct_frame_planes(data, file, fh, spans, reference_frames, lf_frames, frame_counters, downsampling_shift)?
 }
 
+@overflow(wrap)
 priv fn sample_plane(plane: ImageF32, x: i64, y: u64) -> f32 {
     if x >= 0 && x.to_u64() < plane.width && y < plane.height {
         plane.data[y * plane.width + x.to_u64()]
@@ -1081,6 +1105,7 @@ priv fn sample_plane(plane: ImageF32, x: i64, y: u64) -> f32 {
 
 /// Blends the current frame onto a full-size canvas (extending with the reference where the
 /// frame is cropped), following jxl-rs `BlendingStage` + `ExtendToImageDimensionsStage`.
+@overflow(wrap)
 priv fn blend_frame_onto_canvas(move current_color: Vec<ImageF32>, move current_extra: Vec<ImageF32>, fh: FrameHeader, metadata: ImageMetadata, image_w: u64, image_h: u64, refs: Vec<ReferenceFrame>, shift: u64) -> (Vec<ImageF32>, Vec<ImageF32>) fails { Error } {
     let num_ec: u64 = metadata.extra_channel_info.len()
     let total: u64 = 3 + num_ec
@@ -1218,6 +1243,7 @@ priv fn save_pre_ct_reference(mut st: DecodeState, slot: u64, color: Vec<ImageF3
 }
 
 /// Appends one decoded frame to the coalesced output.
+@overflow(wrap)
 priv fn append_frame_output(mut st: DecodeState, mut frame_img: DecodedImageF32, fh: FrameHeader) {
     if st.data.len() == 0 {
         st.data = std.mem.replace(mut frame_img.data, Vec.new())
@@ -1262,6 +1288,7 @@ pub fn output_encoding_for_settings(file: FileHeader, settings: DecodeColorSetti
 }
 
 /// Stores reference/LF frames and appends a visible coalesced frame to the output.
+@overflow(wrap)
 priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes, mut st: DecodeState) -> () needs { std.tasks.Tasks } fails { Error } {
     let metadata: ImageMetadata = file.image_metadata
     let slot: u64 = fh.save_as_reference.to_u64()
@@ -1351,6 +1378,7 @@ priv fn finish_frame(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes,
 
 /// Builds the bit reader for group `g` of a modular section range (empty when the section is
 /// missing from a truncated input).
+@overflow(wrap)
 priv fn modular_group_reader(data: [u8], spans: Vec<SectionSpan>, span_base: u64, g: u64) -> BitReader {
     let span: SectionSpan = spans[span_base + g]
     if !span.present { return BitReader.new(data[0..0]) }
@@ -1361,6 +1389,7 @@ priv fn modular_group_reader(data: [u8], spans: Vec<SectionSpan>, span_base: u64
 /// Decodes a range of modular group sections into `img`, in parallel batches when `parallel`
 /// is set. Section index = `span_base + g`, stream id = `stream_base + g`.
 /// Missing sections (partial input) are skipped, leaving their samples zero.
+@overflow(wrap)
 priv fn decode_modular_groups(mut img: ModularImage, channel_ids: Vec<u64>, data: [u8], spans: Vec<SectionSpan>, count: u64, gx_count: u64, tile_dim: u64, span_base: u64, stream_base: u64, global_tree: Option<Tree>, parallel: bool) -> () needs { std.tasks.Tasks } fails { Error } {
     if count == 0 { return }
     if !parallel || count < 2 {
@@ -1405,6 +1434,7 @@ priv fn decode_modular_groups(mut img: ModularImage, channel_ids: Vec<u64>, data
 }
 
 /// Decodes the modular LF and HF group sections into the full-frame buffers.
+@overflow(wrap)
 pub fn decode_modular_sections(mut img: ModularImage, data: [u8], fh: FrameHeader, spans: Vec<SectionSpan>, global_tree: Option<Tree>) -> () needs { std.tasks.Tasks } fails { Error } {
     let num_lf_groups: u64 = fh.num_lf_groups()
     let num_groups: u64 = fh.num_groups()
@@ -1424,6 +1454,7 @@ pub fn decode_modular_sections(mut img: ModularImage, data: [u8], fh: FrameHeade
 }
 
 /// Decodes a modular frame (single or multi group) to frame planes.
+@overflow(wrap)
 pub fn decode_modular_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32), downsampling_shift: u64) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
 
     if spans.len() == 0 || !spans[0].present { fail Error.SectionTooShort }
@@ -1463,6 +1494,7 @@ pub fn decode_modular_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader
 }
 
 /// Converts one modular channel into a float plane, hoisting the integer-to-float scale.
+@overflow(wrap)
 priv fn fill_modular_plane(mut plane: ImageF32, src: [i32], bd: BitDepth) -> () {
     if !bd.floating_point_sample {
         let scale: f32 = 1.0 / ((1u64 << bd.bits_per_sample) - 1).to_f32()
@@ -1474,6 +1506,7 @@ priv fn fill_modular_plane(mut plane: ImageF32, src: [i32], bd: BitDepth) -> () 
 
 /// Converts one modular sample to float, matching jxl-rs `ConvertModularToF32Stage`
 /// (integer scaling) and `custom_float_sample_to_f32` (custom float formats).
+@overflow(wrap)
 pub fn modular_sample_to_f32(raw: i32, bd: BitDepth) -> f32 {
     if !bd.floating_point_sample {
         let scale: f32 = 1.0 / ((1u64 << bd.bits_per_sample) - 1).to_f32()
@@ -1489,6 +1522,7 @@ pub fn modular_sample_to_f32(raw: i32, bd: BitDepth) -> f32 {
 }
 
 /// Port of jxl-rs `render/stages/convert.rs` `custom_float_sample_to_f32`.
+@overflow(wrap)
 priv fn custom_float_sample_to_f32(f_in: u32, bits: u32, exp_bits: u32) -> f32 {
     let exp_bias: u32 = (1u32 << (exp_bits - 1)) - 1
     let sign_shift: u32 = bits - 1
@@ -1531,6 +1565,7 @@ pub fn render_modular_planes(img: ModularImage, file: FileHeader, fh: FrameHeade
 }
 
 /// Like `render_modular_planes`, decoding at 1/2^`downsampling_shift` resolution.
+@overflow(wrap)
 priv fn render_modular_planes_shifted(img: ModularImage, file: FileHeader, fh: FrameHeader, mut feat: FrameFeatures, reference_frames: Vec<ReferenceFrameInfo>, frame_counters: (u32, u32), lf_quant: LfQuantFactors, downsampling_shift: u64) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
     let metadata: ImageMetadata = file.image_metadata
     let color_channels: u64 = img.num_color_channels
@@ -1599,6 +1634,7 @@ priv fn render_modular_planes_shifted(img: ModularImage, file: FileHeader, fh: F
 
 /// Finishes a modular image and converts its extra output channels to float planes, applying
 /// integer-space downsampling when the frame is decoded at reduced resolution.
+@overflow(wrap)
 pub fn modular_to_extra_planes(mut img: ModularImage, metadata: ImageMetadata, fh: FrameHeader, downsampling_shift: u64) -> Vec<ImageF32> {
     finish_modular_image(mut img)
     let intermediate: u64 = intermediate_shift_for_frame(fh, metadata, downsampling_shift)
@@ -1623,6 +1659,7 @@ pub fn modular_to_extra_planes(mut img: ModularImage, metadata: ImageMetadata, f
 
 /// Debugging aid: parses the modular GroupHeader from the frame's LfGlobal section (the
 /// first TOC section) and describes it. Works for single- and multi-group modular frames.
+@overflow(wrap)
 pub fn describe_modular_header(codestream: [u8]) -> str fails { Error } {
     let br: BitReader = BitReader.new(codestream)
     let file: FileHeader = read_file_header(mut br)?
@@ -1650,6 +1687,7 @@ pub fn describe_modular_header(codestream: [u8]) -> str fails { Error } {
 }
 
 /// Returns the initial LF image for a VarDCT frame (from the stored LF frame when `has_lf_frame`).
+@overflow(wrap)
 priv fn initial_lf_image(fh: FrameHeader, lf_frames: Vec<Vec<ImageF32>>) -> Vec<ImageF32> fails { Error } {
     let (bw, bh) = fh.size_blocks()
     if fh.has_lf_frame() {
@@ -1662,6 +1700,7 @@ priv fn initial_lf_image(fh: FrameHeader, lf_frames: Vec<Vec<ImageF32>>) -> Vec<
 }
 
 /// Decodes a single-section VarDCT frame to frame planes.
+@overflow(wrap)
 pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, fh: FrameHeader, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32), downsampling_shift: u64) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
     if fh.num_groups() != 1 { fail Error.Unsupported }
 
@@ -1756,6 +1795,7 @@ pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, 
 
 /// Copies every group's staging channel `c` into the full-frame plane, 8 rows per chunk.
 /// `results` holds groups `group_start .. group_start + results.len()`.
+@overflow(wrap)
 priv fn blit_vardct_plane(mut plane: [f32], results: Vec<VardctGroupStaging>, c: u64, pw: u64, ph: u64, sgx: u64, group_px_h: u64, group_start: u64) -> () needs { std.tasks.Tasks } {
     if pw == 0 || ph == 0 || group_px_h == 0 { return }
     let chunk_rows: u64 = 8
@@ -1786,6 +1826,7 @@ priv fn blit_vardct_plane(mut plane: [f32], results: Vec<VardctGroupStaging>, c:
 
 /// Decodes the modular HF tiles of one VarDCT group from its pass bit readers.
 /// `available_passes` is the number of leading pass sections present in the input.
+@overflow(wrap)
 priv fn decode_vardct_modular_tiles(mut modular_img: ModularImage, modular_hf_ids: Vec<Vec<u64>>, g: u64, sgx: u64, fh: FrameHeader, num_lf_groups: u64, num_groups: u64, global_tree: Option<Tree>, mut pass_bits: Vec<BitReader>, available_passes: u64) -> () fails { Error } {
     let gx: u64 = g % sgx
     let gy: u64 = g / sgx
@@ -1805,6 +1846,7 @@ pub struct VardctModularStaging {
 
 /// Decodes the modular HF tiles of one VarDCT group into staging buffers (does not touch
 /// `modular_img`), mirroring `decode_vardct_modular_tiles`.
+@overflow(wrap)
 priv fn decode_vardct_modular_tiles_staged(modular_img: ModularImage, modular_hf_ids: Vec<Vec<u64>>, g: u64, sgx: u64, fh: FrameHeader, num_lf_groups: u64, num_groups: u64, global_tree: Option<Tree>, mut pass_bits: Vec<BitReader>, available_passes: u64) -> VardctModularStaging {
     let gx: u64 = g % sgx
     let gy: u64 = g / sgx
@@ -1824,6 +1866,7 @@ priv fn decode_vardct_modular_tiles_staged(modular_img: ModularImage, modular_hf
 
 /// Number of leading passes with a complete section for VarDCT group `g` (libjxl's
 /// `decoded_passes_per_ac_group` / `desired_num_ac_passes`). Missing passes stay zero.
+@overflow(wrap)
 pub fn available_vardct_passes(spans: Vec<SectionSpan>, num_lf_groups: u64, num_groups: u64, fh: FrameHeader, g: u64) -> u64 {
     // HfGlobal carries the dequant matrices and pass histograms; without it no AC pass can
     // be decoded and the frame renders DC-only (libjxl `Flush` with `dc_only` set).
@@ -1837,6 +1880,7 @@ pub fn available_vardct_passes(spans: Vec<SectionSpan>, num_lf_groups: u64, num_
 }
 
 /// Bit readers for the available leading pass sections of VarDCT group `g`.
+@overflow(wrap)
 priv fn vardct_group_pass_bits(data: [u8], spans: Vec<SectionSpan>, num_lf_groups: u64, num_groups: u64, fh: FrameHeader, g: u64) -> Vec<BitReader> {
     let avail: u64 = available_vardct_passes(spans, num_lf_groups, num_groups, fh, g)
     let out: Vec<BitReader> = Vec.with_capacity(avail)
@@ -1849,6 +1893,7 @@ priv fn vardct_group_pass_bits(data: [u8], spans: Vec<SectionSpan>, num_lf_group
 
 /// Like `decode_vardct_group_staged`, but decodes only the leading passes whose sections
 /// are present, so a truncated progressive frame renders the available passes.
+@overflow(wrap)
 priv fn decode_vardct_group_staged_available(group: u64, data: [u8], spans: Vec<SectionSpan>, num_lf_groups: u64, num_groups: u64, fh: FrameHeader, quant_params: QuantizerParams, color_correlation: ColorCorrelationParams, bctx: BlockContextMap, hf_meta: HfMetadata, lf_image: Vec<ImageF32>, dequant_matrices: DequantMatrices, pass_data: Vec<PassDecodeData>, num_histograms: u64, quant_biases: [f32; 4]) -> VardctGroupStaging {
     let pass_bits: Vec<BitReader> = vardct_group_pass_bits(data, spans, num_lf_groups, num_groups, fh, group)
     let avail: u64 = pass_bits.len()
@@ -1863,6 +1908,7 @@ priv fn decode_vardct_group_staged_available(group: u64, data: [u8], spans: Vec<
 
 /// Copies the upsampled DC pixels of one VarDCT group into `pixels`, matching libjxl's
 /// `DecodeGroup` special path for a group with zero decoded passes (`upsampler8x`).
+@overflow(wrap)
 priv fn draw_vardct_dc_only_group(group: u64, fh: FrameHeader, dc_upsampled: Vec<ImageF32>, mut pixels: Vec<ImageF32>) {
     let rect: Rect = fh.block_group_rect(group)
     for c in 0..pixels.len() {
@@ -1891,6 +1937,7 @@ priv fn draw_vardct_dc_only_group(group: u64, fh: FrameHeader, dc_upsampled: Vec
 }
 
 /// Decodes a multi-section VarDCT frame (single pass) to frame planes.
+@overflow(wrap)
 pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32), downsampling_shift: u64) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
 
     let metadata: ImageMetadata = file.image_metadata

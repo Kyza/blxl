@@ -50,6 +50,7 @@ priv const ICC_MNTR_RGB_XYZ: [u8; 12] = ['m', 'n', 't', 'r', 'R', 'G', 'B', ' ',
 priv const ICC_ACSP: [u8; 4] = ['a', 'c', 's', 'p']
 
 /// Level 5 allows ICC profiles of up to 2^22 bytes, Level 10 up to 2^28.
+@overflow(wrap)
 priv fn icc_max_icc_size(level5_limits: bool) -> u64 {
     if level5_limits { 1u64 << 22 } else { 1u64 << 28 }
 }
@@ -74,10 +75,12 @@ pub fn IccStream.bytes_read(s: IccStream) -> u64 {
     s.bytes_read
 }
 
+@overflow(wrap)
 pub fn IccStream.remaining_bytes(s: IccStream) -> u64 {
     s.len() - s.bytes_read
 }
 
+@overflow(wrap)
 pub fn IccStream.read_one(mut s: IccStream) -> u8 fails { Error } {
     if s.remaining_bytes() == 0 {
         fail Error.IccEndOfStream
@@ -86,6 +89,7 @@ pub fn IccStream.read_one(mut s: IccStream) -> u8 fails { Error } {
     s.data[s.bytes_read - 1]
 }
 
+@overflow(wrap)
 pub fn IccStream.read_exact(mut s: IccStream, mut buf: [u8]) -> () fails { Error } {
     if buf.len() > s.remaining_bytes() {
         fail Error.IccEndOfStream
@@ -95,6 +99,7 @@ pub fn IccStream.read_exact(mut s: IccStream, mut buf: [u8]) -> () fails { Error
     }
 }
 
+@overflow(wrap)
 pub fn IccStream.read_to_vec_exact(mut s: IccStream, len: u64) -> Vec<u8> fails { Error } {
     if len > s.remaining_bytes() {
         fail Error.IccEndOfStream
@@ -106,6 +111,7 @@ pub fn IccStream.read_to_vec_exact(mut s: IccStream, len: u64) -> Vec<u8> fails 
     out
 }
 
+@overflow(wrap)
 pub fn IccStream.copy_bytes(mut s: IccStream, mut writer: Vec<u8>, len: u64) -> () fails { Error } {
     if len > s.remaining_bytes() {
         fail Error.IccEndOfStream
@@ -130,6 +136,7 @@ pub fn IccStream.finalize(s: IccStream) -> () fails { Error } {
 
 /// Reads a variable-length unsigned integer (7 bits per byte, 0x80 continues).
 /// Port of jxl-rs `jxl/src/icc/stream.rs` `read_varint_from_reader`.
+@overflow(wrap)
 pub fn icc_read_varint_from_reader(mut stream: IccStream) -> u64 fails { Error } {
     let value: u64 = 0
     let shift: u32 = 0
@@ -148,6 +155,7 @@ pub fn icc_read_varint_from_reader(mut stream: IccStream) -> u64 fails { Error }
 ///
 /// jxl-rs reports `Error::LevelLimitExceeded` when `output_size > max_size`;
 /// `jxl.Error` has no such variant, so this port reports `InvalidIccStream`.
+@overflow(wrap)
 priv fn icc_check_preamble(
     output_size: u64,
     commands_size: u64,
@@ -174,6 +182,7 @@ priv fn icc_is_digit_dot_comma(b: u8) -> bool {
 }
 
 /// Port of jxl-rs `jxl/src/icc/mod.rs` `IncrementalIccReader::get_icc_ctx`.
+@overflow(wrap)
 priv fn icc_get_ctx(out_len: u64, prev_bytes: [u8; 2]) -> u64 {
     if out_len <= ICC_HEADER_SIZE {
         return 0
@@ -212,6 +221,7 @@ priv fn icc_get_ctx(out_len: u64, prev_bytes: [u8; 2]) -> u64 {
 }
 
 /// Port of jxl-rs `jxl/src/icc/header.rs` `predict_header`.
+@overflow(wrap)
 priv fn icc_predict_header(idx: u64, output_size: u32, header: [u8]) -> u8 {
     if idx <= 3 {
         let shift: u32 = ((3 - idx) * 8).to_u32()
@@ -279,6 +289,7 @@ priv fn icc_predict_header(idx: u64, output_size: u32, header: [u8]) -> u8 {
 }
 
 /// Port of jxl-rs `jxl/src/icc/header.rs` `read_header`.
+@overflow(wrap)
 priv fn icc_read_header(mut data_stream: IccStream, output_size: u64) -> Vec<u8> fails { Error } {
     let header_size: u64 = if output_size < ICC_HEADER_SIZE { output_size } else { ICC_HEADER_SIZE }
     let header_data: Vec<u8> = data_stream.read_to_vec_exact(header_size)?
@@ -292,6 +303,7 @@ priv fn icc_read_header(mut data_stream: IccStream, output_size: u64) -> Vec<u8>
     profile
 }
 
+@overflow(wrap)
 priv fn icc_push_u32_be(mut v: Vec<u8>, x: u32) {
     v.push_u32_be(x)
 }
@@ -308,6 +320,7 @@ priv fn icc_tag_is(tag: [u8; 4], a: u8, b: u8, c: u8, d: u8) -> bool {
 }
 
 /// Port of jxl-rs `jxl/src/icc/tag.rs` `read_tag_list`.
+@overflow(wrap)
 priv fn icc_read_tag_list(
     mut data_stream: IccStream,
     mut commands_stream: IccStream,
@@ -408,6 +421,7 @@ priv fn icc_read_tag_list(
 }
 
 /// Port of jxl-rs `jxl/src/icc/tag.rs` `shuffle_w2`.
+@overflow(wrap)
 priv fn icc_shuffle_w2(bytes: [u8]) -> Vec<u8> {
     let len: u64 = bytes.len()
     let out: Vec<u8> = Vec.with_capacity(len)
@@ -424,6 +438,7 @@ priv fn icc_shuffle_w2(bytes: [u8]) -> Vec<u8> {
 }
 
 /// Port of jxl-rs `jxl/src/icc/tag.rs` `shuffle_w4`.
+@overflow(wrap)
 priv fn icc_shuffle_w4(bytes: [u8]) -> Vec<u8> {
     let len: u64 = bytes.len()
     let out: Vec<u8> = Vec.with_capacity(len)
@@ -448,6 +463,7 @@ priv fn icc_shuffle_w4(bytes: [u8]) -> Vec<u8> {
 }
 
 /// Port of jxl-rs `jxl/src/icc/tag.rs` `read_single_command`, command 4.
+@overflow(wrap)
 priv fn icc_read_single_command_4(
     mut data_stream: IccStream,
     mut commands_stream: IccStream,
@@ -521,6 +537,7 @@ priv fn icc_read_single_command_4(
 }
 
 /// Port of jxl-rs `jxl/src/icc/tag.rs` `read_single_command`.
+@overflow(wrap)
 priv fn icc_read_single_command(
     mut data_stream: IccStream,
     mut commands_stream: IccStream,
@@ -560,6 +577,7 @@ priv fn icc_read_single_command(
 }
 
 /// Port of jxl-rs `jxl/src/icc/mod.rs` `read_icc_inner`.
+@overflow(wrap)
 priv fn icc_read_icc_inner(mut stream: IccStream, level5_limits: bool) -> Vec<u8> fails { Error } {
     let output_size: u64 = stream.read_varint()?
     let commands_size: u64 = stream.read_varint()?
@@ -626,6 +644,7 @@ priv fn icc_check_out_buf_preamble(out_buf: [u8], total_len: u64, level5_limits:
 /// Port of jxl-rs `jxl/src/icc/mod.rs`
 /// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
 /// The caller is responsible for byte-aligning `br` afterwards.
+@overflow(wrap)
 pub fn decode_icc_profile(mut br: BitReader, level5_limits: bool) -> Vec<u8> fails { Error } {
     let len: u64 = read_varint(mut br)?
     if len > icc_max_icc_size(false) + 65536 {

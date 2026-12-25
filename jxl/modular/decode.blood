@@ -15,6 +15,7 @@ pub struct ModularChannel {
     pub bit_depth: u32,
 }
 
+@overflow(wrap)
 pub fn ModularChannel.new(width: u64, height: u64) -> ModularChannel {
     let data: Vec<i32> = Vec.filled(width * height, 0)
     ModularChannel { width, height, data, hshift: 0, vshift: 0, is_meta: false, bit_depth: 8 }
@@ -29,21 +30,25 @@ pub fn ModularChannel.new_shifted(width: u64, height: u64, hshift: u32, vshift: 
     c
 }
 
+@overflow(wrap)
 pub fn ModularChannel.get(c: ModularChannel, x: u64, y: u64) -> i32 {
     c.data[y * c.width + x]
 }
 
+@overflow(wrap)
 pub fn ModularChannel.set(mut c: ModularChannel, x: u64, y: u64, v: i32) {
     c.data[y * c.width + x] = v
 }
 
 /// Next multiple of `m` that is >= `x` (m > 0).
+@overflow(wrap)
 pub fn next_multiple_of(x: u64, m: u64) -> u64 {
     if x == 0 { return 0 }
     ((x + m - 1) / m) * m
 }
 
 /// Number of extra reference properties available for channel `chan`.
+@overflow(wrap)
 pub fn num_ref_properties(max_property_count: u64, chan: u64) -> u64 {
     let a: u64 = if max_property_count > NUM_NONREF_PROPERTIES { max_property_count - NUM_NONREF_PROPERTIES } else { 0 }
     let b: u64 = next_multiple_of(a, PROPERTIES_PER_PREVCHAN)
@@ -52,6 +57,7 @@ pub fn num_ref_properties(max_property_count: u64, chan: u64) -> u64 {
 }
 
 /// Writes 4 reference properties per pixel of row `y` of channel `ref_channel` into `references`.
+@overflow(wrap)
 pub fn precompute_channel_refs(ref_channel: ModularChannel, w: u64, y: u64, offset: u64, num_extra_props: u64, mut references: Vec<i32>) {
     if w == 0 { return }
     if y == 0 {
@@ -95,6 +101,7 @@ pub fn precompute_channel_refs(ref_channel: ModularChannel, w: u64, y: u64, offs
 
 /// Computes the reference properties row for `chan_idx` (channel `channel_ids[chan_idx]` of
 /// `buffers`), clearing `references` first.
+@overflow(wrap)
 pub fn precompute_references(buffers: [ModularChannel], channel_ids: [u64], chan_idx: u64, y: u64, num_ref_props: u64, mut references: Vec<i32>) {
     references.clear()
     if num_ref_props == 0 { return }
@@ -122,8 +129,8 @@ pub fn precompute_references(buffers: [ModularChannel], channel_ids: [u64], chan
 }
 
 /// Neighbour values for pixel `(x, y)` given the row-aligned buffer.
-@overflow(wrap)
 @inline(always)
+@overflow(wrap)
 priv fn prediction_data_at(data: [i32], base: u64, row: u64, w: u64, y: u64, x: u64) -> PredictionData {
     let left: i32 = if x > 0 {
         data[base - 1]
@@ -142,8 +149,8 @@ priv fn prediction_data_at(data: [i32], base: u64, row: u64, w: u64, y: u64, x: 
 }
 
 /// Predicts, decodes and stores one modular pixel.
-@overflow(wrap)
 @inline(always)
+@overflow(wrap)
 priv fn decode_modular_pixel(mut data: [i32], base: u64, x: u64, y: u64, pd: PredictionData, has_wp: bool, mut wp_state: WeightedPredictorState, tree: Tree, ptree: PrunedTree, mode: u64, fast420: bool, mut reader: SymbolReader, mut br: BitReader, references: [i32], num_ref_props: u64, mut property_buffer: [i32; 256]) -> i32 fails { Error } {
     let pred: PredictionResult = predict_pruned(ptree, pd, mut wp_state, has_wp, x, y, references, num_ref_props, mut property_buffer, mode)
     let dec: i32 = if fast420 {
@@ -158,8 +165,8 @@ priv fn decode_modular_pixel(mut data: [i32], base: u64, x: u64, y: u64, pd: Pre
 }
 
 /// Predicts, decodes and stores one modular pixel for a fixed single leaf (no tree lookup).
-@overflow(wrap)
 @inline(always)
+@overflow(wrap)
 priv fn decode_modular_pixel_leaf(mut data: [i32], base: u64, x: u64, y: u64, pd: PredictionData, has_wp: bool, mut wp_state: WeightedPredictorState, predictor: Predictor, offset: i32, multiplier: u32, cluster: u64, fast420: bool, histograms: Histograms, mut reader: SymbolReader, mut br: BitReader) -> i32 fails { Error } {
     let wp_pred: i64 = if has_wp {
         let (p, _prop) = wp_state.predict_and_property(x, y, pd)
@@ -300,6 +307,7 @@ pub fn decode_modular_channel(mut buffers: [ModularChannel], channel_ids: [u64],
 /// `header` is used when `has_header` is true (the global stream); otherwise a GroupHeader is
 /// read from `br`. `global_tree` is used when the header says `use_global_tree`.
 /// Local (per-stream) transforms are not applied yet.
+@overflow(wrap)
 pub fn decode_modular_subbitstream(mut buffers: [ModularChannel], channel_ids: [u64], stream_id: u64, header: GroupHeader, has_header: bool, global_tree: Option<Tree>, mut br: BitReader) -> () fails { Error } {
     let is_empty: bool = true
     for id in channel_ids {
@@ -334,6 +342,7 @@ pub fn decode_modular_subbitstream(mut buffers: [ModularChannel], channel_ids: [
 }
 
 /// Decodes every non-empty channel of `channel_ids` with `tree`, sharing one symbol reader.
+@overflow(wrap)
 priv fn decode_modular_channels(mut buffers: [ModularChannel], channel_ids: [u64], stream_id: u64, wp_header: WeightedHeader, tree: Tree, mut br: BitReader) -> () fails { Error } {
     let max_width: u64 = 0
     for id in channel_ids {
@@ -351,6 +360,7 @@ priv fn decode_modular_channels(mut buffers: [ModularChannel], channel_ids: [u64
 
 /// Decodes one raw quant table from the modular stream `QuantTable(index)`.
 /// Port of jxl-rs `frame/modular/mod.rs` `decode_quant_table`.
+@overflow(wrap)
 pub fn decode_quant_table(index: u64, frame_header: FrameHeader, required_size_x: u64, required_size_y: u64, global_tree: Option<Tree>, mut br: BitReader) -> Vec<i32> fails { Error } {
     let buffers: Vec<ModularChannel> = [ModularChannel.new_shifted(required_size_x, required_size_y, 0, 0, false, 8) for _ in 0..3]
     let ids: Vec<u64> = [0u64, 1, 2]

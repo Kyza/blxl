@@ -6,6 +6,7 @@ namespace jxl
 
 pub const JXT_UNSUPPORTED_MSG: str = "is not supported in this Blood port"
 
+@overflow(wrap)
 pub fn jxt_read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } {
     try {
         .Some(std.sys.Fs.read(path)?)
@@ -15,6 +16,7 @@ pub fn jxt_read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.S
     } }
 }
 
+@overflow(wrap)
 pub fn jxt_write_file(path: str, move data: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     try {
         let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
@@ -27,6 +29,7 @@ pub fn jxt_write_file(path: str, move data: Vec<u8>) -> bool needs { std.sys.Fs,
     } }
 }
 
+@overflow(wrap)
 pub fn jxt_icc_looks_like_icc1(icc: [u8]) -> bool {
     if icc.len() < 128 { return false }
     if (icc[0] & 0x80) != 0 { return false }
@@ -39,6 +42,7 @@ pub fn jxt_icc_looks_like_icc1(icc: [u8]) -> bool {
     false
 }
 
+@overflow(wrap)
 priv fn jxt_box_payload_from_boxes(boxes: Vec<Box>, want: [u8; 4]) -> Option<Vec<u8>> needs { std.sys.Stdio } {
     for b in boxes {
         let eff: [u8; 4] = jxt_effective_box_type(b)
@@ -212,6 +216,7 @@ priv fn jxt_apply_opsin_phase(o: JxltranOptions, mut cs: JxtParsedCodestream, mu
 }
 
 /// Photon-noise phase of `jxt_apply_codestream_transforms`.
+@overflow(wrap)
 priv fn jxt_apply_photon_phase(o: JxltranOptions, mut cs: JxtParsedCodestream, mut undo: JxtUndoState) -> bool needs { std.sys.Stdio } {
     if !jxt_needs_photon_noise_any(o) { return true }
     let photon_before: Vec<JxtPhotonBeforeSnap> = Vec.with_capacity(cs.frames.len())
@@ -268,6 +273,7 @@ priv fn jxt_apply_photon_phase(o: JxltranOptions, mut cs: JxtParsedCodestream, m
 }
 
 /// LF-global DC and global-scale phase of `jxt_apply_codestream_transforms`.
+@overflow(wrap)
 priv fn jxt_apply_lf_phase(o: JxltranOptions, mut cs: JxtParsedCodestream, mut undo: JxtUndoState) -> bool needs { std.sys.Stdio } {
     if o.lf_dc_quant_mul_set {
         let mul: [f32; 3] = [o.lf_dc_mul_x, o.lf_dc_mul_y, o.lf_dc_mul_b]
@@ -322,6 +328,7 @@ priv fn jxt_apply_lf_phase(o: JxltranOptions, mut cs: JxtParsedCodestream, mut u
 }
 
 /// Frame reordering, frame type, blend, spline-clear/trim and frame metadata phase.
+@overflow(wrap)
 priv fn jxt_apply_frame_structure_phase(o: JxltranOptions, mut cs: JxtParsedCodestream, original: [u8], mut undo: JxtUndoState) -> bool needs { std.sys.Stdio } {
     if o.group_order == GROUP_ORDER_0 {
         let (ok, changed) = jxt_apply_group_order_0(mut cs, o, original, mut undo, false)
@@ -407,6 +414,7 @@ priv fn jxt_apply_frame_structure_phase(o: JxltranOptions, mut cs: JxtParsedCode
 }
 
 /// Applies codestream transforms in the reference order. `cs` is the parsed codestream.
+@overflow(wrap)
 pub fn jxt_apply_codestream_transforms(o: JxltranOptions, mut cs: JxtParsedCodestream, original: [u8], mut undo: JxtUndoState) -> bool needs { std.sys.Stdio, std.sys.Fs } {
     let input_orient: u32 = if cs.image.metadata.orientation < 1 || cs.image.metadata.orientation > 8 { 1 } else { cs.image.metadata.orientation }
     let input_sw: u32 = cs.image.size.width
@@ -494,6 +502,7 @@ pub fn jxt_display_crop_to_storage_canvas_checked(orientation: u32, sw: u32, sh:
 }
 
 /// Remaps blend overrides using the keep order (reference RemapFrameBlendOverridesForKeepOrder).
+@overflow(wrap)
 pub fn jxt_remap_frame_blends_for_keep_order(mut cs: JxtParsedCodestream, overrides: Vec<JxtFrameBlendOverride>, order_in: Vec<u32>, mut undo: JxtUndoState) -> bool needs { std.sys.Stdio } {
     let n_after: u64 = cs.frames.len()
     let order: Vec<u64> = Vec.new()
@@ -521,6 +530,7 @@ pub fn jxt_remap_frame_blends_for_keep_order(mut cs: JxtParsedCodestream, overri
 }
 
 /// Builds the display-space frame AABB for `--info`/`--set-frame-region`.
+@overflow(wrap)
 pub fn jxt_frame_display_aabb(cs: JxtParsedCodestream, frame_index: u64, orientation: u32) -> (i64, i64, u64, u64) {
     let fh: JxtFrameHeader = cs.frames[frame_index].frame
     let cw: u32 = cs.image.size.width
@@ -534,6 +544,7 @@ pub fn jxt_frame_display_aabb(cs: JxtParsedCodestream, frame_index: u64, orienta
 
 /// Runs the full jxltran CLI. Returns the process exit code.
 // bandage-ignore-next-line high-complexity -- CLI pipeline mirrors jxltran.cc main option order
+@overflow(wrap)
 pub fn jxltran_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let argv0: str = jxt_argv0()
     let o: JxltranOptions = JxltranOptions.default()
@@ -882,6 +893,7 @@ pub struct JxtCodestreamEdit {
 }
 
 /// Reads the codestream, applies all requested transforms and writes it back.
+@overflow(wrap)
 pub fn jxltran_transform_codestream(o: JxltranOptions, original: [u8]) -> Option<JxtCodestreamEdit> needs { std.sys.Stdio, std.sys.Fs } {
     let parsed_opt: Option<JxtParsedCodestream> = try { .Some(read_jxt_codestream_traced(original, o.verbose)?) } catch { e => {
         std.sys.Stdio.eprintln("Error parsing codestream")
@@ -908,6 +920,7 @@ pub fn jxltran_transform_codestream(o: JxltranOptions, original: [u8]) -> Option
 }
 
 /// Rebuilds a BoxFile for `--info-structure` (boxes from input; fragments recomputed).
+@overflow(wrap)
 pub fn jxt_box_file_for_info(boxes: Vec<Box>, is_container: bool, codestream: [u8]) -> BoxFile {
     let fragments: Vec<CodestreamFragment> = Vec.new()
     let has_jxlc: bool = false

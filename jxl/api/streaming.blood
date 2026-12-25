@@ -173,6 +173,7 @@ pub fn Decoder.allow_partial_files(mut d: Decoder, allow: bool) {
 }
 
 /// Appends an input chunk. Copies the bytes; ignored after `close_input`.
+@overflow(wrap)
 pub fn Decoder.set_input(mut d: Decoder, data: [u8]) {
     if d.closed_input { return }
     d.raw_input.push_bytes(data)
@@ -234,6 +235,7 @@ pub fn Decoder.get_box_size_contents(d: Decoder) -> Option<u64> {
 }
 
 /// Offset of `b`'s payload inside the raw input (8-byte header, or 16 with a 64-bit size).
+@overflow(wrap)
 priv fn box_payload_offset(raw: [u8], b: BoxInfo) -> u64 {
     if b.offset + 4 <= raw.len()
         && raw[b.offset] == 0 && raw[b.offset + 1] == 0
@@ -246,6 +248,7 @@ priv fn box_payload_offset(raw: [u8], b: BoxInfo) -> u64 {
 /// Raw payload bytes of the current box (the data libjxl writes into the buffer set with
 /// `JxlDecoderSetBoxBuffer`). For a `brob` box the payload stays Brotli-compressed (use
 /// `parse_jxl_file` for decompressed metadata). None before the first BOX / BOX_COMPLETE.
+@overflow(wrap)
 pub fn Decoder.get_box_content(d: Decoder) -> Option<Vec<u8>> {
     let b: BoxInfo = match d.current_box {
         .Some(x) => x,
@@ -287,6 +290,7 @@ priv fn Decoder.queue_event(mut d: Decoder, s: DecoderStatus) {
 }
 
 /// Pops the next pending event, updating the current box for the box getters.
+@overflow(wrap)
 priv fn Decoder.pop_pending(mut d: Decoder) -> Option<DecoderStatus> {
     if d.pending.len() == 0 { return .None }
     let st: DecoderStatus = d.pending.pop() ?? DecoderStatus.Error
@@ -306,6 +310,7 @@ priv fn Decoder.pop_pending(mut d: Decoder) -> Option<DecoderStatus> {
 
 /// Queues BOX/BOX_COMPLETE for every newly parsed container box, in file order.
 /// Pushes in reverse so the first box is delivered first.
+@overflow(wrap)
 priv fn Decoder.announce_boxes(mut d: Decoder) {
     let want_box: bool = (d.events & EVENT_BOX) != 0
     let want_complete: bool = (d.events & EVENT_BOX_COMPLETE) != 0
@@ -345,6 +350,7 @@ priv fn Decoder.announce_jpeg_reconstruction(mut d: Decoder) {
 /// Queues the image events (preview, one Frame per visible frame, FullImage) in delivery order.
 /// When `progressive` is true and EVENT_FRAME_PROGRESSION is subscribed, queues a
 /// FrameProgression event between the Frame events and FullImage.
+@overflow(wrap)
 priv fn Decoder.announce_image_events(mut d: Decoder, progressive: bool) needs { std.tasks.Tasks } {
     if !d.announced_full && (d.events & EVENT_FULL_IMAGE) != 0 {
         d.announced_full = true
@@ -396,6 +402,7 @@ priv fn Decoder.finish_image(mut d: Decoder, move img: DecodedImageF32, progress
 
 /// Synchronizes the accumulated raw input into `codestream`. Returns false when more input is
 /// needed to identify or parse the container. Sets `d.error` on a fatal format/box error.
+@overflow(wrap)
 priv fn Decoder.sync_codestream(mut d: Decoder) -> bool {
     if !d.format_known {
         if d.raw_input.len() < 2 {

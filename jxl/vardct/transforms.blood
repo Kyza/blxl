@@ -152,6 +152,7 @@ pub fn block_shape_id(t: HfTransformType) -> u32 {
 
 /// Natural coefficient order for a transform type.
 /// Port of jxl-rs `jxl/src/frame/coeff_order.rs` `natural_coeff_order`.
+@overflow(wrap)
 pub fn natural_coeff_order(transform: HfTransformType) -> Vec<u32> {
     let cx: u64 = covered_blocks_x(transform).to_u64()
     let cy: u64 = covered_blocks_y(transform).to_u64()
@@ -298,6 +299,7 @@ priv const WC_WEIGHTS_256: [f32; 128] = [
 ]
 
 @inline(always)
+@overflow(wrap)
 priv fn wc_weight(n: u64, i: u64) -> f32 {
     if n == 4 { return WC_WEIGHTS_4[i] }
     if n == 8 { return WC_WEIGHTS_8[i] }
@@ -312,6 +314,7 @@ priv fn wc_weight(n: u64, i: u64) -> f32 {
 // carries libjxl's `BTranspose` multiply by sqrt(2) into the base case, where
 // the reference build (GCC, `-ffp-contract=fast`) contracts it with the final
 // add and subtract into FMAs.
+@overflow(wrap)
 priv fn idct_1d_rec(mut data: [f32], data_off: u64, n: u64, mul_first: bool, mut tmp: [f32], tmp_off: u64) {
     if n == 32 {
         idct_32_scalar(mut data, data_off, 1)
@@ -356,6 +359,7 @@ priv fn idct_1d_rec(mut data: [f32], data_off: u64, n: u64, mul_first: bool, mut
     }
 }
 
+@overflow(wrap)
 priv fn idct_1d_libjxl(mut data: [f32], off: u64, stride: u64, n: u64, mut scratch_a: [f32], mut scratch_b: [f32]) {
     if n == 8 {
         idct_8_scalar(mut data, off, stride)
@@ -527,6 +531,7 @@ priv fn idct2d_square_pass_x8_large(mut data: [f32], n: u64) {
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn idct2d_square_pass_x8(mut data: [f32], n: u64) {
     if n == 8 {
         idct_8_x8(mut data, 0, n)
@@ -541,6 +546,7 @@ priv fn idct2d_square_pass_x8(mut data: [f32], n: u64) {
 }
 
 @inline(always)
+@overflow(wrap)
 priv fn idct2d_square_pass(mut data: [f32], n: u64, mut scratch_a: [f32], mut scratch_b: [f32]) {
     for c in 0..n {
         idct_1d_libjxl(mut data, c, n, n, mut scratch_a, mut scratch_b)
@@ -550,6 +556,7 @@ priv fn idct2d_square_pass(mut data: [f32], n: u64, mut scratch_a: [f32], mut sc
 // Non-square wide blocks (rows < cols): 1D IDCT on each row (length cols), then on each
 // column (length rows). `rows` is the first dimension in the jxl-rs function name, `cols`
 // the second.
+@overflow(wrap)
 priv fn idct2d_wide(mut data: [f32], rows: u64, cols: u64) {
     let scratch_a: [f32; 256] = [0.0; 256]
     let scratch_b: [f32; 256] = [0.0; 256]
@@ -563,6 +570,7 @@ priv fn idct2d_wide(mut data: [f32], rows: u64, cols: u64) {
 
 // Non-square tall blocks (rows > cols): the scalar form of the jxl-rs `_trh`/`_trq`
 // path (the SIMD transposes are identity permutations for one lane).
+@overflow(wrap)
 priv fn idct_trh(mut data: [f32], off: u64, rows: u64, row_stride: u64, mut scratch_a: [f32], mut scratch_b: [f32]) {
     let half: u64 = rows / 2
     let tmp: [f32; 256] = [0.0; 256]
@@ -576,6 +584,7 @@ priv fn idct_trh(mut data: [f32], off: u64, rows: u64, row_stride: u64, mut scra
     }
 }
 
+@overflow(wrap)
 priv fn idct_32_trq(mut data: [f32], off: u64, row_stride: u64, mut scratch_a: [f32], mut scratch_b: [f32]) {
     let tmp: [f32; 32] = [0.0; 32]
     for j in 0..4 {
@@ -589,6 +598,7 @@ priv fn idct_32_trq(mut data: [f32], off: u64, row_stride: u64, mut scratch_a: [
     }
 }
 
+@overflow(wrap)
 priv fn idct2d_thin(mut data: [f32], rows: u64, cols: u64) {
     let scratch_a: [f32; 256] = [0.0; 256]
     let scratch_b: [f32; 256] = [0.0; 256]
@@ -721,6 +731,7 @@ priv fn resample_scale(n: u64, k: u64) -> f32 {
 
 // libjxl `ComputeScaledDCT`: forward DCT (`DCT1DImpl` + `CoeffBundle` in
 // lib/jxl/dct-inl.h) scaled by 1/n (`StoreToBlockAndScale`).
+@overflow(wrap)
 priv fn dct_1d_raw(mut data: [f32], off: u64, stride: u64, n: u64) {
     if n == 2 {
         let a: f32 = data[off]
@@ -775,6 +786,7 @@ priv fn dct_1d_raw(mut data: [f32], off: u64, stride: u64, n: u64) {
     }
 }
 
+@overflow(wrap)
 priv fn dct_1d_libjxl(mut data: [f32], off: u64, stride: u64, n: u64) {
     dct_1d_raw(mut data, off, stride, n)
     let scale: f32 = 1.0 / n.to_f32()
@@ -783,6 +795,7 @@ priv fn dct_1d_libjxl(mut data: [f32], off: u64, stride: u64, n: u64) {
     }
 }
 
+@overflow(wrap)
 priv fn reinterpreting_dct_1d(mut data: [f32], off: u64, stride: u64, n: u64) {
     dct_1d_libjxl(mut data, off, stride, n)
     for i in 0..n {
@@ -796,6 +809,7 @@ priv fn reinterpreting_dct_1d(mut data: [f32], off: u64, stride: u64, n: u64) {
 // Computes the 2D reinterpreting DCT of an `h` x `w` block in `data`, matching libjxl
 // `ComputeScaledDCT` ordering, and writes the low frequency coefficients into `output`
 // at stride max(h, w) * 8.
+@overflow(wrap)
 priv fn reinterpreting_dct2d(mut data: [f32], mut output: [f32], h: u64, w: u64) {
     if h == 1 || w == 1 {
         reinterpreting_dct_1d(mut data, 0, 1, h * w)
@@ -996,6 +1010,7 @@ priv const AFV4X4BASIS: [f32; 256] = [
 
 // ===== transform_to_pixels (transform.rs) =====
 
+@overflow(wrap)
 priv fn idct2_top_block(s: u64, block_in: [f32], mut block_out: [f32]) {
     let num_2x2: u64 = s / 2
     for y in 0..num_2x2 {
@@ -1016,6 +1031,7 @@ priv fn idct2_top_block(s: u64, block_in: [f32], mut block_out: [f32]) {
     }
 }
 
+@overflow(wrap)
 priv fn avfidct4x4(coeffs: [f32], mut pixels: [f32]) {
     for i in 0..16 {
         let pixel: f32 = 0.0
@@ -1026,6 +1042,7 @@ priv fn avfidct4x4(coeffs: [f32], mut pixels: [f32]) {
     }
 }
 
+@overflow(wrap)
 priv fn afv_transform_to_pixels(afv_kind: u64, coefficients: [f32], mut pixels: [f32]) {
     let afv_x: u64 = afv_kind & 1
     let afv_y: u64 = afv_kind / 2
@@ -1092,6 +1109,7 @@ priv fn afv_transform_to_pixels(afv_kind: u64, coefficients: [f32], mut pixels: 
 }
 
 // bandage-ignore-next-line high-complexity -- one match arm per HfTransformType (mirrors jxl_transforms)
+@overflow(wrap)
 pub fn transform_to_pixels(transform_type: HfTransformType, mut lf: [f32], mut transform_buffer: [f32]) -> () {
     match transform_type {
         .Dct => {

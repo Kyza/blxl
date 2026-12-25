@@ -21,13 +21,14 @@ pub struct PassDecodeData {
 
 // ── Small helpers ─────────────────────────────────────────────────────────────────────────────
 
-@overflow(wrap)
 @inline(always)
+@overflow(wrap)
 pub fn shrc(x: u64, s: u64) -> u64 {
     if x == 0 { 0 } else { ((x - 1) >> s) + 1 }
 }
 
 @inline(always)
+@overflow(wrap)
 pub fn predict_num_nonzeros(nzeros_row: [u8; 32], bx: u64, by: u64) -> u64 {
     if bx == 0 {
         if by == 0 { 32 } else { nzeros_row[0].to_u64() }
@@ -39,6 +40,7 @@ pub fn predict_num_nonzeros(nzeros_row: [u8; 32], bx: u64, by: u64) -> u64 {
 }
 
 @inline(always)
+@overflow(wrap)
 pub fn adjust_quant_bias(quant_i: i32, bias_c: f32, bias_num: f32) -> f32 {
     let quant: f32 = quant_i.to_f32()
     if abs_i32(quant_i) < 2 {
@@ -51,8 +53,8 @@ pub fn adjust_quant_bias(quant_i: i32, bias_c: f32, bias_num: f32) -> f32 {
 // ── Coefficient decoding ──────────────────────────────────────────────────────────────────────
 
 /// Applies one decoded nonzero coefficient and returns the updated `(nz_left, nz_context)`.
-@overflow(wrap)
 @inline(always)
+@overflow(wrap)
 priv fn apply_coeff(mut current_coeffs: [i32], permutation: [u32], k: u64, coeff: i32, nz_left_in: u64, log_num_blocks: u64, histo_offset: u64) -> (u64, u64) {
     let coeff_index: u64 = permutation[k].to_u64()
     current_coeffs[coeff_index] = current_coeffs[coeff_index].wrapping_add(coeff)
@@ -139,8 +141,8 @@ pub fn decode_channel_coeffs(mut current_coeffs: [i32], permutation: [u32], num_
 // ── Dequantization ────────────────────────────────────────────────────────────────────────────
 
 /// Dequantizes one channel of a block into `block_c`.
-@overflow(wrap)
 @inline(always)
+@overflow(wrap)
 pub fn dequant_channel(scaled_dequant: f32, dequant_matrix: [f32], bias_c: f32, bias_num: f32, qblock_c: [i32], has_cfl: bool, cfl_mul: f32, block_y: [f32], mut block_c: [f32]) {
     let n: u64 = dequant_matrix.len()
     let sdv = std.simd.f32x8.splat(scaled_dequant)
@@ -255,8 +257,8 @@ priv fn copy_pixels_row(mut pixels: Vec<ImageF32>, c: u64, src: [f32], width: u6
 }
 
 /// Which colour channels are active at block `(bx, by)` for the given chroma shifts.
-@overflow(wrap)
 @inline(always)
+@overflow(wrap)
 priv fn channel_active(sbx: [u64; 3], sby: [u64; 3], hshift: [u64; 3], vshift: [u64; 3], bx: u64, by: u64) -> [bool; 3] {
     [
         (sbx[0] << hshift[0].to_u32()) == bx && (sby[0] << vshift[0].to_u32()) == by,
@@ -460,6 +462,7 @@ pub struct VardctGroupStaging {
 /// Fills the coefficient-order permutation for every (shape, channel) actually used by
 /// `transform_map`, so group decoding only reads `pass_data` (safe to share across workers)
 /// without allocating orders the frame never uses.
+@overflow(wrap)
 pub fn fill_used_coeff_orders(mut pass_data: Vec<PassDecodeData>, transform_map: ImageI32) {
     for by in 0..transform_map.height {
         for bx in 0..transform_map.width {
@@ -481,6 +484,7 @@ pub fn fill_used_coeff_orders(mut pass_data: Vec<PassDecodeData>, transform_map:
 
 /// Builds a group's staging planes (sized to the group's pixel rectangle, clipped to the frame)
 /// and the origin offset to subtract from absolute block coordinates.
+@overflow(wrap)
 pub fn vardct_group_staging(fh: FrameHeader, group: u64) -> ([u64; 3], [u64; 3], Vec<ImageF32>) {
     let r: Rect = fh.block_group_rect(group)
     let (cw, ch) = fh.size()
@@ -508,6 +512,7 @@ pub fn vardct_group_staging(fh: FrameHeader, group: u64) -> ([u64; 3], [u64; 3],
 }
 
 /// Decodes one VarDCT HF group into its own staging planes so groups can run in parallel.
+@overflow(wrap)
 pub fn decode_vardct_group_staged(group: u64, data: [u8], spans: Vec<SectionSpan>, num_lf_groups: u64, num_groups: u64, fh: FrameHeader, quant_params: QuantizerParams, color_correlation: ColorCorrelationParams, bctx: BlockContextMap, hf_meta: HfMetadata, lf_image: Vec<ImageF32>, dequant_matrices: DequantMatrices, pass_data: Vec<PassDecodeData>, num_histograms: u64, quant_biases: [f32; 4]) -> VardctGroupStaging {
     let pass_bits: Vec<BitReader> = Vec.with_capacity(fh.passes.num_passes.to_u64())
     for p in 0..fh.passes.num_passes.to_u64() {

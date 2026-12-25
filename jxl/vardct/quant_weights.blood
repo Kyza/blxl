@@ -15,6 +15,7 @@ priv const QW_LOG2F_P: [f32; 3] = [-1.8503833400518310e-6, 1.4287160470083755, 7
 priv const QW_LOG2F_Q: [f32; 3] = [9.9032814277590719e-1, 1.0096718572241148, 1.7409343003366853e-1]
 
 // libjxl `FastLog2f`/`FastPow2f` (lib/jxl/base/fast_math-inl.h), FMA order.
+@overflow(wrap)
 priv fn qw_fast_log2f(x: f32) -> f32 {
     let x_bits: i32 = x.to_bits().to_i32()
     let exp_bits: i32 = x_bits.wrapping_sub(0x3f2aaaab)
@@ -26,6 +27,7 @@ priv fn qw_fast_log2f(x: f32) -> f32 {
     (yp0 / yq0) + exp_shifted.to_f32()
 }
 
+@overflow(wrap)
 priv fn qw_fast_pow2f(x: f32) -> f32 {
     let x_floor: f32 = x.floor()
     let exp: f32 = std.f32.from_bits((x_floor.to_i32().wrapping_add(127)).to_u32() << 23)
@@ -79,6 +81,7 @@ priv struct DctQuantWeightParams {
     num_bands: u64,
 }
 
+@overflow(wrap)
 priv fn make_dct_params(p0: [f32], p1: [f32], p2: [f32]) -> DctQuantWeightParams {
     let params: [[f32; 17]; 3] = [[0.0; 17]; 3]
     for i in 0..p0.len() { params[0][i] = p0[i] }
@@ -87,6 +90,7 @@ priv fn make_dct_params(p0: [f32], p1: [f32], p2: [f32]) -> DctQuantWeightParams
     DctQuantWeightParams { params, num_bands: p0.len() }
 }
 
+@overflow(wrap)
 priv fn decode_dct_weight_params(mut br: BitReader) -> DctQuantWeightParams fails { Error } {
     let num_bands: u64 = br.read(4)? + 1
     let params: [[f32; 17]; 3] = [[0.0; 17]; 3]
@@ -115,6 +119,7 @@ priv enum QuantEncoding {
     Raw { qtable: Vec<i32>, qtable_den: f32 },
 }
 
+@overflow(wrap)
 priv fn decode_quant_encoding(
     required_size_x: u64,
     required_size_y: u64,
@@ -444,6 +449,7 @@ priv fn mult(v: f32) -> f32 {
     }
 }
 
+@overflow(wrap)
 priv fn interpolate_vec(scaled_pos: f32, array: [f32]) -> f32 {
     let idx: u64 = scaled_pos.to_u64()
     let frac: f32 = scaled_pos - idx.to_f32()
@@ -452,6 +458,7 @@ priv fn interpolate_vec(scaled_pos: f32, array: [f32]) -> f32 {
     a * qw_fast_powf(b / a, frac)
 }
 
+@overflow(wrap)
 priv fn interpolate(pos: f32, max: f32, array: [f32]) -> f32 {
     let scaled_pos: f32 = pos * (array.len() - 1).to_f32() / max
     let idx: u64 = scaled_pos.to_u64()
@@ -499,10 +506,36 @@ priv fn get_quant_weights(rows: u64, cols: u64, distance_bands: DctQuantWeightPa
 }
 
 @overflow(wrap)
+@inline(always)
+priv fn qw_at(a: [f32], idx: u64) -> f32 {
+    if idx < a.len() { a[idx] } else { 0.0 }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn qw_set(mut a: Vec<f32>, idx: u64, v: f32) {
+    if idx < a.len() { a[idx] = v }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn qw_div(mut a: Vec<f32>, idx: u64, d: f32) {
+    if idx < a.len() {
+        let old: f32 = a[idx]
+        a[idx] = old / d
+    }
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn qi_at(a: [i32], idx: u64) -> i32 {
+    if idx < a.len() { a[idx] } else { 0 }
+}
 priv fn compute_table(encoding: QuantEncoding, table_idx: u64) -> Vec<f32> fails { Error } {
     let wrows: u64 = 8 * QUANT_REQUIRED_SIZE_X[table_idx]
     let wcols: u64 = 8 * QUANT_REQUIRED_SIZE_Y[table_idx]
     let num: u64 = wrows * wcols
+    if table_idx >= QUANT_REQUIRED_SIZE_X.len() || table_idx >= QUANT_REQUIRED_SIZE_Y.len() { fail Error.InvalidQuantEncoding }
     let weights: Vec<f32> = Vec.filled(3 * num, 0.0)
 
     match encoding {
@@ -513,40 +546,40 @@ priv fn compute_table(encoding: QuantEncoding, table_idx: u64) -> Vec<f32> fails
         .Identity { xyb_weights } => {
             for c in 0..3 {
                 for i in 0..64 {
-                    weights[64 * c + i] = xyb_weights[c][0]
+                    qw_set(mut weights, 64 * c + i, xyb_weights[c][0])
                 }
-                weights[64 * c + 1] = xyb_weights[c][1]
-                weights[64 * c + 8] = xyb_weights[c][1]
-                weights[64 * c + 9] = xyb_weights[c][2]
+                qw_set(mut weights, 64 * c + 1, xyb_weights[c][1])
+                qw_set(mut weights, 64 * c + 8, xyb_weights[c][1])
+                qw_set(mut weights, 64 * c + 9, xyb_weights[c][2])
             }
         },
         .Dct2 { xyb_weights } => {
             for c in 0..3 {
                 let start: u64 = c * 64
-                weights[start] = 2989.0 // 0xBAD as f32
-                weights[start + 1] = xyb_weights[c][0]
-                weights[start + 8] = xyb_weights[c][0]
-                weights[start + 9] = xyb_weights[c][1]
+                qw_set(mut weights, start, 2989.0) // 0xBAD as f32
+                qw_set(mut weights, start + 1, xyb_weights[c][0])
+                qw_set(mut weights, start + 8, xyb_weights[c][0])
+                qw_set(mut weights, start + 9, xyb_weights[c][1])
                 for y in 0..2 {
                     for x in 0..2 {
-                        weights[start + y * 8 + x + 2] = xyb_weights[c][2]
-                        weights[start + (y + 2) * 8 + x] = xyb_weights[c][2]
+                        qw_set(mut weights, start + y * 8 + x + 2, xyb_weights[c][2])
+                        qw_set(mut weights, start + (y + 2) * 8 + x, xyb_weights[c][2])
                     }
                 }
                 for y in 0..2 {
                     for x in 0..2 {
-                        weights[start + (y + 2) * 8 + x + 2] = xyb_weights[c][3]
+                        qw_set(mut weights, start + (y + 2) * 8 + x + 2, xyb_weights[c][3])
                     }
                 }
                 for y in 0..4 {
                     for x in 0..4 {
-                        weights[start + y * 8 + x + 4] = xyb_weights[c][4]
-                        weights[start + (y + 4) * 8 + x] = xyb_weights[c][4]
+                        qw_set(mut weights, start + y * 8 + x + 4, xyb_weights[c][4])
+                        qw_set(mut weights, start + (y + 4) * 8 + x, xyb_weights[c][4])
                     }
                 }
                 for y in 0..4 {
                     for x in 0..4 {
-                        weights[start + (y + 4) * 8 + x + 4] = xyb_weights[c][5]
+                        qw_set(mut weights, start + (y + 4) * 8 + x + 4, xyb_weights[c][5])
                     }
                 }
             }
@@ -557,12 +590,12 @@ priv fn compute_table(encoding: QuantEncoding, table_idx: u64) -> Vec<f32> fails
             for c in 0..3 {
                 for y in 0..BLOCK_DIM {
                     for x in 0..BLOCK_DIM {
-                        weights[c * num + y * BLOCK_DIM + x] = weights4x4[c * 16 + (y / 2) * 4 + (x / 2)]
+                        qw_set(mut weights, c * num + y * BLOCK_DIM + x, qw_at(weights4x4.view_of(), c * 16 + (y / 2) * 4 + (x / 2)))
                     }
                 }
-                weights[c * num + 1] /= xyb_mul[c][0]
-                weights[c * num + BLOCK_DIM] /= xyb_mul[c][0]
-                weights[c * num + BLOCK_DIM + 1] /= xyb_mul[c][1]
+                qw_div(mut weights, c * num + 1, xyb_mul[c][0])
+                qw_div(mut weights, c * num + BLOCK_DIM, xyb_mul[c][0])
+                qw_div(mut weights, c * num + BLOCK_DIM + 1, xyb_mul[c][1])
             }
         },
         .Dct4x8 { params, xyb_mul } => {
@@ -571,10 +604,10 @@ priv fn compute_table(encoding: QuantEncoding, table_idx: u64) -> Vec<f32> fails
             for c in 0..3 {
                 for y in 0..BLOCK_DIM {
                     for x in 0..BLOCK_DIM {
-                        weights[c * num + y * BLOCK_DIM + x] = weights4x8[c * 32 + (y / 2) * 8 + x]
+                        qw_set(mut weights, c * num + y * BLOCK_DIM + x, qw_at(weights4x8.view_of(), c * 32 + (y / 2) * 8 + x))
                     }
                 }
-                weights[c * num + BLOCK_DIM] /= xyb_mul[c]
+                qw_div(mut weights, c * num + BLOCK_DIM, xyb_mul[c])
             }
         },
         .Dct { params } => {
@@ -585,7 +618,7 @@ priv fn compute_table(encoding: QuantEncoding, table_idx: u64) -> Vec<f32> fails
                 fail Error.InvalidQuantEncoding
             }
             for i in 0..(3 * num) {
-                weights[i] = 1.0 / (qtable_den * qtable[i].to_f32())
+                qw_set(mut weights, i, 1.0 / (qtable_den * qi_at(qtable.view_of(), i).to_f32()))
             }
         },
         .Afv { params4x8, params4x4, weights: afv_weights } => {
@@ -615,12 +648,12 @@ priv fn compute_table(encoding: QuantEncoding, table_idx: u64) -> Vec<f32> fails
                 }
 
                 let start: u64 = c * 64
-                weights[start] = 1.0
-                weights[start + 1 * 8 + 0] = afv_weights[c][0]
-                weights[start + 0 * 8 + 1] = afv_weights[c][1]
-                weights[start + 2 * 8 + 0] = afv_weights[c][2]
-                weights[start + 0 * 8 + 2] = afv_weights[c][3]
-                weights[start + 2 * 8 + 2] = afv_weights[c][4]
+                qw_set(mut weights, start, 1.0)
+                qw_set(mut weights, start + 1 * 8 + 0, afv_weights[c][0])
+                qw_set(mut weights, start + 0 * 8 + 1, afv_weights[c][1])
+                qw_set(mut weights, start + 2 * 8 + 0, afv_weights[c][2])
+                qw_set(mut weights, start + 0 * 8 + 2, afv_weights[c][3])
+                qw_set(mut weights, start + 2 * 8 + 2, afv_weights[c][4])
 
                 for y in 0..4 {
                     for x in 0..4 {
@@ -628,7 +661,7 @@ priv fn compute_table(encoding: QuantEncoding, table_idx: u64) -> Vec<f32> fails
                             continue
                         }
                         let val: f32 = interpolate(freqs[y * 4 + x] - lo, hi, bands)
-                        weights[start + (2 * y) * 8 + 2 * x] = val
+                        qw_set(mut weights, start + (2 * y) * 8 + 2 * x, val)
                     }
                 }
 
@@ -637,8 +670,8 @@ priv fn compute_table(encoding: QuantEncoding, table_idx: u64) -> Vec<f32> fails
                         if x == 0 && y == 0 {
                             continue
                         }
-                        weights[c * num + (2 * y + 1) * BLOCK_DIM + x] =
-                            weights4x8[c * 32 + y * 8 + x]
+                        qw_set(mut weights, c * num + (2 * y + 1) * BLOCK_DIM + x,
+                            qw_at(weights4x8.view_of(), c * 32 + y * 8 + x))
                     }
                 }
 
@@ -647,8 +680,8 @@ priv fn compute_table(encoding: QuantEncoding, table_idx: u64) -> Vec<f32> fails
                         if x == 0 && y == 0 {
                             continue
                         }
-                        weights[c * num + (2 * y) * BLOCK_DIM + 2 * x + 1] =
-                            weights4x4[c * 16 + y * 4 + x]
+                        qw_set(mut weights, c * num + (2 * y) * BLOCK_DIM + 2 * x + 1,
+                            qw_at(weights4x4.view_of(), c * 16 + y * 4 + x))
                     }
                 }
             }
@@ -688,6 +721,7 @@ pub struct DequantMatrices {
     pub raw_qtable_den: f32 = 0.0,
 }
 
+@overflow(wrap)
 pub fn DequantMatrices.matrix(m: DequantMatrices, quant_kind: HfTransformType, c: u64) -> [f32] {
     let qt_idx: u64 = quant_table_index_for_strategy(quant_kind)
     let table: [f32] = m.tables[qt_idx]
@@ -698,6 +732,7 @@ pub fn DequantMatrices.matrix(m: DequantMatrices, quant_kind: HfTransformType, c
 
 /// Bit `i` set when table `i` is used by `transform_map`; unused tables are skipped by
 /// `DequantMatrices.decode` (table 15 alone is 256x256x3 interpolated weights).
+@overflow(wrap)
 pub fn quant_table_mask_for_transform_map(transform_map: ImageI32) -> u32 {
     let mask: u32 = 0
     for by in 0..transform_map.height {
@@ -711,6 +746,7 @@ pub fn quant_table_mask_for_transform_map(transform_map: ImageI32) -> u32 {
     mask
 }
 
+@overflow(wrap)
 pub fn DequantMatrices.decode(
     frame_header: FrameHeader,
     quant_params: QuantizerParams,
