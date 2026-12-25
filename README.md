@@ -61,6 +61,9 @@ In progress / next (see `docs/CHECKLIST.md` for the full deliverable list):
   [libjxl/bench](https://github.com/libjxl/bench).
 - Full VarDCT lossy `cjxl` encoder and `cjxl` option semantics, container metadata boxes,
   remaining `djxl` flags, remaining corpus decode differences and decoder performance gaps.
+  Blood 0.0.22 has no per-architecture conditional compilation (`@cfg`/`target_arch`), so the
+  x86-AVX2 libjxl reciprocal parity shim is compiled into every target, including wasm32,
+  until Blood supports target conditions.
 
 ## Repository layout
 

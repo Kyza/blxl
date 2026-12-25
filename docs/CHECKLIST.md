@@ -641,6 +641,21 @@ with `BLOOD_THREADS=1`, perf 7.3.7-1, `perf_event_paranoid=2` → `--all-user --
 - Blood 0.0.22 provides both `std.tasks` (`par_for_chunks_mut`, `par_map`, `par_map_dynamic`) and
   `std.simd.*` (`load_slice`/`store_slice`, `f32x8`, `i32x8`, …).
 
+### Platform / per-architecture compiling (tracked)
+
+- [ ] Track Blood per-architecture conditional compilation support. Blood 0.0.22 has no
+      `@cfg`/`target_arch` in the language or package manifest, so target-specific code compiles
+      into every target (wasm32, x86_64, arm64, ...).
+- [x] Current consequence: `jxl/vardct/approx_rcp.blood` implements x86 AVX2
+      `_mm256_rcp_ps` in pure Blood to match libjxl `AdjustQuantBias` on this machine; it is
+      compiled into `codec.wasm` too. Other libjxl targets use scalar exact `1.0f / x`, AVX-512
+      `_mm512_rcp14_ps`, or NEON `vrecpe` (`/usr/include/hwy/ops/`). The 2,048-entry table is
+      35,729 B of source and 8,192 B in `bin/codec.wasm` (1,481,419 B total); it is being
+      replaced with the verified closed-form integer equivalent.
+- [ ] When Blood gains target conditions/features, gate the libjxl-AVX2 reciprocal shim to
+      x86_64 AVX2 native builds and exclude it from wasm32 and other architectures, or switch
+      the parity reference to a scalar/exact libjxl build.
+
 ### Encode benchmark
 
 `./bin/bench --encode FILE --cjxl cjxl`, hyperfine 10 runs, 3 warmup, `-d 0` modular lossless;
