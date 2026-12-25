@@ -24,10 +24,10 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-screenshot compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-25, trunk `12eda77`; middle djxl/cjxl parity bundles merged and gate-clean):
+Last measured state (2026-12-25, trunk `a3c5add`; middle djxl/cjxl parity bundles + wasm encode parity merged and gate-clean):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=587 executed=587 passed=587 failed=0 skipped=0 refused=0`
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=592 executed=592 passed=592 failed=0 skipped=0 refused=0`
 - `bandage` → `no findings in 165 files` (`0.7% duplicated, 27 suppressed`); `bandage complexity` → `no findings in 165 files` (`7 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
@@ -587,14 +587,19 @@ than `jxl_cli`'s.
         `PNM: reached end before signed.` followed by `Error reading PFM input file.`, exit 1.
 - [ ] Follow-ups from the low-hanging batch: `ResetExifOrientation` in `djxl` Exif output
       (libjxl `dec/jxl.cc:635-650`) is not implemented (offset strip/validation/warnings are);
-      `jxl_wasm` `blxl_decode_args` parses `--norender_spotcolors` but still passes the default
-      `render_spotcolors=true`; float outputs (`.npy`/`.pfm`) intentionally skip the
-      alpha-blend clamp to preserve float parity.
-- [ ] `jxl_wasm` encoder parity: `blxl_encode_args` still always calls the modular lossless
-      encoder, so `-d > 0` in the browser converter remains lossless; route it to VarDCT when
-      `distance > 0` and `modular != 1` (same rule as `blxl/cjxl.blood`) and wire
-      `--norender_spotcolors` in `blxl_decode_args`. The updated site copy explicitly
-      distinguishes the browser converter from the native VarDCT CLI until this is fixed.
+      float outputs (`.npy`/`.pfm`) intentionally skip the alpha-blend clamp to preserve
+      float parity.
+- [x] `jxl_wasm` encoder/decoder parity — merged at `a3c5add` (branch `b660460` /
+      `sa-0-8b8a2bb9`): `blxl_encode_args` routes `-d > 0` and `modular != 1` to
+      `jxl.encode_vardct_srgb` (same as native `blxl/cjxl.blood`), expands grayscale to RGB,
+      rejects RGBA VarDCT with status 3 and the native error message, applies `--effort`,
+      `--container=1`, `--modular=1` and `--num_threads`, and `blxl_decode_args` passes
+      `render_spotcolors`. Parent verified on `bin/codec.wasm` (1,892,365 B): Node check
+      `lossless encode status 0 len 293`, `lossless roundtrip exact: OK`, `lossy encode
+      status 0 len 1007`, `lossy differs from source pixels: 2106 (expected > 0)`,
+      `default encode matches -d 1: true`, RGBA `-d 1` → status 3 with exact error, RGBA
+      `-d 0` → 126 B, spot default/norender both `600 400 6`, `spot pixel buffers differ
+      count: 609653`.
 - [ ] Follow-ups from the VarDCT encoder: alpha input is rejected on VarDCT (use `-d 0` or
       `--modular=1`); `--effort` only varies quant field and EPF iterations (adaptive quant,
       CfL, AC strategy search and resampling are not implemented); grayscale input is expanded
