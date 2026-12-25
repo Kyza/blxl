@@ -334,25 +334,44 @@ Blood's own services (`FsRival`, `EnvRival`, `ProcessRival`, `StdioRival`, `Cloc
 Blood 0.0.22, and runs only on the native engine (not `--engine vm`/`--fuzz`).
 Reference clone and docs: `~/Projects/.reference/crip` (`README.md`, `examples/checkout`,
 `examples/orders`, `tests/`). Dependency line for `test_deps`:
-`Dep { name: "crip", source: .Git { url: "https://github.com/drj613/crip.git", tag: "v0.6.0" } }`
-(`blood pkg add github:drj613/crip@v0.6.0 --test` then `blood pkg lock`).
+`Dep { name: "crip", source: .Git { url: "https://github.com/drj613/crip.git", tag: "v0.6.0" }, caps: [.Fs] }`
+(`blood pkg add github:drj613/crip@v0.6.0 --test` then `blood pkg lock`; `caps: [.Fs]` is required
+because crip's `FsRival` calls `std.sys.Fs` internally).
 
-- [ ] Add crip as a test dependency in the workspace (`test_deps` + pinned entry in
-      `package.lock`, commit `ef666030ebbe4524acfe01cb148c046081204cb0` for v0.6.0)
-- [ ] jxl: crip fault-injection tests around Fs/service boundaries
-      (e.g. `jxl/api/crip_tests.blood`: `FsRival` over `std.sys.MemFs` reading a bundled fixture,
-      graceful errors, no traps)
-- [ ] blxl: crip fault-injection tests for the CLI (`decode_command`, `djxl_run`, `cjxl_run`)
-      over Fs/Env/Stdio rivals
-- [ ] jxl_tools: crip fault-injection tests for corpus fetch/verify/status over Fs/Env/Process/
-      Stdio rivals with a fake Process layer
-- [ ] bench: crip fault-injection tests for file/process/env helpers over
-      Fs/Env/Stdio/Process rivals
-- [ ] site: crip fault-injection tests for the site generator over an Fs rival
+- [x] Add crip as a test dependency in the workspace (`test_deps` + pinned entry in
+      `package.lock`, commit `ef666030ebbe4524acfe01cb148c046081204cb0` for v0.6.0) — added to
+      jxl, blxl, tools (`jxl_tools`), bench and site, locked as `test_only: true`, `caps: [.Fs]`
+- [x] jxl: crip fault-injection tests around Fs/service boundaries —
+      `jxl/api/crip_tests.blood` (3 tests): `@derive(Copy, crip.FsRival) priv struct Foe {}`,
+      `std.sys.MemFs`, 159-byte `gradient_lossless.jxl` fixture, `Tasks.Deterministic`; attacks
+      the read for `decode_codestream` and `decode_codestream_f32`, plus a missing path; asserts
+      no trap and never wrong pixels/shape
+- [x] blxl: crip fault-injection tests for the CLI (`decode_command`, `djxl_run`, `cjxl_run`) —
+      `blxl/blxl_crip_tests.blood` (4 tests): Fs/Stdio/Env/Process rivals over MemFs +
+      `Stdio.Capture` + `Env.Test`; successful output must be byte-exact, failures non-zero
+- [x] jxl_tools: crip fault-injection tests for corpus fetch/verify/status —
+      `tools/tools_crip_tests.blood` (7 tests): Fs/Process/Env/Stdio rivals + fake `Programs`
+      Process layer implementing `curl -o` and `tar -xzf -C`; covers `load_corpus_manifest`,
+      `corpus_verify`, `corpus_status`, `corpus_fetch`, `resolve_corpus_cache`, `corpus_command`
+- [x] bench: crip fault-injection tests for file/process/env helpers —
+      `bench/bench_crip_tests.blood` (8 tests): Fs/Process/Env/Stdio rivals + fake hyperfine
+      Process layer; covers `file_size`, `read_image_size`, `collect_jxl_files`, `is_directory`,
+      `benchmark_temp_dir`, `hyperfine_version`, `run_hyperfine_json`, `run_rows_hyperfine`.
+      crip found a real bug: `benchmark_temp_dir` returned `""` when `TMPDIR=""`; fixed to fall
+      back to `/tmp`
+- [x] site: crip fault-injection tests for the site generator —
+      `site/site_crip_tests.blood` (4 tests): Fs/Env/Stdio rivals over MemFs; covers `read_text`,
+      `write_text`, `find_pkg_dir`, `site.main` missing-source failure; registered in the site
+      tests batch
 - [ ] Every new test suite added by the tiny encoder / jxltran / bench / checklist work uses
       crip where it exercises services
-- [ ] All crip tests pass under `BLOOD_NO_VERDICT_CACHE=1 blood test` (paste counts), with
-      `blood check`, `bandage` and `blood lint` green
+- [x] All crip tests pass under `BLOOD_NO_VERDICT_CACHE=1 blood test` (paste counts), with
+      `blood check`, `bandage` and `blood lint` green — at `01304af`:
+      `ok listed=0 picked=376 executed=376 passed=376 failed=0 skipped=0 refused=0`
+      (350 before + 26 crip tests: jxl 3, blxl 4, jxl_tools 7, bench 8, site 4); `blood check`
+      → `ok: check`; `bandage` → `no findings in 110 files`, `1.7% duplicated, 24 suppressed`;
+      `blood lint jxl blxl djxl cjxl tools jxl_wasm site bench` → `ok: 0 lint findings`.
+      `jxl_wasm` needs no crip tests: it has no `std.sys` service boundaries (`test_caps: []`)
 
 crip usage rules for this repo: `provide { crip.Plot.Live } { crip.assault("name", .{ ... }) {
 provide { <fakes>, <rivals> } { ...work...; crip.Plot.truce(); <check rules> } }
