@@ -722,10 +722,14 @@ than `jxl_cli`'s.
         `ca7173c3ed6d31d04e4350175c9627d764cf9fc3e6fe259f8383287f174a13d3`.
       - G29 malformed PFM diagnostics: both print `PNM: expected signed number.` /
         `PNM: reached end before signed.` followed by `Error reading PFM input file.`, exit 1.
-- [ ] Follow-ups from the low-hanging batch: `ResetExifOrientation` in `djxl` Exif output
-      (libjxl `dec/jxl.cc:635-650`) is not implemented (offset strip/validation/warnings are);
-      float outputs (`.npy`/`.pfm`) intentionally skip the alpha-blend clamp to preserve
-      float parity.
+- [x] Follow-ups from the low-hanging batch: `ResetExifOrientation` in `djxl` Exif output
+      (libjxl `dec/jxl.cc:635-650`) — FIXED in `f9d6929` (branch commit `ead6356` /
+      `sa-1-a79180f4`): `blxl.reset_exif_orientation` ports `lib/extras/exif.cc`; called right
+      after `strip_exif_offset` in `djxl_run`; parent-verified against `/usr/sbin/djxl`
+      (`--output_format=exif`) with byte-identical output for LE orientation-6
+      (`49492a0008000000010012010300010000000100000000000000`) and BE orientation-8
+      (`4d4d002a00000008000101120003000000010001000000000000`), both 26 bytes. Float outputs
+      (`.npy`/`.pfm`) intentionally skip the alpha-blend clamp to preserve float parity.
 - [x] Showcase site copy refresh — merged at `ce4cc27` (branch `300fbba` / `sa-0-81d2f348`):
       `site/site.js`, `site/site_tests.blood` and `docs/SITE_SPEC.md` updated for the middle
       bundles and wasm VarDCT. Parent CDP verification on rebuilt `site/dist`: `picked=592`
@@ -891,6 +895,29 @@ than `jxl_cli`'s.
       differ=0`. Full child measurements over all 4 images (including default threads, `tirr_photo`,
       wasm pre-parity/baseline/optimized) are in the branch report; remaining wasm gap is ~13–24%
       vs pre-parity on gq/zt/hp because parity-required FMA lowers to software `fmaf` on wasm.
+- [x] Second decode performance/memory pass — merged at `f9d6929` (branch commit `f33a5f8` /
+      `sa-0-1b6ee7a9`, `perf: second decode pass: 8x IDCT, RGB interleave, streamed 8-bit XYB,
+      patch plane moves`). Changes under `jxl/`: eight-column recursive 1D IDCT with `f32x8`
+      lanes for 64/128/256 blocks reusing `idct_32_x8` (`jxl/vardct/transforms.blood`);
+      vectorized identity-orientation RGB/RGBA interleaving and zero-clone patch plane moves
+      (`jxl/render/frame_render.blood`; allocation traffic on `tirr_photo.jxl` 3787.7 → 3063.1
+      MiB); streamed 8-bit XYB decode (`decode_codestream_u8_streamed`) avoiding the full
+      interleaved f32 image, shared `read_embedded_icc`/`output_icc_profiles`/`skip_preview_frame`/
+      `decode_codestream_f32_from_start`, parallel streamed row conversion clamped to image height
+      (`jxl/api/decoder.blood`); new `jxl/render/frame_render_tests.blood` and a streamed-8-bit
+      parity test in `jxl/api/decoder_tests.blood`. Parent-verified (`hyperfine --warmup 1 --runs 5`,
+      baseline pre-merge build vs merged): `.npy` single-thread `has_permutation` 101.4 → 85.0 ms
+      (-16.2%), `green_queen_vardct_e3` 16.2 → 15.6 ms (-3.5%), `tirr_photo` 2460.5 → 1949.3 ms
+      (-20.8%), `zoltan` 57.8 → 57.6 ms (-0.3%); max threads `has_permutation` 58.3 → 55.6 ms
+      (-4.6%), `green_queen` 13.3 → 11.4 ms (-13.8%), `tirr_photo` 1450.2 → 1055.2 ms (-27.2%),
+      `zoltan` 34.1 → 33.9 ms (-0.4%); all `.npy` sha256 equal. 8-bit `blxl decode ... .ppm`
+      single-thread: `has_permutation` 25.3 → 20.4 ms (-19.3%) / 103.9 → 84.9 MiB peak RSS
+      (-18.3%), `zoltan` 14.4 → 12.7 ms (-12.0%) / 53.7 → 46.2 MiB (-13.9%), PPM sha256 equal.
+      Parent-verified corpus survey: `total=120 decoded=120 ref_failed=0 compared=120
+      shape_mismatch=0 within_6.1e-5=120 differ=0`. Merged gates at `f9d6929` (with the Exif
+      branch): `blood check` ok; `blood test` `picked=641 executed=641 passed=641 failed=0`;
+      `bandage` `no findings in 170 files` / `1.5% duplicated, 37 suppressed`; `bandage complexity`
+      `no findings in 170 files` / `7 suppressed`; lint 0 findings.
 
 ### SIMD / speed diagnosis (saved per kyza's request)
 
