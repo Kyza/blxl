@@ -2,10 +2,13 @@
 // `jxl_wasm`) off the browser UI thread. The main thread (`site.js`) posts one job at a time
 // and awaits the reply. See docs/SITE_SPEC.md sections 5.1-5.3 and 6.7.
 //
-// Request:   { id, fileName, bytes }   bytes is the raw file ArrayBuffer (transferred)
+// Request:   { id, op: 'decode'|'encode', fileName, bytes, args }  bytes transferred
 // decode ok: { id, ok: true, kind: 1, width, height, channels, samples, elapsedMs }
 // encode ok: { id, ok: true, kind: 2, width, height, channels, decodedWidth, decodedHeight, decodedChannels, output, decoded, elapsedMs }
-// error:      { id, ok: false, kind: 0, error }
+// error:      { id, ok: false, kind: 0, error, cliError? }   cliError = status-3 CLI parser message
+//
+// Every encode/decode goes through `blxl_encode_args` / `blxl_decode_args` with the UTF-8 CLI
+// argument string (`args`, empty string = CLI defaults).
 //
 // elapsedMs is measured only around the wasm call that produced the result (the final call
 // when the ABI's status 2 requires a size-probe call first).
@@ -15,6 +18,9 @@ const STATUS_DECODE_FAILED = 'the decoder could not read this jpeg xl file'
 const STATUS_ENCODE_FAILED = 'the encoder could not encode this image'
 const STATUS_IMAGE_DECODE_FAILED = 'the browser could not decode this image'
 const STATUS_CODEC_LOAD_FAILED = 'the codec failed to load'
+
+const textEncoder = new TextEncoder()
+const textDecoder = new TextDecoder()
 
 let codecPromise = null
 let jobChain = Promise.resolve()
@@ -43,6 +49,11 @@ function free(ex, ptr, n) { ex.blood_free(ptr, Math.max(n, 1)) }
 function view(ex, ptr, n) { return new Uint8Array(ex.memory.buffer, ptr, n) }
 function header(ex, ptr) { return new DataView(ex.memory.buffer, ptr, 16) }
 
+function cliErrorMessage(ex, outPtr, h) {
+  const len = h.getUint32(4, true)
+  return textDecoder.decode(view(ex, outPtr + 16, len))
+}
+
 function isJxl(bytes, name) {
   if (name.toLowerCase().endsWith('.jxl')) return true
   if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0x0a) return true
@@ -52,20 +63,27 @@ function isJxl(bytes, name) {
   return false
 }
 
-function decode(ex, bytes) {
+function decode(ex, bytes, args = '') {
   const inLen = bytes.length
+  const argBytes = textEncoder.encode(args)
+  const argLen = argBytes.length
   let inPtr = 0
+  let argPtr = 0
   let outPtr = 0
   let outSize = 16
   try {
     inPtr = alloc(ex, inLen)
     view(ex, inPtr, inLen).set(bytes)
+    argPtr = alloc(ex, argLen)
+    if (argLen > 0) view(ex, argPtr, argLen).set(argBytes)
     outPtr = alloc(ex, 16)
   } catch {
+    if (inPtr) free(ex, inPtr, inLen)
+    if (argPtr) free(ex, argPtr, argLen)
     return { error: STATUS_UNKNOWN }
   }
   let t0 = performance.now()
-  let rc = ex.blxl_decode(inPtr, inLen, outPtr, outSize) >>> 0
+  let rc = ex.blxl_decode_args(inPtr, inLen, argPtr, argLen, outPtr, outSize) >>> 0
   let t1 = performance.now()
   let h = header(ex, outPtr)
   let status = h.getUint32(0, true)
@@ -73,21 +91,32 @@ function decode(ex, bytes) {
   if (rc === 0 && status === 2) {
     const w = h.getUint32(4, true)
     const ht = h.getUint32(8, true)
-    const c = h.getUint32(12, true)
+    const ch = h.getUint32(12, true)
+    // Codec size probe has width/height/channels; a status-3 CLI error probe has only
+    // the message length in field 4 (height and channels are 0).
+    const need = (w > 0 && ht > 0 && ch > 0) ? 16 + w * ht * ch : 16 + w
     free(ex, outPtr, outSize)
-    outSize = 16 + w * ht * c
+    outSize = need
     try {
       outPtr = alloc(ex, outSize)
     } catch {
       free(ex, inPtr, inLen)
+      free(ex, argPtr, argLen)
       return { error: STATUS_UNKNOWN }
     }
     t0 = performance.now()
-    rc = ex.blxl_decode(inPtr, inLen, outPtr, outSize) >>> 0
+    rc = ex.blxl_decode_args(inPtr, inLen, argPtr, argLen, outPtr, outSize) >>> 0
     t1 = performance.now()
     h = header(ex, outPtr)
     status = h.getUint32(0, true)
     elapsedMs = t1 - t0
+  }
+  if (status === 3) {
+    const message = cliErrorMessage(ex, outPtr, h)
+    free(ex, inPtr, inLen)
+    free(ex, argPtr, argLen)
+    free(ex, outPtr, outSize)
+    return { error: message, cliError: true }
   }
   const width = h.getUint32(4, true)
   const height = h.getUint32(8, true)
@@ -95,6 +124,7 @@ function decode(ex, bytes) {
   let samples = null
   if (rc !== 0) samples = view(ex, outPtr + 16, width * height * channels).slice()
   free(ex, inPtr, inLen)
+  free(ex, argPtr, argLen)
   free(ex, outPtr, outSize)
   if (rc === 0) return { error: STATUS_DECODE_FAILED }
   return { width, height, channels, samples, elapsedMs }
@@ -123,7 +153,7 @@ async function readPixels(bytes) {
   }
 }
 
-async function encode(ex, bytes) {
+async function encode(ex, bytes, args = '') {
   const image = await readPixels(bytes)
   if (image.error) return { error: image.error }
   const width = image.width
@@ -135,7 +165,10 @@ async function encode(ex, bytes) {
   }
   const count = width * height * channels
   const inSize = 12 + count
+  const argBytes = textEncoder.encode(args)
+  const argLen = argBytes.length
   let inPtr = 0
+  let argPtr = 0
   let outPtr = 0
   let outSize = 4096
   try {
@@ -153,13 +186,16 @@ async function encode(ex, bytes) {
         v[o++] = rgba[i]; v[o++] = rgba[i + 1]; v[o++] = rgba[i + 2]
       }
     }
+    argPtr = alloc(ex, argLen)
+    if (argLen > 0) view(ex, argPtr, argLen).set(argBytes)
     outPtr = alloc(ex, outSize)
   } catch {
     if (inPtr) free(ex, inPtr, inSize)
+    if (argPtr) free(ex, argPtr, argLen)
     return { error: STATUS_UNKNOWN }
   }
   let t0 = performance.now()
-  let rc = ex.blxl_encode(inPtr, inSize, outPtr, outSize) >>> 0
+  let rc = ex.blxl_encode_args(inPtr, inSize, argPtr, argLen, outPtr, outSize) >>> 0
   let t1 = performance.now()
   let h = header(ex, outPtr)
   let status = h.getUint32(0, true)
@@ -172,14 +208,22 @@ async function encode(ex, bytes) {
       outPtr = alloc(ex, outSize)
     } catch {
       free(ex, inPtr, inSize)
+      free(ex, argPtr, argLen)
       return { error: STATUS_UNKNOWN }
     }
     t0 = performance.now()
-    rc = ex.blxl_encode(inPtr, inSize, outPtr, outSize) >>> 0
+    rc = ex.blxl_encode_args(inPtr, inSize, argPtr, argLen, outPtr, outSize) >>> 0
     t1 = performance.now()
     h = header(ex, outPtr)
     status = h.getUint32(0, true)
     elapsedMs = t1 - t0
+  }
+  if (status === 3) {
+    const message = cliErrorMessage(ex, outPtr, h)
+    free(ex, inPtr, inSize)
+    free(ex, argPtr, argLen)
+    free(ex, outPtr, outSize)
+    return { error: message, cliError: true }
   }
   let output = null
   if (rc !== 0) {
@@ -187,11 +231,12 @@ async function encode(ex, bytes) {
     output = view(ex, outPtr + 16, len).slice()
   }
   free(ex, inPtr, inSize)
+  free(ex, argPtr, argLen)
   free(ex, outPtr, outSize)
   if (rc === 0) return { error: STATUS_ENCODE_FAILED }
-  // Decode the produced codestream back through the wasm decoder for the before/after
-  // revealer. This happens after timing and never changes elapsedMs.
-  const roundtrip = decode(ex, output)
+  // Decode the produced codestream back through the wasm decoder (default options) for the
+  // before/after revealer. This happens after timing and never changes elapsedMs.
+  const roundtrip = decode(ex, output, '')
   if (roundtrip.error) return { error: STATUS_ENCODE_FAILED }
   return {
     width, height, channels, output, elapsedMs,
@@ -211,11 +256,13 @@ async function handleJob(job) {
   }
   const bytes = new Uint8Array(job.bytes)
   const fileName = typeof job.fileName === 'string' ? job.fileName : ''
+  const args = typeof job.args === 'string' ? job.args : ''
+  const wantsDecode = job.op === 'decode' || (job.op !== 'encode' && isJxl(bytes, fileName))
   try {
-    if (isJxl(bytes, fileName)) {
-      const r = decode(ex, bytes)
+    if (wantsDecode) {
+      const r = decode(ex, bytes, args)
       if (r.error) {
-        self.postMessage({ id, ok: false, kind: 0, error: r.error })
+        self.postMessage({ id, ok: false, kind: 0, error: r.error, cliError: !!r.cliError })
         return
       }
       self.postMessage({
@@ -224,9 +271,9 @@ async function handleJob(job) {
         samples: r.samples.buffer, elapsedMs: r.elapsedMs,
       }, [r.samples.buffer])
     } else {
-      const r = await encode(ex, bytes)
+      const r = await encode(ex, bytes, args)
       if (r.error) {
-        self.postMessage({ id, ok: false, kind: 0, error: r.error })
+        self.postMessage({ id, ok: false, kind: 0, error: r.error, cliError: !!r.cliError })
         return
       }
       self.postMessage({

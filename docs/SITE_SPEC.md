@@ -165,7 +165,7 @@ provenance → limits → footer.
 - Stat tiles: `decoded` `120 / 120`, `within 6.1e-5` `113 / 120`,
   `conformance decoded` `38 / 38`, `conformance match` `34 / 38`.
 - Tool chips (`.hero-tools`, `.hero-tool tool-<name>`), right below the caveat and visible
-  at initial load: `implements:` followed by `blxl` (combined CLI), `djxl` (drop-in
+  at initial load: `Blood implements:` followed by `blxl` (combined CLI), `djxl` (drop-in
   decoder), `cjxl` (drop-in encoder), `jxltran` (drop-in transcoder / rewriter),
   `cjxl_tiny` (tiny VarDCT PFM encoder), `jxl` (JPEG XL library), `jxl_wasm` (WebAssembly
   converter) and `bench` (benchmark harness). Each chip has its tool colour and a `title`
@@ -175,17 +175,17 @@ provenance → limits → footer.
   tiles: three tiles computed at runtime from `./bench.json` (never hardcoded; `…` while it
   loads, `benchmark data unavailable` when the fetch fails):
   - `speed wins` — full 184-file corpus decode wins per tool from `corpus.rows[].winner`
-    (current data: `blxl 58 · djxl 1 · jxl_cli 125`) plus the featured decode total and
-    per-tool wins across threads 1 + max (`featured 20 · blxl 2 · djxl 2 · jxl_cli 16`).
+    (current data: `Blood blxl 53 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 131`) plus the featured decode total and
+    per-tool wins across threads 1 + max (`featured 20 · Blood blxl 3 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 17`).
   - `memory wins` — lowest `rss_mean_mib` per featured decode row across threads 1 + max
-    (`blxl 2 · djxl 0 · jxl_cli 18`), the encode low-RSS counts (`blxl 2 · cjxl 6` of 8)
-    and whether ours is lowest on tiny/transcode RSS (`tiny/transcode: ours lower`).
+    (`Blood blxl 2 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 18`), the encode low-RSS counts (`Blood blxl 2 · C++ libjxl cjxl 6` of 8)
+    and whether Blood is lowest on tiny/transcode RSS (`tiny/transcode: Blood lower`).
   - `binary size wins` — count of comparable our binaries (`ratio < 1`, excluding the
     combined `blxl` and `codec.wasm`, which have no reference counterpart):
     `0 of 4 smaller` (current comparables: djxl, cjxl, jxltran, cjxl_tiny; blxl is the
     combined CLI and no reference implements everything it does). The totals read from
-    `sizes.totals` (`ours (including combined blxl + codec.wasm) 6 binaries:
-    9,161,618 B / 8,946.89 KiB · references 4: 1,866,328 B / 1,822.59 KiB = 4.91x`), with
+    `sizes.totals` (`Blood (including combined blxl + codec.wasm) 6 binaries:
+    9,439,643 B / 9,218.40 KiB · C++ references 4: 1,866,328 B / 1,822.59 KiB = 5.06x`), with
     the ratio in warning amber while it is above 1 and green only when a binary is smaller.
 - Build panel `build and run` with `Copy Commands` (changes to `Copied` for 1.5 s) for the
   `blxl` binary (the main deliverable):
@@ -273,8 +273,40 @@ provenance → limits → footer.
   previous spec (`B`, one-decimal `KB`, two-decimal `MB`).
 - Download link `#download` appears only after success: `Download {base}.png` for decode or
   `Download {base}.jxl` for encode.
-- Worker boundary code panel lists the postMessage and timing lines and `wasm exports:
-  blxl_decode / blxl_encode`.
+- Worker boundary code panel lists the postMessage and timing lines and the option-aware
+  wasm exports (`blxl_decode_args` / `blxl_encode_args`; legacy `blxl_decode` /
+  `blxl_encode` unchanged).
+
+#### CLI commands and option suites (normative)
+
+- Both option suites (`#cjxl-options`, `#djxl-options`) contain an editable command line:
+  a `<textarea class="code builder-cmd builder-cmd-input">` that updates live as option
+  checkboxes/fields change and can also be typed or pasted into. `Copy Command` copies it,
+  `Reset` clears the selected options and restores the default command.
+- Each suite has a `Run In Converter` button (`.run-in-converter`). It runs that exact
+  command line against the current input in the wasm converter without re-uploading.
+- Active commands live in state: `ui.activeEncodeCommand` (default `./cjxl photo.png
+  photo.jxl`) and `ui.activeDecodeCommand` (default `./djxl in.jxl out.png`). Editing a
+  suite's textarea updates the corresponding active command; checking options updates it
+  too. PNG/JPEG/WebP uploads encode with the active cjxl command; `.jxl` uploads and bundled
+  samples decode with the active djxl command. The preview/loading toolbar shows
+  `command: <active command>` so it is clear which flags were applied.
+- Re-running with the same input reuses the stored source (`jobState.lastSource`: the
+  uploaded `File` or sample name) and re-runs the conversion with the new args. If there is
+  no input yet, `Run In Converter` scrolls to the converter and opens the `#file` picker and
+  shows a hint in `#status`; if the current input is the wrong kind (e.g. a PNG while
+  running djxl options), it shows a `.preview-hint` banner plus the `#status` hint and does
+  not crash or clear the preview.
+- The worker always calls `blxl_decode_args` / `blxl_encode_args` with the UTF-8 command
+  line (`args`), so CLI validation is the shared Blood CLI parser. Status-3 parser/validation
+  errors are returned verbatim (`cliError: true`) and shown prominently in both `#status`
+  (`.status-line.error`) and the `.preview-error` banner with the active command — never
+  swallowed. Defaults (`./cjxl photo.png photo.jxl`, `./djxl in.jxl out.png`) keep the
+  default behavior: bare codestream encode, default decode.
+- `--container=1` encodes an ISOBMFF container (`00 00 00 0c 4a 58 4c 20 0d 0a 87 0a`);
+  default / `--container=0` is a bare codestream. `--downsampling=1|2|4|8` applies as real
+  output downsampling in the wasm converter (half dimensions for `2`), while native libjxl
+  treats it as a progressive-pass hint.
 
 #### Revealer (normative)
 
@@ -335,17 +367,17 @@ reusable two-way comparison built with plain DOM + CSS (no library):
   `tolerance 6.1e-5 · 2026-12-24 · ./jxl_tools compare FILE.jxl`.
 - Gates code panel (`statusPanel('gates', [...], true)`, lines wrapped in `.tok.tok-cmd`):
   `blood check && blood test`, `bandage`,
-  `blood lint jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench`.
+  `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench`.
 - Recorded outcomes (`statusPanel('recorded outcomes', GATES_OUTCOMES)` — exact strings
   kept, tokens wrapped in `.tok.tok-good` / `.tok.tok-bad` / `.tok.tok-warn`):
   - `blood check → ok: check` (`ok: check` good/green)
-  - `blood test → picked=471 executed=471 passed=471 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
-    (`picked=471`, `executed=471`, `passed=471`, `failed=0` good/green; a non-zero
+  - `blood test → picked=500 executed=500 passed=500 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
+    (`picked=500`, `executed=500`, `passed=500`, `failed=0` good/green; a non-zero
     `failed=` is bad/red)
-  - `bandage → no findings in 148 files` (good/green) — current full output: `no findings in
-    148 files` / `1.2% duplicated, 30 suppressed`; `bandage complexity` → `no findings in
-    148 files` / `7 suppressed`
-  - `blood lint jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings`
+  - `bandage → no findings in 155 files` (good/green) — current full output: `no findings in
+    155 files` / `1.2% duplicated, 30 suppressed`; `bandage complexity` → `no findings in
+    155 files` / `7 suppressed`
+  - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings`
     (good/green)
 - Code panel with the `jxl_wasm/main.blood (blxl_decode)` snippet (unchanged ABI).
 - Source caption: `source: docs/CHECKLIST.md · README.md · jxl_wasm/main.blood`.
@@ -365,6 +397,21 @@ in `site.js`. If the fetch fails, every benchmark block shows the short note
 `{"schema":"blxl-site-bench-v1", ...}` with `generated_utc`, `command`, `runs`, `warmup`,
 `threads`, `hyperfine`, `corpus_root`, `corpus_runs`, `corpus_warmup`, `tools`,
 `decode`, `corpus`, `encode`, `tiny`, `transcode`, `sizes` and `conformance`.
+
+- **Implementations legend** (`implLegend()`, `#impl-legend`, near the top of the band):
+  four groups:
+  - `Blood · blxl` — Blood: combined CLI `blxl` plus Blood binaries `djxl`, `cjxl`,
+    `jxltran`, `cjxl_tiny`, `codec.wasm`; encoder + decoder + transcoder.
+  - `C++ · libjxl` — C++ reference: `djxl`, `cjxl`, `jxltran`; encoder + decoder +
+    transcoder.
+  - `Rust · jxl-rs` — Rust reference: `jxl_cli`; decoder only, no JPEG XL encoder.
+  - `C++ · libjxl-tiny` — C++ tiny encoder: `cjxl_tiny`; tiny encoder only. Tiny is C++
+    (libjxl-tiny), **not Rust**; Blood also has its own Blood-port `cjxl_tiny` binary.
+  Every chart legend, chart series, table header, table `data-label` and binary-size column
+  uses these names: `Blood · blxl`, `C++ · libjxl djxl`, `C++ · libjxl cjxl`,
+  `Rust · jxl-rs jxl_cli`, `C++ · libjxl-tiny cjxl_tiny`, and paired
+  `Blood · cjxl_tiny` / `C++ · libjxl-tiny cjxl_tiny`, `Blood · jxltran` /
+  `C++ · libjxl jxltran`.
 
 - **Featured decode** (`decode`): **10 real `.jxl` files from `testdata/corpus/jxl/`** —
   all four `photographic/*.jxl` plus diverse features/conformance files
@@ -394,48 +441,56 @@ in `site.js`. If the fetch fails, every benchmark block shows the short note
   `gb82-sc/codec_wiki.png`, `gb82-sc/gui.png`) at threads 1 and max, `blxl` (our `cjxl`)
   vs `libjxl` (`cjxl`) with `mean_ms`, `stddev_ms`, `min_ms`, `max_ms`, `median_ms`,
   `mps`, `ratio`, `rss_mean_mib`, `rss_max_mib`, `output_bytes`, `bpp`, `size_ratio` and
-  `winner`. The page renders separate encode **speed** tables (`file`, `blxl (Blood)`,
-  `libjxl (cjxl)`), **memory** tables (`file`, `blxl RSS (MiB)`, `cjxl RSS (MiB)`) and
-  **output size** tables (`file`, `blxl size`, `cjxl size`) for both thread modes inside a
-  closed `<details>`.
-- **Tiny / transcode** (`tiny`, `transcode`): `cjxl_tiny` vs reference `cjxl_tiny`
-  (256×192 PFM sample, `-d 1.0`) and `jxltran` vs reference `jxltran`
-  (`--container=no` on a real corpus `.jxl`), both with the same statistics, output size,
-  commands and `winner`. Each is rendered as separate **speed** (`input`, `ours`,
-  `reference`; `.pair-table`), **memory** (`input`, `ours RSS (MiB)`,
-  `reference RSS (MiB)`) and **output size** (`input`, `ours size`, `reference size`)
-  tables.
+  `winner`. The page renders separate encode **speed** tables (`file`, `Blood · blxl`,
+  `C++ · libjxl cjxl`), **memory** tables (`file`, `Blood · blxl RSS (MiB)`,
+  `C++ · libjxl cjxl RSS (MiB)`) and **output size** tables (`file`, `Blood · blxl size`,
+  `C++ · libjxl cjxl size`) for both thread modes inside a closed `<details>`.
+- **Tiny / transcode** (`tiny`, `transcode`): Blood `cjxl_tiny` vs C++ libjxl-tiny
+  `cjxl_tiny` (256×192 PFM sample, `-d 1.0`) and Blood `jxltran` vs C++ libjxl
+  `jxltran` (`--container=no` on a real corpus `.jxl`), both with the same statistics,
+  output size, commands and `winner`. Each is rendered as separate **speed** (`input`,
+  `Blood · cjxl_tiny`, `C++ · libjxl-tiny cjxl_tiny` / `Blood · jxltran`,
+  `C++ · libjxl jxltran`; `.pair-table`), **memory** (`input`, `Blood · <tool> RSS (MiB)`,
+  `C++ · libjxl… <tool> RSS (MiB)`) and **output size** (`input`, `Blood · <tool> size`,
+  `C++ · libjxl… <tool> size`) tables. Tiny is C++ (libjxl-tiny), not Rust.
 - **Sizes** (`sizes`): `bench --sizes` rows (`name`, `kind`, `path`, `bytes`, `kib`,
   `reference`, `ratio`) and `totals` (`ours_bytes`, `ours_count`, `reference_bytes`,
   `reference_count`, `jxl_cli_bytes`, `ratio`). The combined `blxl` entry has no reference
   counterpart: `reference` is `""` and `ratio` is `null` in the export (the UI also treats
   `blxl` as no-reference when an older export still has a `ref djxl` link). Current measured
-  sizes: blxl 3,376,680 B, djxl 1,657,768 B, cjxl 931,240 B, jxltran 1,402,728 B,
-  cjxl_tiny 582,056 B, codec.wasm 1,211,146 B (no reference); references: ref djxl
-  362,768 B, ref cjxl 207,104 B, ref jxltran 986,664 B, ref cjxl_tiny 309,792 B; jxl_cli
-  80,877,936 B. Totals: ours (including combined blxl + codec.wasm) 6 binaries 9,161,618 B
-  / 8,946.89 KiB vs references 4 binaries 1,866,328 B / 1,822.59 KiB = 4.91x.
+  sizes: blxl 3,375,464 B, djxl 1,657,576 B, cjxl 930,344 B, jxltran 1,402,728 B,
+  cjxl_tiny 582,056 B, codec.wasm 1,491,475 B (Blood; no reference); C++ libjxl
+  references: djxl 362,768 B, cjxl 207,104 B, jxltran 986,664 B; C++ libjxl-tiny
+  cjxl_tiny 309,792 B; Rust jxl-rs jxl_cli 80,877,936 B. Totals: Blood (including
+  combined blxl + codec.wasm) 6 binaries 9,439,643 B / 9,218.40 KiB vs C++ references 4
+  binaries 1,866,328 B / 1,822.59 KiB = 5.06x.
   - **Visible binary sizes matrix** (`benchSizesBlock()`, `#bench-sizes`, top level of the
     benchmarks band — not inside a closed `<details>`): a `.sizes-table.size-matrix` with
-    the 5 implementations/producers as columns (`Blood (BLXL)`, `libjxl (C++)`,
-    `jxl-rs (Rust)`, `libjxl-tiny (C++)`, `jxltran (C++)`) and the 7 binary kinds as rows
-    (`blxl`, `djxl`, `cjxl`, `jxltran`, `cjxl_tiny`, `codec.wasm`, `jxl_cli`). Each
+    the 4 implementation groups as columns (`Blood · blxl`, `C++ · libjxl`,
+    `Rust · jxl-rs`, `C++ · libjxl-tiny`) and the 7 binary kinds as rows (`blxl`, `djxl`,
+    `cjxl`, `jxltran`, `cjxl_tiny`, `codec.wasm`, `jxl_cli`). `C++ · libjxl` holds the
+    reference `djxl`, `cjxl` and `jxltran` binaries; `C++ · libjxl-tiny` holds
+    `ref cjxl_tiny`, which appears both in the `cjxl` column (as the tiny encoder
+    implementation) and in its own `cjxl_tiny` row, next to Blood's `cjxl_tiny`. Each
     populated cell shows the byte count (`.size-ours` crimson for Blood, `.size-ref` muted
     for references) with KiB as a secondary line (`.size-kib`) and the export path in
     `title`; a binary whose export name differs from the row (e.g. `ref cjxl_tiny` in the
-    `cjxl` row) shows its `.size-bin-name`. Cells for anything an implementation does not
-    produce are literally empty `<td class="num size-blank">` cells — no `n/a`, `—` or `-`.
-    Captions: `blank = this implementation does not produce that binary.`, `blxl is the
-    combined CLI; no reference implements everything it does.`, `jxl-rs is decoder-only —
-    only jxl_cli; it also has jxltran/jxlinspect source but no built reference binary.`,
-    `libjxl-tiny produces cjxl_tiny: it appears in the cjxl column as the tiny encoder and
-    in its own cjxl_tiny row.` Ratios are shown only where a counterpart exists
-    (`.size-ratio` with `.size-ratio-bad` warning amber above 1 and `.size-ratio-good`
-    green below 1); `blxl` and `codec.wasm` have no ratio. The `.size-totals` line is
-    `ours (including combined blxl + codec.wasm) 6 binaries 9,161,618 B / 8,946.89 KiB vs
-    references 4 binaries 1,866,328 B / 1,822.59 KiB = 4.91x · Blood binaries are currently
-    larger than the C++ references.` All numbers come from `sizes` in `bench.json`. The raw
-    `codePanel('binary sizes', sizesLines())` copy stays at the end of the band.
+    `cjxl` row) shows its language + implementation `.size-bin-name` (`C++ · libjxl-tiny
+    cjxl_tiny`) via `sizeBinLabel()`/`SIZE_BIN_LABEL`. Cells for anything an implementation does not
+    produce are literally empty `<td class="num size-blank">` cells — no `n/a`, `—` or `-`
+    (in particular `Rust · jxl-rs` × `cjxl` is blank). Captions: `blank = this implementation does not produce that binary.`,
+    `blxl is the combined CLI; no reference implements everything it does.`, `C++ · libjxl
+    includes the reference djxl, cjxl and jxltran binaries.`, `Rust · jxl-rs is
+    decoder-only — only jxl_cli; it also has jxltran/jxlinspect source but no built
+    reference binary.`, `C++ · libjxl-tiny produces cjxl_tiny: it appears in the cjxl
+    column as the tiny encoder and in its own cjxl_tiny row.` Ratios are shown only where a
+    counterpart exists (`.size-ratio` with `.size-ratio-bad` warning amber above 1 and
+    `.size-ratio-good` green below 1); `blxl` and `codec.wasm` have no reference and no
+    ratio. The `.size-totals` line is `Blood (including combined blxl + codec.wasm) 6
+    binaries 9,439,643 B / 9,218.40 KiB vs C++ references 4 binaries 1,866,328 B / 1,822.59 KiB
+    = 5.06x · Blood binaries are currently larger than the C++ references.` (final numbers
+    come from the regenerated `bench.json`). All numbers come from `sizes` in `bench.json`.
+    The raw `codePanel('binary sizes', sizesLines())` copy stays at the end of the band.
 - **Conformance** (`conformance`): `status`, `summary` (`passed`, `failed`, `skipped`,
   `total`) and `cases` (the libjxl/bench-compatible rows). Current run: 10 passed, 10
   failed, 4 skipped (24 cases); the 10 fails are due to 8-bit quantized/dithered
@@ -798,23 +853,35 @@ When `testdata/corpus` is absent, `corpus/**` is omitted and `corpus.json` conta
 ### 8.3 Worker protocol (`site/codec-worker.js`)
 
 ```
-// request:   { id, fileName, bytes }   bytes transferred
+// request:   { id, op: 'decode'|'encode', fileName, bytes, args }   bytes transferred
 // decode ok: { id, ok: true, kind: 1, width, height, channels, samples, elapsedMs }
 // encode ok: { id, ok: true, kind: 2, width, height, channels,
 //                decodedWidth, decodedHeight, decodedChannels, output, decoded, elapsedMs }
-// error:     { id, ok: false, kind: 0, error }
+// error:     { id, ok: false, kind: 0, error, cliError? }
 ```
 
-- The decode path is unchanged: copy input, call `blxl_decode` with a 16-byte header; if
-  `rc == 0 && status == 2`, read `w`,`h`,`c` and reallocate `16 + w*h*c`; no size limit;
-  `rc == 0` → `the decoder could not read this jpeg xl file`.
-- The encode path is unchanged up to timing: `createImageBitmap` → `OffscreenCanvas` →
-  `getImageData`; channel count 4 if any alpha != 255 else 3; build `width, height,
-  channels` + samples; call `blxl_encode`; if `rc == 0 && status == 2`, reallocate from
-  `16 + header[4]`. After timing and freeing buffers, decode the produced codestream back
-  through the same wasm decoder (`const roundtrip = decode(ex, output)`); a failed
-  round-trip returns `the encoder could not encode this image`. `elapsedMs` is strictly
-  the final `blxl_encode` interval.
+- Every encode/decode job goes through the option-aware exports: `blxl_decode_args(inPtr, inLen, argPtr, argLen, outPtr, outSize)` and
+  `blxl_encode_args(inPtr, inSize, argPtr, argLen, outPtr, outSize)`.
+  `args` is the UTF-8 active CLI command line (`ui.activeDecodeCommand` /
+  `ui.activeEncodeCommand`; empty or filename-only args are the defaults). The worker
+  allocates the args bytes in wasm memory and frees them after every call.
+- Decode: copy input, call `blxl_decode_args` with a 16-byte header; if `rc == 0 &&
+  status == 2`, read `w`,`h`,`c` and reallocate `16 + w*h*c` (a status-2 CLI error probe has
+  height/channels 0, so the message length in field 4 is used instead); no size limit.
+  Downsampling (`--downsampling=1|2|4|8`) really changes the output dimensions.
+- Encode: `createImageBitmap` → `OffscreenCanvas` → `getImageData`; channel count 4 if any
+  alpha != 255 else 3; build `width, height, channels` + samples; call
+  `blxl_encode_args`; on `rc == 0 && status == 2` reallocate from `16 + header[4]`.
+  `--container=1` produces an ISOBMFF container, default/`--container=0` a bare
+  codestream. After timing and freeing buffers, decode the produced codestream back through
+  the wasm decoder with default options (`const roundtrip = decode(ex, output, '')`); a
+  failed round-trip returns `the encoder could not encode this image`. `elapsedMs` is
+  strictly the final `blxl_encode_args` interval.
+- Status 3 (CLI/option error): header field 4 is the message byte length and the UTF-8
+  message is in the payload at offset 16. The worker replies
+  `{ id, ok: false, kind: 0, error: message, cliError: true }`; `site.js` throws it as
+  `KnownError` and shows the exact Blood message in `#status` and the `.preview-error`
+  banner — never swallowed.
 - No 1024 size cap, no "too large" rejection, no `surface.wasm`.
 
 ### 8.4 Build and test commands
@@ -823,8 +890,10 @@ When `testdata/corpus` is absent, `corpus/**` is omitted and `corpus.json` conta
 blood check
 BLOOD_NO_VERDICT_CACHE=1 blood test
 bandage
-blood lint jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench
-BLOOD_WASM_LD=/usr/bin/wasm-ld blood build jxl_wasm.root --target wasm32-unknown-unknown --emit cdylib -o ./bin/codec.wasm
+blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench
+export BLOOD_WASM_LD="$(rustc --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/wasm-ld"
+blood build jxl_wasm.root --target wasm32-unknown-unknown --emit cdylib -o ./bin/codec.wasm
+./bin/bench --site-json site/bench.json --runs 20 --warmup 3 --threads both
 blood run site.main -- --codec ./bin/codec.wasm --out site/dist
 cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 ```
@@ -892,9 +961,17 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 - `every cjxl and djxl help option is present in the site option data`: the option
   completeness contract in Section 5.1 (50 cjxl + 28 djxl captured lines; 89 records).
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
-  absence of the old benchmark numbers in `site.js`, current gates (`picked=471`, `no
-  findings in 148 files`, `ok: 0 lint findings`, lint list with `jxltran cjxl_tiny`),
-  `--num_threads is honored by djxl and cjxl`, and sa-4 features.
+  absence of the old benchmark numbers in `site.js`, current gates (`picked=500`, `no
+  findings in 155 files`, `ok: 0 lint findings`, lint list with `cli` and
+  `jxltran cjxl_tiny`), `--num_threads is honored by djxl and cjxl`, and sa-4 features.
+- The converter/JPEG tests also assert language naming (`Blood · blxl`, `C++ · libjxl`,
+  `Rust · jxl-rs`, `C++ · libjxl-tiny`, no `Rust (Tiny)` / `Rust · libjxl-tiny`), the
+  option-aware ABI constants (`ABI_DECODE_ARGS`, `ABI_ENCODE_ARGS`), the editable command
+  (`builder-cmd-input`, `Run In Converter`, `preview-command`, `preview-error`,
+  `preview-hint`), `setActiveCommand` / `activeCommandLine` / `runActiveCommand`, the
+  `--downsampling` note (`progressive-pass hint`), and the worker's `blxl_decode_args` /
+  `blxl_encode_args` calls, `textEncoder.encode(args)`, status-3 handling and absence of
+  legacy direct calls (`ex.blxl_decode(`, `ex.blxl_encode(`).
 - `tracked bench.json carries every benchmark section and real images only`: schema,
   metadata, `tools`, `decode`, `corpus`, `encode`, `tiny`, `transcode`, `sizes`,
   `conformance` + summary; the four photographic files; no `gradient_lossy.jxl` /
@@ -933,12 +1010,12 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 ### Build/artifacts
 
 - A1. `blood check` → `ok: check`.
-- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `picked=471 executed=471
-  passed=471 failed=0 skipped=0 refused=0` at trunk 7bbc62a (includes the site/bench
+- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `picked=500 executed=500
+  passed=500 failed=0 skipped=0 refused=0` at trunk fe12394 (includes the site/bench
   tests and the merged downsampling tests).
-- A3. `bandage` → `no findings in 148 files` / `1.2% duplicated, 30 suppressed`;
-  `bandage complexity` → `no findings in 148 files` / `7 suppressed`;
-  `blood lint jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` →
+- A3. `bandage` → `no findings in 155 files` / `1.2% duplicated, 30 suppressed`;
+  `bandage complexity` → `no findings in 155 files` / `7 suppressed`;
+  `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` →
   `ok: 0 lint findings`.
 - A4. `blood run site.main -- --codec ./bin/codec.wasm --out site/dist` creates the files
   in Section 8.1, including all four reference PNGs, `bench.json`, `corpus.json` and all
@@ -1010,29 +1087,28 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   dragenter puts `dragging` on the whole card with the accent border and dragleave removes
   it.
 - B15. Colour coding in the DOM: recorded-outcomes tokens `.tok-good` for `ok: check`,
-  `picked=471`, `executed=471`, `passed=471`, `failed=0`, `no findings in 148 files`,
+  `picked=500`, `executed=500`, `passed=500`, `failed=0`, `no findings in 155 files`,
   `ok: 0 lint findings`; `.tok-bad` for `conformance=fail` and `10 failed`; `.tok-warn`
   for `4 skipped`; conformance pills 10 PASS / 10 FAIL / 4 SKIP with 17 `.conf-over` and
   23 `.conf-ok` cells; no per-tool winner classes exist; all 214 `.win` cells and all 30
   `.rss-win` cells share the same uniform Blood red highlight (`rgba(220, 31, 58, .16)`
   background, `inset 2px 0 0 rgb(220, 31, 58)`, bold); `#bench-sizes` is a 7-row × 5
   implementation-column matrix with the 11 produced binary values, a literally empty
-  `jxl-rs (Rust)` × `cjxl` cell, no `n/a`/`—`/`-`, no ratio on `blxl`, empty blank cells,
+  `Rust · jxl-rs` × `cjxl` cell, no `n/a`/`—`/`-`, no ratio on `blxl`, empty blank cells,
   and `.size-ratio-bad` only on the 4 comparables.
 - B16. Metric separation and prominence: `#featured-benchmarks` (when open) contains the
   speed chart, two speed-only tables, then `peak memory (RSS, MiB) · shorter = less
   memory`, the memory chart and two memory-only tables; `#bench-sizes` is top-level (not
   inside a `<details>`), shows the sizes matrix, the `blank = this implementation does not
   produce that binary.` / `blxl is the combined CLI; no reference implements everything it
-  does.` / `jxl-rs is decoder-only` captions, and totals `ours (including combined blxl +
-  codec.wasm) 6 binaries 9,161,618 B / 8,946.89 KiB vs references 4 binaries 1,866,328 B
-  / 1,822.59 KiB = 4.91x · Blood binaries are currently larger than the C++ references.`
+  does.` / `jxl-rs is decoder-only` captions, and totals `Blood (including combined blxl +
+  codec.wasm) 6 binaries 9,439,643 B / 9,218.40 KiB vs C++ references 4 binaries 1,866,328 B
+  / 1,822.59 KiB = 5.06x · Blood binaries are currently larger than the C++ references.`
 - B17. Hero: `.hero-tools` shows all 8 chips (`blxl`, `djxl`, `cjxl`, `jxltran`,
   `cjxl_tiny`, `jxl`, `jxl_wasm`, `bench`) with their tool colours, all inside the
   viewport at 1280×900, 900×1200 and 420×900; `#hero-wins` shows `speed wins`
-  (`blxl 58 · djxl 1 · jxl_cli 125` plus featured wins), `memory wins` (`blxl 2 · djxl 0 ·
-  jxl_cli 18`) and `binary size wins` (`0 of 4 smaller`, our total `9,161,618 B /
-  8,946.89 KiB` including the combined blxl + codec.wasm); the build panel shows the six
+  (`Blood blxl 53 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 131` plus featured wins), `memory wins` (`Blood blxl 2 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 18`) and `binary size wins` (`0 of 4 smaller`, Blood total `9,439,643 B /
+  9,218.40 KiB` including the combined blxl + codec.wasm); the build panel shows the six
   `blxl` commands.
 - B18. Loading state: clicking a sample (e.g. `has_permutation.jxl`) shows
   `.preview-loading` inside `.preview-frame` while the job is in flight (label
@@ -1048,3 +1124,20 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   `render: native JXL`, `data-jxl-native="true"` and `#preview` as an `<img>` whose src is
   the `.jxl` bytes for samples, uploaded `.jxl` and encode output; both paths keep the
   revealer drag/keyboard working with zero console errors.
+- B20. CLI-driven converter: both option suites have a `<textarea
+  class="code builder-cmd builder-cmd-input">` command line that updates live from the
+  checkboxes and can be typed into; `Run In Converter` re-runs the active command on the
+  current input without re-upload and the preview/loading toolbar shows `command: <cmd>`.
+  `--container=1` yields bytes starting `00 00 00 0c 4a 58 4c 20 0d 0a 87 0a`; default /
+  `--container=0` yields a bare codestream starting `ff 0a`; `--downsampling=2` halves the
+  decoded dimensions (`has_permutation.jxl` → `1072 × 525`); an invalid cjxl flag shows
+  `Unknown argument: --bogus=1` and an invalid djxl value shows `Invalid flag value for
+  --num_threads: must be -1, 0 or positive.` in both `#status` and `.preview-error`;
+  running djxl options while a PNG is loaded shows `.preview-hint` without crashing;
+  running with no input opens the `#file` picker and shows a status hint.
+- B21. Language/implementation organization: `#impl-legend` at the top of the benchmarks
+  names the four groups (`Blood · blxl`, `C++ · libjxl`, `Rust · jxl-rs`,
+  `C++ · libjxl-tiny`), hero chips are labelled `Blood implements:`, chart legends/series,
+  table headers, pair table headers, sizes matrix columns and `.size-bin-name` labels use
+  the language + implementation names, and no `Rust (Tiny)` / `Rust · libjxl-tiny` claim is
+  emitted anywhere (Tiny is C++).
