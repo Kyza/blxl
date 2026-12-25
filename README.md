@@ -10,6 +10,14 @@ A Blood implementation of JPEG XL (ISO/IEC 18181): the codec library, drop-in co
 [![decoder](https://img.shields.io/badge/decoder-modular_%2B_VarDCT-94e2d5?style=for-the-badge&labelColor=1e1e2e)](#what-it-does)
 [![encoder](https://img.shields.io/badge/encoder-lossless_%2B_VarDCT-cba6f7?style=for-the-badge&labelColor=1e1e2e)](#what-it-does) [![wasm](https://img.shields.io/badge/wasm-converter-f9e2af?style=for-the-badge&labelColor=1e1e2e)](#tools) [![license](https://img.shields.io/badge/license-BSD--3--Clause-a6e3a1?style=for-the-badge&labelColor=1e1e2e)](#license-and-provenance) [![status](https://img.shields.io/badge/status-pre--alpha-fab387?style=for-the-badge&labelColor=1e1e2e)](#known-gaps-and-roadmap)
 
+## Blocked on Blood (0.0.23)
+
+Three features are blocked by what Blood 0.0.23 exposes:
+
+- **`jxltran --brob=compress`**: Blood 0.0.23's `pkg/brotli` exposes only decompression and has no Brotli encoder. `jxltran` prints the reference-compatible error `jxltran: brotli compression is not available in this build; --brob=compress is not supported` and exits non-zero. Open Blood issue: [anomalyco/blood#2490](https://github.com/anomalyco/blood/issues/2490) and open PR: [anomalyco/blood#3136](https://github.com/anomalyco/blood/pull/3136).
+- **Target-architecture conditional compilation**: Blood 0.0.23 has no user-visible `@cfg(target_arch)` or `target_arch` query. `@target_feature` is restricted to the `std`/compiler realm and accepts only `avx512_v4`, `avx512_vnni`, `avx512_vbmi2` and `avx512_bitalg`; `std.cpu` exposes only those four runtime probes (no `has_avx2`, no `arch()`). As a result, the pure-Blood x86-AVX2 reciprocal parity shim in `jxl/vardct/approx_rcp.blood` is compiled into all targets including wasm32 and ARM, and wasm FMA parity falls back to software `fmaf`. Open Blood issues: [anomalyco/blood#270](https://github.com/anomalyco/blood/issues/270) and [anomalyco/blood#3049](https://github.com/anomalyco/blood/issues/3049).
+- **JPEG/GIF metadata passthrough**: Blood 0.0.23's `pkg/image` decode returns pixels only, so JPEG/GIF ICC/Exif/XMP metadata passthrough is unavailable. PNG metadata is parsed directly by `blxl/input.blood`. Open Blood issue: [anomalyco/blood#6064](https://github.com/anomalyco/blood/issues/6064).
+
 ## Quick start
 
 Build `./bin/blxl` and the drop-in binaries from this checkout (Blood 0.0.23):
