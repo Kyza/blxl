@@ -378,7 +378,12 @@ than `jxl_cli`'s.
       revealer works (drag 50→75%, keyboard Home/Right/End → 0/1/100), zero console
       errors/warnings, zero horizontal overflow at 1280x900, 900x1200 and 420x900, no idle
       repaint loop (0 DOM mutations in 1 s), codec.wasm not loaded on initial page load
-- [ ] Enable GitHub Pages and publish `gh-pages` (deferred by kyza; needs repo admin)
+- [ ] Enable GitHub Pages and publish `gh-pages` (deferred by kyza; needs repo admin) —
+      checked 2026-12-25: `https://kyza.github.io/blxl/` returns 404; `gh repo view Kyza/blxl`
+      reports `isPrivate: true`; `gh api repos/Kyza/blxl` reports `has_pages: false`; site
+      workflow run `51777672031` has `build` success but `deploy` skipped (the workflow's deploy
+      job requires `github.event.repository.private == false`). Making the repo public or
+      enabling Pages needs kyza's explicit decision.
 - [x] Full `cjxl` option suite on the site: every option in `docs/reference/cjxl-help.txt` (50
       captured options) plus the 11 `-v -v -v -v` modular options (`CJXL_HELP_4`) = 61 option
       records, grouped like the help text, each with syntax, help description, implementation
