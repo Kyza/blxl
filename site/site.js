@@ -1134,7 +1134,7 @@ const ROADMAP = [
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=636 executed=636 passed=636 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'blood test → picked=638 executed=638 passed=638 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
   'bandage → no findings in 170 files · 1.5% duplicated, 37 suppressed',
   'bandage complexity → no findings in 170 files · 7 suppressed',
   'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',

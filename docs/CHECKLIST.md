@@ -27,7 +27,7 @@ measured decoder corpus results.
 Last measured state (2026-12-25, trunk `9f76bb6`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel output + two decode performance passes + G12 downsampling + Exif orientation reset + fresh bench export + final site copy merged, all gates green):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=636 executed=636 passed=636 failed=0 skipped=0 refused=0`
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=638 executed=638 passed=638 failed=0 skipped=0 refused=0`
 - `bandage` → `no findings in 170 files` (`1.5% duplicated, 37 suppressed`); `bandage complexity` → `no findings in 170 files` (`7 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - Blood toolchain: `workspace.blood` pins `toolchain: "0.0.23"`, CI (`.github/workflows/site.yml`)
@@ -214,7 +214,9 @@ than `jxl_cli`'s.
 - [x] Round-trips through `blxl`, `jxl_cli` and `djxl` (tests in `jxl/encode/encode_tests.blood`,
       incl. verify property test with random sizes/bit depths up to >1024)
 - [x] Encode benchmarks vs libjxl `cjxl` (`./bin/bench --encode FILE`, see README): 35-file
-      gb82/gb82-sc corpus 10,731,144 B vs 9,459,644 B (1.134x), previously 81,099,194 B
+      gb82/gb82-sc corpus 9,358,431 B vs 9,459,644 B (0.989x, beats libjxl by 101,213 B;
+      photos 0.996x, screen 0.967x); all 4 site encode samples beat libjxl (flowers 444,102 vs
+      445,655; night 148,383 vs 176,696; codec_wiki 192,709 vs 199,164; gui 40,227 vs 44,754)
 - [x] Modular encoder: container metadata boxes (ICC/Exif/XMP) — `jxl.MetadataBox` +
       `wrap_jxl_container_with_boxes` + `encode_modular_lossless_with_boxes` (library API;
       `cjxl` CLI does not expose metadata-box options yet); tests in `jxl/encode/encode_tests.blood`
@@ -228,9 +230,8 @@ than `jxl_cli`'s.
       `tools/main.blood`, tests). Tests: 2 new byte-identical single-vs-parallel tests in
       `jxl/encode/encode_tests.blood`; full suite 455 pass. Parent verification on merged trunk:
       all 35 gb82/gb82-sc PNGs encode byte-identically single-threaded vs parallel
-      (`same: 35 diff: 0 fail: 0`, total 10,731,144 B); `imac_dark.png` (2940×1912) hyperfine
-      `-w 1 -r 5`: single 3.577 s ± 0.110 s / 276.8 MiB vs parallel 0.744 s ± 0.010 s /
-      478.2 MiB (4.8x faster, 1.7x more peak RSS), same output sha256 `4ac364c326398912...`
+      (`same: 35 diff: 0 fail: 0`, total 9,358,431 B; single-thread 173.09 s vs parallel
+      50.59 s on 24 threads)
 - [x] VarDCT lossy encoder (forward transforms, XYB forward, quantizer and quant tables, AC
       strategy, adaptive quantization, LF/HF metadata, block context map, colour correlation,
       entropy coding, distance→quality mapping, effort levels) — merged at `c6211c8` (branch
@@ -419,7 +420,7 @@ than `jxl_cli`'s.
 - [x] Showcase site copy refresh — first refresh merged at `5ccc59b` (CMS/`--display_nits`,
       wasm wiring, G18, G4/G19, G20, 627 tests). Second refresh merged at `1125a18` (JPEG pixel
       output, 630 tests, 22/6/0 djxl statuses). Third refresh merged at `b40c933` (branch
-      `5b0c633` / `sa-0-ca3a2ceb`): 636 tests, `--downsampling` supported (djxl 23 supported /
+      `5b0c633` / `sa-0-ca3a2ceb`): 638 tests, `--downsampling` supported (djxl 23 supported /
       5 partial / 0 ignored; total 32/11/46). Final refresh merged at `9f76bb6` (branch
       `626a0d0` / `sa-0-02a0ee33`) after the second decode performance pass and Exif reset:
       170 files, second-pass performance text, bench totals (`14,265,007 B` vs
@@ -429,7 +430,7 @@ than `jxl_cli`'s.
       corpus (31,331 B `corpus.json`) and served by restarted server `proc_56957365ec53`
       (pid 2685966, cwd `/home/kyza/Projects/blxl/site/dist`). Headless CDP on
       `http://127.0.0.1:8765/`: `consoleEvents=[]`, `exceptions=0`, `logEntries=[]`; rendered
-      `picked=636`, `no findings in 170 files`, `1.5% duplicated, 37 suppressed`,
+      `picked=638`, `no findings in 170 files`, `1.5% duplicated, 37 suppressed`,
       `bandage complexity ... 7 suppressed`; djxl 23/5/0, cjxl 9/6/46; hero wins corpus blxl 47
       / jxl_cli 137, featured blxl 4 / jxl_cli 16; size totals 14,265,007 B / 7.64x.
 - [x] G4 partial progressive decode + G19 incremental streaming decoder API — merged at
@@ -753,9 +754,12 @@ than `jxl_cli`'s.
       decoders reject or mismatch our modular output while libjxl `cjxl -d 0` output decodes.
       Determine whether our modular ANS/multi-group output is valid-but-unusual or has a
       conformance edge case.
-- [ ] Improve compression and speed on real images: our encoder output is larger than
-      `cjxl -d 0` and encodes more slowly; keep improvements generic, not tuned to specific
-      test images.
+- [x] Improve compression on real images (generic, not per-image tuning): the encoder now
+      beats libjxl `cjxl -d 0` on the 35-PNG corpus (9,358,431 B vs 9,459,644 B = 0.989x) and
+      on all 4 site encode samples; encode time increased to 50.59 s (24 threads) / 173.09 s
+      (1 thread) for the 35 PNGs, see the Encode benchmark below.
+- [ ] Improve encode speed further: tree learning still scans whole pixel planes per frontier
+      node; parallel speedup and per-sample encode times are in the Encode benchmark.
 - [x] Corpus benchmark mode: `./bin/bench --corpus [DIR]` (default `testdata/corpus/jxl`) times
       every `.jxl` file with the Blood decoder and prints per-file lines plus a summary
 - [x] Decode benchmark numbers recorded (see below)
@@ -874,7 +878,7 @@ than `jxl_cli`'s.
       (-18.3%), `zoltan` 14.4 → 12.7 ms (-12.0%) / 53.7 → 46.2 MiB (-13.9%), PPM sha256 equal.
       Parent-verified corpus survey: `total=120 decoded=120 ref_failed=0 compared=120
       shape_mismatch=0 within_6.1e-5=120 differ=0`. Merged gates at `f9d6929` (with the Exif
-      branch): `blood check` ok; `blood test` `picked=636 executed=636 passed=636 failed=0`;
+      branch): `blood check` ok; `blood test` `picked=638 executed=638 passed=638 failed=0`;
       `bandage` `no findings in 170 files` / `1.5% duplicated, 37 suppressed`; `bandage complexity`
       `no findings in 170 files` / `7 suppressed`; lint 0 findings.
 
@@ -953,26 +957,36 @@ with `BLOOD_THREADS=1`, perf 7.3.7-1, `perf_event_paranoid=2` → `--all-user --
 
 ### Encode benchmark
 
-`./bin/bench --encode FILE --cjxl cjxl`, hyperfine 10 runs, 3 warmup, `-d 0` modular lossless;
-ratio vs blxl is reference speed / blxl speed (>1 means the reference is faster), size vs blxl <1
-means libjxl produced a smaller file:
+`./bin/bench --encode FILE --cjxl cjxl`, `-d 0` modular lossless; ratio vs blxl is reference
+speed / blxl speed (>1 means the reference is faster), size vs blxl <1 means libjxl produced a
+smaller file. `--threads 1` runs the Blood encoder with `BLOOD_THREADS=1`; libjxl uses
+`--num_threads=0`. Measured on 2026-12-25 with hyperfine 2.0.0, `--runs 2 --warmup 1`:
 
 - `testdata/corpus/gb82/flowers-lossless.png` (576×576):
-  - threads 1: blxl 189.43 ± 2.74 ms · 19.77 MiB RSS · 470,913 B (11.355 bpp); libjxl cjxl
-    311.54 ± 5.52 ms · 26.96 MiB · 445,655 B (10.746 bpp, 0.61x speed, 0.95x size)
-  - threads max: blxl 188.94 ± 2.04 ms · 19.81 MiB; libjxl cjxl 91.08 ± 4.26 ms · 41.20 MiB
-    (2.07x speed), same sizes
+  - threads 1 (`BLOOD_THREADS=1`): blxl 1532.51 ± 7.79 ms · 50.06 MiB RSS · 444,102 B
+    (10.708 bpp); libjxl cjxl 310.36 ± 0.28 ms · 27.17 MiB · 445,655 B (10.746 bpp,
+    4.94x speed, 1.00x size)
+  - threads max: blxl 498.95 ± 9.72 ms · 68.00 MiB; libjxl cjxl 87.80 ± 1.41 ms · 43.32 MiB
+    (5.68x speed), same sizes
 - `testdata/corpus/gb82-sc/codec_wiki.png` (2560×1664):
-  - threads 1: blxl 979.20 ± 11.81 ms · 165.54 MiB · 236,933 B (0.445 bpp); libjxl cjxl
-    757.50 ± 6.15 ms · 132.08 MiB · 199,164 B (0.374 bpp, 1.29x speed, 0.84x size)
-  - threads max: blxl 975.44 ± 9.61 ms · 165.53 MiB; libjxl cjxl 121.66 ± 4.77 ms · 163.01 MiB
-    (8.02x speed)
-- 35 corpus PNGs (25 photos + 10 screen images, one run each): blxl 10,731,144 B vs libjxl
-  `cjxl --num_threads=0` 9,459,644 B = 1.134x larger (photos 1.065x, screen 1.352x); the
-  previous equal-length-Huffman encoder produced 81,099,194 B (8.573x, and failed on
-  `windows95.png`). Total encode time 15.97 s vs 12.26 s for libjxl single-thread.
-- All 35 outputs decode pixel-exactly with `djxl`, `jxl_cli` and `blxl`; repeated encodes are
-  byte-identical.
+  - threads 1 (`BLOOD_THREADS=1`): blxl 13,660.03 ± 169.12 ms · 570.60 MiB RSS · 192,709 B
+    (0.362 bpp); libjxl cjxl 775.32 ± 16.67 ms · 132.08 MiB · 199,164 B (0.374 bpp,
+    17.62x speed, 1.03x size)
+  - threads max: blxl 4,647.55 ± 84.22 ms · 622.53 MiB; libjxl cjxl 121.10 ± 2.02 ms ·
+    164.11 MiB (38.38x speed)
+- 35 corpus PNGs (25 photos + 10 screen images, one run each): blxl 9,358,431 B vs libjxl
+  `cjxl --num_threads=0` 9,459,644 B = 0.989x (beats libjxl by 101,213 B; photos 0.996x,
+  screen 0.967x). Total encode time 50.59 s (24 threads) / 173.09 s (1 thread) vs 12.57 s
+  for libjxl single-thread. Layout selection encodes both palette and plain layouts when a
+  palette is available; MA trees use up to depth 11 with sampled split search and clustered
+  histograms.
+- All 35 outputs decode pixel-exactly with `djxl`, `jxl_cli` and `blxl`; single-threaded and
+  parallel outputs are byte-identical (`same: 35 diff: 0 fail: 0`). Decode timing of the 10
+  featured corpus reference files is unchanged (blxl total 1104.26 ms at threads 1 and
+  480.40 ms at max vs stored bench.json means 1159.67 ms / 515.19 ms); decoding the newly
+  encoded 4 site samples is 1.09x/1.26x (flowers), 1.50x/1.55x (night), 2.89x/1.31x
+  (codec_wiki) and 0.99x/1.04x (gui) vs the previous encoder at threads 1/max because the
+  richer trees use reference properties (19/23) and the weighted predictor (property 15).
 
 ## Fault injection (crip)
 

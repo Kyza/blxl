@@ -68,7 +68,10 @@ and the repository README.
 
 The decode matrix runs three decoders as whole processes: `blxl` (Blood), `djxl`
 (libjxl C++) and `jxl_cli` (jxl-rs). The encode matrix compares `./bin/cjxl` (Blood)
-with libjxl `cjxl`.
+with libjxl `cjxl`. For encode rows, `--threads 1` runs
+`BLOOD_THREADS=1 ./bin/cjxl IN OUT.jxl -d 0` against
+`cjxl --num_threads=0 IN OUT.jxl -d 0`; `--threads max` runs `./bin/cjxl IN OUT.jxl -d 0`
+against `cjxl IN OUT.jxl -d 0`.
 
 - Missing `blxl`, `djxl` or `jxl_cli` prints `error: <tool> not found: <path>` for that
   tool and the remaining decoders still run; the comparison fails only when no decoder
@@ -110,13 +113,13 @@ file: testdata/corpus/gb82/flowers-lossless.png
 mode: encode (modular lossless, -d 0), runs: 2, warmup: 1, tool: hyperfine 2.0.0
 threads: 1 (matched)
 encoder              mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs blxl  rss mean (MiB)   rss max (MiB)  size (bytes)       bpp    size vs blxl
-blxl (Blood)             72.85        0.23       72.69       73.01       72.85           4.554           1.00x           32.20           32.44        470913    11.355           1.00x
-libjxl (cjxl)           320.70        8.72      314.53      326.87      320.70           1.035           0.23x           27.06           27.12        445655    10.746           0.95x
+blxl (Blood)           1532.51        7.79     1527.00     1538.02     1532.51           0.216           1.00x           50.06           50.10        444102    10.708           1.00x
+libjxl (cjxl)           310.36        0.28      310.16      310.56      310.36           1.069           4.94x           27.17           27.22        445655    10.746           1.00x
 
 threads: max (machine default)
 encoder              mean (ms)      stddev         min         max      median    speed (MP/s)   ratio vs blxl  rss mean (MiB)   rss max (MiB)  size (bytes)       bpp    size vs blxl
-blxl (Blood)             72.55        0.92       71.90       73.20       72.55           4.573           1.00x           32.87           33.27        470913    11.355           1.00x
-libjxl (cjxl)            94.71        1.50       93.65       95.77       94.71           3.503           0.77x           41.86           42.84        445655    10.746           0.95x
+blxl (Blood)            498.95        9.72      492.08      505.83      498.95           0.665           1.00x           68.00           68.35        444102    10.708           1.00x
+libjxl (cjxl)            87.80        1.41       86.80       88.80       87.80           3.779           5.68x           43.32           43.43        445655    10.746           1.00x
 ```
 
 ## Binary sizes: `--sizes`
