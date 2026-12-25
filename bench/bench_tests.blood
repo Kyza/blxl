@@ -265,6 +265,10 @@ priv fn sample_config() -> CompareConfig {
         blxl_path: "./bin/blxl",
         djxl_path: "djxl",
         jxl_cli_path: "jxl_cli",
+        jxl_oxide_path: "jxl-oxide",
+        jxlatte_path: "jxlatte.jar",
+        j40_path: "dj40",
+        java_path: "java",
         hyperfine_path: "hyperfine",
         runs: 10,
         warmup: 3,
@@ -291,7 +295,7 @@ test "thread selection parsing and expansion" {
 }
 
 test "matrix rows build all decoders with matched thread flags in threads=1" {
-    let rows: Vec<Row> = build_rows(sample_config(), .One, "/tmp", "tag", true, true, true)
+    let rows: Vec<Row> = build_rows(sample_config(), .One, "/tmp", "tag", true, true, true, false, false, false)
     assert rows.len() == 3
     assert rows[0].name == "blxl"
     assert rows[0].label == "blxl (Blood)"
@@ -304,8 +308,36 @@ test "matrix rows build all decoders with matched thread flags in threads=1" {
     assert rows[2].command == "'jxl_cli' --num-threads 1 '/tmp/in.jxl' '/tmp/blxl_bench_tag_1_jxl_cli.npy'"
 }
 
+test "matrix rows build jxl-oxide, jxlatte and j40 with matched thread flags" {
+    let rows: Vec<Row> = build_rows(sample_config(), .One, "/tmp", "tag", false, false, false, true, true, true)
+    assert rows.len() == 3
+    assert rows[0].name == "jxl_oxide"
+    assert rows[0].label == "jxl-oxide (Rust)"
+    assert rows[0].command == "'jxl-oxide' -j 1 -f npy -o '/tmp/blxl_bench_tag_1_jxl_oxide.npy' '/tmp/in.jxl'"
+    assert rows[1].name == "jxlatte"
+    assert rows[1].label == "jxlatte (Java)"
+    assert rows[1].command == "'java' -jar 'jxlatte.jar' --threads=1 --format=pfm '/tmp/in.jxl' '/tmp/blxl_bench_tag_1_jxlatte.pfm'"
+    assert rows[2].name == "j40"
+    assert rows[2].label == "j40 (C)"
+    assert rows[2].command == "'dj40' '/tmp/in.jxl' '/tmp/blxl_bench_tag_1_j40.png'"
+
+    let max_rows: Vec<Row> = build_rows(sample_config(), .Max, "/tmp", "tag", false, false, false, true, true, true)
+    assert max_rows[0].command == "'jxl-oxide' -f npy -o '/tmp/blxl_bench_tag_max_jxl_oxide.npy' '/tmp/in.jxl'"
+    assert max_rows[1].command == "'java' -jar 'jxlatte.jar' --threads=0 --format=pfm '/tmp/in.jxl' '/tmp/blxl_bench_tag_max_jxlatte.pfm'"
+    assert max_rows[2].command == "'dj40' '/tmp/in.jxl' '/tmp/blxl_bench_tag_max_j40.png'"
+
+    let all_rows: Vec<Row> = build_rows(sample_config(), .One, "/tmp", "tag", true, true, true, true, true, true)
+    assert all_rows.len() == 6
+    assert all_rows[0].name == "blxl"
+    assert all_rows[1].name == "djxl"
+    assert all_rows[2].name == "jxl_cli"
+    assert all_rows[3].name == "jxl_oxide"
+    assert all_rows[4].name == "jxlatte"
+    assert all_rows[5].name == "j40"
+}
+
 test "matrix rows omit thread overrides in threads=max" {
-    let rows: Vec<Row> = build_rows(sample_config(), .Max, "/tmp", "tag", true, true, true)
+    let rows: Vec<Row> = build_rows(sample_config(), .Max, "/tmp", "tag", true, true, true, false, false, false)
     assert rows.len() == 3
     assert rows[0].command == "'./bin/blxl' decode '/tmp/in.jxl' '/tmp/blxl_bench_tag_max_blxl.npy'"
     assert rows[0].command.contains("BLOOD_THREADS") == false
@@ -314,7 +346,7 @@ test "matrix rows omit thread overrides in threads=max" {
 }
 
 test "matrix rows skip missing decoders and use distinct output paths per thread mode" {
-    let rows: Vec<Row> = build_rows(sample_config(), .One, "/tmp", "tag", true, false, false)
+    let rows: Vec<Row> = build_rows(sample_config(), .One, "/tmp", "tag", true, false, false, false, false, false)
     assert rows.len() == 1
     assert rows[0].name == "blxl"
     let one_out: str = benchmark_output_path("/tmp", "tag", .One, "blxl")
@@ -322,6 +354,9 @@ test "matrix rows skip missing decoders and use distinct output paths per thread
     assert one_out == "/tmp/blxl_bench_tag_1_blxl.npy"
     assert max_out == "/tmp/blxl_bench_tag_max_blxl.npy"
     assert one_out != max_out
+    assert benchmark_output_path("/tmp", "tag", .One, "blxl") == "/tmp/blxl_bench_tag_1_blxl.npy"
+    assert benchmark_output_path_ext("/tmp", "tag", .One, "jxlatte", "pfm") == "/tmp/blxl_bench_tag_1_jxlatte.pfm"
+    assert benchmark_output_path_ext("/tmp", "tag", .Max, "j40", "png") == "/tmp/blxl_bench_tag_max_j40.png"
     assert benchmark_json_path("/tmp", "tag", .One) == "/tmp/blxl_bench_tag_1.json"
     assert benchmark_json_path("/tmp", "tag", .Max) == "/tmp/blxl_bench_tag_max.json"
 }
@@ -331,6 +366,7 @@ priv fn sample_encode_config() -> EncodeConfig {
         file: "/tmp/in.png",
         ours_path: "./bin/cjxl",
         cjxl_path: "cjxl",
+        fast_lossless_path: "fast_lossless",
         hyperfine_path: "hyperfine",
         runs: 10,
         warmup: 3,
@@ -345,6 +381,10 @@ test "encode commands match thread modes" {
     assert encode_ours_command("./bin/cjxl", input, out_ours) == "'./bin/cjxl' '/tmp/in.png' '/tmp/out_ours.jxl' -d 0"
     assert encode_cjxl_command("cjxl", input, out_ref, .One) == "'cjxl' --num_threads=0 '/tmp/in.png' '/tmp/out_ref.jxl' -d 0"
     assert encode_cjxl_command("cjxl", input, out_ref, .Max) == "'cjxl' '/tmp/in.png' '/tmp/out_ref.jxl' -d 0"
+    assert encode_fast_lossless_command("fast_lossless", input, out_ref, .One) == "'fast_lossless' '/tmp/in.png' '/tmp/out_ref.jxl' 2 1 1"
+    assert encode_fast_lossless_command("fast_lossless", input, out_ref, .Max) == "'fast_lossless' '/tmp/in.png' '/tmp/out_ref.jxl' 2 1 0"
+    assert jxlatte_command(JxlatteCommand { java: "java", jar: "jxlatte.jar", input: input.clone(), output: "/tmp/out.pfm", mode: .One }) == "'java' -jar 'jxlatte.jar' --threads=1 --format=pfm '/tmp/in.png' '/tmp/out.pfm'"
+    assert jxlatte_command(JxlatteCommand { java: "java", jar: "jxlatte.jar", input, output: "/tmp/out.pfm", mode: .Max }) == "'java' -jar 'jxlatte.jar' --threads=0 --format=pfm '/tmp/in.png' '/tmp/out.pfm'"
 }
 
 test "encode output and json paths are distinct per mode and tool" {
@@ -391,7 +431,7 @@ test "encode row formatting matches header width and prints dashes for missing s
 
 test "encode rows build both encoders and skip missing binaries" {
     let cfg: EncodeConfig = sample_encode_config()
-    let rows: Vec<Row> = build_encode_rows(cfg, .One, "/tmp", "tag", true, true)
+    let rows: Vec<Row> = build_encode_rows(cfg, .One, "/tmp", "tag", true, true, false)
     assert rows.len() == 2
     assert rows[0].name == "ours"
     assert rows[0].label == "blxl (Blood)"
@@ -399,14 +439,28 @@ test "encode rows build both encoders and skip missing binaries" {
     assert rows[1].name == "cjxl"
     assert rows[1].label == "libjxl (cjxl)"
     assert rows[1].command == "'cjxl' --num_threads=0 '/tmp/in.png' '/tmp/blxl_bench_tag_1_enc_cjxl.jxl' -d 0"
-    let max_rows: Vec<Row> = build_encode_rows(cfg, .Max, "/tmp", "tag", true, true)
+    let max_rows: Vec<Row> = build_encode_rows(cfg, .Max, "/tmp", "tag", true, true, false)
     assert max_rows[1].command == "'cjxl' '/tmp/in.png' '/tmp/blxl_bench_tag_max_enc_cjxl.jxl' -d 0"
-    let ours_only: Vec<Row> = build_encode_rows(cfg, .One, "/tmp", "tag", true, false)
+    let ours_only: Vec<Row> = build_encode_rows(cfg, .One, "/tmp", "tag", true, false, false)
     assert ours_only.len() == 1
     assert ours_only[0].name == "ours"
-    let ref_only: Vec<Row> = build_encode_rows(cfg, .One, "/tmp", "tag", false, true)
+    let ref_only: Vec<Row> = build_encode_rows(cfg, .One, "/tmp", "tag", false, true, false)
     assert ref_only.len() == 1
     assert ref_only[0].name == "cjxl"
+}
+
+test "encode rows include fast_lossless with thread args and skip it when missing" {
+    let cfg: EncodeConfig = sample_encode_config()
+    let rows: Vec<Row> = build_encode_rows(cfg, .One, "/tmp", "tag", true, true, true)
+    assert rows.len() == 3
+    assert rows[2].name == "fast_lossless"
+    assert rows[2].label == "libjxl (fast_lossless)"
+    assert rows[2].command == "'fast_lossless' '/tmp/in.png' '/tmp/blxl_bench_tag_1_enc_fast_lossless.jxl' 2 1 1"
+    let max_rows: Vec<Row> = build_encode_rows(cfg, .Max, "/tmp", "tag", true, true, true)
+    assert max_rows.len() == 3
+    assert max_rows[2].command == "'fast_lossless' '/tmp/in.png' '/tmp/blxl_bench_tag_max_enc_fast_lossless.jxl' 2 1 0"
+    let without: Vec<Row> = build_encode_rows(cfg, .One, "/tmp", "tag", true, true, false)
+    assert without.len() == 2
 }
 
 // ── Sizes, options, conformance, tiny/transcode and --all report ──────────────────────────────
@@ -1010,6 +1064,8 @@ test "site document JSON has every benchmark section" {
         cjxl_tiny: "./bin/cjxl_tiny", cjxl_tiny_ref: "/r/cjxl_tiny",
         jxltran: "./bin/jxltran", jxltran_ref: "/r/jxltran",
         codec_wasm: "./bin/codec.wasm", hyperfine: "/usr/bin/hyperfine",
+        jxl_oxide: "/r/jxl-oxide", jxlatte: "/r/jxlatte.jar", j40: "/r/dj40",
+        fast_lossless: "/r/fast_lossless", java: "/usr/bin/java",
     }
     let modes: Vec<str> = Vec.new()
     modes.push("1")
@@ -1067,10 +1123,11 @@ test "site export JSON helpers emit stats, winners, tools and corpus cells" {
     let s2: Stats = Stats { mean: 0.020, stddev: 0.002, min: 0.018, max: 0.022, median: 0.020 }
     let s3: Stats = Stats { mean: 0.015, stddev: 0.001, min: 0.014, max: 0.016, median: 0.015 }
     let mem: Stats = Stats { mean: 1048576.0, stddev: 1024.0, min: 1048576.0, max: 2097152.0, median: 1048576.0 }
-    assert winner3(.Some(s1), .Some(s2), .Some(s3)) == "blxl"
-    assert winner3(.Some(s2), .Some(s1), .Some(s3)) == "djxl"
-    assert winner3(.Some(s2), .Some(s3), .Some(s1)) == "jxl_cli"
-    assert winner3(.None, .None, .None) == ""
+    let names3: [str] = ["blxl", "djxl", "jxl_cli"]
+    assert winner_of([.Some(s1), .Some(s2), .Some(s3)], names3) == "blxl"
+    assert winner_of([.Some(s2), .Some(s1), .Some(s3)], names3) == "djxl"
+    assert winner_of([.Some(s2), .Some(s3), .Some(s1)], names3) == "jxl_cli"
+    assert winner_of([.None, .None, .None], names3) == ""
     assert winner2(.Some(s1), .Some(s2), "blxl", "cjxl") == "blxl"
     assert winner2(.Some(s2), .Some(s1), "blxl", "cjxl") == "cjxl"
     assert winner2(.Some(s1), .None, "blxl", "cjxl") == "blxl"
@@ -1107,10 +1164,116 @@ test "site export JSON helpers emit stats, winners, tools and corpus cells" {
         cjxl_tiny: "./bin/cjxl_tiny", cjxl_tiny_ref: "/r/cjxl_tiny",
         jxltran: "./bin/jxltran", jxltran_ref: "/r/jxltran",
         codec_wasm: "./bin/codec.wasm", hyperfine: "/usr/bin/hyperfine",
+        jxl_oxide: "/r/jxl-oxide", jxlatte: "/r/jxlatte.jar", j40: "/r/dj40",
+        fast_lossless: "/r/fast_lossless", java: "/usr/bin/java",
     })
     let tools_root: std.json.Value = std.json.Value.parse(tools)?
     assert tools_root.get_view("blxl") is .Some(_)
     assert tools_root.get_view("hyperfine") is .Some(_)
+    assert tools_root.get_view("jxl_oxide") is .Some(_)
+    assert tools_root.get_view("jxlatte") is .Some(_)
+    assert tools_root.get_view("j40") is .Some(_)
+    assert tools_root.get_view("fast_lossless") is .Some(_)
+    assert tools_root.get_view("java") is .Some(_)
     assert SITE_FEATURED_JXL.len() == 10
     assert SITE_ENCODE_PNGS.len() == 4
+}
+
+test "argument parser accepts the extra reference tool flags" {
+    let parsed: ParseResult = parse_bench_args([
+        "photo.jxl", "--jxl-oxide", "/r/jxl-oxide", "--jxlatte", "/r/jxlatte.jar",
+        "--j40", "/r/dj40", "--fast-lossless", "/r/fast_lossless", "--java", "/r/java",
+    ])
+    assert parsed.ok
+    assert parsed.options.jxl_oxide == "/r/jxl-oxide"
+    assert parsed.options.jxlatte == "/r/jxlatte.jar"
+    assert parsed.options.j40 == "/r/dj40"
+    assert parsed.options.fast_lossless == "/r/fast_lossless"
+    assert parsed.options.java == "/r/java"
+    let missing: ParseResult = parse_bench_args(["--sizes", "--fast-lossless"])
+    assert !missing.ok
+    assert missing.error == "--fast-lossless requires a value"
+}
+
+test "size entries include the new reference tools with default constants" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let entries: Vec<SizeEntry> = collect_size_entries(default_options())
+        let found_oxide: bool = false
+        let found_jxlatte: bool = false
+        let found_j40: bool = false
+        let found_fast_lossless: bool = false
+        for i in 0..entries.len() {
+            let e: SizeEntry = entries[i].clone()
+            if e.name == "jxl-oxide" {
+                found_oxide = true
+                assert e.kind == "reference"
+                assert e.path == "/home/tester/Projects/.reference/jxl-oxide/bin/jxl-oxide"
+            } else if e.name == "jxlatte" {
+                found_jxlatte = true
+                assert e.kind == "reference"
+                assert e.path == "/home/tester/Projects/.reference/jxlatte/jxlatte.jar"
+            } else if e.name == "dj40" {
+                found_j40 = true
+                assert e.kind == "reference"
+                assert e.path == "/home/tester/Projects/.reference/j40/dj40"
+            } else if e.name == "fast_lossless" {
+                found_fast_lossless = true
+                assert e.kind == "reference"
+                assert e.path == "/home/tester/Projects/.reference/fast_lossless/fast_lossless"
+            }
+        }
+        assert found_oxide
+        assert found_jxlatte
+        assert found_j40
+        assert found_fast_lossless
+    }
+}
+
+test "size totals count the new reference rows as reference binaries" {
+    let entries: Vec<SizeEntry> = Vec.new()
+    entries.push(size_entry("ref djxl", "reference", .Some(100), "", .None))
+    entries.push(size_entry("jxl-oxide", "reference", .Some(200), "", .None))
+    entries.push(size_entry("jxlatte", "reference", .Some(300), "", .None))
+    entries.push(size_entry("dj40", "reference", .Some(400), "", .None))
+    entries.push(size_entry("fast_lossless", "reference", .Some(500), "", .None))
+    entries.push(size_entry("jxl_cli", "reference", .Some(900), "", .None))
+    let totals: SizeTotals = compute_size_totals(entries.view_of())
+    assert totals.ours_count == 0
+    assert totals.reference_count == 5
+    assert totals.reference_bytes == 1500
+    assert totals.extra_count == 1
+    assert totals.extra_bytes == 900
+    let text: str = sizes_json(entries.view_of())
+    assert text.contains("\"name\":\"jxl-oxide\"")
+    assert text.contains("\"name\":\"jxlatte\"")
+    assert text.contains("\"name\":\"dj40\"")
+    assert text.contains("\"name\":\"fast_lossless\"")
+    assert text.contains("\"reference_bytes\":1500")
+}
+
+test "winner_of picks the fastest among every decoder and encoder row" {
+    let s1: Stats = Stats { mean: 0.010, stddev: 0.001, min: 0.009, max: 0.012, median: 0.010 }
+    let s2: Stats = Stats { mean: 0.020, stddev: 0.002, min: 0.018, max: 0.022, median: 0.020 }
+    let s3: Stats = Stats { mean: 0.030, stddev: 0.003, min: 0.028, max: 0.032, median: 0.030 }
+    let s4: Stats = Stats { mean: 0.015, stddev: 0.001, min: 0.014, max: 0.016, median: 0.015 }
+    let names: [str] = ["blxl", "djxl", "jxl_cli", "jxl_oxide", "jxlatte", "j40"]
+    assert winner_of([.Some(s3), .Some(s2), .Some(s1), .Some(s4), .None, .None], names) == "jxl_cli"
+    assert winner_of([.Some(s3), .Some(s2), .None, .Some(s1), .None, .None], names) == "jxl_oxide"
+    assert winner_of([.None, .None, .None, .None, .Some(s2), .Some(s4)], names) == "j40"
+    assert winner_of([.None, .None, .None, .None, .None, .None], names) == ""
+    assert winner_of([.Some(s3), .Some(s2), .Some(s1)], ["blxl", "cjxl", "fast_lossless"]) == "fast_lossless"
+    assert winner_of([.Some(s1), .None, .None], ["blxl", "cjxl", "fast_lossless"]) == "blxl"
+}
+
+test "site tools resolve the new reference defaults" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        let tools: SiteTools = resolve_site_tools(default_options())
+        assert tools.jxl_oxide == "/home/tester/Projects/.reference/jxl-oxide/bin/jxl-oxide"
+        assert tools.jxlatte == "/home/tester/Projects/.reference/jxlatte/jxlatte.jar"
+        assert tools.j40 == "/home/tester/Projects/.reference/j40/dj40"
+        assert tools.fast_lossless == "/home/tester/Projects/.reference/fast_lossless/fast_lossless"
+        assert tools.java == DEFAULT_JAVA
+    }
 }
