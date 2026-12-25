@@ -15,7 +15,7 @@ blood build blxl.main -o ./bin/blxl
 blood build cjxl.main -o ./bin/cjxl
 blood build djxl.main -o ./bin/djxl
 blood build jxl_wasm.root --target wasm32-unknown-unknown --emit cdylib -o ./bin/codec.wasm
-blood build site.ui --target wasm32-unknown-unknown --emit cdylib -o ./bin/surface.wasm
+blood run site.main -- --codec ./bin/codec.wasm --out site/dist
 ```
 
 Run `bench` from the repository root so `testdata/corpus.json` and the relative

@@ -91,9 +91,14 @@ than `jxl_cli`'s.
 
 ### Decoder features still missing
 
-- [ ] Frame name / duration metadata exposed in the API and `--metadata_out` (the decoder writes
-      `"name": ""` and no per-frame durations)
-- [ ] Premultiplied alpha handling (`alpha_associated`)
+- [x] Frame name / duration metadata exposed in the API and `--metadata_out` — `jxl.FrameMetadata`
+      (`frames`, `duration`, `timecode`, `name`) on `DecodedImage`/`DecodedImageF32`; `--metadata_out`
+      writes per-frame `name`/`duration`/`timecode` and the `preview` object; tests in
+      `jxl/api/decoder_tests.blood` and `blxl/cli_tests.blood`
+- [x] Premultiplied alpha handling (`alpha_associated`) — `alpha_premultiplied` on the decoded
+      image plus `DecodeOptions { unpremultiply_alpha }` / `decode_codestream_f32_with_options`
+      and `jxl.unpremultiply_alpha_image`; tested against `alpha_premultiplied.jxl` and
+      `alpha_nonpremultiplied.jxl`
 - [ ] General CMS / ICC colour transforms for non-sRGB primaries, white points and arbitrary ICC
       profiles (the corpus' `want_icc` files match `djxl` with the linear-sRGB rule, but no ICC
       transform engine exists yet)
@@ -150,7 +155,9 @@ than `jxl_cli`'s.
       incl. verify property test with random sizes/bit depths up to >1024)
 - [x] Encode benchmarks vs libjxl `cjxl` (`./bin/bench --encode FILE`, see README): 35-file
       gb82/gb82-sc corpus 10,731,144 B vs 9,459,644 B (1.134x), previously 81,099,194 B
-- [ ] Modular encoder: container metadata boxes (ICC/Exif/XMP)
+- [x] Modular encoder: container metadata boxes (ICC/Exif/XMP) — `jxl.MetadataBox` +
+      `wrap_jxl_container_with_boxes` + `encode_modular_lossless_with_boxes` (library API;
+      `cjxl` CLI does not expose metadata-box options yet); tests in `jxl/encode/encode_tests.blood`
 - [ ] Modular encoder: multi-threaded encoding (currently single-threaded)
 - [ ] VarDCT lossy encoder (forward transforms, XYB forward, quantizer and quant tables, AC
       strategy, adaptive quantization, LF/HF metadata, block context map, colour correlation,
@@ -180,16 +187,18 @@ than `jxl_cli`'s.
 - [x] `--metadata_out` JSON and `--icc_out` (embedded ICC profile)
 - [x] Library API: `decode_codestream`, `decode_codestream_f32`, `parse_jxl_file`,
       `encode_modular_lossless`, `encode_modular_lossless_samples`, `wrap_jxl_container`
-- [ ] `djxl --preview_out`
-- [ ] `djxl --orig_icc_out`
+- [x] `djxl --preview_out` (writes the preview frame for npy output; `--preview_out` on png is a no-op like libjxl)
+- [x] `djxl --orig_icc_out` (writes the original embedded ICC profile)
 - [ ] `djxl --downsampling` (parsed, ignored today)
 - [x] Parallel decode (`std.tasks.PoolTasks`; `BLOOD_THREADS=1` forces one thread; `blxl`/`djxl`
       parallelize VarDCT HF groups, modular HF tiles/groups and render stages)
 - [ ] `djxl --num_threads`: parsed and validated, but the value does not change the decode pool
       width (the pool reads `BLOOD_THREADS` from the process environment at startup; `bench
       --threads 1` sets `BLOOD_THREADS=1` for blxl)
-- [ ] `djxl --alpha_blend` / `--background`
-- [ ] `djxl --output_extra_channels`, `--output_frames`, `--allow_partial_files`, `--print_read_bytes`
+- [x] `djxl --alpha_blend` / `--background` (background parsed as a named colour or `#rgb`/`#rgba`/`#rrggbb`/`#rrggbbaa`,
+      invalid colour prints `Invalid background color ...`)
+- [x] `djxl --output_extra_channels`, `--output_frames`, `--allow_partial_files`, `--print_read_bytes`
+      (with libjxl-compatible messages, e.g. `Input file is truncated ...` and `Decoded bytes: N`)
 - [ ] Library API: decoder options (downsampling, colour profile), streaming/incremental decode,
       encoder options and VarDCT encode
 
@@ -209,6 +218,17 @@ than `jxl_cli`'s.
       console errors/warnings, zero horizontal overflow at 1280x900, 900x1200 and 420x900, no
       idle repaint loop (0 mutations in 1 s), codec.wasm not loaded on initial page load
 - [ ] Enable GitHub Pages and publish `gh-pages` (deferred by kyza; needs repo admin)
+- [ ] Full `cjxl` option suite on the site: every option in `docs/reference/cjxl-help.txt`, grouped
+      like the help text, each with its argument syntax, description and a concrete example command
+- [ ] Full `djxl` option suite on the site: every option in `docs/reference/djxl-help.txt`, grouped
+      like the help text, each with its argument syntax, description and a concrete example command
+- [ ] Draggable before/after image revealer (slider, mouse/touch/keyboard) to compare the original
+      image against the decoded/round-tripped image, used for the bundled samples and uploaded rasters
+- [ ] Site visuals and animations closer to Blood's official site (adapted to the static VanJS site,
+      no transpiler, local assets only, respects `prefers-reduced-motion`, 0 idle DOM mutations)
+- [ ] Audit every site claim against current trunk: no "cleanroom" claim (blxl is a Blood port of
+      jxl-rs under ISO/IEC 18181, libjxl `djxl` is the black-box output oracle), and current
+      benchmark numbers show blxl faster than both references on all four bench images
 
 ## Benchmarks
 
@@ -222,15 +242,28 @@ than `jxl_cli`'s.
 - [x] Encode benchmarks vs libjxl `cjxl` (`./bin/bench --encode FILE`, both thread modes, time,
       peak RSS, output size, bpp and size ratio; see README and below) — encode mode covers
       modular lossless `-d 0`; VarDCT lossy encoding is still open in the Encoder section
-- [ ] Conformance report script (decode every conformance testcase, diff against reference images)
-      — libjxl/conformance testcases at `~/Projects/.reference/conformance`; libjxl/bench
-      (https://github.com/libjxl/bench) JSON-dump + `docs/index.html` report reviewed
-- [ ] Binary size benchmarks for every blxl CLI binary and wasm build vs the reference tools
-      (`./bin/bench --sizes`; Blood is expected to produce smaller binaries)
-- [ ] One-command full benchmark suite (`./bin/bench --all`) that auto-fetches missing dependencies
-      (pinned corpus) and runs every benchmark section without manual downloads
+- [x] Conformance report script (`./bin/bench --conformance [DIR] [--all-cases] [--json OUT]`) —
+      decodes every `libjxl/conformance` testcase in-process, compares against `ref.png` using
+      `test.json` peak/RMSE limits, and emits a libjxl/bench-compatible JSON dump. Verified at
+      `dbcfb24` on `main_level5.txt`: `conformance summary: 10 passed, 10 failed, 4 skipped
+      (24 cases)` (exit 1 for the 10 fails). Findings documented in `docs/BENCH.md`: the 10 fails
+      are due to `ref.png` being 8-bit quantized/dithered (libjxl `djxl` matches blxl's
+      max_abs/rmse to 6 decimals on every compared case; `mul_no_extra_channels` matches its
+      `reference_image.npy` exactly); 4 animation/grayscale_jpeg cases have no `ref.png`
+- [x] Binary size benchmarks (`./bin/bench --sizes`, bytes/KiB/ratios/totals, `--json`) —
+      measured on merged trunk: blxl 1,841,896 B, djxl 1,060,224 B, cjxl 453,416 B,
+      codec.wasm 1,131,005 B vs ref djxl 362,768 B, ref cjxl 207,104 B, ref jxltran 986,664 B,
+      ref cjxl_tiny 309,792 B, jxl_cli 80,877,936 B (`jxltran`/`cjxl_tiny` rows are `-` until
+      their branches land). Blood binaries are currently larger than the C++ references, as
+      measured
+- [x] One-command full benchmark suite (`./bin/bench --all`) that auto-fetches missing
+      dependencies via the pinned `jxl_tools.corpus_fetch` and runs decode, corpus (serial +
+      parallel), encode, sizes, conformance and tiny/transcode sections with a combined
+      `--json` report (`docs/BENCH.md`, exit code 1 if a conformance case or section fails)
 - [ ] Decode/encode/transcode benchmarks for `cjxl_tiny` and `jxltran` against the reference
-      binaries (time, peak RSS, output size), plus roadmap/docs updates
+      binaries (time, peak RSS, output size), plus roadmap/docs updates — bench modes `--tiny`
+      and `--transcode` are implemented and tested (`bench/bench_tests.blood`); the actual
+      measurements wait for the `cjxl_tiny`/`jxltran` branches
 
 ## Performance (SIMD / parallelism)
 
