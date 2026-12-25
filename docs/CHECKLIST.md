@@ -24,10 +24,10 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-screenshot compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-25, trunk `1125a18`; all merged changes up to JPEG pixel output, IDCT/dequant perf recovery and final site copy; downsampling branch in progress):
+Last measured state (2026-12-25, trunk `3a208c1`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel output + IDCT/dequant perf recovery + G12 downsampling merged, all gates green):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=630 executed=630 passed=630 failed=0 skipped=0 refused=0`
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=636 executed=636 passed=636 failed=0 skipped=0 refused=0`
 - `bandage` → `no findings in 169 files` (`1.5% duplicated, 37 suppressed`); `bandage complexity` → `no findings in 169 files` (`7 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
@@ -139,7 +139,9 @@ than `jxl_cli`'s.
       extreme values peak at `0.0014839` from skcms approximate transfer evaluation.
 - [ ] JPEG reconstruction / lossless JPEG transcode (`jbrd` / `--output_format=jpg`) — pixel JPEG output
       implemented in `7d70f24` (see below); lossless JPEG reconstruction from `jbrd` remains open
-- [ ] Output downsampling (`djxl --downsampling`, decoder `downsampling_shift`)
+- [x] Output downsampling (`djxl --downsampling`, decoder `downsampling_shift`) — native
+      `--downsampling` now follows libjxl progressive-pass semantics (merged `3a208c1`); wasm
+      showcase still maps `--downsampling=1|2|4|8` to resolution `downsampling_shift`
 - [x] Incremental / progressive decoder API — implemented in `544bc6f` (see the G4/G19 entry below)
 - [x] Official conformance suite (`libjxl/conformance` testcases) run and recorded —
       `./bin/bench --conformance` over `main_level5.txt` (24 cases): 10 PASS, 10 FAIL,
@@ -349,12 +351,20 @@ than `jxl_cli`'s.
       `encode_modular_lossless`, `encode_modular_lossless_samples`, `wrap_jxl_container`
 - [x] `djxl --preview_out` (writes the preview frame for npy output; `--preview_out` on png is a no-op like libjxl)
 - [x] `djxl --orig_icc_out` (writes the original embedded ICC profile)
-- [ ] `djxl --downsampling` (parsed, ignored today) — libjxl 0.13.0 treats it as a
-      progressive-pass hint: `/usr/sbin/djxl --downsampling=2 has_permutation.jxl` writes the
-      same 2143×1050 PNG bytes as default, while on `progressive/input.jxl` it writes
-      4064×2704 PNG at 13,920,268 B vs 14,936,621 B default (different progressive detail,
-      same dimensions). Correct parity depends on progressive-pass decoding (G4/G19), not just
-      wiring `DecodeOptions.downsampling_shift`.
+- [x] `djxl --downsampling` — merged at `3a208c1` (branch `hermes-subagent/subagent-g12`,
+      commits `20089be` + `0172a6e`, `sa-0-c8eb9c5d`). Native `--downsampling=N` is a
+      progressive-pass hint like libjxl (full output dimensions; wasm still maps to
+      `downsampling_shift` resolution scaling). Public API: `Passes.downsampling_target(p, num_p)`,
+      `passes_for_downsampling(p, max_downsampling)`, `DecodeOptions.progressive_downsampling:
+      u32 = 0`. Pass pause points match libjxl (`kLastPasses` sorted `last_pass[i] + 1`, target
+      from `downsample[]`, plus DC pause at target 8 for eligible multi-section VarDCT frames with
+      no extra channels and not `SkipProgressive`). Parent-verified against `/usr/sbin/djxl` on
+      `progressive/input.jxl`: float `.npy` ds2 `maxdiff=5.841255188e-06`, ds8
+      `maxdiff=5.543231964e-06`, shapes `(1, 2704, 4064, 3)`; PNG sizes ds2 12,010,413 vs ref
+      13,920,268, ds8 9,112,657 vs ref 11,419,673 (PNG encoder byte difference G11; pixel maxdiff 1).
+      On `has_permutation.jxl`: ds2 byte-identical to default; ds8 `maxdiff=8.031725883e-06` vs
+      ref ds8; on `gradient_lossless.jxl` ds8 byte-identical to default. Child also verified
+      `--downsampling=0` == default and `=3` == ds2/4 for progressive.
 - [x] Parallel decode (`std.tasks.PoolTasks`; `BLOOD_THREADS=1` forces one thread; `blxl`/`djxl`
       parallelize VarDCT HF groups, modular HF tiles/groups and render stages)
 - [x] `djxl --num_threads`: parsed, validated and honored — merged at `7c87cd0` (commit
@@ -465,8 +475,11 @@ than `jxl_cli`'s.
       `"name": "hello"` in reference `djxl --metadata_out` JSON. Remaining G20 surface: frame
       settings object, upsampling mode, progressive/group order, resampling, output streaming,
       debug/stats, JPEG transcode.
-- [ ] Library API: decoder options (downsampling, colour profile), streaming/incremental decode,
-      encoder options and VarDCT encode
+- [ ] Library API parity — implemented: decoder options (downsampling, colour profile,
+      keep orientation, 16-bit output, per-frame output), incremental/streaming decoder API,
+      encoder options (frame name, extra-channel name, alpha association, codestream level) and
+      VarDCT encode. Remaining: image-out callbacks, full JXL_DEC event parity, remaining G20
+      encoder options, lossless JPEG reconstruction
 
 ## Showcase site + wasm converter
 
