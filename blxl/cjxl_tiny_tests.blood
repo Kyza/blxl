@@ -297,3 +297,50 @@ test "a fault at cjxl_tiny_run never traps and a successful output decodes back"
         report.assert_survived()
     }
 }
+
+// ── Malformed PFM diagnostics (libjxl-tiny Parser messages) ────────────────────────────────────
+
+test "cjxl_tiny_run prints the reference PFM parser diagnostics" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        let bytes_table: Vec<Vec<u8>> = Vec.new()
+        let expected_table: Vec<str> = Vec.new()
+        let bad_scale: Vec<u8> = [80u8, 70, 10, 49, 32, 49, 10, 50, 46, 48, 10]
+        bytes_table.push(bad_scale)
+        expected_table.push("PFM: bad scale factor value.\nError reading PFM input file.\n")
+        let eof_number: Vec<u8> = [80u8, 70, 10]
+        bytes_table.push(eof_number)
+        expected_table.push("PNM: reached end before number.\nError reading PFM input file.\n")
+        let eof_whitespace: Vec<u8> = [80u8, 70]
+        bytes_table.push(eof_whitespace)
+        expected_table.push("PNM: reached end before whitespace.\nError reading PFM input file.\n")
+        let bad_ws: Vec<u8> = [80u8, 70, 88, 49, 32, 49, 10, 49, 46, 48, 10]
+        bytes_table.push(bad_ws)
+        expected_table.push("PNM: expected whitespace.\nError reading PFM input file.\n")
+        let bad_unsigned: Vec<u8> = [80u8, 70, 10, 88, 32, 49, 10, 49, 46, 48, 10]
+        bytes_table.push(bad_unsigned)
+        expected_table.push("PNM: expected unsigned number.\nError reading PFM input file.\n")
+        let bad_blank: Vec<u8> = [80u8, 70, 10, 49, 88, 49, 10, 49, 46, 48, 10]
+        bytes_table.push(bad_blank)
+        expected_table.push("PNM: expected blank.\nError reading PFM input file.\n")
+        let bad_signed: Vec<u8> = [80u8, 70, 10, 49, 32, 49, 10, 88, 10]
+        bytes_table.push(bad_signed)
+        expected_table.push("PNM: expected signed number.\nError reading PFM input file.\n")
+        let eof_digits: Vec<u8> = [80u8, 70, 10, 49, 32, 49, 10, 45]
+        bytes_table.push(eof_digits)
+        expected_table.push("PNM: reached end before digits.\nError reading PFM input file.\n")
+        let eof_signed: Vec<u8> = [80u8, 70, 10, 49, 32, 49, 10]
+        bytes_table.push(eof_signed)
+        expected_table.push("PNM: reached end before signed.\nError reading PFM input file.\n")
+        let bad_scale_ws: Vec<u8> = [80u8, 70, 10, 49, 32, 49, 10, 49, 46, 48]
+        bytes_table.push(bad_scale_ws)
+        expected_table.push("PNM: reached end before whitespace.\nError reading PFM input file.\n")
+        for i in 0..bytes_table.len() {
+            let name: str = "/bad_${i}.pfm"
+            std.sys.Fs.write(name, bytes_table[i]) ?? ()
+            std.sys.Stdio.Capture.clear_stderr()
+            assert cjxl_tiny_run([name]) == 1
+            assert (std.sys.Stdio.Capture.stderr_text() ?? "") == expected_table[i]
+            assert (std.sys.Stdio.Capture.stdout_text() ?? "") == ""
+        }
+    }
+}

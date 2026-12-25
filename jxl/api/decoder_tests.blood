@@ -381,3 +381,27 @@ test "box downsample averages clipped blocks, truncates integers and weights by 
     let out_exact: Vec<i32> = box_downsample_i32(exact, 2, 2, 1)
     assert out_exact.len() == 1 && out_exact[0] == 3
 }
+
+test "decode can disable spot colour rendering" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let path: str = "/home/kyza/Projects/.reference/conformance/testcases/spot/input.jxl"
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            let _ = dbg("skipping spot colours test: reference conformance fixture not found")
+            return
+        }
+        let data: Vec<u8> = std.sys.Fs.read(path)?
+        let file: File = parse_jxl_file(data.view_of())?
+        assert DecodeOptions.default().render_spotcolors
+        let rendered: DecodedImageF32 = decode_codestream_f32_with_options(file.codestream.view_of(), DecodeOptions.default())?
+        let plain: DecodedImageF32 = decode_codestream_f32_with_options(file.codestream.view_of(), DecodeOptions { render_spotcolors: false })?
+        assert rendered.width == 600 && rendered.height == 400 && rendered.channels == 6
+        // libjxl djxl --norender_spotcolors at (0, 0): every channel is 1.0.
+        for c in 0..6u64 { assert (plain.data[c] - 1.0).abs() < 1e-4 }
+        // libjxl djxl default at (0, 0): spot colour mixed onto the white background.
+        let expected: [f32; 6] = [0.90185547, 0.0, 0.94091797, 1.0, 1.0, 1.0]
+        for c in 0..6u64 { assert (rendered.data[c] - expected[c]).abs() < 1e-4 }
+        let default_img: DecodedImageF32 = decode_codestream_f32(file.codestream.view_of())?
+        for c in 0..6u64 { assert (default_img.data[c] - rendered.data[c]).abs() < 1e-6 }
+    }
+}
