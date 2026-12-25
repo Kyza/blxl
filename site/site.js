@@ -366,8 +366,8 @@ const CJXL_OPTIONS = [
     syntax: "--codestream_level=-1|5|10",
     name: "--codestream_level",
     short: "",
-    status: "ignored",
-    note: "parsed, ignored",
+    status: "supported",
+    note: "native cjxl: -1 default, 5 or 10 write a container with the jxll box; wasm converter ignores",
     token: "--codestream_level=5",
     example: "./cjxl photo.png photo.jxl --codestream_level=5",
     desc: "The codestream level.",
@@ -388,8 +388,8 @@ const CJXL_OPTIONS = [
     syntax: "--premultiply=-1|0|1",
     name: "--premultiply",
     short: "",
-    status: "ignored",
-    note: "parsed, ignored",
+    status: "supported",
+    note: "native cjxl: 1 = associated alpha, 0 or -1 = non-premultiplied; alpha input only; wasm converter ignores",
     token: "--premultiply=0",
     example: "./cjxl photo.png photo.jxl --premultiply=0",
     desc: "Force premultiplied (associated) alpha.",
@@ -853,8 +853,8 @@ const DJXL_OPTIONS = [
     syntax: "--display_nits=N",
     name: "--display_nits",
     short: "",
-    status: "ignored",
-    note: "parsed, ignored",
+    status: "supported",
+    note: "Rec.2408 tone map to peak nits; 0 = off; native and wasm",
     token: "--display_nits=255",
     example: "./djxl in.jxl out.png --display_nits=255",
     desc: "If set to a non-zero value, tone maps the image the given peak display luminance.",
@@ -864,8 +864,8 @@ const DJXL_OPTIONS = [
     syntax: "--color_space=COLORSPACE_DESC",
     name: "--color_space",
     short: "",
-    status: "ignored",
-    note: "parsed, ignored",
+    status: "supported",
+    note: "matrix/TRC ICC transforms; invalid description fails with Failed to parse color space <x>.; native and wasm",
     token: "--color_space=RGB_D65_SRG_Per_SRG",
     example: "./djxl in.jxl out.png --color_space=RGB_D65_SRG_Per_SRG",
     desc: "Sets the desired output color space of the image. For example: --color_space=RGB_D65_SRG_Per_SRG is sRGB with perceptual rendering intent --color_space=RGB_D65_202_Rel_PeQ is Rec.2100 PQ with relative rendering intent",
@@ -876,7 +876,7 @@ const DJXL_OPTIONS = [
     name: "--downsampling",
     short: "-s",
     status: "partial",
-    note: "wasm converter: output downsampling 1/2/4/8; native djxl: parsed, ignored (libjxl progressive-pass hint)",
+    note: "wasm converter: 2/4/8 map to downsampling_shift 1/2/3 (1 and others = 0); native djxl: parsed, ignored (libjxl progressive-pass hint)",
     token: "--downsampling=2",
     example: "./djxl in.jxl out.png --downsampling=2",
     desc: "If the input JXL stream contains hints for target downsampling ratios, only decode what is needed to produce an image intended for this downsampling ratio. In the wasm converter this applies as real output downsampling (1/2/4/8); native libjxl uses it as a progressive-pass hint.",
@@ -886,8 +886,8 @@ const DJXL_OPTIONS = [
     syntax: "--allow_partial_files",
     name: "--allow_partial_files",
     short: "",
-    status: "partial",
-    note: "tolerates truncated trailing box; real partial decode not implemented",
+    status: "supported",
+    note: "native djxl: partial progressive decode; truncated non-progressive files still error; wasm converter ignores",
     token: "--allow_partial_files",
     example: "./djxl in.jxl out.png --allow_partial_files",
     desc: "Allow decoding of truncated files.",
@@ -1096,11 +1096,11 @@ const DECODER_FEATURES = [
   ['entropy', 'hybrid uint, huffman, ANS, context maps, LZ77'],
   ['modular', 'MA tree, predictors, RCT, palette, squeeze, multi-group tiles'],
   ['VarDCT', 'IDCT 2–256, rDCT, AFV, Hornuss, dequant, block context, LF/HF, groups, LF smoothing'],
-  ['render', 'gaborish, EPF, upsampling, chroma 4:2:0/4:2:2/4:4:0, YCbCr, XYB→RGB, dither, orientation'],
+  ['render', 'gaborish, EPF, upsampling, chroma 4:2:0/4:2:2/4:4:0, YCbCr, XYB→RGB, CMS colour transforms, Rec.2408 tone mapping, dither, orientation'],
   ['features', 'patches, splines, blending, noise synthesis'],
-  ['frames', 'multi-frame/animation, 4 reference slots, LF frames, preview frames, progressive VarDCT'],
+  ['frames', 'multi-frame/animation, 4 reference slots, LF frames, preview frames, progressive VarDCT, partial decode'],
   ['channels', 'alpha/spot channels, ICC parsing, float bit depths, frame name/duration, premultiplied alpha'],
-  ['api', 'decode_codestream, decode_codestream_f32, parse_jxl_file, metadata_out, preview_out, icc_out, orig_icc_out, no_coalescing, APNG'],
+  ['api', 'decode_codestream, decode_codestream_f32, decode_codestream16, decode_codestream_frames_f32, decode_codestream_f32_partial, streaming Decoder, parse_jxl_file, metadata_out, preview_out, icc_out, orig_icc_out, no_coalescing, APNG, File.has_box'],
 ]
 
 const ENCODER_FACTS = [
@@ -1112,26 +1112,28 @@ const ENCODER_FACTS = [
   'input formats: PNG 1/2/4/8/16-bit, interlaced, tRNS, metadata · PNM · PAM · PFM · PGX · JPEG · GIF · APNG (first frame) · JXL',
   'metadata boxes: ICC / Exif / XMP / JUMBF (CLI and library API)',
   'metadata options: -x color_space / icc_pathname / exif / xmp / jumbf / strip',
+  'EncodeOptions: frame_name, extra_channel_name, alpha_associated, codestream_level · cjxl --codestream_level=5|10, --premultiply=-1|0|1',
   'round-trips through Blood blxl · Rust jxl-rs jxl_cli · C++ libjxl djxl',
 ]
 
 const LIMITATIONS = [
-  ['encoder', 'VarDCT lossy uses the libjxl-tiny-derived encoder; VarDCT rejects alpha (use -d 0 or --modular=1 for modular lossless). No JPEG/GIF metadata passthrough; APNG/GIF input uses the first frame only; JPEG input is a pixel re-encode, not lossless transcode.'],
-  ['decoder', '120/120 corpus within 6.1e-5 (max 5.9773e-05). CMS/ICC · JPEG reconstruction · incremental API · partial decode · downsampling hint: not yet.'],
-  ['cli', '--num_threads is honored by djxl and cjxl (caps decode/render and encode workers). Ignored flags: see option suites; all 11 cjxl -vvvv modular flags are parsed and validated with no effect.'],
-  ['performance', 'Per-row decoder/encoder winners are highlighted in the benchmark tables; blxl is not fastest on every image.'],
+  ['encoder', 'VarDCT lossy uses the libjxl-tiny-derived encoder; VarDCT rejects alpha (use -d 0 or --modular=1 for modular lossless). No JPEG/GIF metadata passthrough; APNG/GIF input uses the first frame only; JPEG input is a pixel re-encode, not lossless transcode. G20 remaining: frame settings, upsampling mode, progressive/group order, resampling, output streaming, debug/stats, JPEG transcode.'],
+  ['decoder', '120/120 corpus within 6.1e-5 (max 5.9773e-05). CMS converts matrix/TRC ICC profiles and --display_nits applies the Rec.2408 tone map; CMYK/LUT ICC profiles are not converted. Still missing: JPEG reconstruction/output, image-out callbacks, --downsampling progressive semantics, post-parity performance regression.'],
+  ['cli', '--num_threads is honored by djxl and cjxl. --color_space, --display_nits and --allow_partial_files are wired in djxl (--allow_partial_files native only); --codestream_level and --premultiply are wired in cjxl (native only); --downsampling is parsed but native djxl ignores it (wasm uses downsampling_shift). Ignored flags: see option suites; all 11 cjxl -vvvv modular flags are parsed and validated with no effect.'],
+  ['performance', 'Post-parity decode regression is still open; per-row decoder/encoder winners are highlighted in the benchmark tables and blxl is not fastest on every image.'],
   ['site', 'no size cap; bounded by browser memory.'],
 ]
 
 const ROADMAP = [
   'jxltran --brob=compress (Blood brotli has no encoder).',
-  'CMS/ICC transforms · JPEG reconstruction · incremental API · partial decode · downsampling hint · remaining cjxl/djxl flags.',
+  'CMYK/LUT ICC profiles · JPEG reconstruction/output · image-out callbacks · remaining G20 encoder items · --downsampling progressive semantics · post-parity performance regression.',
 ]
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=592 executed=592 passed=592 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
-  'bandage → no findings in 165 files · 0.7% duplicated, 27 suppressed',
+  'blood test → picked=627 executed=627 passed=627 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'bandage → no findings in 168 files · 0.8% duplicated, 29 suppressed',
+  'bandage complexity → no findings in 168 files · 7 suppressed',
   'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',
 ]
 
@@ -3063,7 +3065,7 @@ function decoderBand() {
     ),
     div({ class: 'callout warn' },
       span({ class: 'callout-title' }, 'not yet'),
-      'CMS/ICC transforms · JPEG reconstruction · incremental API · partial decode · downsampling hint.',
+      'JPEG reconstruction/output · image-out callbacks · --downsampling progressive semantics · post-parity performance regression.',
     ),
     codePanel('Blood · blxl commands', [
       './blxl info FILE.jxl',
@@ -3179,7 +3181,7 @@ function interfacesBand() {
       )),
     ),
     codePanel('djxl flags', [
-      '--preview_out --icc_out --orig_icc_out --alpha_blend --background --output_extra_channels',
+      '--color_space --display_nits --preview_out --icc_out --orig_icc_out --alpha_blend --background --output_extra_channels',
       '--output_frames --allow_partial_files --print_read_bytes --num_reps --norender_spotcolors --no_coalescing',
     ]),
     codePanel('encoder metadata boxes (library API)', [
