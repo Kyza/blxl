@@ -178,3 +178,30 @@ test "crip: --extract-exif survives fs faults and writes exact bytes on success"
         }.assert_survived()
     }
 }
+// ── Opsin + photon noise edits under hostile Fs -------------------------------------------------
+
+test "crip: opsin and photon noise edits survive fs faults and never claim success wrongly" {
+    let data: Vec<u8> = provide { std.sys.SystemFs } { crip_fixture("testdata/gradient_lossy.jxl")? }
+    provide { crip.Plot.Live } {
+        crip.assault("jxltran opsin photon", .{}) {
+            provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, JxtFoe.Fs, JxtFoe.Env } {
+                std.sys.Fs.write("/in.jxl", crip_bytes_copy(data.view_of())) ?? ()
+                let code: u8 = jxltran_run(["/in.jxl", "/out.jxl", "--opsin-exposure=1", "--set-photon-noise-iso=400"])
+                crip.Plot.truce()
+                let out: str = crip_stdout()
+                let err: str = crip_stderr()
+                if code > 1 { return .Some("bad exit code ${code}") }
+                let exists: bool = try { std.sys.Fs.exists("/out.jxl")? } catch { std.sys.IoError { .. } => false }
+                if code == 0 {
+                    if !exists { return .Some("said success but no output file") }
+                    if !out.starts_with("reversible_undo:\n") { return .Some("success without undo line: ${out}") }
+                    if err.len() != 0 { return .Some("success with stderr: ${err}") }
+                } else {
+                    if err.len() == 0 { return .Some("failure without a message") }
+                    if out.len() != 0 { return .Some("failure printed stdout: ${out}") }
+                }
+                .None
+            }
+        }.assert_survived()
+    }
+}

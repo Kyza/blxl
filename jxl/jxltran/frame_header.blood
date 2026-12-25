@@ -260,74 +260,130 @@ pub fn jxt_frame_header_packs_as_one_default_bit(fh: JxtFrameHeader, meta: JxtIm
 
 /// Reads a frame header. `br` is positioned at the start of the frame (byte-aligned).
 pub fn read_jxt_frame_header(mut br: BitReader, meta: JxtImageMetadata, canvas_w: u32, canvas_h: u32) -> JxtFrameHeader fails { Error } {
+    let tr0: JxtTrace = JxtTrace.new()
+    read_jxt_frame_header_traced(mut br, meta, canvas_w, canvas_h, 0, mut tr0)?
+}
+
+pub fn read_jxt_frame_header_traced(mut br: BitReader, meta: JxtImageMetadata, canvas_w: u32, canvas_h: u32, base_bit: u64, mut tr: JxtTrace) -> JxtFrameHeader fails { Error } {
+    let p_all: u64 = br.total_bits_read()
     let packed: bool = br.read(1)? != 0
+    if tr.on { jxt_trace_emit(mut tr, base_bit + p_all, "read.frame.all_default", jxt_bool_str(packed)) }
     if packed {
         return materialize_all_default_frame_header(meta)
     }
     let fh: JxtFrameHeader = JxtFrameHeader.new()
     fh.all_default = false
     fh.packed_all_default = false
+    let p: u64 = br.total_bits_read()
     fh.frame_type = br.read(2)?.to_u32()
+    if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.frame_type", "${fh.frame_type}") }
+    p = br.total_bits_read()
     fh.encoding = br.read(1)?.to_u32()
+    if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.encoding", "${fh.encoding}") }
+    p = br.total_bits_read()
     fh.flags = read_varint(mut br)?
+    if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.flags", "${fh.flags}") }
     let use_lf_frame: bool = (fh.flags & JXT_FLAG_USE_LF_FRAME) != 0
     let normal_frame: bool = fh.frame_type == JXT_FRAME_TYPE_REGULAR || fh.frame_type == JXT_FRAME_TYPE_SKIP_PROG
     if !meta.xyb_encoded {
+        p = br.total_bits_read()
         fh.do_ycbcr = br.read(1)? != 0
+        if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.do_YCbCr", jxt_bool_str(fh.do_ycbcr)) }
     }
     if fh.do_ycbcr && !use_lf_frame {
         for c in 0..3 {
+            p = br.total_bits_read()
             fh.jpeg_upsampling[c] = br.read(2)?.to_u32()
+            if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.jpeg_upsampling[]", "c=${c} val=${fh.jpeg_upsampling[c]}") }
         }
     }
     if !use_lf_frame {
+        p = br.total_bits_read()
         fh.upsampling = read_u32_dist(mut br, U32Dist.imm(1), U32Dist.imm(2), U32Dist.imm(4), U32Dist.imm(8))?
-        for _ in 0..meta.ec_info.len() {
-            fh.ec_upsampling.push(read_u32_dist(mut br, U32Dist.imm(1), U32Dist.imm(2), U32Dist.imm(4), U32Dist.imm(8))?)
+        if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.upsampling", "${fh.upsampling}") }
+        for i in 0..meta.ec_info.len() {
+            p = br.total_bits_read()
+            let eu: u32 = read_u32_dist(mut br, U32Dist.imm(1), U32Dist.imm(2), U32Dist.imm(4), U32Dist.imm(8))?
+            fh.ec_upsampling.push(eu)
+            if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.ec_upsampling[]", "i=${i} val=${eu}") }
         }
     }
     if fh.encoding == JXT_ENC_MODULAR {
+        p = br.total_bits_read()
         fh.group_size_shift = br.read(2)?.to_u32()
+        if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.group_size_shift", "${fh.group_size_shift}") }
     }
     if meta.xyb_encoded && fh.encoding == JXT_ENC_VARDCT {
+        p = br.total_bits_read()
         fh.x_qm_scale = br.read(3)?.to_u32()
+        if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.x_qm_scale", "${fh.x_qm_scale}") }
+        p = br.total_bits_read()
         fh.b_qm_scale = br.read(3)?.to_u32()
+        if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.b_qm_scale", "${fh.b_qm_scale}") }
     }
     if fh.frame_type != JXT_FRAME_TYPE_REF_ONLY {
+        p = br.total_bits_read()
         fh.passes = read_jxt_passes(mut br)?
+        if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.passes", "num_passes=${fh.passes.num_passes} num_ds=${fh.passes.num_ds}") }
     }
     if fh.frame_type == JXT_FRAME_TYPE_LF {
+        p = br.total_bits_read()
         fh.lf_level = 1 + br.read(2)?.to_u32()
+        if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.lf_level", "${fh.lf_level}") }
     }
     if fh.frame_type != JXT_FRAME_TYPE_LF {
+        if tr.on { jxt_trace_emit(mut tr, base_bit + br.total_bits_read(), "read.frame.crop_bundle", "(have_crop starts)") }
+        p = br.total_bits_read()
         fh.have_crop = br.read(1)? != 0
+        if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.have_crop", jxt_bool_str(fh.have_crop)) }
         if fh.have_crop {
             if fh.frame_type != JXT_FRAME_TYPE_REF_ONLY {
+                p = br.total_bits_read()
                 fh.ux0 = read_u32_dist(mut br, U32Dist.bits(8), U32Dist.off(11, 256), U32Dist.off(14, 2304), U32Dist.off(30, 18688))?
+                if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.ux0", "${fh.ux0} (x0 = ${jxl.unpack_signed(fh.ux0)})") }
+                p = br.total_bits_read()
                 fh.uy0 = read_u32_dist(mut br, U32Dist.bits(8), U32Dist.off(11, 256), U32Dist.off(14, 2304), U32Dist.off(30, 18688))?
+                if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.uy0", "${fh.uy0} (y0 = ${jxl.unpack_signed(fh.uy0)})") }
             }
+            p = br.total_bits_read()
             fh.crop_width = read_u32_dist(mut br, U32Dist.bits(8), U32Dist.off(11, 256), U32Dist.off(14, 2304), U32Dist.off(30, 18688))?
+            if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.crop_width", "${fh.crop_width}") }
+            p = br.total_bits_read()
             fh.crop_height = read_u32_dist(mut br, U32Dist.bits(8), U32Dist.off(11, 256), U32Dist.off(14, 2304), U32Dist.off(30, 18688))?
+            if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.crop_height", "${fh.crop_height}") }
         }
     }
     if normal_frame {
         let is_partial: bool = jxt_frame_needs_blending_source_field(fh, canvas_w, canvas_h)
+        p = br.total_bits_read()
         fh.blending_info = read_jxt_blending_info(mut br, meta.ec_info.len().to_u32(), is_partial)?
-        for _ in 0..meta.ec_info.len() {
-            fh.ec_blending_info.push(read_jxt_blending_info(mut br, meta.ec_info.len().to_u32(), is_partial)?)
+        if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.blending_info", "mode=${fh.blending_info.mode}") }
+        for i in 0..meta.ec_info.len() {
+            p = br.total_bits_read()
+            let ebi: JxtBlendingInfo = read_jxt_blending_info(mut br, meta.ec_info.len().to_u32(), is_partial)?
+            fh.ec_blending_info.push(ebi)
+            if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.ec_blending_info[]", "i=${i} mode=${ebi.mode}") }
         }
         if meta.have_animation {
+            p = br.total_bits_read()
             fh.duration = read_u32_dist(mut br, U32Dist.imm(0), U32Dist.imm(1), U32Dist.bits(8), U32Dist.bits(32))?
+            if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.duration", "${fh.duration}") }
         }
         if meta.animation.have_timecodes {
+            p = br.total_bits_read()
             fh.timecode = br.read(32)?.to_u32()
+            if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.timecode", "${fh.timecode}") }
         }
+        p = br.total_bits_read()
         fh.is_last = br.read(1)? != 0
+        if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.is_last", jxt_bool_str(fh.is_last)) }
     } else {
         fh.is_last = false
     }
     if fh.frame_type != JXT_FRAME_TYPE_LF && !fh.is_last {
+        p = br.total_bits_read()
         fh.save_as_reference = br.read(2)?.to_u32()
+        if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.save_as_reference", "${fh.save_as_reference}") }
     }
     {
         let full_frame: bool = jxt_compute_full_frame(fh, canvas_w, canvas_h)
@@ -335,22 +391,37 @@ pub fn read_jxt_frame_header(mut br: BitReader, meta: JxtImageMetadata, canvas_w
         let can_reference: bool = !fh.is_last && fh.frame_type != JXT_FRAME_TYPE_LF && (fh.duration == 0 || fh.save_as_reference != 0)
         fh.save_before_ct_present = fh.frame_type == JXT_FRAME_TYPE_REF_ONLY || (resets_canvas && can_reference)
         if fh.save_before_ct_present {
+            p = br.total_bits_read()
             fh.save_before_ct = br.read(1)? != 0
+            if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.save_before_ct", jxt_bool_str(fh.save_before_ct)) }
         } else {
             fh.save_before_ct = !normal_frame
         }
     }
+    p = br.total_bits_read()
     let name_len: u32 = read_u32_dist(mut br, U32Dist.imm(0), U32Dist.bits(4), U32Dist.off(5, 16), U32Dist.off(10, 48))?
+    if tr.on { jxt_trace_emit(mut tr, base_bit + p, "read.frame.name_len", "${name_len}") }
+    let p_name: u64 = br.total_bits_read()
     for _ in 0..name_len {
         fh.name.push(br.read(8)?.to_u8())
     }
+    if tr.on {
+        if name_len == 0 {
+            jxt_trace_emit(mut tr, base_bit + p_name, "read.frame.name", "len=0")
+        } else {
+            jxt_trace_emit(mut tr, base_bit + p_name, "read.frame.name", jxt_format_frame_name_trace(fh.name.view_of()))
+        }
+    }
     fh.rf_start_bit = br.total_bits_read()
+    if tr.on { jxt_trace_emit(mut tr, base_bit + fh.rf_start_bit, "read.frame.restoration_filter", "(loop_filter+its_extensions start)") }
     fh.rf_reencode = false
     fh.restoration = read_jxt_restoration_filter(mut br, fh.encoding == JXT_ENC_MODULAR)?
     fh.frame_extensions_start_bit = br.total_bits_read()
+    if tr.on { jxt_trace_emit(mut tr, base_bit + fh.frame_extensions_start_bit, "read.frame.frame_header_extensions", "(start)") }
     fh.frame_extensions_mask = read_varint(mut br)?
     skip_frame_header_extension_payloads(mut br, fh.frame_extensions_mask)?
     fh.rf_ext_end_bit = br.total_bits_read()
+    if tr.on { jxt_trace_emit(mut tr, base_bit + fh.rf_ext_end_bit, "read.frame.frame_header_extensions_end", "span_bits=${fh.rf_ext_end_bit - fh.rf_start_bit}") }
     fh
 }
 
@@ -370,35 +441,62 @@ priv fn skip_frame_header_extension_payloads(mut br: BitReader, mask: u64) fails
 
 /// Writes from `have_crop` through the restoration filter and frame extensions.
 pub fn write_jxt_frame_header_from_crop(mut bw: BitWriter, fh: JxtFrameHeader, meta: JxtImageMetadata, original: [u8], frame_base_byte: u64, canvas_w: u32, canvas_h: u32) -> bool {
+    let tr0: JxtTrace = JxtTrace.new()
+    write_jxt_frame_header_from_crop_traced(mut bw, fh, meta, original, frame_base_byte, canvas_w, canvas_h, mut tr0)
+}
+
+pub fn write_jxt_frame_header_from_crop_traced(mut bw: BitWriter, fh: JxtFrameHeader, meta: JxtImageMetadata, original: [u8], frame_base_byte: u64, canvas_w: u32, canvas_h: u32, mut tr: JxtTrace) -> bool {
     let normal_frame: bool = fh.frame_type == JXT_FRAME_TYPE_REGULAR || fh.frame_type == JXT_FRAME_TYPE_SKIP_PROG
     if fh.frame_type != JXT_FRAME_TYPE_LF {
+        let p: u64 = bw.len_bits()
         bw.write(if fh.have_crop { 1 } else { 0 }, 1)
+        if tr.on { jxt_trace_emit(mut tr, p, "write.frame_tail.have_crop", jxt_bool_str(fh.have_crop)) }
         if fh.have_crop {
             if fh.frame_type != JXT_FRAME_TYPE_REF_ONLY {
+                let p_ux0: u64 = bw.len_bits()
                 write_u32_dist(mut bw, fh.ux0, U32Dist.bits(8), U32Dist.off(11, 256), U32Dist.off(14, 2304), U32Dist.off(30, 18688))
+                if tr.on { jxt_trace_emit(mut tr, p_ux0, "write.frame_tail.ux0", "${fh.ux0} (x0 = ${jxl.unpack_signed(fh.ux0)})") }
+                let p_uy0: u64 = bw.len_bits()
                 write_u32_dist(mut bw, fh.uy0, U32Dist.bits(8), U32Dist.off(11, 256), U32Dist.off(14, 2304), U32Dist.off(30, 18688))
+                if tr.on { jxt_trace_emit(mut tr, p_uy0, "write.frame_tail.uy0", "${fh.uy0} (y0 = ${jxl.unpack_signed(fh.uy0)})") }
             }
+            let p_cw: u64 = bw.len_bits()
             write_u32_dist(mut bw, fh.crop_width, U32Dist.bits(8), U32Dist.off(11, 256), U32Dist.off(14, 2304), U32Dist.off(30, 18688))
+            if tr.on { jxt_trace_emit(mut tr, p_cw, "write.frame_tail.crop_width", "${fh.crop_width}") }
+            let p_ch: u64 = bw.len_bits()
             write_u32_dist(mut bw, fh.crop_height, U32Dist.bits(8), U32Dist.off(11, 256), U32Dist.off(14, 2304), U32Dist.off(30, 18688))
+            if tr.on { jxt_trace_emit(mut tr, p_ch, "write.frame_tail.crop_height", "${fh.crop_height}") }
         }
     }
     if normal_frame {
         let is_partial: bool = jxt_frame_needs_blending_source_field(fh, canvas_w, canvas_h)
+        let p: u64 = bw.len_bits()
         write_jxt_blending_info(mut bw, fh.blending_info, meta.ec_info.len().to_u32(), is_partial)
+        if tr.on { jxt_trace_emit(mut tr, p, "write.frame_tail.blending_info", "mode=${fh.blending_info.mode}") }
         for i in 0..meta.ec_info.len() {
             let bi: JxtBlendingInfo = if i < fh.ec_blending_info.len() { fh.ec_blending_info[i] } else { fh.blending_info }
+            let p_ec: u64 = bw.len_bits()
             write_jxt_blending_info(mut bw, bi, meta.ec_info.len().to_u32(), is_partial)
+            if tr.on { jxt_trace_emit(mut tr, p_ec, "write.frame_tail.ec_blending_info[]", "i=${i} mode=${bi.mode}") }
         }
         if meta.have_animation {
+            let p_dur: u64 = bw.len_bits()
             write_u32_dist(mut bw, fh.duration, U32Dist.imm(0), U32Dist.imm(1), U32Dist.bits(8), U32Dist.bits(32))
+            if tr.on { jxt_trace_emit(mut tr, p_dur, "write.frame_tail.duration", "${fh.duration}") }
         }
         if meta.animation.have_timecodes {
+            let p_tc: u64 = bw.len_bits()
             bw.write(fh.timecode.to_u64(), 32)
+            if tr.on { jxt_trace_emit(mut tr, p_tc, "write.frame_tail.timecode", "${fh.timecode}") }
         }
+        let p_last: u64 = bw.len_bits()
         bw.write(if fh.is_last { 1 } else { 0 }, 1)
+        if tr.on { jxt_trace_emit(mut tr, p_last, "write.frame_tail.is_last", jxt_bool_str(fh.is_last)) }
     }
     if fh.frame_type != JXT_FRAME_TYPE_LF && !fh.is_last {
+        let p_sar: u64 = bw.len_bits()
         bw.write(fh.save_as_reference.to_u64(), 2)
+        if tr.on { jxt_trace_emit(mut tr, p_sar, "write.frame_tail.save_as_reference", "${fh.save_as_reference}") }
     }
     {
         let full_frame: bool = jxt_compute_full_frame(fh, canvas_w, canvas_h)
@@ -406,27 +504,49 @@ pub fn write_jxt_frame_header_from_crop(mut bw: BitWriter, fh: JxtFrameHeader, m
         let can_reference: bool = !fh.is_last && fh.frame_type != JXT_FRAME_TYPE_LF && (fh.duration == 0 || fh.save_as_reference != 0)
         let sbc_present: bool = fh.frame_type == JXT_FRAME_TYPE_REF_ONLY || (resets_canvas && can_reference)
         if sbc_present {
+            let p_sbc: u64 = bw.len_bits()
             bw.write(if fh.save_before_ct { 1 } else { 0 }, 1)
+            if tr.on { jxt_trace_emit(mut tr, p_sbc, "write.frame_tail.save_before_ct", jxt_bool_str(fh.save_before_ct)) }
         }
     }
+    let p_nl: u64 = bw.len_bits()
     write_u32_dist(mut bw, fh.name.len().to_u32(), U32Dist.imm(0), U32Dist.bits(4), U32Dist.off(5, 16), U32Dist.off(10, 48))
+    if tr.on { jxt_trace_emit(mut tr, p_nl, "write.frame_tail.name_len", "${fh.name.len()}") }
+    let p_name: u64 = bw.len_bits()
     for b in fh.name { bw.write(b.to_u64(), 8) }
+    if tr.on {
+        if fh.name.len() == 0 {
+            jxt_trace_emit(mut tr, p_name, "write.frame_tail.name", "len=0")
+        } else {
+            jxt_trace_emit(mut tr, p_name, "write.frame_tail.name", jxt_format_frame_name_trace(fh.name.view_of()))
+        }
+    }
     if fh.rf_reencode {
+        let p_rf: u64 = bw.len_bits()
         if !write_jxt_restoration_filter(mut bw, fh.encoding == JXT_ENC_MODULAR, fh.restoration) {
             return false
         }
+        if tr.on { jxt_trace_emit(mut tr, p_rf, "write.frame_tail.rf_reencode", "loop_filter_bits=${bw.len_bits() - p_rf}") }
         if fh.frame_extensions_start_bit < fh.rf_ext_end_bit {
             let base: u64 = frame_base_byte * 8
+            let p_ext: u64 = bw.len_bits()
             append_bits_range(mut bw, original, base + fh.frame_extensions_start_bit, fh.rf_ext_end_bit - fh.frame_extensions_start_bit)
+            if tr.on { jxt_trace_emit(mut tr, p_ext, "write.frame_tail.frame_header_extensions_verbatim", "span_bits=${fh.rf_ext_end_bit - fh.frame_extensions_start_bit}") }
         }
     } else if original.len() > 0 && fh.rf_start_bit != fh.rf_ext_end_bit {
         let base: u64 = frame_base_byte * 8
+        let p_ext: u64 = bw.len_bits()
         append_bits_range(mut bw, original, base + fh.rf_start_bit, fh.rf_ext_end_bit - fh.rf_start_bit)
+        if tr.on { jxt_trace_emit(mut tr, p_ext, "write.frame_tail.rf_and_extensions_verbatim", "span_bits=${fh.rf_ext_end_bit - fh.rf_start_bit}") }
     } else {
+        let p_rf: u64 = bw.len_bits()
         if !write_jxt_restoration_filter(mut bw, fh.encoding == JXT_ENC_MODULAR, fh.restoration) {
             return false
         }
+        if tr.on { jxt_trace_emit(mut tr, p_rf, "write.frame_tail.restoration_filter", "span_bits=${bw.len_bits() - p_rf}") }
+        let p_mask: u64 = bw.len_bits()
         write_jxt_varint(mut bw, fh.frame_extensions_mask)
+        if tr.on { jxt_trace_emit(mut tr, p_mask, "write.frame_tail.frame_extensions_mask", "mask=0x${jxt_hex_lower_u64(fh.frame_extensions_mask)}") }
         if fh.frame_extensions_mask != 0 {
             return false
         }
@@ -436,42 +556,73 @@ pub fn write_jxt_frame_header_from_crop(mut bw: BitWriter, fh: JxtFrameHeader, m
 
 /// Writes a frame header.
 pub fn write_jxt_frame_header(mut bw: BitWriter, fh: JxtFrameHeader, meta: JxtImageMetadata, original: [u8], frame_base_byte: u64, canvas_w: u32, canvas_h: u32) -> bool {
+    let tr0: JxtTrace = JxtTrace.new()
+    write_jxt_frame_header_traced(mut bw, fh, meta, original, frame_base_byte, canvas_w, canvas_h, mut tr0)
+}
+
+pub fn write_jxt_frame_header_traced(mut bw: BitWriter, fh: JxtFrameHeader, meta: JxtImageMetadata, original: [u8], frame_base_byte: u64, canvas_w: u32, canvas_h: u32, mut tr: JxtTrace) -> bool {
     let pack: bool = jxt_frame_header_packs_as_one_default_bit(fh, meta)
+    let p0: u64 = bw.len_bits()
     bw.write(if pack { 1 } else { 0 }, 1)
+    if tr.on { jxt_trace_emit(mut tr, p0, "write.frame.all_default", jxt_bool_str(pack)) }
     if pack { return true }
+    let p: u64 = bw.len_bits()
     bw.write(fh.frame_type.to_u64(), 2)
+    if tr.on { jxt_trace_emit(mut tr, p, "write.frame.frame_type", "${fh.frame_type}") }
+    p = bw.len_bits()
     bw.write(fh.encoding.to_u64(), 1)
+    if tr.on { jxt_trace_emit(mut tr, p, "write.frame.encoding", "${fh.encoding}") }
+    p = bw.len_bits()
     write_jxt_varint(mut bw, fh.flags)
+    if tr.on { jxt_trace_emit(mut tr, p, "write.frame.flags", "${fh.flags}") }
     let use_lf_frame: bool = (fh.flags & JXT_FLAG_USE_LF_FRAME) != 0
     if !meta.xyb_encoded {
+        p = bw.len_bits()
         bw.write(if fh.do_ycbcr { 1 } else { 0 }, 1)
+        if tr.on { jxt_trace_emit(mut tr, p, "write.frame.do_YCbCr", jxt_bool_str(fh.do_ycbcr)) }
     }
     if fh.do_ycbcr && !use_lf_frame {
         for c in 0..3 {
+            p = bw.len_bits()
             bw.write(fh.jpeg_upsampling[c].to_u64(), 2)
+            if tr.on { jxt_trace_emit(mut tr, p, "write.frame.jpeg_upsampling[]", "c=${c} val=${fh.jpeg_upsampling[c]}") }
         }
     }
     if !use_lf_frame {
+        p = bw.len_bits()
         write_u32_dist(mut bw, fh.upsampling, U32Dist.imm(1), U32Dist.imm(2), U32Dist.imm(4), U32Dist.imm(8))
+        if tr.on { jxt_trace_emit(mut tr, p, "write.frame.upsampling", "${fh.upsampling}") }
         for i in 0..meta.ec_info.len() {
             let eu: u32 = if i < fh.ec_upsampling.len() { fh.ec_upsampling[i] } else { 1 }
+            p = bw.len_bits()
             write_u32_dist(mut bw, eu, U32Dist.imm(1), U32Dist.imm(2), U32Dist.imm(4), U32Dist.imm(8))
+            if tr.on { jxt_trace_emit(mut tr, p, "write.frame.ec_upsampling[]", "i=${i} val=${eu}") }
         }
     }
     if fh.encoding == JXT_ENC_MODULAR {
+        p = bw.len_bits()
         bw.write(fh.group_size_shift.to_u64(), 2)
+        if tr.on { jxt_trace_emit(mut tr, p, "write.frame.group_size_shift", "${fh.group_size_shift}") }
     }
     if meta.xyb_encoded && fh.encoding == JXT_ENC_VARDCT {
+        p = bw.len_bits()
         bw.write(fh.x_qm_scale.to_u64(), 3)
+        if tr.on { jxt_trace_emit(mut tr, p, "write.frame.x_qm_scale", "${fh.x_qm_scale}") }
+        p = bw.len_bits()
         bw.write(fh.b_qm_scale.to_u64(), 3)
+        if tr.on { jxt_trace_emit(mut tr, p, "write.frame.b_qm_scale", "${fh.b_qm_scale}") }
     }
     if fh.frame_type != JXT_FRAME_TYPE_REF_ONLY {
+        p = bw.len_bits()
         write_jxt_passes(mut bw, fh.passes)
+        if tr.on { jxt_trace_emit(mut tr, p, "write.frame.passes", "num_passes=${fh.passes.num_passes} num_ds=${fh.passes.num_ds}") }
     }
     if fh.frame_type == JXT_FRAME_TYPE_LF {
+        p = bw.len_bits()
         bw.write((fh.lf_level - 1).to_u64(), 2)
+        if tr.on { jxt_trace_emit(mut tr, p, "write.frame.lf_level_minus1", "${fh.lf_level - 1}") }
     }
-    write_jxt_frame_header_from_crop(mut bw, fh, meta, original, frame_base_byte, canvas_w, canvas_h)
+    write_jxt_frame_header_from_crop_traced(mut bw, fh, meta, original, frame_base_byte, canvas_w, canvas_h, mut tr)
 }
 
 // ── Geometry ────────────────────────────────────────────────────────────────────────────────────

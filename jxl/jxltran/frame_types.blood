@@ -1,0 +1,186 @@
+namespace jxl
+
+// `--set-frame-types` (reference operations.cc ApplySetFrameTypes +
+// ValidateFrameTypesDecodable). Ported from the reference jxltran
+// src/operations.cc (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+pub fn jxt_frame_covers_canvas(f: JxtFrameHeader, canvas_w: u32, canvas_h: u32) -> bool {
+    if !f.have_crop { return true }
+    let x0: i64 = if f.frame_type != JXT_FRAME_TYPE_REF_ONLY { jxl.unpack_signed(f.ux0).to_i64() } else { 0 }
+    let y0: i64 = if f.frame_type != JXT_FRAME_TYPE_REF_ONLY { jxl.unpack_signed(f.uy0).to_i64() } else { 0 }
+    x0 <= 0 && y0 <= 0 && x0 + f.crop_width.to_i64() >= canvas_w.to_i64() && y0 + f.crop_height.to_i64() >= canvas_h.to_i64()
+}
+
+/// Index of the first later frame still consuming `index`'s reference slot.
+pub fn jxt_find_reference_slot_consumer(cs: JxtParsedCodestream, index: u64) -> Option<u64> {
+    let canvas_w: u32 = cs.image.size.width
+    let canvas_h: u32 = cs.image.size.height
+    let slot: u32 = cs.frames[index].frame.save_as_reference
+    for j in (index + 1)..cs.frames.len() {
+        let later: JxtFrameHeader = cs.frames[j].frame
+        if later.frame_type == JXT_FRAME_TYPE_LF { continue }
+        let full: bool = jxt_frame_covers_canvas(later, canvas_w, canvas_h)
+        let reads_base: bool = !(later.blending_info.mode == 0 && full)
+        if reads_base && later.blending_info.source == slot { return .Some(j) }
+        if (cs.frames[j].lf_global_patch_ref_slot_mask & (1u32 << slot)) != 0 {
+            return .Some(j)
+        }
+        if later.save_as_reference == slot && full { break }
+    }
+    .None
+}
+
+/// Index of the first later frame whose patch dictionary reads `index`'s reference slot.
+pub fn jxt_find_patch_consumer(cs: JxtParsedCodestream, index: u64) -> Option<u64> {
+    let slot: u32 = cs.frames[index].frame.save_as_reference
+    for j in (index + 1)..cs.frames.len() {
+        if (cs.frames[j].lf_global_patch_ref_slot_mask & (1u32 << slot)) != 0 {
+            return .Some(j)
+        }
+        let later: JxtFrameHeader = cs.frames[j].frame
+        let can_save: bool = !later.is_last && later.frame_type != JXT_FRAME_TYPE_LF && (later.duration == 0 || later.save_as_reference != 0)
+        if later.save_as_reference == slot && can_save { break }
+    }
+    .None
+}
+
+pub fn jxt_effective_save_before_ct(fh: JxtFrameHeader, canvas_w: u32, canvas_h: u32) -> bool {
+    if fh.frame_type == JXT_FRAME_TYPE_REF_ONLY { return fh.save_before_ct }
+    let resets_canvas: bool = jxt_frame_covers_canvas(fh, canvas_w, canvas_h) && fh.blending_info.mode == 0
+    let can_reference: bool = !fh.is_last && fh.frame_type != JXT_FRAME_TYPE_LF && (fh.duration == 0 || fh.save_as_reference != 0)
+    if resets_canvas && can_reference { fh.save_before_ct } else { false }
+}
+
+/// Applies frame type changes (reference ApplySetFrameTypes).
+pub fn jxt_apply_set_frame_types(mut cs: JxtParsedCodestream, changes: Vec<JxtFrameTypeChange>) -> bool needs { std.sys.Stdio } {
+    for ch in changes {
+        if ch.frame_index >= cs.frames.len() {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-types: frame index ${ch.frame_index} out of range (codestream has ${cs.frames.len()} frames)")
+            return false
+        }
+        let new_type: u32 = ch.new_type
+        if new_type == JXT_FRAME_TYPE_LF {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-types: cannot convert frame ${ch.frame_index} to lf (lf frames have a different TOC structure)")
+            return false
+        }
+        let fu: JxtFramedUnit = cs.frames[ch.frame_index].clone()
+        let fh: JxtFrameHeader = fu.frame
+        if fh.frame_type == JXT_FRAME_TYPE_LF {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-types: cannot convert lf frame ${ch.frame_index} to another type (different TOC structure)")
+            return false
+        }
+        if fh.frame_type == new_type { continue }
+        if !fu.frame_type_changed {
+            fu.frame_type_changed = true
+            fu.frame_type_before = fh.frame_type
+        }
+        let canvas_w: u32 = cs.image.size.width
+        let canvas_h: u32 = cs.image.size.height
+        let covers_canvas: bool = jxt_frame_covers_canvas(fh, canvas_w, canvas_h)
+        if new_type == JXT_FRAME_TYPE_REF_ONLY {
+            if fh.passes.num_passes != 1 {
+                std.sys.Stdio.eprintln("jxltran: --set-frame-types: frame ${ch.frame_index} has ${fh.passes.num_passes} passes; reference-only frames store no pass count, so its TOC could not be read back")
+                return false
+            }
+            fh.is_last = false
+            if !covers_canvas { fh.save_before_ct = true }
+        } else if fh.have_crop && fh.crop_width == canvas_w && fh.crop_height == canvas_h && jxl.unpack_signed(fh.ux0) == 0 && jxl.unpack_signed(fh.uy0) == 0 {
+            fh.have_crop = false
+        }
+        fh.frame_type = new_type
+        fh.rf_reencode = true
+        if ch.has_is_last { fh.is_last = ch.is_last }
+        if ch.has_save_before_ct { fh.save_before_ct = ch.save_before_ct }
+        if ch.has_blend_mode { fh.blending_info.mode = ch.blend_mode }
+        if ch.has_blend_source { fh.blending_info.source = ch.blend_source }
+        if ch.has_alpha_channel { fh.blending_info.alpha_channel = ch.alpha_channel }
+        if ch.has_clamp { fh.blending_info.clamp = ch.clamp }
+        if ch.has_duration { fh.duration = ch.duration }
+        if ch.has_origin {
+            fh.ux0 = jxt_pack_signed(ch.x0)
+            fh.uy0 = jxt_pack_signed(ch.y0)
+            fh.have_crop = true
+        }
+        fu.frame = fh
+        fu.verbatim = false
+        cs.frames[ch.frame_index] = fu
+    }
+    true
+}
+
+/// Validates that the retyped codestream is decodable (reference ValidateFrameTypesDecodable).
+pub fn jxt_validate_frame_types_decodable(cs: JxtParsedCodestream) -> bool needs { std.sys.Stdio } {
+    if cs.frames.len() == 0 { return true }
+    let canvas_w: u32 = cs.image.size.width
+    let canvas_h: u32 = cs.image.size.height
+    let any_is_last: bool = false
+    for fu in cs.frames {
+        if fu.frame.is_last { any_is_last = true }
+    }
+    if !any_is_last {
+        std.sys.Stdio.eprintln("jxltran: --set-frame-types: no frame is marked is_last, so the codestream would have no final frame (reference-only frames can never be last)")
+        return false
+    }
+    let blending_unsupported: bool = cs.image.metadata.xyb_encoded && cs.image.metadata.colour_encoding.want_icc
+    if blending_unsupported {
+        for i in 0..cs.frames.len() {
+            let fu: JxtFramedUnit = cs.frames[i]
+            let fh: JxtFrameHeader = fu.frame
+            if !fu.frame_type_changed || fu.frame_type_before != JXT_FRAME_TYPE_REF_ONLY { continue }
+            if fh.frame_type != JXT_FRAME_TYPE_REGULAR && fh.frame_type != JXT_FRAME_TYPE_SKIP_PROG { continue }
+            if !fh.have_crop && fh.blending_info.mode == 0 { continue }
+            let reason: str = if fh.have_crop { "it does not cover the canvas" } else { "blend mode" }
+            let rw: u32 = if fh.have_crop { fh.crop_width } else { canvas_w }
+            let rh: u32 = if fh.have_crop { fh.crop_height } else { canvas_h }
+            std.sys.Stdio.eprintln("jxltran: --set-frame-types: frame ${i} would be displayed and needs blending (${reason}), but this image is xyb-encoded with its own ICC profile, which libjxl cannot blend in; the output would not decode. A displayed frame here must cover the canvas exactly with blend=replace -- to view this frame on its own, add --keep-listed-frames --keep-frames=${i} --crop=${rw}x${rh}+0+0")
+            if fh.have_crop {
+                std.sys.Stdio.eprintln("jxltran: suggest-args: --crop=${rw}x${rh}+0+0")
+            }
+            return false
+        }
+    }
+    for j in 0..cs.frames.len() {
+        let fj: JxtFrameHeader = cs.frames[j].frame
+        if fj.frame_type != JXT_FRAME_TYPE_REGULAR && fj.frame_type != JXT_FRAME_TYPE_SKIP_PROG { continue }
+        if !fj.have_crop && fj.blending_info.mode == 0 { continue }
+        let slot: u32 = fj.blending_info.source
+        let k: i64 = j.to_i64() - 1
+        while k >= 0 {
+            let ki: u64 = k.to_u64()
+            let fk: JxtFrameHeader = cs.frames[ki].frame
+            let can_save: bool = !fk.is_last && fk.frame_type != JXT_FRAME_TYPE_LF && (fk.duration == 0 || fk.save_as_reference != 0)
+            if !can_save || fk.save_as_reference != slot {
+                k -= 1
+                continue
+            }
+            if cs.frames[ki].frame_type_changed && jxt_effective_save_before_ct(fk, canvas_w, canvas_h) {
+                std.sys.Stdio.eprintln("jxltran: --set-frame-types: frame ${j} blends over reference slot ${slot}, which frame ${ki} now fills with XYB (pre-colour-transform) pixels; libjxl cannot blend those and the output would not decode. Every later frame blending from slot ${slot} has to be dropped or retyped as well.")
+                return false
+            }
+            break
+        }
+    }
+    for i in 0..cs.frames.len() {
+        let fu: JxtFramedUnit = cs.frames[i]
+        let fh: JxtFrameHeader = fu.frame
+        if !fu.frame_type_changed { continue }
+        if fh.frame_type == JXT_FRAME_TYPE_LF { continue }
+        if jxt_frame_covers_canvas(fh, canvas_w, canvas_h) { continue }
+        if fh.frame_type == JXT_FRAME_TYPE_REF_ONLY {
+            let consumer_opt: Option<u64> = jxt_find_reference_slot_consumer(cs, i)
+            if consumer_opt is .Some(_) {
+                let consumer: u64 = consumer_opt ?? 0
+                std.sys.Stdio.eprintln("jxltran: --set-frame-types: frame ${i} is not full-canvas, so as a reference-only frame it stores only its own ${fh.crop_width}x${fh.crop_height} rect in reference slot ${fh.save_as_reference}, but frame ${consumer} still reads that slot; the output would not decode")
+                return false
+            }
+        } else if !jxt_effective_save_before_ct(fh, canvas_w, canvas_h) {
+            let consumer_opt: Option<u64> = jxt_find_patch_consumer(cs, i)
+            if consumer_opt is .Some(_) {
+                let consumer: u64 = consumer_opt ?? 0
+                std.sys.Stdio.eprintln("jxltran: --set-frame-types: frame ${i} is a ${fh.crop_width}x${fh.crop_height} patch source for frame ${consumer} (reference slot ${fh.save_as_reference}). A partial regular frame cannot be saved before the colour transform, which patches require, so the output would not decode. Drop frame ${consumer} too (e.g. --keep-frames=${i}).")
+                return false
+            }
+        }
+    }
+    true
+}
