@@ -4,7 +4,7 @@
 //
 // Request:   { id, fileName, bytes }   bytes is the raw file ArrayBuffer (transferred)
 // decode ok: { id, ok: true, kind: 1, width, height, channels, samples, elapsedMs }
-// encode ok: { id, ok: true, kind: 2, width, height, channels, pixels, output, elapsedMs }
+// encode ok: { id, ok: true, kind: 2, width, height, channels, decodedWidth, decodedHeight, decodedChannels, output, decoded, elapsedMs }
 // error:      { id, ok: false, kind: 0, error }
 //
 // elapsedMs is measured only around the wasm call that produced the result (the final call
@@ -189,7 +189,15 @@ async function encode(ex, bytes) {
   free(ex, inPtr, inSize)
   free(ex, outPtr, outSize)
   if (rc === 0) return { error: STATUS_ENCODE_FAILED }
-  return { width, height, channels, pixels: rgba, output, elapsedMs }
+  // Decode the produced codestream back through the wasm decoder for the before/after
+  // revealer. This happens after timing and never changes elapsedMs.
+  const roundtrip = decode(ex, output)
+  if (roundtrip.error) return { error: STATUS_ENCODE_FAILED }
+  return {
+    width, height, channels, output, elapsedMs,
+    decodedWidth: roundtrip.width, decodedHeight: roundtrip.height,
+    decodedChannels: roundtrip.channels, decoded: roundtrip.samples,
+  }
 }
 
 async function handleJob(job) {
@@ -224,8 +232,10 @@ async function handleJob(job) {
       self.postMessage({
         id, ok: true, kind: 2,
         width: r.width, height: r.height, channels: r.channels,
-        pixels: r.pixels.buffer, output: r.output.buffer, elapsedMs: r.elapsedMs,
-      }, [r.pixels.buffer, r.output.buffer])
+        decodedWidth: r.decodedWidth, decodedHeight: r.decodedHeight,
+        decodedChannels: r.decodedChannels,
+        output: r.output.buffer, decoded: r.decoded.buffer, elapsedMs: r.elapsedMs,
+      }, [r.output.buffer, r.decoded.buffer])
     }
   } catch {
     self.postMessage({ id, ok: false, kind: 0, error: STATUS_UNKNOWN })
