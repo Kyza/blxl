@@ -512,6 +512,14 @@ priv fn write_size_header(mut w: BitWriter, width: u64, height: u64) {
     }
 }
 
+/// Writes a BitDepth for 32-bit float samples (ISO/IEC 18181-1 Annex A.3: floating_point_sample
+/// = 1, BitsPerSample = 0 + 32, ExponentBitsPerSample = 4 + 8).
+pub fn write_bit_depth_float32(mut w: BitWriter) {
+    w.write(1, 1) // floating_point_sample = 1
+    w.write(0, 2) // BitsPerSample selector 0 -> 32
+    w.write(7, 4) // ExponentBitsPerSample = 4 + 4 = 8
+}
+
 /// Writes a BitDepth (ISO/IEC 18181-1 Annex A.3) for integer samples of 1..16 bits.
 /// Mirrors `read_bit_depth`: selectors 0/1/2 are 8/10/12, selector 3 is Bits(6) + 1.
 pub fn write_bit_depth(mut w: BitWriter, bits_per_sample: u32) {
@@ -528,12 +536,16 @@ pub fn write_bit_depth(mut w: BitWriter, bits_per_sample: u32) {
     }
 }
 
-/// Writes the ImageMetadata: integer samples of `bits_per_sample` bits, sRGB (or Gray),
-/// optional alpha (channels 2 = gray+alpha, 4 = RGBA).
-priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u32) {
+/// Writes the ImageMetadata: samples of `bits_per_sample` bits (32 = float32), the given
+/// color encoding, optional alpha (channels 2 = gray+alpha, 4 = RGBA).
+priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u32, color_encoding: ColorEncoding) {
     w.write(0, 1) // all_default = 0
     w.write(0, 1) // extra_fields = 0
-    write_bit_depth(mut w, bits_per_sample)
+    if bits_per_sample == 32 {
+        write_bit_depth_float32(mut w)
+    } else {
+        write_bit_depth(mut w, bits_per_sample)
+    }
     // modular_16bit_sufficient: the RCT-coded channels fit in int16 only for 8-bit input
     // (libjxl also writes 0 for 16-bit, 1 for 8-bit).
     w.write(if bits_per_sample <= 8 { 1 } else { 0 }, 1)
@@ -543,7 +555,11 @@ priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u
         // ExtraChannelInfo: alpha, same bit depth, dim_shift 0, empty name, not associated
         w.write(0, 1) // all_default = 0
         w.write(0, 2) // ec_type selector 0 -> Alpha (0)
-        write_bit_depth(mut w, bits_per_sample)
+        if bits_per_sample == 32 {
+            write_bit_depth_float32(mut w)
+        } else {
+            write_bit_depth(mut w, bits_per_sample)
+        }
         w.write(0, 2) // dim_shift selector 0 -> 0
         w.write(0, 2) // name length selector 0 -> 0
         w.write(0, 1) // alpha_associated = 0
@@ -551,23 +567,7 @@ priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u
         w.write(0, 2) // extra channel count selector 0 -> 0
     }
     w.write(0, 1) // xyb_encoded = 0
-    // color_encoding
-    w.write(0, 1) // all_default = 0
-    w.write(0, 1) // want_icc = 0
-    let is_gray: bool = channels == 1 || channels == 2
-    if is_gray {
-        w.write(1, 2) // color_space = Gray (1)
-    } else {
-        w.write(0, 2) // color_space = RGB (0)
-    }
-    w.write(1, 2) // white_point = D65 (1)
-    if !is_gray {
-        w.write(1, 2) // primaries = sRGB (1)
-    }
-    w.write(0, 1) // have_gamma = 0
-    w.write(2, 2) // transfer_function selector 2: Bits(4) + 2
-    w.write(11, 4) // 13 - 2 = 11 -> SRGB
-    w.write(0, 2) // rendering_intent = Perceptual (0)
+    write_color_encoding(mut w, color_encoding)
     // no tone mapping (extra_fields = 0)
     w.write(0, 2) // extensions = 0 (varint selector 0)
 }
@@ -1640,6 +1640,20 @@ priv fn estimated_planes_cost(planes: [ModularChannel], parallel: bool) -> f64 n
 /// distinct colours and the palette layout has lower estimated cost), otherwise the best
 /// RCT operation for 3+ channels, then optionally applies the squeeze transform.
 priv fn build_layout(width: u64, height: u64, channels: u64, samples: [u32], bits: u32, use_squeeze: bool, parallel: bool) -> Layout needs { std.tasks.Tasks } {
+    if bits == 32 {
+        // Float32 sample bit patterns: no palette, RCT or squeeze (their arithmetic assumes
+        // bounded integers), just identity-coded planes.
+        let planes: Vec<ModularChannel> = build_image_planes(samples, width, height, channels, false, 0)
+        return Layout {
+            palette: false,
+            use_rct: false,
+            rct_type: 6,
+            primary_channels: channels,
+            num_colors: 0,
+            squeeze_ops: Vec.new(),
+            planes,
+        }
+    }
     // Palette candidate.
     let pal_opt: Option<PalettePlanes> = if channels != 2 { try_build_palette(width, height, channels, samples, bits) } else { .None }
     let pal_cost: f64 = 0.0
@@ -2040,7 +2054,7 @@ priv fn num_lf_groups_for(width: u64, height: u64, group_dim: u64) -> u64 {
 }
 
 /// Encodes the bare codestream (no container).
-priv fn encode_codestream(width: u64, height: u64, channels: u64, samples: [u32], bits_per_sample: u32, use_squeeze: bool) -> Vec<u8> needs { std.tasks.Tasks } {
+priv fn encode_codestream(width: u64, height: u64, channels: u64, samples: [u32], bits_per_sample: u32, use_squeeze: bool, color_encoding: ColorEncoding, icc: [u8]) -> Vec<u8> needs { std.tasks.Tasks } {
     let parallel: bool = width * height >= ENCODE_PARALLEL_MIN_SAMPLES && std.tasks.Tasks.width() > 1
     let shift: u32 = group_size_shift_for(width, height)
     let group_dim: u64 = MIN_GROUP_DIM << shift
@@ -2163,8 +2177,11 @@ priv fn encode_codestream(width: u64, height: u64, channels: u64, samples: [u32]
     w.write(0xff, 8)
     w.write(0x0a, 8)
     write_size_header(mut w, width, height)
-    write_image_metadata(mut w, channels, bits_per_sample)
+    write_image_metadata(mut w, channels, bits_per_sample, color_encoding)
     w.write(1, 1) // CustomTransformData: all_default
+    if color_encoding.want_icc {
+        write_icc_profile(mut w, icc)
+    }
     write_frame_header(mut w, width, height, channels)
     write_toc(mut w, section_lens.view_of())
     for sec in section_bytes {
@@ -2256,12 +2273,15 @@ pub fn encode_modular_lossless_samples(width: u64, height: u64, channels: u64, s
     encode_modular_lossless_container(width, height, channels, samples, bits_per_sample, false)?
 }
 
-/// Encoder layout options: wrap the codestream in an ISOBMFF JPEG XL container and/or
-/// apply the squeeze transform.
+/// Encoder layout options: wrap the codestream in an ISOBMFF JPEG XL container, apply the
+/// squeeze transform, and/or write an explicit color encoding (`use_color_encoding`; otherwise
+/// sRGB or gray is derived from the channel count).
 @derive(Copy)
 pub struct EncodeOptions {
     pub container: bool,
     pub squeeze: bool,
+    pub color_encoding: ColorEncoding = ColorEncoding.default(),
+    pub use_color_encoding: bool = false,
 }
 
 /// Like `encode_modular_lossless_samples`, optionally wrapping the codestream in an
@@ -2277,26 +2297,17 @@ pub fn encode_modular_lossless_container(
     encode_modular_lossless_options(width, height, channels, samples, bits_per_sample, EncodeOptions { container: use_container, squeeze: false })?
 }
 
-/// Like `encode_modular_lossless_container`, with an explicit container flag and squeeze
-/// option. The squeeze transform is off by default: measured on the gb82/gb82-sc corpus it
-/// increases output size by 10-40% once ANS + MA tree contexts are enabled (libjxl's
-/// modular encoder also does not apply squeeze to these inputs).
-pub fn encode_modular_lossless_options(
-    width: u64,
-    height: u64,
-    channels: u64,
-    samples: [u32],
-    bits_per_sample: u32,
-    options: EncodeOptions,
-) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
-    let use_squeeze: bool = options.squeeze
-    let use_container: bool = options.container
+priv fn validate_modular_shape(width: u64, height: u64, channels: u64) -> () fails { Error } {
     if width == 0 || height == 0 || width > (1u64 << 30) || height > (1u64 << 30) {
         fail Error.Unsupported
     }
     if channels != 1 && channels != 2 && channels != 3 && channels != 4 {
         fail Error.Unsupported
     }
+}
+
+priv fn validate_modular_inputs(width: u64, height: u64, channels: u64, samples: [u32], bits_per_sample: u32) -> () fails { Error } {
+    validate_modular_shape(width, height, channels)?
     if bits_per_sample == 0 || bits_per_sample > MAX_BITS_PER_SAMPLE {
         fail Error.InvalidBitsPerSample { value: bits_per_sample }
     }
@@ -2310,10 +2321,80 @@ pub fn encode_modular_lossless_options(
             fail Error.IntegerTooLarge
         }
     }
-    let codestream: Vec<u8> = encode_codestream(width, height, channels, samples, bits_per_sample, use_squeeze)
-    if use_container {
-        wrap_jxl_container(codestream.view_of())
+}
+
+/// Encodes interleaved integer samples with an explicit color encoding, ICC profile and
+/// metadata boxes. When `options.container` is true or any box is present the codestream is
+/// wrapped in an ISOBMFF container carrying the boxes between `ftyp` and `jxlc`.
+pub fn encode_modular_lossless_with_metadata(
+    width: u64,
+    height: u64,
+    channels: u64,
+    samples: [u32],
+    bits_per_sample: u32,
+    options: EncodeOptions,
+    icc: [u8],
+    boxes: Vec<MetadataBox>,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    validate_modular_inputs(width, height, channels, samples, bits_per_sample)?
+    let color: ColorEncoding = if options.use_color_encoding {
+        options.color_encoding
+    } else {
+        srgb_color_encoding(channels == 1 || channels == 2)
+    }
+    if color.want_icc && icc.len() == 0 {
+        fail Error.InvalidIccStream
+    }
+    validate_color_encoding(color)?
+    let codestream: Vec<u8> = encode_codestream(width, height, channels, samples, bits_per_sample, options.squeeze, color, icc)
+    if options.container || boxes.len() > 0 {
+        wrap_jxl_container_with_boxes(codestream.view_of(), boxes)
     } else {
         codestream
     }
+}
+
+/// Encodes interleaved 32-bit float samples as a modular lossless JPEG XL file, writing the
+/// float32 BitDepth in the image header (used for PFM and float JXL input). Optional container
+/// and metadata boxes are carried like `encode_modular_lossless_with_metadata`.
+pub fn encode_modular_lossless_float32(
+    width: u64,
+    height: u64,
+    channels: u64,
+    data: [f32],
+    options: EncodeOptions,
+    boxes: Vec<MetadataBox>,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    validate_modular_shape(width, height, channels)?
+    let need: u64 = width * height * channels
+    if data.len() < need { fail Error.Unsupported }
+    let color: ColorEncoding = if options.use_color_encoding {
+        options.color_encoding
+    } else {
+        srgb_color_encoding(channels == 1 || channels == 2)
+    }
+    validate_color_encoding(color)?
+    let samples: Vec<u32> = Vec.with_capacity(need)
+    for i in 0..need { samples.push(std.f32.to_bits(data[i])) }
+    let codestream: Vec<u8> = encode_codestream(width, height, channels, samples.view_of(), 32, false, color, [])
+    if options.container || boxes.len() > 0 {
+        wrap_jxl_container_with_boxes(codestream.view_of(), boxes)
+    } else {
+        codestream
+    }
+}
+
+/// Like `encode_modular_lossless_container`, with an explicit container flag and squeeze
+/// option. The squeeze transform is off by default: measured on the gb82/gb82-sc corpus it
+/// increases output size by 10-40% once ANS + MA tree contexts are enabled (libjxl's
+/// modular encoder also does not apply squeeze to these inputs).
+pub fn encode_modular_lossless_options(
+    width: u64,
+    height: u64,
+    channels: u64,
+    samples: [u32],
+    bits_per_sample: u32,
+    options: EncodeOptions,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    encode_modular_lossless_with_metadata(width, height, channels, samples, bits_per_sample, options, [], Vec.new())?
 }

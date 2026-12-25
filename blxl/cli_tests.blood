@@ -924,3 +924,315 @@ test "djxl_run PNG writes chunks and adaptive filtering without changing pixels"
         }
     }
 }
+// ── cjxl feature parity: inputs, PNG depth/metadata, flag validation, -x hints ──────────────
+
+priv fn cjxl_test_file_header(data: [u8]) -> jxl.FileHeader fails { jxl.Error } {
+    let file: jxl.File = jxl.parse_jxl_file(data)?
+    let br: jxl.BitReader = jxl.BitReader.new(file.codestream.view_of())
+    jxl.read_file_header(mut br)?
+}
+
+test "cjxl_run reads PFM, PAM, PGX and JXL inputs" {
+    let pfm: std.bytes.Bytes = std.bytes.Bytes.new()
+    pfm.push_bytes([80, 70, 10, 49, 32, 49, 10, 45, 49, 46, 48, 10])
+    pfm.push_u32_le(std.f32.to_bits(0.25))
+    pfm.push_u32_le(std.f32.to_bits(0.5))
+    pfm.push_u32_le(std.f32.to_bits(0.75))
+    let pam: Vec<u8> = [
+        'P','7','\n','W','I','D','T','H',' ','2','\n','H','E','I','G','H','T',' ','1','\n',
+        'D','E','P','T','H',' ','3','\n','M','A','X','V','A','L',' ','2','5','5','\n',
+        'T','U','P','L','T','Y','P','E',' ','R','G','B','\n','E','N','D','H','D','R','\n',
+        10, 20, 30, 40, 50, 60,
+    ]
+    let pgx: Vec<u8> = [
+        'P','G',' ','M','L',' ','+','8',' ','2',' ','1','\n', 100, 200,
+    ]
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/in.pfm", pfm.into_vec()) ?? ()
+        assert cjxl_run(["/in.pfm", "/pfm.jxl", "-d", "0"]) == 0
+        let pfm_out: Vec<u8> = std.sys.Fs.read("/pfm.jxl") ?? Vec.new()
+        let pfm_hdr: jxl.FileHeader = cjxl_test_file_header(pfm_out.view_of())?
+        assert pfm_hdr.image_metadata.bit_depth.floating_point_sample
+        assert pfm_hdr.image_metadata.bit_depth.bits_per_sample == 32
+        assert pfm_hdr.image_metadata.bit_depth.exponent_bits_per_sample == 8
+        assert pfm_hdr.image_metadata.color_encoding.color_space is .RGB
+        let pfm_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(pfm_out.view_of())?
+        assert pfm_img.width == 1 && pfm_img.height == 1 && pfm_img.channels == 3
+        assert pfm_img.bit_depth == 32
+        assert pfm_img.data[0] == 0.25f32 && pfm_img.data[1] == 0.5f32 && pfm_img.data[2] == 0.75f32
+
+        std.sys.Fs.write("/in.pam", pam) ?? ()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.pam", "/pam.jxl", "-d", "0"]) == 0
+        let pam_out: Vec<u8> = std.sys.Fs.read("/pam.jxl") ?? Vec.new()
+        let pam_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(pam_out.view_of())?
+        assert pam_img.width == 2 && pam_img.height == 1 && pam_img.channels == 3
+        for i in 0..6u64 {
+            let expected: f32 = ([10u32, 20, 30, 40, 50, 60][i].to_f32()) / 255.0
+            assert (pam_img.data[i] - expected).abs() < 1e-6f32
+        }
+
+        std.sys.Fs.write("/in.pgx", pgx) ?? ()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.pgx", "/pgx.jxl", "-d", "0"]) == 0
+        let pgx_out: Vec<u8> = std.sys.Fs.read("/pgx.jxl") ?? Vec.new()
+        let pgx_hdr: jxl.FileHeader = cjxl_test_file_header(pgx_out.view_of())?
+        assert pgx_hdr.image_metadata.color_encoding.color_space is .Gray
+        assert pgx_hdr.image_metadata.bit_depth.bits_per_sample == 8
+        let pgx_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(pgx_out.view_of())?
+        assert pgx_img.width == 2 && pgx_img.height == 1 && pgx_img.channels == 1
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/pam.jxl", "/reencoded.jxl", "-d", "0"]) == 0
+        let re_out: Vec<u8> = std.sys.Fs.read("/reencoded.jxl") ?? Vec.new()
+        let re_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(re_out.view_of())?
+        assert re_img.width == 2 && re_img.height == 1 && re_img.channels == 3
+        for i in 0..6u64 {
+            assert (re_img.data[i] - pam_img.data[i]).abs() < 1e-6f32
+        }
+    }
+}
+
+test "cjxl_run preserves PNG bit depth, tRNS and metadata boxes" {
+    let gray2: Vec<u8> = png_packed_bytes(4, 1, 2, 0, [], [0x1b])
+    let gray4_trns: Vec<u8> = [
+        'P','7','\n','W','I','D','T','H',' ','4','\n','H','E','I','G','H','T',' ','1','\n',
+        'D','E','P','T','H',' ','2','\n','M','A','X','V','A','L',' ','2','5','5','\n',
+        'T','U','P','L','T','Y','P','E',' ','G','R','A','Y','S','C','A','L','E','_','A','L','P','H','A','\n',
+        'E','N','D','H','D','R','\n', 0, 255, 100, 255, 200, 128, 255, 0,
+    ]
+    let exif: [u8] = ['I','I',42,0,8,0,0,0,0,0,0,0]
+    let xmp: [u8] = ['<','x','/','>']
+    let ihdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(13)
+    push_u32_be(mut ihdr, 1)
+    push_u32_be(mut ihdr, 1)
+    ihdr.push_byte(8)
+    ihdr.push_byte(2)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    let text: std.bytes.Bytes = std.bytes.Bytes.new()
+    let key: str = "XML:com.adobe.xmp"
+    for i in 0..key.len() { text.push_byte(key.byte(i)) }
+    text.push_byte(0)
+    text.push_bytes(xmp)
+    let raw: [u8] = [0, 10, 20, 30]
+    let compressed: Vec<u8> = std.compress.deflate.deflate_zlib_level(raw, 6)
+    let meta_png: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    png_fixture_start(mut meta_png)
+    png_chunk(mut meta_png, "IHDR", ihdr.view_of())
+    png_chunk(mut meta_png, "eXIf", exif)
+    png_chunk(mut meta_png, "tEXt", text.view_of())
+    png_chunk(mut meta_png, "IDAT", compressed.view_of())
+    png_chunk(mut meta_png, "IEND", [])
+
+    let icc: Vec<u8> = Vec.with_capacity(140)
+    for i in 0..140u64 { icc.push((i * 7 % 256).to_u8()) }
+    icc[0] = 0
+    icc[1] = 0
+    icc[2] = 0
+    icc[3] = 140
+    icc[128] = 0
+    icc[129] = 0
+    icc[130] = 0
+    icc[131] = 0
+    let icc_comp: Vec<u8> = std.compress.deflate.deflate_zlib_level(icc.view_of(), 6)
+    let iccp: std.bytes.Bytes = std.bytes.Bytes.new()
+    iccp.push_byte('p')
+    iccp.push_byte(0)
+    iccp.push_byte(0)
+    iccp.push_bytes(icc_comp.view_of())
+    let icc_png: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256)
+    png_fixture_start(mut icc_png)
+    png_chunk(mut icc_png, "IHDR", ihdr.view_of())
+    png_chunk(mut icc_png, "iCCP", iccp.view_of())
+    png_chunk(mut icc_png, "IDAT", compressed.view_of())
+    png_chunk(mut icc_png, "IEND", [])
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/gray2.png", gray2) ?? ()
+        assert cjxl_run(["/gray2.png", "/gray2.jxl", "-d", "0"]) == 0
+        let gray_out: Vec<u8> = std.sys.Fs.read("/gray2.jxl") ?? Vec.new()
+        let gray_hdr: jxl.FileHeader = cjxl_test_file_header(gray_out.view_of())?
+        assert gray_hdr.image_metadata.bit_depth.bits_per_sample == 2
+        assert gray_hdr.image_metadata.color_encoding.color_space is .Gray
+        let gray_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(gray_out.view_of())?
+        assert gray_img.width == 4 && gray_img.height == 1 && gray_img.channels == 1
+        assert gray_img.bit_depth == 2
+
+        std.sys.Fs.write("/g4a.pam", gray4_trns) ?? ()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/g4a.pam", "/g4a.jxl", "-d", "0"]) == 0
+        let g4a_out: Vec<u8> = std.sys.Fs.read("/g4a.jxl") ?? Vec.new()
+        let g4a_hdr: jxl.FileHeader = cjxl_test_file_header(g4a_out.view_of())?
+        assert g4a_hdr.image_metadata.extra_channel_info.len() == 1
+        let g4a_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(g4a_out.view_of())?
+        assert g4a_img.channels == 2
+
+        let meta_bytes: Vec<u8> = meta_png.into_vec()
+        std.sys.Fs.write("/meta.png", meta_bytes) ?? ()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/meta.png", "/meta.jxl", "-d", "0"]) == 0
+        let meta_out: Vec<u8> = std.sys.Fs.read("/meta.jxl") ?? Vec.new()
+        let meta_file: jxl.File = jxl.parse_jxl_file(meta_out.view_of())?
+        assert meta_file.is_container
+        assert meta_file.exif.len() == 16
+        assert meta_file.exif[0] == 0 && meta_file.exif[1] == 0 && meta_file.exif[2] == 0 && meta_file.exif[3] == 0
+        assert meta_file.exif[4] == 'I' && meta_file.exif[5] == 'I' && meta_file.exif[6] == 42
+        assert meta_file.xmp.len() == 4 && meta_file.xmp[0] == '<' && meta_file.xmp[3] == '>'
+
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/meta.png", "/meta0.jxl", "-d", "0", "--container=0"]) == 0
+        let meta0_out: Vec<u8> = std.sys.Fs.read("/meta0.jxl") ?? Vec.new()
+        let meta0_file: jxl.File = jxl.parse_jxl_file(meta0_out.view_of())?
+        assert !meta0_file.is_container
+        assert meta0_file.exif.len() == 0 && meta0_file.xmp.len() == 0
+
+        let icc_bytes: Vec<u8> = icc_png.into_vec()
+        std.sys.Fs.write("/icc.png", icc_bytes) ?? ()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/icc.png", "/icc.jxl", "-d", "0"]) == 0
+        let icc_out: Vec<u8> = std.sys.Fs.read("/icc.jxl") ?? Vec.new()
+        let icc_hdr: jxl.FileHeader = cjxl_test_file_header(icc_out.view_of())?
+        assert icc_hdr.image_metadata.color_encoding.want_icc
+        let icc_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(icc_out.view_of())?
+        assert icc_img.icc.len() == 140
+        for i in 0..140u64 { assert icc_img.icc[i] == icc[i] }
+    }
+}
+
+test "cjxl_run validates flags with libjxl messages and quiet warnings" {
+    let ppm: Vec<u8> = [80, 54, 10, 49, 32, 49, 10, 50, 53, 53, 10, 10, 20, 30]
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/in.ppm", ppm) ?? ()
+        // -d range and -q range are checked after the Encoding line.
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "-d", "30"]) == 1
+        let d_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert d_err.contains("Encoding [VarDCT, d30.000, effort: 7]")
+        assert d_err.contains("Setting frame distance failed.\nEncodeImageJXL() failed.")
+        assert !(std.sys.Fs.exists("/bad.jxl") ?? false)
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "-q", "-1"]) == 1
+        let q_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert q_err.contains("Encoding [VarDCT, d26.168, effort: 7]")
+        assert q_err.contains("Setting frame distance failed.")
+        // Parse-time validations print the Use line.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "--container=2"]) == 1
+        let c_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert c_err.contains("Invalid flag, 2 must be 0 or 1\nError parsing flag --container=2\nUse '")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "--group_order=2"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Invalid flag, 2 must be 0 or 1\nError parsing flag --group_order=2")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "--gaborish=2"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Error parsing flag --gaborish=2")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "--noise=2"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Error parsing flag --noise=2")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "--keep_invisible=2"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Error parsing flag --keep_invisible=2")
+        // ProcessFlags validations print only the message (no Use line).
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "--strip_alpha=5"]) == 1
+        let sa_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert sa_err.contains("Invalid --strip_alpha. Must be -1, 0, 1, or 2.")
+        assert !sa_err.contains("Use '")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "--center_x=1"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Setting --center_x or --center_y requires setting --group_order=1.")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "--progressive_dc=3"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Invalid flag value for --progressive_dc: Valid range is {-1, 0, 1, 2}.")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "--resampling=3"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Invalid flag value for --resampling: Valid values are {-1, 1, 2, 4, 8}.")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "--ec_resampling=3"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Invalid flag value for --ec_resampling: Valid values are {-1, 1, 2, 4, 8}.")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "--epf=4"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Invalid flag value for --epf: Valid range is {-1, 0, 1, 2, 3}.")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "--faster_decoding=5"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Invalid flag value for --faster_decoding: Valid range is {0, 1, 2, 3, 4}.")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "--buffering=5"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Invalid flag value for --buffering: Valid values are -1, 0, 1, 2, 3.")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "--frame_indexing=01"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Invalid --frame_indexing. If the first character is '0', all must be '0'.")
+        // Encoder-level failures after the Encoding line.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "-d", "0", "--already_downsampled"]) == 1
+        let ad_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert ad_err.contains("JxlEncoderSetBasicInfo() failed.\nEncodeImageJXL() failed.")
+        // --num_threads has no Use line.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "--num_threads=-2"]) == 1
+        let nt_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert nt_err.contains("Invalid flag value for --num_threads: must be -1, 0 or positive.")
+        assert !nt_err.contains("Use '")
+        // Warning still prints under --quiet; no banner/compressed lines.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/quiet.jxl", "-d", "0", "--quiet", "--progressive", "--modular_lossy_palette"]) == 0
+        let quiet_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert quiet_err == "WARNING: --modular_lossy_palette is ignored in progressive mode.\n"
+        // -x keys: malformed, bad color space, gray mismatch, invalid color encoding, missing ICC.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "-x", "1"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Expected argument as 'key=value' but received '1'\nError parsing flag -x\nUse '")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "-x", "color_space=Gray"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Getting pixel data failed.")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "-d", "0", "-x", "color_space=RGB_D65_Cst_Rel_SRG"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("JxlEncoderSetColorEncoding() failed.\nEncodeImageJXL() failed.")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "-d", "0", "-x", "strip=icc"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("JxlEncoderSetICCProfile() failed.\nEncodeImageJXL() failed.")
+    }
+}
+
+test "cjxl_run -x hints set color encoding and metadata" {
+    let ppm: Vec<u8> = [80, 54, 10, 49, 32, 49, 10, 50, 53, 53, 10, 10, 20, 30]
+    let exif: Vec<u8> = ['I','I',42,0,8,0,0,0,0,0,0,0]
+    let xmp: Vec<u8> = ['<','x','/','>']
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/in.ppm", ppm) ?? ()
+        std.sys.Fs.write("/exif.bin", exif) ?? ()
+        std.sys.Fs.write("/xmp.bin", xmp) ?? ()
+        assert cjxl_run(["/in.ppm", "/p3.jxl", "-d", "0", "-x", "color_space=DisplayP3"]) == 0
+        let p3_out: Vec<u8> = std.sys.Fs.read("/p3.jxl") ?? Vec.new()
+        let p3_enc: jxl.ColorEncoding = cjxl_test_file_header(p3_out.view_of())?.image_metadata.color_encoding
+        assert p3_enc.color_space is .RGB
+        assert p3_enc.white_point is .D65
+        assert p3_enc.primaries is .P3
+        assert p3_enc.tf.transfer_function is .SRGB && !p3_enc.tf.have_gamma
+        assert p3_enc.rendering_intent is .Relative
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/pq.jxl", "-d", "0", "--dec-hints=color_space=RGB_D65_202_Rel_PeQ"]) == 0
+        let pq_out: Vec<u8> = std.sys.Fs.read("/pq.jxl") ?? Vec.new()
+        let pq_enc: jxl.ColorEncoding = cjxl_test_file_header(pq_out.view_of())?.image_metadata.color_encoding
+        assert pq_enc.primaries is .BT2100 && pq_enc.tf.transfer_function is .PQ
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/hmeta.jxl", "-d", "0", "-x", "exif=/exif.bin", "-x", "xmp=/xmp.bin"]) == 0
+        let hmeta_out: Vec<u8> = std.sys.Fs.read("/hmeta.jxl") ?? Vec.new()
+        let hmeta: jxl.File = jxl.parse_jxl_file(hmeta_out.view_of())?
+        assert hmeta.is_container
+        assert hmeta.exif.len() == 16 && hmeta.exif[4] == 'I' && hmeta.exif[8] == 8
+        assert hmeta.xmp.len() == 4 && hmeta.xmp[0] == '<'
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/hstrip.jxl", "-d", "0", "-x", "exif=/exif.bin", "-x", "xmp=/xmp.bin", "-x", "strip=xmp"]) == 0
+        let hstrip_out: Vec<u8> = std.sys.Fs.read("/hstrip.jxl") ?? Vec.new()
+        let hstrip: jxl.File = jxl.parse_jxl_file(hstrip_out.view_of())?
+        assert hstrip.exif.len() == 16 && hstrip.xmp.len() == 0
+        // Unreadable hint files fail at parse time, before the banner.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "-d", "0", "-x", "exif=/missing"]) == 1
+        let miss_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert miss_err.contains("Error parsing flag -x\nUse '")
+        assert !miss_err.contains("JPEG XL encoder")
+    }
+}

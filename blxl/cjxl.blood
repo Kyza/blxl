@@ -4,8 +4,8 @@ namespace blxl
 // CLI structure, option list and messages follow libjxl tools/cjxl_main.cc + tools/cmdline.cc
 // (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
 //
-// Encoding uses the modular lossless encoder (jxl.encode_modular_lossless_samples /
-// jxl.encode_modular_lossless) for `-d 0`/`--modular=1`, and the VarDCT encoder
+// Encoding uses the modular lossless encoder (jxl.encode_modular_lossless_with_metadata /
+// jxl.encode_modular_lossless_float32) for `-d 0`/`--modular=1`, and the VarDCT encoder
 // (jxl.encode_vardct_srgb) for lossy distances: 8/16-bit input, images of any size
 // (multi-group above 256x256), RCT for color and optional ISOBMFF container output.
 // Alpha channels are rejected on the VarDCT path (the encoder writes no extra channels).
@@ -41,12 +41,56 @@ pub fn print_cjxl_help(options: blxl_cli.CjxlOptions) needs { std.sys.Stdio } {
     }
 }
 
+/// Builds the metadata boxes for an encoded image. Exif is only written when it looks like a
+/// TIFF blob (>= 12 bytes, `II*\0` or `MM\0*`), and gets the 4-byte offset prefix libjxl
+/// uses for container Exif boxes (`IsExif`/`exif_with_offset` in lib/extras/enc/jxl.cc).
+priv fn build_cjxl_boxes(img: InputImage) -> Vec<jxl.MetadataBox> {
+    let boxes: Vec<jxl.MetadataBox> = Vec.new()
+    let exif_like: bool = img.exif.len() >= 12
+        && ((img.exif[0] == 'I' && img.exif[1] == 'I' && img.exif[2] == 42 && img.exif[3] == 0)
+            || (img.exif[0] == 'M' && img.exif[1] == 'M' && img.exif[2] == 0 && img.exif[3] == 42))
+    if exif_like {
+        let payload: Vec<u8> = Vec.with_capacity(img.exif.len() + 4)
+        payload.push(0)
+        payload.push(0)
+        payload.push(0)
+        payload.push(0)
+        payload.push_bytes(img.exif.view_of())
+        boxes.push(jxl.MetadataBox { box_type: "Exif", data: payload })
+    }
+    if img.xmp.len() > 0 {
+        boxes.push(jxl.MetadataBox { box_type: "xml ", data: img.xmp.clone() })
+    }
+    if img.jumbf.len() > 0 {
+        boxes.push(jxl.MetadataBox { box_type: "jumb", data: img.jumbf.clone() })
+    }
+    boxes
+}
+
+/// Resolves the `-x`/`--dec-hints` file-valued hints before anything is printed, matching
+/// libjxl's parse-time file reads. Returns false (after printing the two error lines) on an
+/// unreadable hint file.
+priv fn resolve_cjxl_hints(options: blxl_cli.CjxlOptions, argv0: str) -> Option<Vec<ResolvedHint>> needs { std.sys.Stdio, std.sys.Fs } {
+    match resolve_dec_hints(options) {
+        .Ok(resolved) => .Some(resolved),
+        .Err(flag) => {
+            std.sys.Stdio.eprintln("Error parsing flag ${flag}")
+            std.sys.Stdio.eprintln("Use '${argv0}' -h for more information")
+            .None
+        },
+    }
+}
+
 pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
     let argv0: str = argv0_name()
     let options: blxl_cli.CjxlOptions = blxl_cli.CjxlOptions.default()
     if !parse_cjxl_args(args, mut options) {
         std.sys.Stdio.eprintln("Use '${argv0}' -h for more information")
         return 1
+    }
+    let hints: Vec<ResolvedHint> = match resolve_cjxl_hints(options, argv0) {
+        .Some(resolved) => resolved,
+        .None => return 1,
     }
     if options.version {
         let _ = write_stdout("cjxl ${CJXL_VERSION}\nCopyright (c) the JPEG XL Project\n")
@@ -66,32 +110,37 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     if options.have_out && options.disable_output && !options.quiet {
         std.sys.Stdio.eprintln("Encoding will be performed, but the result will be discarded.")
     }
-    // bandage-ignore-next-line code-duplication -- cjxl and djxl share the --num_threads error output
-    if blxl_cli.validate_num_threads(options.num_threads) is .Some(message) {
+
+    // Read the input file (before flag validation, like libjxl).
+    let data: Vec<u8> = try { std.sys.Fs.read(options.file_in)? } catch { e => {
+        std.sys.Stdio.eprintln("Reading image data failed.")
+        return 1
+    } }
+    let is_jpeg: bool = is_jpeg(data.view_of())
+    let is_gif: bool = is_gif(data.view_of())
+    if !is_jpeg { options.lossless_jpeg = 0 }
+
+    // Validate options in libjxl's ProcessFlags order.
+    if blxl_cli.validate_cjxl_options_early(options) is .Some(message) {
         std.sys.Stdio.eprintln(message)
-        std.sys.Stdio.eprintln("Use '${argv0}' -h for more information")
+        return 1
+    }
+    if blxl_cli.cjxl_lossy_palette_warning(options) {
+        std.sys.Stdio.eprintln("WARNING: --modular_lossy_palette is ignored in progressive mode.")
+    }
+    if blxl_cli.validate_cjxl_options_late(options) is .Some(message) {
+        std.sys.Stdio.eprintln(message)
         return 1
     }
     let pool_width: u64 = std.tasks.Tasks.width()
     let threads: u64 = jxl.reported_threads(options.num_threads, pool_width)
 
-    // Validate effort.
-    if blxl_cli.validate_cjxl_effort(options.effort, options.allow_expert_options) is .Some(message) {
-        std.sys.Stdio.eprintln(message)
-        return 1
-    }
-
-    // Read the input file.
-    let data: Vec<u8> = try { std.sys.Fs.read(options.file_in)? } catch { e => {
-        std.sys.Stdio.eprintln("Reading image data failed.")
+    let t_dec0: u64 = std.perf.now_ns()
+    let decoded: InputImage = try { read_input_image(data.view_of())? } catch { e => {
+        std.sys.Stdio.eprintln("Getting pixel data failed.")
         return 1
     } }
-    let is_jpeg: bool = data.len() >= 2 && data[0] == 0xff && data[1] == 0xd8
-    let is_gif: bool = data.len() >= 6 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F'
-    if !is_jpeg { options.lossless_jpeg = 0 }
-
-    let t_dec0: u64 = std.perf.now_ns()
-    let img: InputImage = try { read_input_image(data.view_of())? } catch { e => {
+    let img: InputImage = try { apply_dec_hints(move decoded, hints.view_of())? } catch { e => {
         std.sys.Stdio.eprintln("Getting pixel data failed.")
         return 1
     } }
@@ -119,12 +168,67 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         let cont: str = if options.container == 1 { "Container | " } else { "" }
         std.sys.Stdio.eprintln("Encoding [${cont}${mode}, ${dist_str}, effort: ${options.effort}]")
     }
-    // Encode (modular lossless or VarDCT depending on the distance/modular flags).
+
+    // Encoder-level checks libjxl reports after PrintMode.
+    if blxl_cli.validate_cjxl_distance(options.distance) is .Some(message) {
+        std.sys.Stdio.eprintln(message)
+        std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
+        return 1
+    }
+    if options.codestream_level != -1 && options.codestream_level != 5 && options.codestream_level != 10 {
+        std.sys.Stdio.eprintln("Setting --codestream_level failed.")
+        std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
+        return 1
+    }
+    if options.already_downsampled && options.resampling < 0 {
+        std.sys.Stdio.eprintln("JxlEncoderSetBasicInfo() failed.")
+        std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
+        return 1
+    }
+    if options.responsive_matched && (options.responsive < -1 || options.responsive > 1) {
+        std.sys.Stdio.eprintln("Setting option id 16 failed.")
+        std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
+        return 1
+    }
+    if options.modular_palette_colors > 70913 {
+        std.sys.Stdio.eprintln("Setting option id 22 failed.")
+        std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
+        return 1
+    }
+    if img.color_encoding.want_icc && img.icc.len() == 0 {
+        std.sys.Stdio.eprintln("JxlEncoderSetICCProfile() failed.")
+        std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
+        return 1
+    }
+    let color_failed: bool = try {
+        jxl.validate_color_encoding(img.color_encoding)?
+        false
+    } catch { e => {
+        std.sys.Stdio.eprintln("JxlEncoderSetColorEncoding() failed.")
+        true
+    } }
+    if color_failed {
+        std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
+        return 1
+    }
+
     let width: u64 = img.width
     let height: u64 = img.height
     let channels: u64 = img.channels
     let bits: u32 = img.bits
-    let use_container: bool = options.container == 1
+    let floating: bool = img.floating_point
+    let color: jxl.ColorEncoding = img.color_encoding
+    let icc: Vec<u8> = img.icc
+    let data_f32: Vec<f32> = img.data_f32
+
+    // Metadata boxes + container decision (metadata forces container on unless container=0).
+    let metadata_present: bool = img.exif.len() > 0 || img.xmp.len() > 0 || img.jumbf.len() > 0
+    let use_container: bool = options.container == 1 || (options.container == -1 && metadata_present)
+    if metadata_present && options.container == 0 && options.verbosity >= 1 {
+        std.sys.Stdio.eprintln("Stripping all metadata due to explicit container=0")
+    }
+    let boxes: Vec<jxl.MetadataBox> = if options.container == 0 { Vec.new() } else { build_cjxl_boxes(img) }
+
     if !lossless {
         if channels == 2 || channels == 4 {
             std.sys.Stdio.eprintln("Error: VarDCT encoding does not support alpha channels; use --modular=1 or -d 0 to encode with modular lossless instead.")
@@ -135,22 +239,33 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
             return 1
         }
     }
-    let samples32: Vec<u32> = if bits > 8 {
+
+    let samples32: Vec<u32> = if floating {
+        // Quantize float samples to 16-bit for the VarDCT path.
+        let q: Vec<u32> = Vec.with_capacity(data_f32.len())
+        for v in data_f32 {
+            let scaled: f64 = (v.to_f64() * 65535.0).round()
+            let clamped: f64 = if scaled < 0.0 { 0.0 } else if scaled > 65535.0 { 65535.0 } else { scaled }
+            q.push(clamped.to_u32())
+        }
+        q
+    } else if bits > 8 {
         img.samples16
     } else {
         let wide: Vec<u32> = Vec.with_capacity(img.samples.len())
         for s in img.samples { wide.push(s.to_u32()) }
         wide
     }
+    let vardct_bits: u32 = if floating { 16 } else { bits }
     let t0: u64 = std.perf.now_ns()
     let encoded: Vec<u8> = try {
         if options.num_threads >= 0 {
             let limit: u64 = jxl.effective_worker_limit(options.num_threads, pool_width)
             provide { jxl.LimitedTasks(limit) } {
-                encode_cjxl_image(lossless, width, height, channels, bits, samples32.view_of(), options.distance.to_f32(), options.effort, use_container)?
+                encode_cjxl_image(lossless, width, height, channels, vardct_bits, samples32.view_of(), floating, data_f32.view_of(), color, icc.view_of(), boxes, options.distance.to_f32(), options.effort, use_container)?
             }
         } else {
-            encode_cjxl_image(lossless, width, height, channels, bits, samples32.view_of(), options.distance.to_f32(), options.effort, use_container)?
+            encode_cjxl_image(lossless, width, height, channels, vardct_bits, samples32.view_of(), floating, data_f32.view_of(), color, icc.view_of(), boxes, options.distance.to_f32(), options.effort, use_container)?
         }
     } catch { e => {
         std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
@@ -185,17 +300,49 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
 
 /// Encodes one image as modular lossless (`lossless`) or lossy VarDCT. Grayscale RGB input
 /// is expanded to RGB for VarDCT; alpha channels are rejected by the caller.
-priv fn encode_cjxl_image(lossless: bool, width: u64, height: u64, channels: u64, bits: u32, samples32: [u32], distance: f32, effort: u64, use_container: bool) -> Vec<u8> needs { std.tasks.Tasks } fails { jxl.Error } {
+priv fn encode_cjxl_image(
+    lossless: bool,
+    width: u64,
+    height: u64,
+    channels: u64,
+    bits: u32,
+    samples32: [u32],
+    floating: bool,
+    data_f32: [f32],
+    color: jxl.ColorEncoding,
+    icc: [u8],
+    boxes: Vec<jxl.MetadataBox>,
+    distance: f32,
+    effort: u64,
+    use_container: bool,
+) -> Vec<u8> needs { std.tasks.Tasks } fails { jxl.Error } {
     if lossless {
-        return jxl.encode_modular_lossless_container(width, height, channels, samples32, bits, use_container)?
+        let enc_options: jxl.EncodeOptions = jxl.EncodeOptions {
+            container: use_container,
+            squeeze: false,
+            color_encoding: color,
+            use_color_encoding: true,
+        }
+        if floating {
+            return jxl.encode_modular_lossless_float32(width, height, channels, data_f32, enc_options, boxes)?
+        }
+        return jxl.encode_modular_lossless_with_metadata(width, height, channels, samples32, bits, enc_options, icc, boxes)?
+    }
+    let use_vardct_color: bool = channels == 3 && color.color_space is .RGB
+    let vardct_icc: Vec<u8> = Vec.new()
+    if use_vardct_color && color.want_icc {
+        for b in icc { vardct_icc.push(b) }
     }
     let vardct_options: jxl.VardctOptions = jxl.VardctOptions {
         effort: effort,
-        container: use_container,
+        container: false,
         bits_per_sample: bits,
         srgb: true,
+        color_encoding: color,
+        use_color_encoding: use_vardct_color,
+        icc: vardct_icc,
     }
-    if channels == 1 {
+    let codestream: Vec<u8> = if channels == 1 {
         let rgb32: Vec<u32> = Vec.with_capacity(width * height * 3)
         for i in 0..(width * height) {
             let v: u32 = samples32[i]
@@ -203,7 +350,13 @@ priv fn encode_cjxl_image(lossless: bool, width: u64, height: u64, channels: u64
             rgb32.push(v)
             rgb32.push(v)
         }
-        return jxl.encode_vardct_srgb(width, height, rgb32.view_of(), bits, distance, vardct_options)?
+        jxl.encode_vardct_srgb(width, height, rgb32.view_of(), bits, distance, vardct_options)?
+    } else {
+        jxl.encode_vardct_srgb(width, height, samples32, bits, distance, vardct_options)?
     }
-    jxl.encode_vardct_srgb(width, height, samples32, bits, distance, vardct_options)?
+    if use_container || boxes.len() > 0 {
+        jxl.wrap_jxl_container_with_boxes(codestream.view_of(), boxes)
+    } else {
+        codestream
+    }
 }
