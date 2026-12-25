@@ -2,13 +2,72 @@ namespace site
 
 // Tests for the static showcase assets and the Blood site generator.
 // The codec itself is covered by the jxl/jxl_wasm suites; these tests guard the page,
-// the worker boundary and the generated file set contract.
+// the worker boundary, the full cjxl/djxl option data, the revealer and the generated
+// file set contract.
 
 priv fn read_asset(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     try { std.sys.Fs.read_text(path)? } catch { e => {
         std.sys.Stdio.eprintln("error: cannot read ${path}")
         fail e
     } }
+}
+
+priv fn count_occurrences(haystack: str, needle: str) -> u64 {
+    let n: u64 = needle.len()
+    if n == 0 || haystack.len() < n { return 0 }
+    let count: u64 = 0
+    let i: u64 = 0
+    while i + n <= haystack.len() {
+        let matched: bool = true
+        let k: u64 = 0
+        while k < n {
+            if haystack.byte(i + k) != needle.byte(k) {
+                matched = false
+                break
+            }
+            k += 1
+        }
+        if matched {
+            count += 1
+            i += n
+        } else {
+            i += 1
+        }
+    }
+    count
+}
+
+priv fn long_flag(option_line: str) -> str {
+    let i: u64 = 0
+    while i + 1 < option_line.len() {
+        if option_line.byte(i) == '-' && option_line.byte(i + 1) == '-' {
+            let end: u64 = i + 2
+            while end < option_line.len() {
+                let c: u8 = option_line.byte(end)
+                let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+                if !ok { break }
+                end += 1
+            }
+            return option_line[i..end]
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn help_option_lines(help: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for line in help.lines() {
+        if line.starts_with(" -") {
+            let trimmed: str = line.trim()
+            let seen: bool = false
+            for existing in out {
+                if existing == trimmed { seen = true }
+            }
+            if !seen { out.push(trimmed.clone()) }
+        }
+    }
+    out
 }
 
 test "site shell loads the vendored VanJS module" {
@@ -25,22 +84,32 @@ test "site shell loads the vendored VanJS module" {
     }
 }
 
-test "stylesheet uses the Blood dark palette and not Catppuccin" {
+test "stylesheet uses the Blood ink palette, revealer and motion primitives" {
     provide { std.sys.Host } {
         let css: str = read_asset("site/style.css")?
-        assert css.contains("--bg: #111113")
-        assert css.contains("--surface: #18181b")
-        assert css.contains("--border: #27272a")
-        assert css.contains("--text: #f4f4f5")
-        assert css.contains("--muted: #a1a1aa")
-        assert css.contains("--subtle: #71717a")
-        assert css.contains("--accent: #dc2626")
+        assert css.contains("--bg: #0a0a0a")
+        assert css.contains("--surface: #111111")
+        assert css.contains("--border: #252525")
+        assert css.contains("--text: #f5f2ec")
+        assert css.contains("--muted: #a8a39b")
+        assert css.contains("--subtle: #8a857d")
+        assert css.contains("--accent: #dc1f3a")
+        assert css.contains("--accent-ink: #ff7a85")
         assert !css.contains("#1e1e2e")
         assert !css.contains("#181825")
         assert !css.contains("#f38ba8")
         assert css.contains("border: 1px dashed")
         assert css.contains("@media (max-width: 999px)")
         assert css.contains("@media (max-width: 520px)")
+        assert css.contains("@media (prefers-reduced-motion: reduce)")
+        assert css.contains(".reveal-stage")
+        assert css.contains(".reveal-handle")
+        assert css.contains(".reveal-range")
+        assert css.contains("clip-path: inset(0 0 0 50%)")
+        assert css.contains(".opt-suite")
+        assert css.contains("color-scheme: dark")
+        assert css.contains("@keyframes heroGrid")
+        assert css.contains("@keyframes cmdFlash")
     }
 }
 
@@ -71,13 +140,47 @@ test "page uses VanJS state and keeps codec calls in the worker" {
     }
 }
 
-test "codec worker measures around the codec call and sets no size limits" {
+test "page has the draggable before/after revealer and motion hooks" {
+    provide { std.sys.Host } {
+        let js: str = read_asset("site/site.js")?
+        assert js.contains("function createRevealer(")
+        assert js.contains("role: 'slider'")
+        assert js.contains("'aria-valuemin': '0'")
+        assert js.contains("'aria-valuemax': '100'")
+        assert js.contains("'aria-valuenow': '50'")
+        assert js.contains("aria-valuenow")
+        assert js.contains("aria-valuetext")
+        assert js.contains("afterWrap.style.clipPath")
+        assert js.contains("pointerdown")
+        assert js.contains("pointermove")
+        assert js.contains("pointerup")
+        assert js.contains("ArrowLeft")
+        assert js.contains("ArrowRight")
+        assert js.contains("Home")
+        assert js.contains("End")
+        assert js.contains("type: 'range'")
+        assert js.contains("IntersectionObserver")
+        assert js.contains("prefers-reduced-motion: reduce")
+        assert js.contains("hero-paused")
+        assert js.contains("'Original'")
+        assert js.contains("'Decoded .jxl'")
+        assert js.contains("'Native Reference'")
+        assert js.contains("'Wasm Decode'")
+    }
+}
+
+test "codec worker measures around the codec call, round-trips and sets no size limits" {
     provide { std.sys.Host } {
         let w: str = read_asset("site/codec-worker.js")?
         assert w.contains("let t0 = performance.now()\n  let rc = ex.blxl_decode(inPtr, inLen, outPtr, outSize) >>> 0\n  let t1 = performance.now()")
         assert w.contains("t0 = performance.now()\n    rc = ex.blxl_decode(inPtr, inLen, outPtr, outSize) >>> 0\n    t1 = performance.now()")
         assert w.contains("let t0 = performance.now()\n  let rc = ex.blxl_encode(inPtr, inSize, outPtr, outSize) >>> 0\n  let t1 = performance.now()")
         assert w.contains("t0 = performance.now()\n    rc = ex.blxl_encode(inPtr, inSize, outPtr, outSize) >>> 0\n    t1 = performance.now()")
+        assert w.contains("const roundtrip = decode(ex, output)")
+        assert w.contains("decodedWidth: roundtrip.width")
+        assert w.contains("decodedChannels: roundtrip.channels")
+        assert w.contains("decoded: roundtrip.samples")
+        assert w.contains("r.decoded.buffer")
         assert w.contains("createImageBitmap")
         assert w.contains("OffscreenCanvas")
         assert w.contains("'the decoder could not read this jpeg xl file'")
@@ -105,7 +208,83 @@ test "vendored VanJS is the single-file MIT ES module" {
     }
 }
 
-test "generator copies the HTML, VanJS, worker and codec assets" {
+test "every cjxl and djxl help option is present in the site option data" {
+    provide { std.sys.Host } {
+        let js: str = read_asset("site/site.js")?
+        let cjxl_help: str = read_asset("docs/reference/cjxl-help.txt")?
+        let djxl_help: str = read_asset("docs/reference/djxl-help.txt")?
+        let cjxl_lines: Vec<str> = help_option_lines(cjxl_help)
+        let djxl_lines: Vec<str> = help_option_lines(djxl_help)
+        assert cjxl_lines.len() == 50
+        assert djxl_lines.len() == 28
+        for syntax in cjxl_lines {
+            assert js.contains("syntax: \"${syntax}\"")
+            let flag: str = long_flag(syntax)
+            assert flag.len() > 2
+            assert js.contains("name: \"${flag}\"")
+        }
+        for syntax in djxl_lines {
+            assert js.contains("syntax: \"${syntax}\"")
+            let flag: str = long_flag(syntax)
+            assert flag.len() > 2
+            assert js.contains("name: \"${flag}\"")
+        }
+        // 61 cjxl (50 in the captured help plus the -v -v -v -v modular group) + 28 djxl.
+        assert count_occurrences(js, "    name: \"--") == 89
+        assert count_occurrences(js, "    example: \"") == 89
+        assert count_occurrences(js, "    desc: \"") == 89
+        assert count_occurrences(js, "    status: \"") == 89
+        assert js.contains("Modular mode options")
+        assert js.contains("--modular_predictor=0..15")
+        assert js.contains("--background=#ff0000")
+        assert js.contains("--alpha_blend")
+    }
+}
+
+test "site claims are current: provenance, benchmarks, gates and limits" {
+    provide { std.sys.Host } {
+        let js: str = read_asset("site/site.js")?
+        assert js.contains("a Blood implementation of JPEG XL (ISO/IEC 18181), drawing on jxl-rs, libjxl, libjxl-tiny and jxltran.")
+        assert js.contains("'provenance'")
+        // Current README.md decode benchmark numbers (20 runs, 2026-12-24, hyperfine 2.0.0).
+        assert js.contains("33.54 ms · 28.849 MP/s (1.00x)")
+        assert js.contains("43.22 ms · 22.388 MP/s (0.78x)")
+        assert js.contains("34.45 ms · 28.088 MP/s (0.97x)")
+        assert js.contains("15.87 ms · 60.975 MP/s (1.00x)")
+        assert js.contains("24.07 ms · 40.208 MP/s (0.66x)")
+        assert js.contains("16.30 ms · 59.353 MP/s (0.97x)")
+        assert js.contains("8.48 ms · 30.427 MP/s (1.00x)")
+        assert js.contains("5.96 ms · 43.303 MP/s (1.00x)")
+        assert js.contains("0.83 ms · 3.694 MP/s (1.00x)")
+        assert js.contains("0.95 ms · 3.230 MP/s (1.00x)")
+        assert js.contains("1.05 ms · 2.922 MP/s (1.00x)")
+        assert js.contains("1.10 ms · 2.785 MP/s (1.00x)")
+        assert js.contains("hyperfine 2.0.0 · 2026-12-24 · runs 20 · warmup 3 · 24 threads.")
+        assert js.contains("10 passed, 10 failed, 4 skipped (24 cases)")
+        assert js.contains("--sizes")
+        assert js.contains("--all")
+        assert js.contains("--conformance")
+        assert js.contains("--tiny")
+        assert js.contains("--transcode")
+        // Current gates.
+        assert js.contains("ok: 0 lint findings")
+        assert js.contains("picked=402")
+        assert js.contains("no findings in 111 files")
+        // sa-4 features shown.
+        assert js.contains("frame name/duration")
+        assert js.contains("premultiplied alpha")
+        assert js.contains("--preview_out")
+        assert js.contains("--orig_icc_out")
+        assert js.contains("--alpha_blend")
+        assert js.contains("--output_extra_channels")
+        assert js.contains("--output_frames")
+        assert js.contains("--allow_partial_files")
+        assert js.contains("--print_read_bytes")
+        assert js.contains("MetadataBox")
+    }
+}
+
+test "generator copies the HTML, VanJS, worker, codec and native reference assets" {
     provide { std.sys.Host } {
         let main: str = read_asset("site/main.blood")?
         assert main.contains("site/index.html")
@@ -124,9 +303,20 @@ test "generator copies the HTML, VanJS, worker and codec assets" {
         assert main.contains("--codec")
         assert main.contains("site/dist")
         assert main.contains("bin/codec.wasm")
+        assert main.contains("reference_png")
+        assert main.contains("sample_png_name")
+        assert main.contains("jxl.parse_jxl_file")
+        assert main.contains("jxl.decode_codestream")
+        assert main.contains("blxl.png_bytes_rgb")
+        assert main.contains("blxl.png_bytes_gray_alpha")
+        assert main.contains("std.tasks.PoolTasks")
         assert !main.contains("surface.wasm")
         assert !main.contains("ui.web")
         assert !main.contains("find_pkg_dir")
         assert !main.contains("patch_once")
+        let pkg: str = read_asset("site/package.blood")?
+        assert pkg.contains("Dep { name: \"jxl\", source: .Path { path: \"../jxl\" } }")
+        assert pkg.contains("Dep { name: \"blxl\", source: .Path { path: \"../blxl\" } }")
+        assert pkg.contains(".Scheduler")
     }
 }

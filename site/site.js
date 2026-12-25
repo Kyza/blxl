@@ -3,7 +3,7 @@
 // handles UI state, file input, previews, downloads and worker messages. See docs/SITE_SPEC.md.
 import van from './vendor/van-1.5.2.js'
 
-const { div, span, p, h1, a, button, img, pre, code, table, thead, tbody, tr, th, td, section, header, footer, aside, ul, ol, li } = van.tags
+const { div, span, p, h1, h2, a, button, img, pre, code, table, thead, tbody, tr, th, td, section, header, footer, aside, ul, ol, li, input, details, summary, label } = van.tags
 const svg = van.tags('http://www.w3.org/2000/svg')
 const { state, derive } = van
 
@@ -51,71 +51,1093 @@ const CORPUS_DIFFS = [
 
 const BENCHMARKS = [
   {
-    file: 'zoltan_tasi_unsplash.jxl', meta: '896×1080, 20 groups',
-    blxl: { ms: 84.2, text: '84.2 ms · 11.50 MP/s' },
-    djxl: { ms: 29.7, text: '29.7 ms · 32.57 MP/s' },
-    jxlrs: { ms: 13.4, text: '13.4 ms · 72.51 MP/s' },
+    file: 'zoltan_tasi_unsplash.jxl', meta: '896×1080',
+    t1: {
+      b: '33.54 ms · 28.849 MP/s (1.00x)', d: '43.22 ms · 22.388 MP/s (0.78x)', j: '34.45 ms · 28.088 MP/s (0.97x)',
+      bms: 33.54, dms: 43.22, jms: 34.45,
+      br: '17.12 (max 17.24)', dr: '43.81 (max 43.90)', jr: '19.85 (max 19.97)',
+    },
+    tmax: {
+      b: '15.87 ms · 60.975 MP/s (1.00x)', d: '24.07 ms · 40.208 MP/s (0.66x)', j: '16.30 ms · 59.353 MP/s (0.97x)',
+      bms: 15.87, dms: 24.07, jms: 16.30,
+      br: '39.27 (max 40.10)', dr: '52.79 (max 53.35)', jr: '31.84 (max 32.25)',
+    },
   },
   {
-    file: 'green_queen_vardct_e3.jxl', meta: '438×589, 6 groups',
-    blxl: { ms: 61.7, text: '61.7 ms · 4.18 MP/s' },
-    djxl: { ms: 14.9, text: '14.9 ms · 17.31 MP/s' },
-    jxlrs: { ms: 7.4, text: '7.4 ms · 34.83 MP/s' },
+    file: 'green_queen_vardct_e3.jxl', meta: '438×589',
+    t1: {
+      b: '8.48 ms · 30.427 MP/s (1.00x)', d: '12.85 ms · 20.076 MP/s (0.66x)', j: '9.91 ms · 26.044 MP/s (0.86x)',
+      bms: 8.48, dms: 12.85, jms: 9.91,
+      br: '7.40 (max 7.68)', dr: '19.14 (max 19.27)', jr: '10.49 (max 10.62)',
+    },
+    tmax: {
+      b: '5.96 ms · 43.303 MP/s (1.00x)', d: '9.08 ms · 28.420 MP/s (0.66x)', j: '7.46 ms · 34.559 MP/s (0.80x)',
+      bms: 5.96, dms: 9.08, jms: 7.46,
+      br: '11.80 (max 12.18)', dr: '20.67 (max 21.12)', jr: '12.48 (max 12.84)',
+    },
   },
   {
     file: 'gradient_lossy.jxl', meta: '64×48',
-    blxl: { ms: 10.2, text: '10.2 ms · 0.30 MP/s' },
-    djxl: { ms: 7.9, text: '7.9 ms · 0.39 MP/s' },
-    jxlrs: { ms: 2.9, text: '2.9 ms · 1.04 MP/s' },
+    t1: {
+      b: '0.83 ms · 3.694 MP/s (1.00x)', d: '2.51 ms · 1.225 MP/s (0.33x)', j: '1.28 ms · 2.406 MP/s (0.65x)',
+      bms: 0.83, dms: 2.51, jms: 1.28,
+      br: '3.91 (max 4.04)', dr: '9.53 (max 9.63)', jr: '6.62 (max 6.91)',
+    },
+    tmax: {
+      b: '0.95 ms · 3.230 MP/s (1.00x)', d: '3.23 ms · 0.951 MP/s (0.29x)', j: '1.87 ms · 1.643 MP/s (0.51x)',
+      bms: 0.95, dms: 3.23, jms: 1.87,
+      br: '3.91 (max 4.00)', dr: '9.51 (max 9.71)', jr: '6.80 (max 7.00)',
+    },
   },
   {
     file: 'gradient_lossless.jxl', meta: '64×48',
-    blxl: { ms: 0.40, text: '0.40 ms · 7.69 MP/s' },
-    djxl: { ms: 4.6, text: '4.6 ms · 0.67 MP/s' },
-    jxlrs: { ms: 2.3, text: '2.3 ms · 1.35 MP/s' },
+    t1: {
+      b: '1.05 ms · 2.922 MP/s (1.00x)', d: '2.78 ms · 1.104 MP/s (0.38x)', j: '1.43 ms · 2.142 MP/s (0.73x)',
+      bms: 1.05, dms: 2.78, jms: 1.43,
+      br: '3.88 (max 3.96)', dr: '9.17 (max 9.24)', jr: '5.91 (max 6.11)',
+    },
+    tmax: {
+      b: '1.10 ms · 2.785 MP/s (1.00x)', d: '3.52 ms · 0.874 MP/s (0.31x)', j: '1.92 ms · 1.601 MP/s (0.57x)',
+      bms: 1.10, dms: 3.52, jms: 1.92,
+      br: '3.93 (max 4.07)', dr: '9.51 (max 9.64)', jr: '6.14 (max 6.33)',
+    },
+  },
+]
+
+// Option reference data, captured from docs/reference/cjxl-help.txt and djxl-help.txt
+// (libjxl v0.13.0), plus the -v -v -v -v modular group. Every flag in those files must
+// appear here; site/site_tests.blood parses the help files and enforces it.
+const CJXL_OPTIONS = [
+  {
+    group: "Basic options",
+    syntax: "-d DISTANCE, --distance=DISTANCE",
+    name: "--distance",
+    short: "-d",
+    status: "partial",
+    note: "0 = lossless; >0 warns, writes lossless modular",
+    token: "--distance=1.0",
+    example: "./cjxl photo.png photo.jxl --distance=1.0",
+    desc: "Target visual distance in JND units, range: 0.0 .. 25.0. 0.0 = mathematically lossless, default for JPEG/GIF input. 1.0 = visually lossless, default for other input. Recommended range: 0.5 .. 3.0. Higher values allow more distortion. Mutually exclusive with --quality.",
+  },
+  {
+    group: "Basic options",
+    syntax: "-q QUALITY, --quality=QUALITY",
+    name: "--quality",
+    short: "-q",
+    status: "partial",
+    note: "mapped to distance; 100 = lossless",
+    token: "--quality=90",
+    example: "./cjxl photo.png photo.jxl --quality=90",
+    desc: "Internally mapped to --distance, range: 0 .. 100. 100 = mathematically lossless. 90 = visually lossless. Quality values roughly match libjpeg quality. Recommended range: 68 .. 96. Mutually exclusive with --distance.",
+  },
+  {
+    group: "Basic options",
+    syntax: "-e EFFORT, --effort=EFFORT",
+    name: "--effort",
+    short: "-e",
+    status: "partial",
+    note: "validated 1..10, echoed; no encoder effect",
+    token: "--effort=7",
+    example: "./cjxl photo.png photo.jxl --effort=7",
+    desc: "Encoder effort, range: 1 .. 10, default = 7. Higher values allow more computation, generally achieving smaller output at same quality. For lossy encoding, higher effort should achieve more accurate quality.",
+  },
+  {
+    group: "Basic options",
+    syntax: "-V, --version",
+    name: "--version",
+    short: "-V",
+    status: "supported",
+    note: "prints version, exits",
+    token: "--version",
+    example: "./cjxl --version",
+    desc: "Print encoder library version number and exit.",
+  },
+  {
+    group: "Basic options",
+    syntax: "--quiet",
+    name: "--quiet",
+    short: "",
+    status: "supported",
+    note: "silences stderr",
+    token: "--quiet",
+    example: "./cjxl photo.png photo.jxl --quiet",
+    desc: "Minimal printing.",
+  },
+  {
+    group: "Basic options",
+    syntax: "-v, --verbose",
+    name: "--verbose",
+    short: "-v",
+    status: "supported",
+    note: "repeatable; -vvvv = full help",
+    token: "--verbose",
+    example: "./cjxl photo.png photo.jxl --verbose",
+    desc: "Verbose printing; can be repeated and also applies to help (!).",
+  },
+  {
+    group: "Advanced options",
+    syntax: "-a DISTANCE, --alpha_distance=DISTANCE",
+    name: "--alpha_distance",
+    short: "-a",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--alpha_distance=0.0",
+    example: "./cjxl photo.png photo.jxl --alpha_distance=0.0",
+    desc: "Target visual distance for the alpha channel, range: 0.0 .. 25.0, default = 0.0. 0.0 = mathematically lossless. 1.0 = visually lossless. Recommended range: 0.5 .. 3.0.",
+  },
+  {
+    group: "Advanced options",
+    syntax: "--strip_alpha=-1|0|1|2",
+    name: "--strip_alpha",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--strip_alpha=0",
+    example: "./cjxl photo.png photo.jxl --strip_alpha=0",
+    desc: "Alpha stripping mode: -1 = Encoder chooses (default: strip if empty for lossy, keep for lossless). 0 = Never strip (always keep alpha). 1 = Always strip alpha. 2 = Strip if empty (fully opaque).",
+  },
+  {
+    group: "Advanced options",
+    syntax: "-p, --progressive",
+    name: "--progressive",
+    short: "-p",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--progressive",
+    example: "./cjxl photo.png photo.jxl --progressive",
+    desc: "More progressive/responsive decoding.",
+  },
+  {
+    group: "Advanced options",
+    syntax: "--group_order=0|1",
+    name: "--group_order",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--group_order=1",
+    example: "./cjxl photo.png photo.jxl --group_order=1",
+    desc: "Order in which groups are stored in the codestream for progressive rendering, default = 0. 0 = scanline order. 1 = center-first order.",
+  },
+  {
+    group: "Advanced options",
+    syntax: "--container=0|1",
+    name: "--container",
+    short: "",
+    status: "supported",
+    note: "0/1 ISOBMFF container wrapping",
+    token: "--container=1",
+    example: "./cjxl photo.png photo.jxl --container=1",
+    desc: "0 = do not use the container format unless it is needed. 1 = use the container format even if it is not needed.",
+  },
+  {
+    group: "Advanced options",
+    syntax: "--compress_boxes=0|1",
+    name: "--compress_boxes",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--compress_boxes=0",
+    example: "./cjxl photo.png photo.jxl --compress_boxes=0",
+    desc: "Disable/enable Brotli compression for metadata boxes, default = 1. 0 = disable. 1 = enable.",
+  },
+  {
+    group: "Advanced options",
+    syntax: "--brotli_effort=EFFORT",
+    name: "--brotli_effort",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--brotli_effort=9",
+    example: "./cjxl photo.png photo.jxl --brotli_effort=9",
+    desc: "Brotli effort, range: 0 .. 11, default = 9. Higher values allow more computation targeting higher density.",
+  },
+  {
+    group: "Advanced options",
+    syntax: "-m 0|1, --modular=0|1",
+    name: "--modular",
+    short: "-m",
+    status: "partial",
+    note: "1 = modular lossless; 0 = VarDCT (falls back to lossless)",
+    token: "--modular=1",
+    example: "./cjxl photo.png photo.jxl --modular=1",
+    desc: "0 = use VarDCT mode. 1 = use modular mode. Default = encoder chooses.",
+  },
+  {
+    group: "Advanced options",
+    syntax: "-j 0|1, --lossless_jpeg=0|1",
+    name: "--lossless_jpeg",
+    short: "-j",
+    status: "ignored",
+    note: "parsed; JPEG input/transcode not implemented",
+    token: "--lossless_jpeg=0",
+    example: "./cjxl photo.png photo.jxl --lossless_jpeg=0",
+    desc: "0 = decode JPEG input to pixels and reencode. 1 = losslessly transcode JPEG data. Default = 1.",
+  },
+  {
+    group: "Advanced options",
+    syntax: "--num_threads=THREADS",
+    name: "--num_threads",
+    short: "",
+    status: "ignored",
+    note: "parsed; encoder is single-threaded",
+    token: "--num_threads=0",
+    example: "./cjxl photo.png photo.jxl --num_threads=0",
+    desc: "Number of worker threads, default = -1. -1 = use machine default. 0 = do not use multithreading.",
+  },
+  {
+    group: "Advanced options",
+    syntax: "--photon_noise_iso=ISO_FILM_SPEED",
+    name: "--photon_noise_iso",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--photon_noise_iso=100",
+    example: "./cjxl photo.png photo.jxl --photon_noise_iso=100",
+    desc: "Add noise to the image emulating photographic film or sensor noise, default = 0. Higher values add more noise, e.g. 100 gives a low amount of noise, 3200 gives a lot of noise.",
+  },
+  {
+    group: "Advanced options",
+    syntax: "--intensity_target=NITS",
+    name: "--intensity_target",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--intensity_target=255",
+    example: "./cjxl photo.png photo.jxl --intensity_target=255",
+    desc: "Upper bound on the intensity level present in the image, in nits. 0 = choose a sensible value based on the color encoding. Default = 0.",
+  },
+  {
+    group: "Advanced options",
+    syntax: "-x key=value, --dec-hints=key=value",
+    name: "--dec-hints",
+    short: "-x",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--dec-hints=color_space=sRGB",
+    example: "./cjxl photo.png photo.jxl -x color_space=sRGB",
+    desc: "Use with 'raw' formats like PPM which do not store colorspace information and metadata, or to strip or modify metadata from formats that do. The key 'color_space' indicates an enumerated ColorEncoding, for example: -x color_space=RGB_D65_SRG_Per_SRG is sRGB with perceptual rendering intent -x color_space=RGB_D65_202_Rel_PeQ is Rec.2100 PQ with relative rendering intent Shorthands: sRGB, DisplayP3, Adobe98, ProPhoto, Rec2100PQ, Rec2100HLG The key 'icc_pathname' refers to a binary file containing an ICC profile. The keys 'exif', 'xmp', and 'jumbf' refer to a binary file containing metadata; existing metadata of the same type will be overwritten. Specific metadata can be stripped using e.g. -x strip=exif. Stripping metadata with lossless JPEG recompression won't allow reconstruction, hence `--allow_jpeg_reconstruction=0` must be passed in this case.",
+  },
+  {
+    group: "Advanced options",
+    syntax: "--buffering=-1..3",
+    name: "--buffering",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--buffering=0",
+    example: "./cjxl photo.png photo.jxl --buffering=0",
+    desc: "Controls how much input buffering libjxl uses, affecting memory usage and compression quality. -1 = encoder chooses (default). 0 = buffer entire image (most memory, best compression). 1 = stream input for large images. 2 = stream input with a lower threshold. 3 = deprecated; use --output_mode to control output streaming.",
+  },
+  {
+    group: "Advanced options",
+    syntax: "--jpeg_reconstruction_lfs=-1|0|1",
+    name: "--jpeg_reconstruction_lfs",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--jpeg_reconstruction_lfs=1",
+    example: "./cjxl photo.png photo.jxl --jpeg_reconstruction_lfs=1",
+    desc: "Disable/enable LF Smoothing for lossless JPEG reconstruction. -1 = default (let encoder decide), 0 = disable, 1 = enable.",
+  },
+  {
+    group: "Advanced options",
+    syntax: "-h, --help",
+    name: "--help",
+    short: "-h",
+    status: "supported",
+    note: "0-4 -v levels",
+    token: "--help",
+    example: "./cjxl --help",
+    desc: "Prints this help message. Add -v (up to a total of 4 times) to see more options.",
+  },
+  {
+    group: "More advanced options",
+    syntax: "--allow_jpeg_reconstruction=0|1",
+    name: "--allow_jpeg_reconstruction",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--allow_jpeg_reconstruction=0",
+    example: "./cjxl photo.png photo.jxl --allow_jpeg_reconstruction=0",
+    desc: "Disable/enable storing JPEG reconstruction metadata with lossless JPEG transcoding, default = 1. 0 = disable. 1 = enable.",
+  },
+  {
+    group: "More advanced options",
+    syntax: "--codestream_level=-1|5|10",
+    name: "--codestream_level",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--codestream_level=5",
+    example: "./cjxl photo.png photo.jxl --codestream_level=5",
+    desc: "The codestream level.",
+  },
+  {
+    group: "More advanced options",
+    syntax: "--faster_decoding=0..4",
+    name: "--faster_decoding",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--faster_decoding=2",
+    example: "./cjxl photo.png photo.jxl --faster_decoding=2",
+    desc: "Higher values improve decode speed at the expense of quality or density, default = 0.",
+  },
+  {
+    group: "More advanced options",
+    syntax: "--premultiply=-1|0|1",
+    name: "--premultiply",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--premultiply=0",
+    example: "./cjxl photo.png photo.jxl --premultiply=0",
+    desc: "Force premultiplied (associated) alpha.",
+  },
+  {
+    group: "More advanced options",
+    syntax: "--keep_invisible=0|1",
+    name: "--keep_invisible",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--keep_invisible=1",
+    example: "./cjxl photo.png photo.jxl --keep_invisible=1",
+    desc: "0 = allow modifying invisible pixels for better density, default for lossy output. 1 = preserve colors of invisible pixels, default for lossless output.",
+  },
+  {
+    group: "More advanced options",
+    syntax: "--center_x=-1..XSIZE",
+    name: "--center_x",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--center_x=0",
+    example: "./cjxl photo.png photo.jxl --center_x=0",
+    desc: "Set the horizontal position of center for center-first group ordering, range: [-1 .. xsize). -1 = middle of the image. Default = -1.",
+  },
+  {
+    group: "More advanced options",
+    syntax: "--center_y=-1..YSIZE",
+    name: "--center_y",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--center_y=0",
+    example: "./cjxl photo.png photo.jxl --center_y=0",
+    desc: "Set the vertical position of center for center-first group ordering, range: [-1 .. xsize). -1 = middle of the image. Default = -1.",
+  },
+  {
+    group: "More advanced options",
+    syntax: "--progressive_ac",
+    name: "--progressive_ac",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--progressive_ac",
+    example: "./cjxl photo.png photo.jxl --progressive_ac",
+    desc: "Use the progressive mode for AC.",
+  },
+  {
+    group: "More advanced options",
+    syntax: "--qprogressive_ac",
+    name: "--qprogressive_ac",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--qprogressive_ac",
+    example: "./cjxl photo.png photo.jxl --qprogressive_ac",
+    desc: "Use the progressive mode for AC with shift quantization.",
+  },
+  {
+    group: "More advanced options",
+    syntax: "--progressive_dc=-1..2",
+    name: "--progressive_dc",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--progressive_dc=1",
+    example: "./cjxl photo.png photo.jxl --progressive_dc=1",
+    desc: "Number of progressive-DC frames, default = -1. -1 = encoder chooses. 0 = disable. 1 = extra 64x64 low-resolution pass. 2 = extra 512x512 and 64x64 passes.",
+  },
+  {
+    group: "More advanced options",
+    syntax: "--resampling=-1|1|2|4|8",
+    name: "--resampling",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--resampling=2",
+    example: "./cjxl photo.png photo.jxl --resampling=2",
+    desc: "Resampling for color channels, default = -1. -1 = apply resampling only for very low quality. 1 = 1x1 downsampling. 2 = 2x2 downsampling. 4 = 4x4 downsampling. 8 = 8x8 downsampling.",
+  },
+  {
+    group: "More advanced options",
+    syntax: "--ec_resampling=-1|1|2|4|8",
+    name: "--ec_resampling",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--ec_resampling=2",
+    example: "./cjxl photo.png photo.jxl --ec_resampling=2",
+    desc: "Resampling for extra channels. Same as --resampling but for extra channels like alpha.",
+  },
+  {
+    group: "More advanced options",
+    syntax: "--already_downsampled",
+    name: "--already_downsampled",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--already_downsampled",
+    example: "./cjxl photo.png photo.jxl --already_downsampled",
+    desc: "Do not downsample before encoding, but still signal that the decoder should upsample.",
+  },
+  {
+    group: "More advanced options",
+    syntax: "--upsampling_mode=-1|0|1",
+    name: "--upsampling_mode",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--upsampling_mode=0",
+    example: "./cjxl photo.png photo.jxl --upsampling_mode=0",
+    desc: "Decoder upsampling mode, mostly useful in combination with --already_downsampled. -1 = non-separable upsampling. 0 = nearest neighbor (useful for pixel art). Default = -1.",
+  },
+  {
+    group: "More advanced options",
+    syntax: "--epf=-1..3",
+    name: "--epf",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--epf=1",
+    example: "./cjxl photo.png photo.jxl --epf=1",
+    desc: "Edge preserving filter strength, default = -1. -1 = encoder chooses.",
+  },
+  {
+    group: "More advanced options",
+    syntax: "--gaborish=0|1",
+    name: "--gaborish",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--gaborish=1",
+    example: "./cjxl photo.png photo.jxl --gaborish=1",
+    desc: "0 = don't use the gaborish filter. 1 = use gaborish. Default = encoder chooses.",
+  },
+  {
+    group: "More advanced options",
+    syntax: "--override_bitdepth=BITDEPTH",
+    name: "--override_bitdepth",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--override_bitdepth=8",
+    example: "./cjxl photo.png photo.jxl --override_bitdepth=8",
+    desc: "Set the bit depth, default = 0. 0 = use the input image bit depth.",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--noise=0|1",
+    name: "--noise",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--noise=0",
+    example: "./cjxl photo.png photo.jxl --noise=0",
+    desc: "Disable/enable adaptive noise generation, default = encoder chooses. 0 = disable. 1 = enable. It is recommended to use --photon_noise_iso instead.",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--jpeg_reconstruction_cfl=0|1",
+    name: "--jpeg_reconstruction_cfl",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--jpeg_reconstruction_cfl=1",
+    example: "./cjxl photo.png photo.jxl --jpeg_reconstruction_cfl=1",
+    desc: "Disable/enable chroma-from-luma (CFL) for lossless JPEG reconstruction. 0 = disable. 1 = enable.",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--num_reps=REPS",
+    name: "--num_reps",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored (one encode)",
+    token: "--num_reps=2",
+    example: "./cjxl photo.png photo.jxl --num_reps=2",
+    desc: "How many times to compress, for benchmarking.",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--streaming_input",
+    name: "--streaming_input",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--streaming_input",
+    example: "./cjxl photo.png photo.jxl --streaming_input",
+    desc: "Enable streaming processing of the input file, supported for PPM and PGM input.",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--streaming_output",
+    name: "--streaming_output",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--streaming_output",
+    example: "./cjxl photo.png photo.jxl --streaming_output",
+    desc: "Enable incremental writing of the output file.",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--output_mode=-1..2",
+    name: "--output_mode",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--output_mode=1",
+    example: "./cjxl photo.png photo.jxl --output_mode=1",
+    desc: "Output mode: -1 = default (let encoder decide),0 = buffer output internally./n    1 = streaming with seeking, 2 = OOO jxlp(ftyp v1, no seeking required).",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--disable_output",
+    name: "--disable_output",
+    short: "",
+    status: "supported",
+    note: "encode, write nothing",
+    token: "--disable_output",
+    example: "./cjxl photo.png photo.jxl --disable_output",
+    desc: "Do not write an output file.",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--dots=0|1",
+    name: "--dots",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--dots=0",
+    example: "./cjxl photo.png photo.jxl --dots=0",
+    desc: "Disable/enable dots generation. 0 = disable. 1 = enable. Default = encoder chooses.",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--patches=0|1",
+    name: "--patches",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--patches=0",
+    example: "./cjxl photo.png photo.jxl --patches=0",
+    desc: "Disable/enable patches generation. 0 = disable. 1 = enable. Default = encoder chooses.",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--frame_indexing=INDICES",
+    name: "--frame_indexing",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--frame_indexing=1",
+    example: "./cjxl photo.png photo.jxl --frame_indexing=1",
+    desc: "INDICES is of the form '^(0*|1[01]*)'. The i-th position indicates whether the i-th frame will be indexed in the frame index box.",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--allow_expert_options",
+    name: "--allow_expert_options",
+    short: "",
+    status: "partial",
+    note: "allows --effort=11; encoder ignores effort",
+    token: "--allow_expert_options",
+    example: "./cjxl photo.png photo.jxl --allow_expert_options --effort=11",
+    desc: "Allow setting effort to 11 for somewhat denser lossless compression at an extreme compute cost.",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--disable_perceptual_optimizations",
+    name: "--disable_perceptual_optimizations",
+    short: "",
+    status: "rejected",
+    note: "in -vvvv help; parser rejects it",
+    token: "--disable_perceptual_optimizations",
+    example: "./cjxl photo.png photo.jxl --disable_perceptual_optimizations",
+    desc: "Disable perceptual optimizations.",
+  },
+  {
+    group: "Modular mode options",
+    syntax: "-I PERCENT, --iterations=PERCENT",
+    name: "--iterations",
+    short: "-I",
+    status: "rejected",
+    note: "in -vvvv help; parser rejects it",
+    token: "--iterations=10",
+    example: "./cjxl photo.png photo.jxl -I 10",
+    desc: "Percentage of pixels used to learn MA trees, default = -1. -1 = encoder chooses. 0 = don't use MA trees. Higher values use more memory and may result in better compression.",
+  },
+  {
+    group: "Modular mode options",
+    syntax: "-C -1..41, --modular_colorspace=-1..41",
+    name: "--modular_colorspace",
+    short: "-C",
+    status: "rejected",
+    note: "in -vvvv help; parser rejects it",
+    token: "--modular_colorspace=6",
+    example: "./cjxl photo.png photo.jxl -C 6",
+    desc: "Color transform, default = -1. -1 = try several per group, depending on effort. 0 = RGB (none). 1 .. 41 = fixed RCT. 6 = YCoCg.",
+  },
+  {
+    group: "Modular mode options",
+    syntax: "-g -1..3, --modular_group_size=-1..3",
+    name: "--modular_group_size",
+    short: "-g",
+    status: "rejected",
+    note: "in -vvvv help; parser rejects it",
+    token: "--modular_group_size=1",
+    example: "./cjxl photo.png photo.jxl -g 1",
+    desc: "Group size, default = -1. -1 = encoder chooses. 0 = 128x128. 1 = 256x256. 2 = 512x512. 3 = 1024x1024.",
+  },
+  {
+    group: "Modular mode options",
+    syntax: "-P 0..15, --modular_predictor=0..15",
+    name: "--modular_predictor",
+    short: "-P",
+    status: "rejected",
+    note: "in -vvvv help; parser rejects it",
+    token: "--modular_predictor=5",
+    example: "./cjxl photo.png photo.jxl -P 5",
+    desc: "Predictor(s) to use. 0 = zero. 1 = left. 2 = top. 3 = avg0. 4 = select. 5 = gradient. 6 = weighted. 7 = topright. 8 = topleft. 9 = leftleft. 10 = avg1. 11 = avg2. 12 = avg3. 13 = toptop predictive average. 14 = mix 5 and 6. 15 = mix everything. Default = 14 at effort < 10 and 15 at effort 10.",
+  },
+  {
+    group: "Modular mode options",
+    syntax: "-E -1..11, --modular_nb_prev_channels=-1..11",
+    name: "--modular_nb_prev_channels",
+    short: "-E",
+    status: "rejected",
+    note: "in -vvvv help; parser rejects it",
+    token: "--modular_nb_prev_channels=-1",
+    example: "./cjxl photo.png photo.jxl -E -1",
+    desc: "Maximum number of previous-channel MA tree properties to use, default -1. -1 = encoder chooses.",
+  },
+  {
+    group: "Modular mode options",
+    syntax: "--modular_palette_colors=COLORS",
+    name: "--modular_palette_colors",
+    short: "",
+    status: "rejected",
+    note: "in -vvvv help; parser rejects it",
+    token: "--modular_palette_colors=16",
+    example: "./cjxl photo.png photo.jxl --modular_palette_colors=16",
+    desc: "Use palette if number of colors is smaller than or equal to this.",
+  },
+  {
+    group: "Modular mode options",
+    syntax: "--modular_lossy_palette",
+    name: "--modular_lossy_palette",
+    short: "",
+    status: "rejected",
+    note: "in -vvvv help; parser rejects it",
+    token: "--modular_lossy_palette",
+    example: "./cjxl photo.png photo.jxl --modular_lossy_palette",
+    desc: "Use delta palette in a lossy way; it is recommended to also set --modular_palette_colors=0 with this option to use the default palette only.",
+  },
+  {
+    group: "Modular mode options",
+    syntax: "-X PERCENT, --pre-compact=PERCENT",
+    name: "--pre-compact",
+    short: "-X",
+    status: "rejected",
+    note: "in -vvvv help; parser rejects it",
+    token: "--pre-compact=10",
+    example: "./cjxl photo.png photo.jxl -X 10",
+    desc: "Use global channel palette if the number of sample values is smaller than this percentage of the nominal range.",
+  },
+  {
+    group: "Modular mode options",
+    syntax: "-Y PERCENT, --post-compact=PERCENT",
+    name: "--post-compact",
+    short: "-Y",
+    status: "rejected",
+    note: "in -vvvv help; parser rejects it",
+    token: "--post-compact=10",
+    example: "./cjxl photo.png photo.jxl -Y 10",
+    desc: "Use local (per-group) channel palette if the number of sample values is smaller than this percentage of the nominal range.",
+  },
+  {
+    group: "Modular mode options",
+    syntax: "-R 0|1, --responsive=0|1",
+    name: "--responsive",
+    short: "-R",
+    status: "rejected",
+    note: "in -vvvv help; parser rejects it",
+    token: "--responsive=1",
+    example: "./cjxl photo.png photo.jxl -R 1",
+    desc: "0 = don't apply the Squeeze transform. Default for lossless output. 1 = apply the Squeeze transform. Default for lossy output.",
+  },
+]
+
+const DJXL_OPTIONS = [
+  {
+    group: "Basic options",
+    syntax: "--output_format=OUTPUT_FORMAT_DESC",
+    name: "--output_format",
+    short: "",
+    status: "partial",
+    note: "png/apng, pnm family, npy, exif/xmp/jumbf; jpg/exr/pgx rejected",
+    token: "--output_format=png",
+    example: "./djxl in.jxl out.png --output_format=png",
+    desc: "Set the output format. This overrides the output format detected from a potential file extension in the OUTPUT filename. Must be one of png, apng, jpg, jpeg, npy, pgx, pam, pgm, ppm, pnm, pfm, exr, exif, xmp, xml, jumb, jumbf when converted to lower case.",
+  },
+  {
+    group: "Basic options",
+    syntax: "-V, --version",
+    name: "--version",
+    short: "-V",
+    status: "supported",
+    note: "prints version, exits",
+    token: "--version",
+    example: "./djxl --version",
+    desc: "Print version number and exit.",
+  },
+  {
+    group: "Basic options",
+    syntax: "--quiet",
+    name: "--quiet",
+    short: "",
+    status: "supported",
+    note: "silences stderr",
+    token: "--quiet",
+    example: "./djxl in.jxl out.png --quiet",
+    desc: "Silence output (except for errors).",
+  },
+  {
+    group: "Basic options",
+    syntax: "-v, --verbose",
+    name: "--verbose",
+    short: "-v",
+    status: "supported",
+    note: "repeatable; -vv = full help",
+    token: "--verbose",
+    example: "./djxl in.jxl out.png --verbose",
+    desc: "Verbose output; can be repeated and also applies to help (!).",
+  },
+  {
+    group: "Advanced options",
+    syntax: "--num_threads=N",
+    name: "--num_threads",
+    short: "",
+    status: "partial",
+    note: "validated; does not set pool width (use BLOOD_THREADS)",
+    token: "--num_threads=0",
+    example: "./djxl in.jxl out.png --num_threads=0",
+    desc: "Number of worker threads (-1 == use machine default, 0 == do not use multithreading).",
+  },
+  {
+    group: "Advanced options",
+    syntax: "--bits_per_sample=N",
+    name: "--bits_per_sample",
+    short: "",
+    status: "supported",
+    note: "PNG 8/16-bit; PNM bit depth",
+    token: "--bits_per_sample=8",
+    example: "./djxl in.jxl out.png --bits_per_sample=8",
+    desc: "Sets the output bit depth. The value 0 (default for PNM) means the original (input) bit depth. The value -1 (default for other codecs) means it depends on the output format capabilities and the input bit depth (e.g. decoding a 12-bit image to PNG will produce a 16-bit PNG).",
+  },
+  {
+    group: "Advanced options",
+    syntax: "--display_nits=N",
+    name: "--display_nits",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--display_nits=255",
+    example: "./djxl in.jxl out.png --display_nits=255",
+    desc: "If set to a non-zero value, tone maps the image the given peak display luminance.",
+  },
+  {
+    group: "Advanced options",
+    syntax: "--color_space=COLORSPACE_DESC",
+    name: "--color_space",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--color_space=RGB_D65_SRG_Per_SRG",
+    example: "./djxl in.jxl out.png --color_space=RGB_D65_SRG_Per_SRG",
+    desc: "Sets the desired output color space of the image. For example: --color_space=RGB_D65_SRG_Per_SRG is sRGB with perceptual rendering intent --color_space=RGB_D65_202_Rel_PeQ is Rec.2100 PQ with relative rendering intent",
+  },
+  {
+    group: "Advanced options",
+    syntax: "-s 1|2|4|8, --downsampling=1|2|4|8",
+    name: "--downsampling",
+    short: "-s",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--downsampling=2",
+    example: "./djxl in.jxl out.png --downsampling=2",
+    desc: "If the input JXL stream contains hints for target downsampling ratios, only decode what is needed to produce an image intended for this downsampling ratio.",
+  },
+  {
+    group: "Advanced options",
+    syntax: "--allow_partial_files",
+    name: "--allow_partial_files",
+    short: "",
+    status: "partial",
+    note: "tolerates truncated trailing box; no partial preview",
+    token: "--allow_partial_files",
+    example: "./djxl in.jxl out.png --allow_partial_files",
+    desc: "Allow decoding of truncated files.",
+  },
+  {
+    group: "Advanced options",
+    syntax: "-j, --pixels_to_jpeg",
+    name: "--pixels_to_jpeg",
+    short: "-j",
+    status: "ignored",
+    note: "parsed; JPEG output unsupported",
+    token: "--pixels_to_jpeg",
+    example: "./djxl in.jxl out.jpg --pixels_to_jpeg",
+    desc: "By default, if the input JXL is a recompressed JPEG file, djxl reconstructs that JPEG file. This flag causes the decoder to instead decode to pixels and encode a new (lossy) JPEG.",
+  },
+  {
+    group: "Advanced options",
+    syntax: "-J, --reconstruct_jpeg",
+    name: "--reconstruct_jpeg",
+    short: "-J",
+    status: "ignored",
+    note: "parsed; JPEG reconstruction not implemented",
+    token: "--reconstruct_jpeg",
+    example: "./djxl in.jxl out.jpg --reconstruct_jpeg",
+    desc: "Losslessly reconstruct a JPEG if possible, and fail otherwise.",
+  },
+  {
+    group: "Advanced options",
+    syntax: "-q N, --jpeg_quality=N",
+    name: "--jpeg_quality",
+    short: "-q",
+    status: "ignored",
+    note: "parsed; JPEG output unsupported",
+    token: "--jpeg_quality=95",
+    example: "./djxl in.jxl out.jpg --jpeg_quality=95",
+    desc: "Sets the JPEG output quality, default is 95. Setting this option implies --pixels_to_jpeg.",
+  },
+  {
+    group: "Advanced options",
+    syntax: "-h, --help",
+    name: "--help",
+    short: "-h",
+    status: "supported",
+    note: "-vv = all options",
+    token: "--help",
+    example: "./djxl --help",
+    desc: "Prints this help message. Add -v (up to a total of 2 times) to see more options.",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--num_reps=N",
+    name: "--num_reps",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--num_reps=2",
+    example: "./djxl in.jxl out.png --num_reps=2",
+    desc: "Sets the number of times to decompress the image. Useful for benchmarking. Default is 1.",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--disable_output",
+    name: "--disable_output",
+    short: "",
+    status: "supported",
+    note: "decode, write nothing",
+    token: "--disable_output",
+    example: "./djxl in.jxl out.png --disable_output",
+    desc: "No output file will be written (for benchmarking)",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--output_extra_channels",
+    name: "--output_extra_channels",
+    short: "",
+    status: "supported",
+    note: "extra channels as -ecN files (alpha in APNG/PAM)",
+    token: "--output_extra_channels",
+    example: "./djxl in.jxl out.png --output_extra_channels",
+    desc: "If set, all extra channels will be written either as part of the main output file (e.g. alpha channel in png) or as separate output files with suffix -ecN in their names. If not set, the (first) alpha channel will only be written when the output format supports alpha channels and all other extra channels won't be decoded. Files are concatenated when outputting to stdout. Only has an effect when decoding to (A)PNG or PPM/PNM/PFM/PAM",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--output_frames",
+    name: "--output_frames",
+    short: "",
+    status: "supported",
+    note: "frames as -N files or APNG",
+    token: "--output_frames",
+    example: "./djxl in.jxl out.png --output_frames",
+    desc: "If set, all frames will be written either as part of the main output file if that supports animation, or as separate output files with suffix -N in their names. Files are concatenated when outputting to stdout.",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--use_sjpeg",
+    name: "--use_sjpeg",
+    short: "",
+    status: "ignored",
+    note: "parsed; JPEG output unsupported",
+    token: "--use_sjpeg",
+    example: "./djxl in.jxl out.jpg --use_sjpeg",
+    desc: "Use sjpeg instead of libjpeg for JPEG output.",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--norender_spotcolors",
+    name: "--norender_spotcolors",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--norender_spotcolors",
+    example: "./djxl in.jxl out.png --norender_spotcolors",
+    desc: "Disables rendering of spot colors.",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--no_coalescing",
+    name: "--no_coalescing",
+    short: "",
+    status: "ignored",
+    note: "parsed, ignored",
+    token: "--no_coalescing",
+    example: "./djxl in.jxl out.png --no_coalescing",
+    desc: "Disables coalescing of layers.",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--preview_out=FILENAME",
+    name: "--preview_out",
+    short: "",
+    status: "partial",
+    note: "writes preview only for .npy output",
+    token: "--preview_out=preview.npy",
+    example: "./djxl in.jxl out.npy --preview_out=preview.npy",
+    desc: "If specified, writes the preview image to this file.",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--icc_out=FILENAME",
+    name: "--icc_out",
+    short: "",
+    status: "supported",
+    note: "writes embedded ICC profile",
+    token: "--icc_out=image.icc",
+    example: "./djxl in.jxl out.png --icc_out=image.icc",
+    desc: "If specified, writes the ICC profile of the decoded image to this file.",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--orig_icc_out=FILENAME",
+    name: "--orig_icc_out",
+    short: "",
+    status: "supported",
+    note: "writes original embedded ICC profile",
+    token: "--orig_icc_out=image.icc",
+    example: "./djxl in.jxl out.png --orig_icc_out=image.icc",
+    desc: "If specified, writes the ICC profile of the original image to this file This can be different from the ICC profile of the decoded image if --color_space was specified.",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--metadata_out=FILENAME",
+    name: "--metadata_out",
+    short: "",
+    status: "partial",
+    note: "JSON for .npy output",
+    token: "--metadata_out=meta.json",
+    example: "./djxl in.jxl out.npy --metadata_out=meta.json",
+    desc: "If specified, writes metadata info to a JSON file. Used by the conformance test script",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--background=#NNNNNN",
+    name: "--background",
+    short: "",
+    status: "supported",
+    note: "black | white | #RRGGBB; needs --alpha_blend",
+    token: "--background=#ff0000",
+    example: "./djxl --alpha_blend --background=#ff0000 in.jxl out.png",
+    desc: "Specifies the background color for the --alpha_blend option. Recognized values are 'black', 'white' (default), or '#NNNNNN'",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--alpha_blend",
+    name: "--alpha_blend",
+    short: "",
+    status: "supported",
+    note: "blends first alpha channel onto --background",
+    token: "--alpha_blend",
+    example: "./djxl --alpha_blend --background=white in.jxl out.png",
+    desc: "Blends alpha channel with the color image using background color specified by --background (default is white).",
+  },
+  {
+    group: "Options for experimentation / benchmarking",
+    syntax: "--print_read_bytes",
+    name: "--print_read_bytes",
+    short: "",
+    status: "supported",
+    note: "prints decoded bytes",
+    token: "--print_read_bytes",
+    example: "./djxl in.jxl out.png --print_read_bytes",
+    desc: "Print total number of decoded bytes.",
   },
 ]
 
 const DECODER_FEATURES = [
   ['entropy', 'hybrid uint, huffman, ANS, context maps, LZ77'],
   ['modular', 'MA tree, predictors, RCT, palette, squeeze, multi-group tiles'],
-  ['VarDCT', 'IDCT 2–256, rDCT, AFV, Hornuss, dequant matrices, block context map, colour correlation, coefficient order, LF/HF metadata, LF groups, groups, adaptive LF smoothing'],
-  ['render', 'gaborish, EPF, upsampling, chroma upsampling 4:2:0/4:2:2/4:4:0, YCbCr, XYB→RGB, dither, orientation'],
+  ['VarDCT', 'IDCT 2–256, rDCT, AFV, Hornuss, dequant, block context, LF/HF, groups, LF smoothing'],
+  ['render', 'gaborish, EPF, upsampling, chroma 4:2:0/4:2:2/4:4:0, YCbCr, XYB→RGB, dither, orientation'],
   ['features', 'patches, splines, blending, noise synthesis'],
-  ['frames', 'multi-frame/animation coalescing, 4 reference slots, LF frames, preview frames, multi-pass progressive VarDCT'],
-  ['channels', 'extra channels (alpha, spot colour), compressed ICC profile parsing, 16-bit/32-bit float bit depths, want_icc linear-sRGB output rule'],
-  ['api', 'decode_codestream, decode_codestream_f32, parse_jxl_file'],
+  ['frames', 'multi-frame/animation, 4 reference slots, LF frames, preview frames, progressive VarDCT'],
+  ['channels', 'alpha/spot channels, ICC parsing, float bit depths, frame name/duration, premultiplied alpha'],
+  ['api', 'decode_codestream, decode_codestream_f32, parse_jxl_file, metadata_out, preview_out, orig_icc_out'],
 ]
 
 const ENCODER_FACTS = [
-  'bit writer; gradient predictor; fixed canonical Huffman prefix codes; (4, 2, 0) hybrid uint',
-  'group size 256 × 256 (group_size_shift=1), tested at 1500 × 1200',
-  'YCoCg RCT (rct_type 6) for 3+ channels',
-  'optional ISOBMFF container wrapping; cjxl --container=0/1',
-  'not yet: VarDCT lossy encoding; palette/squeeze transforms; ANS entropy; better predictor/tree selection; container metadata boxes (ICC/Exif/XMP); 16-bit PNG input (16-bit PNM works)',
+  'lossless modular · 1–16 bit · 1/2/3/4 channels · multi-group',
+  'ANS entropy · MA-tree contexts · 14 predictors · RCT · palette · squeeze',
+  'ISOBMFF container · --container=0|1',
+  'metadata boxes: ICC / Exif / XMP (library API)',
+  'round-trips through blxl · jxl_cli · djxl',
 ]
 
 const LIMITATIONS = [
-  ['encoder', 'VarDCT lossy encoding is not implemented; cjxl -d > 0 warns and writes lossless modular; cjxl option semantics (-e, --progressive_*, --resampling, --lossless_jpeg, --modular, --effort, …) are parsed and ignored; no palette/squeeze transforms, no ANS entropy, no container metadata boxes (ICC/Exif/XMP), no 16-bit PNG input.'],
-  ['decoder', '7 of 120 corpus files differ from djxl by more than 6.1e-5 (max 0.00128); conformance images 34/38 within 6.1e-5; not yet: frame name/duration metadata, premultiplied alpha, general CMS/ICC transforms, JPEG reconstruction, output downsampling, incremental decoder API, official conformance suite.'],
-  ['cli', 'flags parsed but ignored: --preview_out, --orig_icc_out, --downsampling, --num_threads, --alpha_blend, --background, --output_extra_channels, --output_frames, --allow_partial_files, --print_read_bytes.'],
-  ['performance', 'scalar single-threaded decoder, no SIMD; benchmark numbers in this page are pre-optimization.'],
-  ['site', 'no size limits are imposed by the page: the converter accepts any image the browser can decode and the wasm memory can hold (this is a test — to see how far the codec can be pushed); preview size is bounded by browser memory; the site is rebuilt automatically by the .github/workflows/site.yml GitHub Action on every push to trunk (GitHub Pages deploy runs only once the repository is public).'],
+  ['encoder', 'VarDCT lossy · multi-threaded encode: not yet. cjxl -d > 0 warns → lossless modular.'],
+  ['decoder', '7/120 corpus > 6.1e-5 (max 0.00128). CMS/ICC · JPEG reconstruction · downsampling · incremental API: not yet.'],
+  ['cli', '--num_threads: parsed; pool uses BLOOD_THREADS. Ignored flags: see suites. cjxl -vvvv modular flags: rejected.'],
+  ['performance', 'Decode faster on 4/4 bench images at 1 and max threads. Corpus 184 files: 2.55× with threads.'],
+  ['site', 'no size cap; bounded by browser memory.'],
 ]
 
 const ROADMAP = [
-  'optimize the decoder: parallelise independent groups/LF groups, SIMD hot loops, remove LoopTrap checks from hot loops (25 findings), cut allocation churn (169.4k heap allocs, 81.0k buffer copies per 1 MP decode); re-run ./bin/bench and record new numbers.',
   'VarDCT lossy encoder.',
-  'encoder features: palette/squeeze, ANS entropy, metadata boxes, 16-bit PNG input.',
-  'remaining decoder items: frame metadata, premultiplied alpha, CMS/ICC transforms, JPEG reconstruction, downsampling, incremental API, official conformance suite, 7 differing files.',
+  'multi-threaded encoding.',
+  'CMS/ICC transforms · JPEG reconstruction · downsampling · incremental API · official conformance suite · 7 corpus files.',
 ]
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=346 executed=346 passed=346 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
-  'bandage → no findings in 102 files (1.8% duplicated, 24 suppressed)',
+  'blood test → picked=402 executed=402 passed=402 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'bandage → no findings in 111 files',
   'blood lint jxl blxl djxl cjxl tools jxl_wasm site bench → ok: 0 lint findings',
 ]
+
+const STATUS_LABELS = {
+  supported: 'supported',
+  partial: 'partial',
+  ignored: 'parsed, ignored',
+  rejected: 'rejected',
+}
 
 // ---------------------------------------------------------------------------
 // State
@@ -132,11 +1154,18 @@ const ui = {
   previewUrl: state(EMPTY_PIXEL),
   previewDims: state(''),
   previewSmall: state(false),
+  compareBefore: state(''),
+  compareBeforeLabel: state('Original'),
+  compareAfterLabel: state('Decoded'),
+  imageWidth: state(1),
+  imageHeight: state(1),
   downloadUrl: state(''),
   downloadName: state(''),
   tab: state(0),
   dragging: state(false),
   copied: state(false),
+  sampleActive: state(''),
+  benchThreads: state('tmax'),
 }
 
 const statusClass = derive(() => {
@@ -188,6 +1217,30 @@ function statusEncoded(width, height) {
   return `encoded ${width} × ${height} lossless`
 }
 
+async function copyText(text) {
+  try {
+    if (!navigator.clipboard || !navigator.clipboard.writeText) return false
+    await navigator.clipboard.writeText(text)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function copyButton(text, cls = 'btn ghost sm', label = 'Copy') {
+  return button({
+    type: 'button',
+    class: cls,
+    'aria-label': label,
+    onclick: async (e) => {
+      const el = e.currentTarget
+      const ok = await copyText(text)
+      el.textContent = ok ? 'Copied' : 'Copy failed'
+      setTimeout(() => { el.textContent = label }, 1200)
+    },
+  }, label)
+}
+
 function uploadIcon() {
   return div({ class: 'dropzone-icon' },
     svg.svg({
@@ -215,13 +1268,13 @@ function linkButton(label, href, cls = 'btn ghost sm') {
 function rail(label, explanation, instruction = '') {
   return aside({ class: 'rail' },
     div({ class: 'rail-label' }, label),
-    p({ class: 'rail-exp' }, explanation),
+    explanation ? p({ class: 'rail-exp' }, explanation) : '',
     instruction ? p({ class: 'rail-instr' }, instruction) : '',
   )
 }
 
 function band(id, label, explanation, instruction, ...body) {
-  return section({ class: 'band', id },
+  return section({ class: 'band reveal', id },
     div({ class: 'wrap band-grid' },
       rail(label, explanation, instruction),
       div({ class: 'body' }, ...body),
@@ -236,35 +1289,318 @@ function statTile(key, value, extra = '') {
 }
 
 // ---------------------------------------------------------------------------
+// Before/after revealer (draggable divider + slider)
+// ---------------------------------------------------------------------------
+
+function createRevealer(opts) {
+  const width = Math.max(1, opts.width || 1)
+  const height = Math.max(1, opts.height || 1)
+  const fit = Math.min(420 / width, 300 / height)
+  const dispW = Math.max(1, Math.round(width * fit))
+  let pos = 50
+
+  const afterWrap = div({ class: 'reveal-after' },
+    img({ id: 'preview', class: 'reveal-img', src: opts.after, alt: opts.afterAlt || 'Image preview', draggable: 'false' }),
+  )
+  const divider = div({ class: 'reveal-divider' })
+  const pct = span({ class: 'reveal-pct' }, '50%')
+  const handle = div({
+    class: 'reveal-handle',
+    role: 'slider',
+    tabindex: '0',
+    'aria-label': 'Reveal position',
+    'aria-valuemin': '0',
+    'aria-valuemax': '100',
+    'aria-valuenow': '50',
+    'aria-valuetext': '50 percent revealed',
+  }, span({ class: 'reveal-grip', 'aria-hidden': 'true' }, '⇔'), pct)
+
+  const stage = div({
+    class: 'reveal-stage',
+    'data-reveal': '50',
+    style: `width: min(100%, ${dispW}px); aspect-ratio: ${width} / ${height}`,
+  },
+    img({ class: 'reveal-img reveal-before', src: opts.before, alt: opts.beforeAlt || opts.beforeLabel, draggable: 'false' }),
+    afterWrap,
+    divider,
+    handle,
+    span({ class: 'reveal-tag reveal-tag-before' }, opts.beforeLabel),
+    span({ class: 'reveal-tag reveal-tag-after' }, opts.afterLabel),
+  )
+
+  const range = input({
+    type: 'range',
+    class: 'reveal-range',
+    min: '0',
+    max: '100',
+    step: '1',
+    value: '50',
+    'aria-label': 'Reveal slider',
+  })
+
+  function setPos(next) {
+    const n = Number(next)
+    pos = Math.max(0, Math.min(100, Math.round(Number.isFinite(n) ? n : 0)))
+    afterWrap.style.clipPath = `inset(0 0 0 ${pos}%)`
+    divider.style.left = `${pos}%`
+    handle.style.left = `${pos}%`
+    handle.setAttribute('aria-valuenow', String(pos))
+    handle.setAttribute('aria-valuetext', `${pos} percent revealed`)
+    pct.textContent = `${pos}%`
+    range.value = String(pos)
+    stage.dataset.reveal = String(pos)
+  }
+
+  let dragging = false
+  function updateFromX(clientX) {
+    const box = stage.getBoundingClientRect()
+    if (box.width > 0) setPos(((clientX - box.left) / box.width) * 100)
+  }
+  stage.addEventListener('pointerdown', (e) => {
+    if (e.button !== undefined && e.button !== 0) return
+    dragging = true
+    try { stage.setPointerCapture(e.pointerId) } catch { /* pointer capture unavailable */ }
+    stage.classList.add('dragging')
+    updateFromX(e.clientX)
+  })
+  stage.addEventListener('pointermove', (e) => {
+    if (dragging) updateFromX(e.clientX)
+  })
+  const endDrag = (e) => {
+    if (!dragging) return
+    dragging = false
+    stage.classList.remove('dragging')
+    try { stage.releasePointerCapture(e.pointerId) } catch { /* pointer capture unavailable */ }
+  }
+  stage.addEventListener('pointerup', endDrag)
+  stage.addEventListener('pointercancel', endDrag)
+  handle.addEventListener('keydown', (e) => {
+    let next = null
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') next = pos - 1
+    else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') next = pos + 1
+    else if (e.key === 'PageDown') next = pos - 10
+    else if (e.key === 'PageUp') next = pos + 10
+    else if (e.key === 'Home') next = 0
+    else if (e.key === 'End') next = 100
+    if (next !== null) {
+      e.preventDefault()
+      e.stopPropagation()
+      setPos(next)
+    }
+  })
+  range.addEventListener('input', () => setPos(range.value))
+  setPos(50)
+
+  return div({ class: 'revealer' },
+    stage,
+    div({ class: 'reveal-controls', style: `max-width: ${dispW}px` }, range),
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Option suites (cjxl / djxl)
+// ---------------------------------------------------------------------------
+
+function optionSuite(tool, options, baseCommand, source) {
+  const query = state('')
+  const command = state(baseCommand)
+  const selected = new Map()
+  const groups = []
+
+  const cmdText = code(command)
+  const cmdPre = pre({ class: 'code builder-cmd' }, cmdText)
+  const count = span({ class: 'builder-count' }, '0 selected')
+  const copyCmd = button({
+    type: 'button',
+    class: 'btn sm',
+    onclick: async () => {
+      const ok = await copyText(command.val)
+      copyCmd.textContent = ok ? 'Copied' : 'Copy failed'
+      setTimeout(() => { copyCmd.textContent = 'Copy Command' }, 1200)
+    },
+  }, 'Copy Command')
+
+  function refresh() {
+    const values = Array.from(selected.values())
+    command.val = values.length ? `${baseCommand} ${values.join(' ')}` : baseCommand
+    count.textContent = `${values.length} selected`
+    cmdPre.classList.remove('flash')
+    void cmdPre.offsetWidth
+    cmdPre.classList.add('flash')
+  }
+
+  const groupMap = new Map()
+  for (const opt of options) {
+    if (!groupMap.has(opt.group)) groupMap.set(opt.group, [])
+    groupMap.get(opt.group).push(opt)
+  }
+
+  for (const [groupName, opts] of groupMap.entries()) {
+    const rows = []
+    const listEl = div({ class: 'opt-rows' })
+    for (const opt of opts) {
+      const hasArg = opt.token.includes('=')
+      const check = input({
+        type: 'checkbox',
+        class: 'opt-check',
+        'aria-label': `Add ${opt.name} to command`,
+      })
+      const tokenInput = hasArg
+        ? input({
+            type: 'text',
+            class: 'opt-input',
+            value: opt.token,
+            'aria-label': `${opt.name} value`,
+          })
+        : ''
+      if (tokenInput) tokenInput.disabled = true
+      check.addEventListener('change', () => {
+        if (check.checked) selected.set(opt.name, hasArg ? tokenInput.value : opt.token)
+        else selected.delete(opt.name)
+        if (tokenInput) tokenInput.disabled = !check.checked
+        refresh()
+      })
+      if (tokenInput) {
+        tokenInput.addEventListener('input', () => {
+          if (check.checked) {
+            selected.set(opt.name, tokenInput.value)
+            refresh()
+          }
+        })
+      }
+      const searchText = `${opt.name} ${opt.short} ${opt.syntax} ${opt.desc} ${opt.status} ${opt.note} ${opt.example}`.toLowerCase()
+      const rowEl = div({
+        class: `opt-row status-${opt.status}`,
+        'data-option': opt.name,
+        'data-search': searchText,
+      },
+        div({ class: 'opt-top' },
+          check,
+          code({ class: 'opt-syntax' }, opt.syntax),
+          tokenInput,
+          span({ class: `opt-status status-${opt.status}` }, STATUS_LABELS[opt.status] || opt.status),
+        ),
+        div({ class: 'opt-desc' }, opt.desc),
+        div({ class: 'opt-meta' }, span({ class: 'opt-note' }, opt.note)),
+        div({ class: 'opt-example' },
+          code(opt.example),
+          copyButton(opt.example, 'btn ghost sm copy-btn', `Copy ${opt.name} example`),
+        ),
+      )
+      listEl.append(rowEl)
+      rows.push({ el: rowEl, search: searchText })
+    }
+    const countEl = span({ class: 'opt-count' }, String(opts.length))
+    const groupEl = details({ class: 'opt-group' },
+      summary({ class: 'opt-group-summary' }, span(groupName), countEl),
+      listEl,
+    )
+    groups.push({ el: groupEl, rows, countEl })
+  }
+
+  const search = input({
+    type: 'search',
+    class: 'opt-search',
+    placeholder: `filter ${tool} options`,
+    'aria-label': `Filter ${tool} options`,
+    oninput: () => applyFilter(search.value),
+  })
+
+  function applyFilter(value) {
+    query.val = value
+    const needle = value.trim().toLowerCase()
+    for (const g of groups) {
+      let visible = 0
+      for (const row of g.rows) {
+        const show = !needle || row.search.includes(needle)
+        row.el.hidden = !show
+        if (show) visible += 1
+      }
+      g.el.hidden = visible === 0
+      g.countEl.textContent = String(visible)
+      if (needle && visible > 0) g.el.open = true
+    }
+  }
+
+  const supported = options.filter((o) => o.status === 'supported').length
+  const partial = options.filter((o) => o.status === 'partial').length
+  const ignored = options.filter((o) => o.status === 'ignored').length
+  const rejected = options.filter((o) => o.status === 'rejected').length
+
+  return details({
+    class: 'opt-suite',
+    id: `${tool}-options`,
+    open: false,
+  },
+    summary({ class: 'opt-summary' },
+      span({ class: 'opt-summary-title' }, `${tool} options`),
+      span({ class: 'opt-summary-count' }, `${options.length}`),
+    ),
+    div({ class: 'opt-toolbar' },
+      search,
+      span({ class: 'opt-statuses' },
+        span({ class: 'opt-status status-supported' }, `supported ${supported}`),
+        span({ class: 'opt-status status-partial' }, `partial ${partial}`),
+        span({ class: 'opt-status status-ignored' }, `ignored ${ignored}`),
+        rejected > 0 ? span({ class: 'opt-status status-rejected' }, `rejected ${rejected}`) : '',
+      ),
+    ),
+    div({ class: 'builder' },
+      div({ class: 'builder-head' },
+        span({ class: 'code-title' }, `${tool} command`),
+        count,
+        copyCmd,
+        button({
+          type: 'button',
+          class: 'btn ghost sm',
+          onclick: () => {
+            selected.clear()
+            for (const cb of document.querySelectorAll(`#${tool}-options .opt-check`)) cb.checked = false
+            refresh()
+          },
+        }, 'Reset'),
+      ),
+      cmdPre,
+    ),
+    ...groups.map((g) => g.el),
+    p({ class: 'caption' }, `source: ${source}`),
+  )
+}
+
+// ---------------------------------------------------------------------------
 // Hero
 // ---------------------------------------------------------------------------
 
 async function copyCommands() {
-  try {
-    if (!navigator.clipboard || !navigator.clipboard.writeText) throw new Error('clipboard unavailable')
-    await navigator.clipboard.writeText(COMMANDS)
+  const ok = await copyText(COMMANDS)
+  if (ok) {
     ui.copied.val = true
     setTimeout(() => { ui.copied.val = false }, 1500)
-  } catch {
+  } else {
     ui.copied.val = false
   }
 }
 
 function hero() {
   return header({ class: 'hero' },
+    div({ class: 'hero-bg', 'aria-hidden': 'true' },
+      div({ class: 'hero-glow' }),
+      div({ class: 'hero-grid' }),
+      div({ class: 'hero-ring' }),
+    ),
     div({ class: 'wrap' },
       div({ class: 'hero-inner' },
         div({ class: 'hero-copy' },
           div({ class: 'eyebrow' }, span({ class: 'dot' }), 'ISO/IEC 18181 · JPEG XL'),
           h1({ class: 'wordmark' }, 'blxl'),
           p({ class: 'pitch' }, 'a JPEG XL codec written in Blood.'),
-          p({ class: 'sub' }, 'decode and encode JPEG XL locally in your browser. the codec runs in WebAssembly on your machine; nothing is uploaded.'),
           div({ class: 'badges' },
             span({ class: 'badge accent' }, 'pre-alpha'),
             span({ class: 'badge' }, 'decoder: full feature set'),
             span({ class: 'badge warn' }, 'encoder: lossless modular only'),
             span({ class: 'badge blood' }, 'Blood 0.0.22'),
           ),
+          p({ class: 'caveat' }, 'VarDCT lossy encode: not yet.'),
         ),
         div({ class: 'hero-card' },
           div({ class: 'hero-card-head' }, span('JPEG XL'), span('codec pipeline')),
@@ -284,7 +1620,6 @@ function hero() {
         statTile('conformance decoded', '38 / 38'),
         statTile('conformance match', '34 / 38'),
       ),
-      p({ class: 'caveat' }, 'the decoder follows ISO/IEC 18181 and is checked against libjxl v0.13.0 djxl. the encoder writes lossless modular codestreams only; VarDCT lossy encoding is not implemented yet.'),
       div({ class: 'build-panel' },
         div({ class: 'build-title' },
           span({ class: 'code-title' }, 'build and run'),
@@ -307,10 +1642,37 @@ function hero() {
 function sampleButton(sample) {
   return button({
     type: 'button',
-    class: 'sample-btn',
+    class: () => ui.sampleActive.val === sample.name ? 'sample-btn active' : 'sample-btn',
     title: `try ${sample.name} (${sample.note})`,
     onclick: () => runSample(sample.name),
   }, sample.name, span({ class: 'size' }, sample.size))
+}
+
+function previewArea() {
+  return () => {
+    if (ui.previewUrl.val === EMPTY_PIXEL) {
+      return div({ class: 'preview-empty' },
+        div({ class: 'preview-empty-title' }, 'Image preview'),
+        div({ class: 'preview-empty-sub' }, 'choose a file to preview it here.'),
+      )
+    }
+    if (ui.compareBefore.val) {
+      return createRevealer({
+        before: ui.compareBefore.val,
+        after: ui.previewUrl.val,
+        beforeLabel: ui.compareBeforeLabel.val,
+        afterLabel: ui.compareAfterLabel.val,
+        width: ui.imageWidth.val,
+        height: ui.imageHeight.val,
+      })
+    }
+    return img({
+      id: 'preview',
+      class: previewClass,
+      src: ui.previewUrl,
+      alt: 'Image preview',
+    })
+  }
 }
 
 function converterBand() {
@@ -324,8 +1686,8 @@ function converterBand() {
   return band(
     'converter',
     'CONVERTER',
-    'decode .jxl → png preview, or encode png / jpeg / webp → lossless .jxl. runs in a web worker; the page stays responsive.',
-    'choose a file, drop one anywhere, or try a sample.',
+    'local wasm · worker · nothing uploaded.',
+    'drop a file, choose one, or try a sample.',
     div({ class: 'converter-top' },
       div({ class: 'converter-left' },
         div({
@@ -334,8 +1696,8 @@ function converterBand() {
           ondragover: (e) => { e.preventDefault() },
         },
           uploadIcon(),
-          div({ class: 'dropzone-title' }, 'drop a .jxl, png, jpeg or webp here'),
-          div({ class: 'dropzone-sub' }, 'the codec runs in a web worker. nothing leaves your machine.'),
+          div({ class: 'dropzone-title' }, 'drop .jxl / png / jpeg / webp'),
+          div({ class: 'dropzone-sub' }, 'local wasm · no upload'),
           button({
             type: 'button',
             class: 'btn primary lg',
@@ -344,25 +1706,12 @@ function converterBand() {
         ),
       ),
       div({ class: 'preview-panel' },
-        div({ class: 'preview-frame' },
-          img({
-            id: 'preview',
-            class: previewClass,
-            src: ui.previewUrl,
-            alt: 'Image preview',
-          }),
-          () => ui.previewUrl.val === EMPTY_PIXEL
-            ? div({ class: 'preview-empty' },
-                div({ class: 'preview-empty-title' }, 'Image preview'),
-                div({ class: 'preview-empty-sub' }, 'choose a file to preview it here.'),
-              )
-            : '',
-        ),
+        div({ class: 'preview-frame' }, previewArea()),
         previewMeta(),
       ),
     ),
     div({ class: 'samples' },
-      span({ class: 'mini-label' }, 'try a sample:'),
+      span({ class: 'mini-label' }, 'samples:'),
       div({ class: 'sample-row' }, ...SAMPLES.map(sampleButton)),
     ),
     div({ id: 'status', class: statusClass, role: 'status', 'aria-live': 'polite' },
@@ -375,7 +1724,6 @@ function converterBand() {
       statTile('Output', ui.output),
       statTile('Time', ui.time),
     ),
-    p({ class: 'caption' }, 'time is measured inside the worker around the codec call only; it excludes file read, transfer, image decode, canvas and png encoding.'),
     () => ui.hasResult.val
       ? div({ class: 'download-row' },
           a({
@@ -393,8 +1741,9 @@ function converterBand() {
       'const t0 = performance.now()',
       `const rc = codec.${ABI_DECODE}(inPtr, inLen, outPtr, outLen) >>> 0`,
       'const t1 = performance.now()',
+      `// wasm exports: ${ABI_DECODE} / ${ABI_ENCODE}`,
+      '// time = worker codec call only',
     ]),
-    p({ class: 'abi-note' }, `wasm exports: ${ABI_DECODE} / ${ABI_ENCODE}`),
   )
 }
 
@@ -406,7 +1755,7 @@ function resultsBand() {
   return band(
     'results',
     'RESULTS',
-    'the decoder was measured against libjxl v0.13.0 djxl on the 120-file jxl-rs decoder corpus.',
+    '120-file corpus vs libjxl v0.13.0 djxl.',
     '',
     div({ class: 'stat-grid' },
       statTile('corpus decode', '120 / 120'),
@@ -429,17 +1778,14 @@ function resultsBand() {
         ))),
       ),
     ),
-    p({ class: 'muted small' }, "jxl_cli also differs from djxl on these files (candle.jxl 0.00128, tirr_photo.jxl 0.2718, bike.jxl 0.000248, multiple_layers_noise_spline.jxl 0.000366, animation_spline.jxl 0.000154); blxl's tirr_photo.jxl output is closer to djxl than jxl_cli's."),
-    p({ class: 'muted small' }, 'decode with blxl and libjxl v0.13.0 djxl; compare image shape and normalized max absolute channel difference; tolerance 6.1e-5. measured 2026-12-24; numbers recorded in docs/CHECKLIST.md. the conformance report script is an open checklist item; per-file pixel diff is available with ./jxl_tools compare FILE.jxl.'),
+    p({ class: 'muted small' }, 'jxl_cli also differs (candle 0.00128, tirr_photo 0.2718, bike 0.000248, multiple_layers 0.000366, animation_spline 0.000154).'),
+    p({ class: 'muted small' }, 'tolerance 6.1e-5 · 2026-12-24 · ./jxl_tools compare FILE.jxl'),
     codePanel('gates', [
       'blood check && blood test',
       'bandage',
       'blood lint jxl blxl djxl cjxl tools jxl_wasm site bench',
     ]),
-    div({ class: 'code-panel' },
-      span({ class: 'code-title' }, 'recorded outcomes'),
-      pre({ class: 'code' }, code(GATES_OUTCOMES.join('\n'))),
-    ),
+    codePanel('recorded outcomes', GATES_OUTCOMES),
     codePanel(`jxl_wasm/main.blood (${ABI_DECODE})`, [
       'let jf: jxl.File = try { jxl.parse_jxl_file(data)? } catch { e => {',
       '    provide { std.Log.Null } { std.Log.error(jxl.Error.message(e)) }',
@@ -452,7 +1798,7 @@ function resultsBand() {
       '    return 0',
       '} }',
     ]),
-    p({ class: 'caption' }, 'source: docs/CHECKLIST.md, README.md (Output parity), jxl_wasm/main.blood'),
+    p({ class: 'caption' }, 'source: docs/CHECKLIST.md · README.md · jxl_wasm/main.blood'),
   )
 }
 
@@ -460,23 +1806,53 @@ function resultsBand() {
 // Benchmarks
 // ---------------------------------------------------------------------------
 
-function benchmarkChart() {
-  const maxMs = Math.max(...BENCHMARKS.flatMap((b) => [b.blxl.ms, b.djxl.ms, b.jxlrs.ms]))
-  const bar = (name, cls, data) => div({ class: 'bench-line' },
-    span({ class: 'name' }, name),
-    div({ class: 'bench-track' },
-      div({ class: `bench-bar ${cls}`, style: `width: ${Math.max((data.ms / maxMs) * 100, 1.5).toFixed(2)}%` }),
-    ),
-    span({ class: 'bench-val' }, data.text),
-  )
+function benchChart() {
+  return () => {
+    const mode = ui.benchThreads.val
+    const maxMs = Math.max(...BENCHMARKS.flatMap((b) => [b[mode].bms, b[mode].dms, b[mode].jms]))
+    const bar = (name, cls, ms, text) => div({ class: 'bench-line' },
+      span({ class: 'name' }, name),
+      div({ class: 'bench-track' },
+        div({ class: `bench-bar ${cls}`, style: `--w: ${Math.max((ms / maxMs) * 100, 1.5).toFixed(2)}%` }),
+      ),
+      span({ class: 'bench-val' }, text),
+    )
+    return div({ class: 'bench-list' },
+      ...BENCHMARKS.map((b) => div({ class: 'bench-item' },
+        div({ class: 'bench-file' }, b.file, span(`  ${b.meta}`)),
+        bar('blxl', 'bar-blxl', b[mode].bms, b[mode].b),
+        bar('djxl', 'bar-djxl', b[mode].dms, b[mode].d),
+        bar('jxl_cli', 'bar-jxlrs', b[mode].jms, b[mode].j),
+      )),
+    )
+  }
+}
 
-  return div({ class: 'bench-list' },
-    ...BENCHMARKS.map((b) => div({ class: 'bench-item' },
-      div({ class: 'bench-file' }, b.file, span(`  ${b.meta}`)),
-      bar('blxl', 'bar-blxl', b.blxl),
-      bar('djxl', 'bar-djxl', b.djxl),
-      bar('jxl_cli', 'bar-jxlrs', b.jxlrs),
-    )),
+function benchTable(mode) {
+  return div({ class: 'table-scroll' },
+    table({ class: 'data-table bench-table' },
+      thead(tr(
+        th('file'),
+        th({ class: 'num' }, 'blxl (Blood)'),
+        th({ class: 'num' }, 'libjxl (djxl)'),
+        th({ class: 'num' }, 'jxl-rs (jxl_cli)'),
+        th({ class: 'num' }, 'blxl RSS (MiB)'),
+        th({ class: 'num' }, 'djxl RSS (MiB)'),
+        th({ class: 'num' }, 'jxl_cli RSS (MiB)'),
+      )),
+      tbody(...BENCHMARKS.map((b) => {
+        const m = b[mode]
+        return tr(
+          td({ 'data-label': 'file' }, `${b.file} (${b.meta})`),
+          td({ class: 'num', 'data-label': 'blxl (Blood)' }, m.b),
+          td({ class: 'num', 'data-label': 'libjxl (djxl)' }, m.d),
+          td({ class: 'num', 'data-label': 'jxl-rs (jxl_cli)' }, m.j),
+          td({ class: 'num', 'data-label': 'blxl RSS (MiB)' }, m.br),
+          td({ class: 'num', 'data-label': 'djxl RSS (MiB)' }, m.dr),
+          td({ class: 'num', 'data-label': 'jxl_cli RSS (MiB)' }, m.jr),
+        )
+      })),
+    ),
   )
 }
 
@@ -484,22 +1860,53 @@ function benchmarksBand() {
   return band(
     'benchmarks',
     'BENCHMARKS',
-    'single-threaded Blood decoder vs multithreaded libjxl v0.13.0 djxl and jxl-rs jxl_cli. reference timings include process startup. the Blood decoder is scalar and single-threaded; these are pre-optimization numbers and optimization work is in progress.',
+    'hyperfine 2.0.0 · 2026-12-24 · runs 20 · warmup 3 · 24 threads.',
     '',
     div({ class: 'bench-legend' },
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-blxl' }), 'blxl (Blood)'),
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-djxl' }), 'libjxl (djxl)'),
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-jxlrs' }), 'jxl-rs (jxl_cli)'),
+      span({ class: 'legend-item' }, 'shorter = faster'),
+      div({ class: 'tabs bench-tabs' },
+        button({ type: 'button', class: 'tab', 'aria-selected': () => ui.benchThreads.val === 't1' ? 'true' : 'false', onclick: () => { ui.benchThreads.val = 't1' } }, 'threads: 1'),
+        button({ type: 'button', class: 'tab', 'aria-selected': () => ui.benchThreads.val === 'tmax' ? 'true' : 'false', onclick: () => { ui.benchThreads.val = 'tmax' } }, 'threads: max'),
+      ),
     ),
-    benchmarkChart(),
-    codePanel('reproduce', [
+    benchChart(),
+    p({ class: 'muted small' }, 'blxl faster than both references on 4/4 images at 1 and max threads.'),
+    details({ class: 'bench-details' },
+      summary({ class: 'opt-group-summary' }, span('full tables · 20 runs · warmup 3 · hyperfine 2.0.0'), span({ class: 'opt-count' }, '2')),
+      div({ class: 'bench-table-block' },
+        p({ class: 'mini-label' }, 'threads: 1 (matched)'),
+        benchTable('t1'),
+        p({ class: 'mini-label' }, 'threads: max (machine default)'),
+        benchTable('tmax'),
+      ),
+    ),
+    codePanel('bench suite', [
       'blood build bench.main -o ./bin/bench',
-      './bin/bench zoltan_tasi_unsplash.jxl --reps 3',
-      './bin/bench green_queen_vardct_e3.jxl --reps 3',
-      './bin/bench gradient_lossy.jxl --reps 3',
-      './bin/bench gradient_lossless.jxl --reps 3',
+      './bin/bench zoltan_tasi_unsplash.jxl --runs 20',
+      './bin/bench green_queen_vardct_e3.jxl --runs 20',
+      './bin/bench gradient_lossy.jxl --runs 20',
+      './bin/bench gradient_lossless.jxl --runs 20',
+      './bin/bench --sizes',
+      './bin/bench --all',
+      './bin/bench --conformance',
+      './bin/bench --tiny',
+      './bin/bench --transcode FILE.jxl',
     ]),
-    p({ class: 'caption' }, 'source: README.md (Benchmarks), docs/CHECKLIST.md (Benchmarks, 2026-12-24)'),
+    codePanel('bench modes', [
+      '--sizes        blxl 1,841,896 B · djxl 1,060,224 B · cjxl 453,416 B · codec.wasm 1,131,005 B',
+      '--all          decode=ok corpus=ok encode=ok sizes=ok conformance=fail tiny=skipped transcode=skipped',
+      '--conformance  10 passed, 10 failed, 4 skipped (24 cases)',
+      '               ref.png is 8-bit quantized/dithered; djxl matches blxl to 6 decimals',
+      '--tiny         cjxl_tiny vs reference cjxl_tiny (skipped until built)',
+      '--transcode    jxltran vs reference jxltran (skipped until built)',
+      '--encode       flowers-lossless.png 203.88 vs 318.30 ms (1 thread)',
+      '               codec_wiki.png 1004.42 vs 796.04 ms (1 thread)',
+      'gb82 35 files  10,731,144 B in 15.97 s vs 9,459,644 B in 12.26 s (-d 0)',
+    ]),
+    p({ class: 'caption' }, 'source: README.md (Benchmarks) · docs/BENCH.md · docs/CHECKLIST.md'),
   )
 }
 
@@ -519,7 +1926,7 @@ function decoderBand() {
   return band(
     'decoder',
     'DECODER',
-    'the decoder implements the JPEG XL feature set tracked in docs/CHECKLIST.md: modular and VarDCT frames, entropy coding, transforms, rendering stages and multi-frame features.',
+    'ISO/IEC 18181 · modular + VarDCT.',
     '',
     div({ class: 'feature-grid' },
       ...DECODER_FEATURES.map(([name, text]) => div({ class: 'feature-card' },
@@ -529,16 +1936,16 @@ function decoderBand() {
     ),
     div({ class: 'callout warn' },
       span({ class: 'callout-title' }, 'not yet'),
-      'frame name/duration metadata, premultiplied alpha, general CMS/ICC transforms, JPEG reconstruction, output downsampling, incremental decoder API, official conformance suite, 7 files outside 6.1e-5.',
+      'CMS/ICC transforms · JPEG reconstruction · downsampling · incremental API · official conformance suite · 7 files outside 6.1e-5.',
     ),
-    p({ class: 'muted' }, 'decode a sample above; gradient_lossy.jxl exercises the VarDCT path and gradient_lossless.jxl the modular path.'),
     codePanel('commands', [
       './blxl info FILE.jxl',
       './blxl debug FILE.jxl',
       'blood test',
     ]),
     codePanel('ABI output layout', ABI_LINES),
-    p({ class: 'caption' }, 'source: README.md (What it does), docs/CHECKLIST.md, docs/PORT_MAP.md, jxl_wasm/main.blood'),
+    optionSuite('djxl', DJXL_OPTIONS, './djxl in.jxl out.png', 'docs/reference/djxl-help.txt · -vv'),
+    p({ class: 'caption' }, 'source: README.md · docs/CHECKLIST.md · docs/PORT_MAP.md · jxl_wasm/main.blood'),
   )
 }
 
@@ -550,14 +1957,13 @@ function encoderBand() {
   return band(
     'encoder',
     'ENCODER',
-    'the encoder writes lossless modular JPEG XL: 1, 3 or 4 channels, 8- or 16-bit integer samples, multi-group tiles and optional ISOBMFF container wrapping. output round-trips through blxl, jxl_cli and djxl.',
+    'lossless modular · round-trips blxl · jxl_cli · djxl.',
     '',
-    list(ENCODER_FACTS),
+    ul({ class: 'list' }, ...ENCODER_FACTS.map((f) => li(f))),
     div({ class: 'callout danger' },
       span({ class: 'callout-title' }, 'lossless modular only'),
-      'cjxl -d > 0 currently warns and writes a lossless modular codestream. cjxl options such as -e, --progressive_*, --resampling, --lossless_jpeg, --modular and --effort are parsed and ignored.',
+      'cjxl -d > 0 warns and writes lossless modular. VarDCT lossy encode: not yet.',
     ),
-    p({ class: 'muted' }, 'use the converter above: choose a png, jpeg or webp and download the lossless .jxl.'),
     codePanel('commands', [
       './cjxl photo.png photo.jxl -d 0',
       './blxl decode photo.jxl out.png',
@@ -567,13 +1973,11 @@ function encoderBand() {
       'pub fn encode_modular_lossless(width: u64, height: u64, channels: u64, samples: [u8]) -> Vec<u8> fails { Error }',
       'pub fn encode_modular_lossless_samples(width: u64, height: u64, channels: u64, samples: [u32], bits_per_sample: u32) -> Vec<u8> fails { Error }',
       'pub fn encode_modular_lossless_container(width: u64, height: u64, channels: u64, samples: [u32], bits_per_sample: u32, use_container: bool) -> Vec<u8> fails { Error }',
+      'pub fn encode_modular_lossless_with_boxes(width: u64, height: u64, channels: u64, samples: [u32], bits_per_sample: u32, boxes: Vec<MetadataBox>) -> Vec<u8> fails { Error }',
     ]),
-    p({ class: 'caption' }, 'source: README.md (What it does), docs/CHECKLIST.md, docs/PORT_MAP.md, jxl/encode/modular.blood'),
+    optionSuite('cjxl', CJXL_OPTIONS, './cjxl photo.png photo.jxl', 'docs/reference/cjxl-help.txt · -vvvv'),
+    p({ class: 'caption' }, 'source: README.md · docs/CHECKLIST.md · docs/PORT_MAP.md · jxl/encode/modular.blood'),
   )
-}
-
-function list(items) {
-  return ul({ class: 'list' }, ...items.map((item) => li(item)))
 }
 
 // ---------------------------------------------------------------------------
@@ -588,6 +1992,7 @@ const TAB_CODE = {
     'jxl.encode_modular_lossless(width, height, channels, samples)',
     'jxl.encode_modular_lossless_samples(width, height, channels, samples, bits_per_sample)',
     'jxl.wrap_jxl_container(codestream)',
+    'jxl.wrap_jxl_container_with_boxes(codestream, boxes)',
   ],
   cli: [
     'blood build blxl.main -o ./blxl',
@@ -611,7 +2016,7 @@ function interfacesBand() {
   return band(
     'interfaces',
     'INTERFACES',
-    'one codec, four surfaces: a Blood library, a combined blxl cli, drop-in djxl and cjxl binaries, and a wasm converter that powers this page.',
+    '4 surfaces.',
     '',
     div({ class: 'tabs', role: 'tablist', 'aria-label': 'codec interfaces' },
       ...TAB_NAMES.map((name, i) => button({
@@ -636,7 +2041,7 @@ function interfacesBand() {
       ...([
         ['jxl library', 'namespace jxl'],
         ['blxl CLI', 'info, decode, debug, djxl, cjxl, version, help'],
-        ['djxl drop-in', 'PNG/PPM/PGM/PAM/PFM/npy output, --metadata_out, --icc_out'],
+        ['djxl drop-in', 'png/pnm/npy/exif/xmp/jumbf + option suite'],
         ['cjxl drop-in', 'lossless modular, --container=0/1'],
         ['jxl_wasm', `wasm32 cdylib exports ${ABI_DECODE}, ${ABI_ENCODE}`],
         ['site', 'HTML + VanJS 1.5.2 + codec wasm worker'],
@@ -645,7 +2050,15 @@ function interfacesBand() {
         div({ class: 'feature-text' }, text),
       )),
     ),
-    p({ class: 'caption' }, 'source: README.md (Usage, Showcase site), blxl/main.blood, jxl_wasm/main.blood, docs/DEPLOY.md'),
+    codePanel('djxl flags', [
+      '--preview_out --orig_icc_out --alpha_blend --background --output_extra_channels',
+      '--output_frames --allow_partial_files --print_read_bytes',
+    ]),
+    codePanel('encoder metadata boxes (library API)', [
+      'jxl.MetadataBox · jxl.wrap_jxl_container_with_boxes · jxl.encode_modular_lossless_with_boxes',
+      'boxes: ICC · Exif · XMP',
+    ]),
+    p({ class: 'caption' }, 'source: README.md · blxl/main.blood · jxl_wasm/main.blood · docs/DEPLOY.md'),
   )
 }
 
@@ -657,19 +2070,14 @@ function provenanceBand() {
   return band(
     'provenance',
     'PROVENANCE',
-    'a Blood implementation of JPEG XL (ISO/IEC 18181), drawing on jxl-rs, libjxl, libjxl-tiny and jxltran. implemented in Blood 0.0.22.',
+    'a Blood implementation of JPEG XL (ISO/IEC 18181), drawing on jxl-rs, libjxl, libjxl-tiny and jxltran.',
     '',
-    list([
-      'ISO/IEC 18181-1:2024 — core coding system',
-      'ISO/IEC 18181-2:2026 — file format',
-      'ISO/IEC 18181-3:2025 — conformance testing',
-      'ISO/IEC 18181-4:2022 — reference software',
-      'the 2019 committee draft on arXiv (1908.03565) predates the final bitstream; the implementation follows the final standard.',
-      'Blood 0.0.22, pinned by workspace.blood (toolchain: "0.0.22")',
-      'jxl-rs is BSD-3-Clause, copyright the JPEG XL Project Authors; license and patent files are in licenses/ and NOTICE.md',
-      'the codec is pure Blood: no unsafe code, no FFI. the showcase UI is plain HTML/CSS/JS with the vendored VanJS 1.5.2 library (MIT) and a codec wasm worker.',
-      'every ported Blood file names its source file and the BSD-3-Clause license of the JPEG XL Project.',
-    ]),
+    ul({ class: 'list' },
+      li('ISO/IEC 18181-1:2024 · -2:2026 · -3:2025 · -4:2022'),
+      li('Blood 0.0.22 · workspace.blood'),
+      li('jxl-rs · libjxl · libjxl-tiny · jxltran · BSD-3-Clause · JPEG XL Project Authors · licenses/ · NOTICE.md'),
+      li('pure Blood: no unsafe · no FFI · UI: HTML/CSS/JS + VanJS 1.5.2 MIT + codec wasm worker'),
+    ),
     div({ class: 'link-row' },
       linkButton('github.com/Kyza/blxl', URL_BLXL),
       linkButton('github.com/libjxl/libjxl', URL_LIBJXL),
@@ -677,7 +2085,7 @@ function provenanceBand() {
       linkButton('github.com/anomalyco/blood', URL_BLOOD),
       linkButton('ISO/IEC 18181-1:2024', URL_ISO),
     ),
-    p({ class: 'caption' }, 'source: README.md (Specification, License and provenance), NOTICE.md, licenses/*, AGENTS.md, docs/PORT_MAP.md'),
+    p({ class: 'caption' }, 'source: README.md · NOTICE.md · licenses/* · docs/PORT_MAP.md'),
   )
 }
 
@@ -689,7 +2097,7 @@ function limitsBand() {
   return band(
     'limits',
     'LIMITS',
-    'what blxl does not do yet, and what comes next.',
+    'what blxl does not do yet.',
     '',
     div({ class: 'feature-grid' },
       ...LIMITATIONS.map(([name, text]) => div({ class: 'feature-card' },
@@ -701,7 +2109,7 @@ function limitsBand() {
       span({ class: 'code-title' }, 'roadmap'),
       ol({ class: 'roadmap-list' }, ...ROADMAP.map((item) => li(item))),
     ),
-    p({ class: 'caption' }, 'source: docs/CHECKLIST.md ([ ] items), docs/PORT_MAP.md (Known gaps), docs/DEPLOY.md'),
+    p({ class: 'caption' }, 'source: docs/CHECKLIST.md · docs/PORT_MAP.md · docs/DEPLOY.md'),
   )
 }
 
@@ -727,6 +2135,35 @@ function footerBand() {
       ),
     ),
   )
+}
+
+// ---------------------------------------------------------------------------
+// Motion
+// ---------------------------------------------------------------------------
+
+function initMotion() {
+  const items = Array.from(document.querySelectorAll('.reveal'))
+  const reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  if (reduced || !('IntersectionObserver' in window)) {
+    for (const el of items) el.classList.add('in')
+  } else {
+    const io = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) {
+          entry.target.classList.add('in')
+          io.unobserve(entry.target)
+        }
+      }
+    }, { rootMargin: '0px 0px -6% 0px', threshold: 0.04 })
+    for (const el of items) io.observe(el)
+  }
+  const heroEl = document.querySelector('.hero')
+  if (heroEl && 'IntersectionObserver' in window) {
+    const hio = new IntersectionObserver((entries) => {
+      for (const entry of entries) entry.target.classList.toggle('hero-paused', !entry.isIntersecting)
+    }, { threshold: 0.01 })
+    hio.observe(heroEl)
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -769,13 +2206,22 @@ function runCodec(job, transfer) {
 function revokeUrls() {
   const preview = ui.previewUrl.val
   const download = ui.downloadUrl.val
-  if (preview && preview.startsWith('blob:')) URL.revokeObjectURL(preview)
-  if (download && download !== preview && download.startsWith('blob:')) URL.revokeObjectURL(download)
+  const before = ui.compareBefore.val
+  const seen = new Set()
+  for (const url of [preview, download, before]) {
+    if (url && url.startsWith('blob:') && !seen.has(url)) {
+      seen.add(url)
+      URL.revokeObjectURL(url)
+    }
+  }
   ui.previewUrl.val = EMPTY_PIXEL
   ui.downloadUrl.val = ''
   ui.downloadName.val = ''
   ui.previewDims.val = ''
   ui.previewSmall.val = false
+  ui.compareBefore.val = ''
+  ui.compareBeforeLabel.val = 'Original'
+  ui.compareAfterLabel.val = 'Decoded'
 }
 
 function resetStats() {
@@ -813,16 +2259,16 @@ function canvasPngBlob(width, height, fill) {
   return new Promise((resolve) => canvas.toBlob(resolve, 'image/png'))
 }
 
-async function samplesToPng(reply) {
-  return canvasPngBlob(reply.width, reply.height, (d) => {
-    const s = new Uint8Array(reply.samples)
-    const n = reply.width * reply.height
+async function samplesToPng(width, height, channels, samplesBuf) {
+  return canvasPngBlob(width, height, (d) => {
+    const s = new Uint8Array(samplesBuf)
+    const n = width * height
     for (let i = 0; i < n; i++) {
-      if (reply.channels === 4) {
+      if (channels === 4) {
         d[i * 4] = s[i * 4]; d[i * 4 + 1] = s[i * 4 + 1]; d[i * 4 + 2] = s[i * 4 + 2]; d[i * 4 + 3] = s[i * 4 + 3]
-      } else if (reply.channels === 3) {
+      } else if (channels === 3) {
         d[i * 4] = s[i * 3]; d[i * 4 + 1] = s[i * 3 + 1]; d[i * 4 + 2] = s[i * 3 + 2]; d[i * 4 + 3] = 255
-      } else if (reply.channels === 2) {
+      } else if (channels === 2) {
         d[i * 4] = s[i * 2]; d[i * 4 + 1] = s[i * 2]; d[i * 4 + 2] = s[i * 2]; d[i * 4 + 3] = s[i * 2 + 1]
       } else {
         d[i * 4] = s[i]; d[i * 4 + 1] = s[i]; d[i * 4 + 2] = s[i]; d[i * 4 + 3] = 255
@@ -831,17 +2277,24 @@ async function samplesToPng(reply) {
   })
 }
 
-async function acceptReply(reply, fileName, inputLen) {
+async function acceptReply(reply, fileName, inputLen, original) {
   if (reply.kind === KIND_DECODED) {
-    const pngBlob = await samplesToPng(reply)
+    const pngBlob = await samplesToPng(reply.width, reply.height, reply.channels, reply.samples)
     if (!pngBlob) throw new KnownError(STATUS_UNKNOWN)
     const outName = outputName(fileName, true)
     revokeUrls()
+    ui.imageWidth.val = reply.width
+    ui.imageHeight.val = reply.height
     ui.previewUrl.val = URL.createObjectURL(pngBlob)
     ui.downloadUrl.val = ui.previewUrl.val
     ui.downloadName.val = outName
     ui.previewDims.val = `${reply.width} × ${reply.height}`
     ui.previewSmall.val = Math.max(reply.width, reply.height) < 200
+    if (original && original.url) {
+      ui.compareBefore.val = original.url
+      ui.compareBeforeLabel.val = original.beforeLabel || 'Native Reference'
+      ui.compareAfterLabel.val = original.afterLabel || 'Wasm Decode'
+    }
     ui.file.val = fileName
     ui.input.val = formatBytes(inputLen)
     ui.output.val = formatBytes(pngBlob.size)
@@ -849,19 +2302,28 @@ async function acceptReply(reply, fileName, inputLen) {
     ui.hasResult.val = true
     setStatus(statusDecoded(reply.width, reply.height, reply.channels), false)
   } else if (reply.kind === KIND_ENCODED) {
-    const previewBlob = await canvasPngBlob(reply.width, reply.height, (d) => {
-      d.set(new Uint8Array(reply.pixels))
-    })
+    const previewBlob = await samplesToPng(
+      reply.decodedWidth, reply.decodedHeight, reply.decodedChannels, reply.decoded,
+    )
     if (!previewBlob) throw new KnownError(STATUS_UNKNOWN)
     const out = new Uint8Array(reply.output)
     const outBlob = new Blob([out], { type: 'image/jxl' })
     const outName = outputName(fileName, false)
+    let originalUrl = ''
+    if (original && original.blob) originalUrl = URL.createObjectURL(original.blob)
     revokeUrls()
+    ui.imageWidth.val = reply.decodedWidth
+    ui.imageHeight.val = reply.decodedHeight
     ui.previewUrl.val = URL.createObjectURL(previewBlob)
     ui.downloadUrl.val = URL.createObjectURL(outBlob)
     ui.downloadName.val = outName
     ui.previewDims.val = `${reply.width} × ${reply.height}`
     ui.previewSmall.val = Math.max(reply.width, reply.height) < 200
+    if (originalUrl) {
+      ui.compareBefore.val = originalUrl
+      ui.compareBeforeLabel.val = original.beforeLabel || 'Original'
+      ui.compareAfterLabel.val = original.afterLabel || 'Decoded .jxl'
+    }
     ui.file.val = fileName
     ui.input.val = formatBytes(inputLen)
     ui.output.val = formatBytes(outBlob.size)
@@ -882,6 +2344,7 @@ async function beginJob() {
 async function handleFile(file) {
   if (jobState.busy || !file) return
   jobState.busy = true
+  ui.sampleActive.val = ''
   try {
     await beginJob()
     const bytes = await file.arrayBuffer()
@@ -890,7 +2353,9 @@ async function handleFile(file) {
     const reply = await runCodec({ id, fileName: file.name, bytes }, [bytes])
     if (!reply || reply.id !== id) return
     if (!reply.ok) throw new KnownError(reply.error || STATUS_UNKNOWN)
-    await acceptReply(reply, file.name, inputLen)
+    const isJxl = file.name.toLowerCase().endsWith('.jxl')
+    const original = isJxl ? null : { blob: file, beforeLabel: 'Original', afterLabel: 'Decoded .jxl' }
+    await acceptReply(reply, file.name, inputLen, original)
   } catch (err) {
     reportError(err)
   } finally {
@@ -901,6 +2366,7 @@ async function handleFile(file) {
 async function runSample(fileName) {
   if (jobState.busy) return
   jobState.busy = true
+  ui.sampleActive.val = fileName
   try {
     await beginJob()
     const res = await fetch('./samples/' + fileName)
@@ -911,7 +2377,9 @@ async function runSample(fileName) {
     const reply = await runCodec({ id, fileName, bytes }, [bytes])
     if (!reply || reply.id !== id) return
     if (!reply.ok) throw new KnownError(reply.error || STATUS_UNKNOWN)
-    await acceptReply(reply, fileName, inputLen)
+    const refName = fileName.replace(/\.jxl$/i, '.png')
+    const original = { url: './samples/' + refName, beforeLabel: 'Native Reference', afterLabel: 'Wasm Decode' }
+    await acceptReply(reply, fileName, inputLen, original)
   } catch (err) {
     reportError(err)
   } finally {
@@ -937,11 +2405,11 @@ function mount() {
     footerBand(),
   )
 
-  const input = document.getElementById('file')
-  input.addEventListener('change', () => {
-    if (input.files && input.files.length > 0) {
-      const file = input.files[0]
-      input.value = ''
+  const inputEl = document.getElementById('file')
+  inputEl.addEventListener('change', () => {
+    if (inputEl.files && inputEl.files.length > 0) {
+      const file = inputEl.files[0]
+      inputEl.value = ''
       handleFile(file)
     }
   })
@@ -965,6 +2433,8 @@ function mount() {
     const files = e.dataTransfer && e.dataTransfer.files
     if (files && files.length > 0) handleFile(files[0])
   })
+
+  initMotion()
 }
 
 if (document.readyState === 'loading') {

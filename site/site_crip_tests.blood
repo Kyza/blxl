@@ -15,7 +15,7 @@ namespace site
 @derive(Copy, crip.FsRival, crip.StdioRival)
 priv struct Foe {}
 
-const EXPECTED: [(str, str); 15] = [
+const EXPECTED: [(str, str); 8] = [
     ("site/dist/index.html", "INDEX"),
     ("site/dist/style.css", "STYLE"),
     ("site/dist/site.js", "SITE_JS"),
@@ -24,20 +24,20 @@ const EXPECTED: [(str, str); 15] = [
     ("site/dist/vendor/LICENSE", "VAN_LICENSE"),
     ("site/dist/.nojekyll", ""),
     ("site/dist/codec.wasm", "CODEC"),
-    ("site/dist/samples/gradient_lossless.jxl", "SAMPLE0"),
-    ("site/dist/samples/gradient_lossy.jxl", "SAMPLE1"),
-    ("site/dist/samples/orientation2_flip_horizontal.jxl", "SAMPLE2"),
-    ("site/dist/samples/has_permutation.jxl", "SAMPLE3"),
-    ("testdata/gradient_lossless.jxl", "SAMPLE0"),
-    ("testdata/gradient_lossy.jxl", "SAMPLE1"),
-    ("testdata/jxl-rs/orientation2_flip_horizontal.jxl", "SAMPLE2"),
+]
+
+const SAMPLE_OUTPUTS: [(str, str); 4] = [
+    ("site/dist/samples/gradient_lossless.jxl", "site/dist/samples/gradient_lossless.png"),
+    ("site/dist/samples/gradient_lossy.jxl", "site/dist/samples/gradient_lossy.png"),
+    ("site/dist/samples/orientation2_flip_horizontal.jxl", "site/dist/samples/orientation2_flip_horizontal.png"),
+    ("site/dist/samples/has_permutation.jxl", "site/dist/samples/has_permutation.png"),
 ]
 
 priv fn seed(path: str, text: str) needs { std.sys.Fs } {
     std.sys.Fs.write(path, std.bytes.of_str(text)) ?? ()
 }
 
-priv fn seed_site() needs { std.sys.Fs } {
+priv fn seed_site(sample: Vec<u8>) needs { std.sys.Fs } {
     std.sys.Fs.make_dir_all("site/vendor") ?? ()
     std.sys.Fs.make_dir_all("testdata/jxl-rs") ?? ()
     std.sys.Fs.make_dir_all("site/dist") ?? ()
@@ -50,10 +50,10 @@ priv fn seed_site() needs { std.sys.Fs } {
     seed("site/vendor/van-1.5.2.js", "VAN_JS")
     seed("site/vendor/LICENSE", "VAN_LICENSE")
     seed("bin/codec.wasm", "CODEC")
-    seed("testdata/gradient_lossless.jxl", "SAMPLE0")
-    seed("testdata/gradient_lossy.jxl", "SAMPLE1")
-    seed("testdata/jxl-rs/orientation2_flip_horizontal.jxl", "SAMPLE2")
-    seed("testdata/jxl-rs/has_permutation.jxl", "SAMPLE3")
+    std.sys.Fs.write("testdata/gradient_lossless.jxl", sample) ?? ()
+    std.sys.Fs.write("testdata/gradient_lossy.jxl", sample) ?? ()
+    std.sys.Fs.write("testdata/jxl-rs/orientation2_flip_horizontal.jxl", sample) ?? ()
+    std.sys.Fs.write("testdata/jxl-rs/has_permutation.jxl", sample) ?? ()
 }
 
 priv fn push_args() needs { std.sys.Env.TestControl } {
@@ -64,7 +64,15 @@ priv fn push_args() needs { std.sys.Env.TestControl } {
     std.sys.Env.Test.push_arg("bin/codec.wasm")
 }
 
-priv fn check_outputs(rc: u8) -> Option<str> needs { std.sys.Fs } {
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn check_outputs(rc: u8, sample: Vec<u8>) -> Option<str> needs { std.sys.Fs } {
     if rc != 0 && rc != 1 { return .Some("unexpected exit code ${rc}") }
     if rc == 0 {
         if std.sys.Fs.exists("site/dist/stale.txt") ?? false {
@@ -74,16 +82,30 @@ priv fn check_outputs(rc: u8) -> Option<str> needs { std.sys.Fs } {
             let got: str = std.sys.Fs.read_text(path) ?? ""
             if got != want { return .Some("wrong or missing output ${path}") }
         }
+        for (jxl_path, png_path) in SAMPLE_OUTPUTS {
+            let got_jxl: Vec<u8> = std.sys.Fs.read(jxl_path) ?? Vec.new()
+            if !bytes_equal(got_jxl.view_of(), sample.view_of()) {
+                return .Some("wrong sample bytes ${jxl_path}")
+            }
+            let got_png: Vec<u8> = std.sys.Fs.read(png_path) ?? Vec.new()
+            if got_png.len() < 8 || got_png[0] != 0x89 || got_png[1] != 'P' || got_png[2] != 'N' || got_png[3] != 'G' {
+                return .Some("missing reference png ${png_path}")
+            }
+        }
     }
     .None
 }
 
 test "site generator survives filesystem faults over memfs" {
+    let sample: Vec<u8> = provide { std.sys.SystemFs } {
+        try { std.sys.Fs.read("testdata/gradient_lossless.jxl")? } catch { std.sys.IoError { .. } => Vec.new() }
+    }
+    assert sample.len() > 0
     provide { crip.Plot.Live } {
         crip.assault("site generator fs faults", .{}) {
             provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
                 push_args()
-                seed_site()
+                seed_site(sample.clone())
                 provide { Foe.Fs } {
                     let rc: u8 = site.main()
                     crip.Plot.truce()
@@ -91,7 +113,7 @@ test "site generator survives filesystem faults over memfs" {
                     if rc == 1 && err.is_empty() {
                         .Some("generator returned 1 without printing an error")
                     } else {
-                        check_outputs(rc)
+                        check_outputs(rc, sample.clone())
                     }
                 }
             }
@@ -100,15 +122,19 @@ test "site generator survives filesystem faults over memfs" {
 }
 
 test "site generator survives stdio faults over memfs" {
+    let sample: Vec<u8> = provide { std.sys.SystemFs } {
+        try { std.sys.Fs.read("testdata/gradient_lossless.jxl")? } catch { std.sys.IoError { .. } => Vec.new() }
+    }
+    assert sample.len() > 0
     provide { crip.Plot.Live } {
         crip.assault("site generator stdio faults", .{}) {
             provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
                 push_args()
-                seed_site()
+                seed_site(sample.clone())
                 provide { Foe.Stdio } {
                     let rc: u8 = site.main()
                     crip.Plot.truce()
-                    check_outputs(rc)
+                    check_outputs(rc, sample.clone())
                 }
             }
         }.assert_survived()
