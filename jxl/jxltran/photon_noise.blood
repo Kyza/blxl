@@ -103,6 +103,18 @@ pub fn jxt_section0_body_span(fu: JxtFramedUnit) -> Option<(u64, u32)> {
     .Some((off, fu.toc_decoded_sizes[p0]))
 }
 
+priv fn jxt_photon_frame_pixel_dims(fh: JxtFrameHeader, canvas_w: u32, canvas_h: u32) -> (u64, u64) {
+    let xsize_px: u64 = if fh.have_crop { fh.crop_width.to_u64() } else { canvas_w.to_u64() }
+    let ysize_px: u64 = if fh.have_crop { fh.crop_height.to_u64() } else { canvas_h.to_u64() }
+    (xsize_px, ysize_px)
+}
+
+priv fn jxt_photon_frame_selected_codable(o: JxltranOptions, cs: JxtParsedCodestream, fi: u64) -> bool {
+    if !jxt_frame_selected(o, fi) { return false }
+    if fi >= cs.frames.len() { return false }
+    jxt_frame_type_has_editable_lf_global(cs.frames[fi].frame.frame_type)
+}
+
 /// Applies one photon-noise operation to a frame (reference PhotonNoiseApplyToFrame).
 pub fn jxt_photon_apply_to_frame(mut cs: JxtParsedCodestream, fi: u64, op: u32, bytes: [u8; 10], insert_allow_empty_lut: bool) -> bool needs { std.sys.Stdio } {
     {
@@ -116,9 +128,7 @@ pub fn jxt_photon_apply_to_frame(mut cs: JxtParsedCodestream, fi: u64, op: u32, 
     let fh: JxtFrameHeader = cs.frames[fi].frame.clone()
     let canvas_w: u32 = cs.image.size.width
     let canvas_h: u32 = cs.image.size.height
-    let ft: u32 = fh.frame_type
-    if ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY { return true }
-    if ft != JXT_FRAME_TYPE_REGULAR && ft != JXT_FRAME_TYPE_SKIP_PROG { return true }
+    if !jxt_frame_type_has_editable_lf_global(fh.frame_type) { return true }
 
     let p0_opt: Option<u64> = jxt_physical_stream_index_for_logical0(cs.frames[fi])
     if p0_opt is .None {
@@ -126,8 +136,7 @@ pub fn jxt_photon_apply_to_frame(mut cs: JxtParsedCodestream, fi: u64, op: u32, 
         return false
     }
     let p0: u64 = p0_opt ?? 0
-    let xsize_px: u64 = if fh.have_crop { fh.crop_width.to_u64() } else { canvas_w.to_u64() }
-    let ysize_px: u64 = if fh.have_crop { fh.crop_height.to_u64() } else { canvas_h.to_u64() }
+    let (xsize_px, ysize_px) = jxt_photon_frame_pixel_dims(fh, canvas_w, canvas_h)
     if xsize_px == 0 || ysize_px == 0 {
         std.sys.Stdio.eprintln("jxltran: photon noise: invalid frame dimensions")
         return false
@@ -229,13 +238,9 @@ pub fn jxt_apply_photon_noise_iso(mut cs: JxtParsedCodestream, o: JxltranOptions
     let canvas_w: u32 = cs.image.size.width
     let canvas_h: u32 = cs.image.size.height
     for fi in 0..cs.frames.len() {
-        if !jxt_frame_selected(o, fi) { continue }
+        if !jxt_photon_frame_selected_codable(o, cs, fi) { continue }
         let fh: JxtFrameHeader = cs.frames[fi].frame.clone()
-        let ft: u32 = fh.frame_type
-        if ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY { continue }
-        if ft != JXT_FRAME_TYPE_REGULAR && ft != JXT_FRAME_TYPE_SKIP_PROG { continue }
-        let xsize_px: u64 = if fh.have_crop { fh.crop_width.to_u64() } else { canvas_w.to_u64() }
-        let ysize_px: u64 = if fh.have_crop { fh.crop_height.to_u64() } else { canvas_h.to_u64() }
+        let (xsize_px, ysize_px) = jxt_photon_frame_pixel_dims(fh, canvas_w, canvas_h)
         if xsize_px == 0 || ysize_px == 0 {
             std.sys.Stdio.eprintln("jxltran: photon noise: invalid frame dimensions")
             return false
@@ -325,12 +330,8 @@ pub fn jxt_apply_photon_noise_weights(mut cs: JxtParsedCodestream, o: JxltranOpt
         }
         if !jxt_noise_lut_has_any(lut) {
             for fi in 0..cs.frames.len() {
-                if !jxt_frame_selected(o, fi) { continue }
-                let fh: JxtFrameHeader = cs.frames[fi].frame.clone()
-                let ft: u32 = fh.frame_type
-                if ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY { continue }
-                if ft != JXT_FRAME_TYPE_REGULAR && ft != JXT_FRAME_TYPE_SKIP_PROG { continue }
-                if (fh.flags & JXT_FLAG_NOISE) == 0 { continue }
+                if !jxt_photon_frame_selected_codable(o, cs, fi) { continue }
+                if (cs.frames[fi].frame.flags & JXT_FLAG_NOISE) == 0 { continue }
                 if !jxt_photon_apply_to_frame(mut cs, fi, JXT_PHOTON_OP_REMOVE, enc, false) { return false }
             }
             return true
@@ -340,11 +341,8 @@ pub fn jxt_apply_photon_noise_weights(mut cs: JxtParsedCodestream, o: JxltranOpt
 
     let dec: [f32; 8] = decode_noise_lut_bits(enc)
     for fi in 0..cs.frames.len() {
-        if !jxt_frame_selected(o, fi) { continue }
+        if !jxt_photon_frame_selected_codable(o, cs, fi) { continue }
         let fh: JxtFrameHeader = cs.frames[fi].frame.clone()
-        let ft: u32 = fh.frame_type
-        if ft == JXT_FRAME_TYPE_LF || ft == JXT_FRAME_TYPE_REF_ONLY { continue }
-        if ft != JXT_FRAME_TYPE_REGULAR && ft != JXT_FRAME_TYPE_SKIP_PROG { continue }
         let had_noise: bool = (fh.flags & JXT_FLAG_NOISE) != 0
         if !jxt_noise_lut_has_any(dec) {
             if !jxt_photon_apply_to_frame(mut cs, fi, JXT_PHOTON_OP_REMOVE, enc, false) { return false }

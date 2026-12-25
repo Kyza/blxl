@@ -110,11 +110,7 @@ pub fn jxt_encode_splines_bundle_bits(spl: Splines, num_pixels: u64) -> Option<(
     bw.write(0, 3)
     bw.write(0, 3)
     // WriteFlatANSDist256: not simple, flat, WriteU8(255)
-    bw.write(0, 1)
-    bw.write(1, 1)
-    bw.write(1, 1)
-    bw.write(7, 3)
-    bw.write(127, 7)
+    jxt_write_flat_ans_dist256(mut bw)
 
     let state: u32 = 0x13u32 << 16
     let tail: JxtAnsTail = JxtAnsTail.new()
@@ -147,21 +143,28 @@ pub fn jxt_encode_splines_bundle_bits(spl: Splines, num_pixels: u64) -> Option<(
     .Some((bytes, nbits))
 }
 
-/// Reads the splines bundle from section 0 of frame `fi`, skipping any patch dictionary.
-pub fn jxt_read_frame_splines(cs: JxtParsedCodestream, fi: u64, original: [u8]) -> Option<Splines> {
-    let fu: JxtFramedUnit = cs.frames[fi]
-    if (fu.frame.flags & JXT_FLAG_SPLINES) == 0 { return .None }
+priv fn jxt_lf_global_section0_span(fu: JxtFramedUnit, total_len: u64) -> Option<(u64, u64)> {
     let p0_opt: Option<u64> = jxt_physical_stream_index_for_logical0(fu)
     if p0_opt is .None { return .None }
     let p0: u64 = p0_opt ?? 0
     if p0 >= fu.toc_decoded_sizes.len() { return .None }
     let s0: u64 = fu.toc_decoded_sizes[p0].to_u64()
-    if s0 == 0 { return .None }
     let sec0_off: u64 = 0
     for q in 0..p0 { sec0_off += fu.toc_decoded_sizes[q].to_u64() }
     let body0_byte: u64 = fu.original_frame_byte_offset + (fu.toc_start_bit + fu.toc_bit_length) / 8
     let start: u64 = body0_byte + sec0_off
-    if start + s0 > original.len() { return .None }
+    if start + s0 > total_len { return .None }
+    .Some((start, s0))
+}
+
+/// Reads the splines bundle from section 0 of frame `fi`, skipping any patch dictionary.
+pub fn jxt_read_frame_splines(cs: JxtParsedCodestream, fi: u64, original: [u8]) -> Option<Splines> {
+    let fu: JxtFramedUnit = cs.frames[fi]
+    if (fu.frame.flags & JXT_FLAG_SPLINES) == 0 { return .None }
+    let span_opt: Option<(u64, u64)> = jxt_lf_global_section0_span(fu, original.len())
+    if span_opt is .None { return .None }
+    let (start, s0) = span_opt ?? (0, 0)
+    if s0 == 0 { return .None }
     let lf0: [u8] = original[start..start + s0]
     let br: BitReader = BitReader.new(lf0)
     let m: JxtFrameTocMetrics = compute_jxt_frame_toc_metrics(fu.frame, cs.image.metadata, cs.image.size.width, cs.image.size.height)
@@ -619,17 +622,9 @@ pub fn jxt_apply_clear_splines_on_frames(mut cs: JxtParsedCodestream, frame_indi
 pub fn jxt_extract_section0_bytes(cs: JxtParsedCodestream, fi: u64, bytes: [u8]) -> Option<Vec<u8>> {
     if fi >= cs.frames.len() { return .None }
     let fu: JxtFramedUnit = cs.frames[fi]
-    if fu.toc_decoded_sizes.len() == 0 { return .None }
-    let p0_opt: Option<u64> = jxt_physical_stream_index_for_logical0(fu)
-    if p0_opt is .None { return .None }
-    let p0: u64 = p0_opt ?? 0
-    if p0 >= fu.toc_decoded_sizes.len() { return .None }
-    let s0: u64 = fu.toc_decoded_sizes[p0].to_u64()
-    let sec0_off: u64 = 0
-    for q in 0..p0 { sec0_off += fu.toc_decoded_sizes[q].to_u64() }
-    let body0_byte: u64 = fu.original_frame_byte_offset + (fu.toc_start_bit + fu.toc_bit_length) / 8
-    let start: u64 = body0_byte + sec0_off
-    if start + s0 > bytes.len() { return .None }
+    let span_opt: Option<(u64, u64)> = jxt_lf_global_section0_span(fu, bytes.len())
+    if span_opt is .None { return .None }
+    let (start, s0) = span_opt ?? (0, 0)
     let out: Vec<u8> = Vec.with_capacity(s0)
     out.push_bytes(bytes[start..start + s0])
     .Some(out)
