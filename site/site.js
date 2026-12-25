@@ -223,8 +223,8 @@ const CJXL_OPTIONS = [
     syntax: "--num_threads=THREADS",
     name: "--num_threads",
     short: "",
-    status: "ignored",
-    note: "parsed; encoder uses the BLOOD_THREADS pool width",
+    status: "supported",
+    note: "caps encode workers: -1 default, 0 = 1 worker, N = min(N, pool)",
     token: "--num_threads=0",
     example: "./cjxl photo.png photo.jxl --num_threads=0",
     desc: "Number of worker threads, default = -1. -1 = use machine default. 0 = do not use multithreading.",
@@ -1059,7 +1059,7 @@ const ENCODER_FACTS = [
 const LIMITATIONS = [
   ['encoder', 'VarDCT lossy encoder: not yet. cjxl -d > 0 warns → lossless modular.'],
   ['decoder', '7/120 corpus > 6.1e-5 (max 0.00128). CMS/ICC · JPEG reconstruction · downsampling · incremental API: not yet.'],
-  ['cli', '--num_threads is honored by djxl (caps decode/render workers). Ignored flags: see option suites. cjxl -vvvv modular flags: rejected.'],
+  ['cli', '--num_threads is honored by djxl and cjxl (caps decode/render and encode workers). Ignored flags: see option suites. cjxl -vvvv modular flags: rejected.'],
   ['performance', 'Per-row decoder/encoder winners are highlighted in the benchmark tables; blxl is not fastest on every image.'],
   ['site', 'no size cap; bounded by browser memory.'],
 ]

@@ -243,3 +243,56 @@ test "djxl_run --num_threads caps workers, reports the thread count and validate
         assert !(std.sys.Fs.exists("/bad.npy") ?? false)
     }
 }
+
+test "cjxl_run --num_threads caps encode workers, reports the thread count and validates the value" {
+    let data: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient.ppm")? }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let pool: u64 = std.tasks.Tasks.width()
+        std.sys.Fs.write("/in.ppm", data) ?? ()
+        // Default (-1) prints the machine default thread count.
+        assert cjxl_run(["/in.ppm", "/default.jxl"]) == 0
+        let default_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert default_err.contains("64 x 48, ")
+        assert default_err.contains(" MP/s, ${pool} threads.")
+        // libjxl prints the requested worker count (0 when multithreading is disabled).
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["--num_threads=-1", "/in.ppm", "/tm1.jxl"]) == 0
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains(" MP/s, ${pool} threads.")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["--num_threads=1", "/in.ppm", "/t1.jxl"]) == 0
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains(" MP/s, 1 threads.")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["--num_threads=4", "/in.ppm", "/t4.jxl"]) == 0
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains(" MP/s, 4 threads.")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["--num_threads=0", "/in.ppm", "/t0.jxl"]) == 0
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains(" MP/s, 0 threads.")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["--num_threads=1000", "/in.ppm", "/t1000.jxl"]) == 0
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains(" MP/s, 1000 threads.")
+        // Every thread count encodes to identical bytes.
+        let d0: Vec<u8> = std.sys.Fs.read("/t0.jxl") ?? Vec.new()
+        let d1: Vec<u8> = std.sys.Fs.read("/t1.jxl") ?? Vec.new()
+        let d4: Vec<u8> = std.sys.Fs.read("/t4.jxl") ?? Vec.new()
+        let d1000: Vec<u8> = std.sys.Fs.read("/t1000.jxl") ?? Vec.new()
+        let dm1: Vec<u8> = std.sys.Fs.read("/tm1.jxl") ?? Vec.new()
+        let ddef: Vec<u8> = std.sys.Fs.read("/default.jxl") ?? Vec.new()
+        assert d0.len() > 0
+        assert d0.len() == d1.len() && d0.len() == d4.len() && d0.len() == d1000.len() && d0.len() == dm1.len() && d0.len() == ddef.len()
+        for i in 0..d0.len() {
+            assert d0[i] == d1[i] && d0[i] == d4[i] && d0[i] == d1000[i] && d0[i] == dm1[i] && d0[i] == ddef[i]
+        }
+        // --num_threads=1 output equals the default output.
+        assert d1.len() == ddef.len()
+        for i in 0..d1.len() {
+            assert d1[i] == ddef[i]
+        }
+        // Values below -1 are rejected and write nothing.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["--num_threads=-2", "/in.ppm", "/bad.jxl"]) == 1
+        let bad_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert bad_err.contains("Invalid flag value for --num_threads: must be -1, 0 or positive.")
+        assert bad_err.contains("Use '")
+        assert !(std.sys.Fs.exists("/bad.jxl") ?? false)
+    }
+}

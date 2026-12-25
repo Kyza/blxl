@@ -392,9 +392,11 @@ credit and per-suite LICENSE links. If unavailable the page shows `corpus unavai
 
 Statuses are rendered as badges in every option row and in the suite header counts.
 
-**cjxl (61):** 6 supported, 5 partial, 39 ignored, 11 rejected.
+**cjxl (61):** 7 supported, 5 partial, 38 ignored, 11 rejected.
 - supported: `-V/--version`, `--quiet`, `-v/--verbose`, `-h/--help`, `--container=0|1`,
-  `--disable_output`.
+  `--disable_output`, `--num_threads` (honored: caps encode workers; `-1` default, `0` = 1
+  worker/no multithreading, `N` = min(N, pool width); the encode status line prints the
+  effective count).
 - partial: `-d/--distance` (0 = lossless; >0 warns and writes lossless modular),
   `-q/--quality` (mapped to distance; 100 = lossless), `-e/--effort` (validated 1..10,
   11 with `--allow_expert_options`, echoed; no encoder effect),
@@ -402,7 +404,7 @@ Statuses are rendered as badges in every option row and in the suite header coun
   `--allow_expert_options` (allows effort 11; encoder ignores effort).
 - ignored (parsed but no encoder effect): `-a/--alpha_distance`, `--strip_alpha`,
   `-p/--progressive`, `--group_order`, `--compress_boxes`, `--brotli_effort`,
-  `-j/--lossless_jpeg`, `--num_threads`, `--photon_noise_iso`, `--intensity_target`,
+  `-j/--lossless_jpeg`, `--photon_noise_iso`, `--intensity_target`,
   `-x/--dec-hints`, `--buffering`, `--jpeg_reconstruction_lfs`,
   `--allow_jpeg_reconstruction`, `--codestream_level`, `--faster_decoding`,
   `--premultiply`, `--keep_invisible`, `--center_x`, `--center_y`, `--progressive_ac`,
@@ -494,8 +496,8 @@ Statuses are rendered as badges in every option row and in the suite header coun
 - `encoder`: `VarDCT lossy encoder: not yet. cjxl -d > 0 warns → lossless modular.`
 - `decoder`: `7/120 corpus > 6.1e-5 (max 0.00128). CMS/ICC · JPEG reconstruction ·
   downsampling · incremental API: not yet.`
-- `cli`: `--num_threads is honored by djxl (caps decode/render workers). Ignored flags:
-  see option suites. cjxl -vvvv modular flags: rejected.`
+- `cli`: `--num_threads is honored by djxl and cjxl (caps decode/render and encode workers).
+  Ignored flags: see option suites. cjxl -vvvv modular flags: rejected.`
 - `performance`: `Per-row decoder/encoder winners are highlighted in the benchmark tables;
   blxl is not fastest on every image.`
 - `site`: `no size cap; bounded by browser memory.`
@@ -669,7 +671,7 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
   absence of the old benchmark numbers in `site.js`, current gates (`picked=464`, `no
   findings in 147 files`, `ok: 0 lint findings`, lint list with `jxltran cjxl_tiny`),
-  `--num_threads is honored by djxl`, and sa-4 features.
+  `--num_threads is honored by djxl and cjxl`, and sa-4 features.
 - `tracked bench.json carries every benchmark section and real images only`: schema,
   metadata, `tools`, `decode`, `corpus`, `encode`, `tiny`, `transcode`, `sizes`,
   `conformance` + summary; the four photographic files; no `gradient_lossy.jxl` /

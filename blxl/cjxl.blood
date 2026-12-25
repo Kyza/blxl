@@ -248,6 +248,14 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     if options.have_out && options.disable_output && !options.quiet {
         std.sys.Stdio.eprintln("Encoding will be performed, but the result will be discarded.")
     }
+    // bandage-ignore-next-line code-duplication -- djxl and cjxl mirror libjxl --num_threads validation and worker count
+    if options.num_threads < -1 {
+        std.sys.Stdio.eprintln("Invalid flag value for --num_threads: must be -1, 0 or positive.")
+        std.sys.Stdio.eprintln("Use '${argv0}' -h for more information")
+        return 1
+    }
+    let pool_width: u64 = std.tasks.Tasks.width()
+    let threads: u64 = jxl.reported_threads(options.num_threads, pool_width)
 
     // Validate effort.
     let max_effort: u64 = if options.allow_expert_options { 11 } else { 10 }
@@ -320,7 +328,14 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         wide
     }
     let t0: u64 = std.perf.now_ns()
-    let encoded: Vec<u8> = try { jxl.encode_modular_lossless_container(width, height, channels, samples32.view_of(), bits, use_container)? } catch { e => {
+    let encoded: Vec<u8> = try {
+        if options.num_threads >= 0 {
+            let limit: u64 = jxl.effective_worker_limit(options.num_threads, pool_width)
+            provide { jxl.LimitedTasks(limit) } { jxl.encode_modular_lossless_container(width, height, channels, samples32.view_of(), bits, use_container)? }
+        } else {
+            jxl.encode_modular_lossless_container(width, height, channels, samples32.view_of(), bits, use_container)?
+        }
+    } catch { e => {
         std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
         return 1
     } }
@@ -341,7 +356,6 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         } else {
             std.sys.Stdio.eprintln("Compressed to ${fmt_f1(compressed_size.to_f64() * 0.001)} kB (${fmt_f3(compressed_size.to_f64() * 8.0 / pixels.to_f64())} bpp).")
         }
-        let threads: u64 = 1
         if t1 > t0 {
             let mp: f64 = width.to_f64() * height.to_f64() * 1e-6
             let mps: f64 = mp / ((t1 - t0).to_f64() * 1e-9)
