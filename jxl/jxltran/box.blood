@@ -8,13 +8,10 @@ pub const KIND_BARE: u32 = 0
 pub const KIND_JXLC: u32 = 1
 pub const KIND_JXLP: u32 = 2
 
-/// One BMFF box. `raw` holds the exact input bytes (header + payload) when the box came from
-/// an input file, so unmodified boxes round-trip byte-for-byte; `payload` is the parsed payload
-/// (for `jxlp`, including the 4-byte counter).
+/// One BMFF box. `payload` is the parsed payload (for `jxlp`, including the 4-byte counter).
 pub struct Box {
     pub box_type: [u8; 4],
     pub payload: Vec<u8>,
-    pub raw: Vec<u8>,
     pub header_bytes: u64,
     pub offset: u64,
     pub size: u64,
@@ -39,11 +36,10 @@ pub struct CodestreamFragment {
     pub file_payload_end: u64,
 }
 
-/// A parsed input JXL file: container boxes (empty for bare input) and the logical codestream.
+/// A parsed input JXL file: container boxes (empty for bare input) and fragment map.
 pub struct BoxFile {
     pub is_container: bool,
     pub boxes: Vec<Box>,
-    pub codestream: Vec<u8>,
     pub fragments: Vec<CodestreamFragment>,
     pub has_ftyp: bool,
     pub ftyp_payload: Vec<u8>,
@@ -51,7 +47,7 @@ pub struct BoxFile {
 
 pub fn Box.new(box_type: [u8; 4], move payload: Vec<u8>) -> Box {
     let size: u64 = 8 + payload.len()
-    Box { box_type, payload, raw: Vec.new(), header_bytes: 8, offset: 0, size }
+    Box { box_type, payload, header_bytes: 8, offset: 0, size }
 }
 
 pub fn Box.type_is(b: Box, name: str) -> bool {
@@ -62,17 +58,15 @@ pub fn Box.clone_box(b: Box) -> Box {
     Box {
         box_type: b.box_type,
         payload: b.payload.clone(),
-        raw: b.raw.clone(),
         header_bytes: b.header_bytes,
         offset: b.offset,
         size: b.size,
     }
 }
 
-/// Replaces a box's payload (clears the verbatim source bytes).
+/// Replaces a box's payload.
 pub fn Box.set_payload(mut b: Box, move payload: Vec<u8>) {
     b.payload = payload
-    b.raw = Vec.new()
     b.size = 8 + b.payload.len()
 }
 
@@ -132,11 +126,9 @@ pub fn ftyp_rebuilt_payload(original_payload: [u8]) -> Vec<u8> {
     payload
 }
 
-/// Parses a JXL file (bare codestream or ISOBMFF container) into its boxes and codestream.
+/// Parses a JXL file (bare codestream or ISOBMFF container) into its boxes and fragment map.
 pub fn parse_box_file(data: [u8]) -> BoxFile fails { JxtBoxError } {
     if is_bare_codestream(data) {
-        let cs: Vec<u8> = Vec.with_capacity(data.len())
-        cs.push_bytes(data)
         let frags: Vec<CodestreamFragment> = Vec.new()
         frags.push(CodestreamFragment {
             kind: KIND_BARE,
@@ -150,7 +142,6 @@ pub fn parse_box_file(data: [u8]) -> BoxFile fails { JxtBoxError } {
         return BoxFile {
             is_container: false,
             boxes: Vec.new(),
-            codestream: cs,
             fragments: frags,
             has_ftyp: false,
             ftyp_payload: Vec.new(),
@@ -180,12 +171,9 @@ pub fn parse_box_file(data: [u8]) -> BoxFile fails { JxtBoxError } {
         if payload_start + payload_len > data.len() { fail JxtBoxError.InvalidBox }
         let payload: Vec<u8> = Vec.with_capacity(payload_len)
         payload.push_bytes(data[payload_start..payload_start + payload_len])
-        let raw: Vec<u8> = Vec.with_capacity(size)
-        raw.push_bytes(data[pos..pos + size])
         boxes.push(Box {
             box_type: ty,
             payload,
-            raw,
             header_bytes: header_len,
             offset: pos,
             size,
@@ -197,8 +185,7 @@ pub fn parse_box_file(data: [u8]) -> BoxFile fails { JxtBoxError } {
         pos += size
     }
 
-    // Logical codestream: every jxlc payload in file order, then jxlp payloads in counter order.
-    let codestream: Vec<u8> = Vec.new()
+    // Fragment map: every jxlc payload in file order, then jxlp payloads in counter order.
     let jxlc_list: Vec<u64> = Vec.new()
     let jxlp_indices: Vec<u64> = Vec.new()
     for i in 0..boxes.len() {
@@ -215,17 +202,18 @@ pub fn parse_box_file(data: [u8]) -> BoxFile fails { JxtBoxError } {
     } }
 
     let fragments: Vec<CodestreamFragment> = Vec.new()
+    let cs_len: u64 = 0
     for i in 0..boxes.len() {
         if !boxes[i].type_is("jxlc") { continue }
         let p = boxes[i].payload.view_of()
-        let start: u64 = codestream.len()
-        codestream.push_bytes(p)
+        let start: u64 = cs_len
+        cs_len += p.len()
         fragments.push(CodestreamFragment {
             kind: KIND_JXLC,
             jxlp_counter: 0,
             jxlp_is_last: false,
             codestream_start: start,
-            codestream_end: codestream.len(),
+            codestream_end: cs_len,
             file_payload_start: boxes[i].offset + boxes[i].header_bytes,
             file_payload_end: boxes[i].offset + boxes[i].offset + 0 + boxes[i].size,
         })
@@ -234,21 +222,21 @@ pub fn parse_box_file(data: [u8]) -> BoxFile fails { JxtBoxError } {
         let idx: u64 = sorted[i]
         let p = boxes[idx].payload.view_of()
         if p.len() < 4 { fail JxtBoxError.InvalidBox }
-        let start: u64 = codestream.len()
-        codestream.push_bytes(p[4..p.len()])
+        let start: u64 = cs_len
+        cs_len += p.len() - 4
         let raw_counter: u32 = read_be32(p, 0)
         fragments.push(CodestreamFragment {
             kind: KIND_JXLP,
             jxlp_counter: raw_counter & 0x7fff_ffff,
             jxlp_is_last: (raw_counter & 0x8000_0000) != 0,
             codestream_start: start,
-            codestream_end: codestream.len(),
+            codestream_end: cs_len,
             file_payload_start: boxes[idx].offset + boxes[idx].header_bytes + 4,
             file_payload_end: boxes[idx].offset + boxes[idx].size,
         })
     }
     if jxlc_list.len() == 0 && sorted.len() == 0 { fail JxtBoxError.InvalidBox }
-    BoxFile { is_container: true, boxes, codestream, fragments, has_ftyp, ftyp_payload }
+    BoxFile { is_container: true, boxes, fragments, has_ftyp, ftyp_payload }
 }
 
 /// The 31-bit jxlp counter stored in a jxlp payload (0 when the payload is too short).

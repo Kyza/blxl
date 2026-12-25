@@ -15,11 +15,11 @@ pub fn jxt_read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.S
     } }
 }
 
-pub fn jxt_write_file(path: str, data: [u8]) -> bool needs { std.sys.Fs, std.sys.Stdio } {
-    let buf: Vec<u8> = Vec.with_capacity(data.len())
-    buf.push_bytes(data)
+pub fn jxt_write_file(path: str, move data: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     try {
-        std.sys.Fs.write(path, buf)?
+        let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, data.view_of())?
         true
     } catch { e => {
         std.sys.Stdio.eprintln("Failed to open '${path}' for writing")
@@ -345,6 +345,7 @@ pub fn jxltran_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
     let input_opt: Option<Vec<u8>> = jxt_read_file(o.file_in)
     if input_opt is .None { return 1 }
     let input: Vec<u8> = input_opt ?? Vec.new()
+    let input_len: u64 = input.len()
     let input_was_container: bool = is_container(input.view_of())
     let is_container: bool = input_was_container
     let is_codestream: bool = is_bare_codestream(input.view_of())
@@ -361,7 +362,7 @@ pub fn jxltran_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
         } }
         boxes = bf.boxes
     } else {
-        codestream = input.clone()
+        codestream = input
     }
 
     let meta_set: bool = o.set_exif_set || o.set_xmp_set || o.set_jumbf_set
@@ -397,7 +398,7 @@ pub fn jxltran_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
                     return 1
                 } }
             } else {
-                codestream.clone()
+                codestream
             }
             let parsed_opt: Option<JxtParsedCodestream> = try { .Some(read_jxt_codestream(cs_bytes.view_of())?) } catch { e => {
                 std.sys.Stdio.eprintln("Error parsing codestream")
@@ -414,14 +415,14 @@ pub fn jxltran_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
                     std.sys.Stdio.eprintln("jxltran: embedded ICC could not be expanded to a valid ICC.1 profile (internal ICC codec mismatch).")
                     return 1
                 }
-                if !jxt_write_file(o.extract_icc, parsed.image.icc.view_of()) { return 1 }
+                if !jxt_write_file(o.extract_icc, parsed.image.icc.clone()) { return 1 }
             }
             if o.extract_splines_set {
                 std.sys.Stdio.eprintln("jxltran: --extract-splines is not supported in this Blood port")
                 return 1
             }
             if o.info_structure {
-                let json: str = info_structure_json(input.len(), jxt_box_file_for_info(boxes, input_was_container, cs_bytes.view_of()), cs_bytes.len(), parsed)
+                let json: str = info_structure_json(input_len, jxt_box_file_for_info(boxes, input_was_container, cs_bytes.view_of()), cs_bytes.len(), parsed)
                 jxt_write_stdout(json)
             }
             if o.info {
@@ -432,17 +433,17 @@ pub fn jxltran_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
             if o.extract_exif_set {
                 let p: Option<Vec<u8>> = jxt_box_payload_from_boxes(boxes, box_type_from_str("Exif"))
                 if p is .None { return 1 }
-                if !jxt_write_file(o.extract_exif, (p ?? Vec.new()).view_of()) { return 1 }
+                if !jxt_write_file(o.extract_exif, p ?? Vec.new()) { return 1 }
             }
             if o.extract_xmp_set {
                 let p: Option<Vec<u8>> = jxt_box_payload_from_boxes(boxes, box_type_from_str("xml "))
                 if p is .None { return 1 }
-                if !jxt_write_file(o.extract_xmp, (p ?? Vec.new()).view_of()) { return 1 }
+                if !jxt_write_file(o.extract_xmp, p ?? Vec.new()) { return 1 }
             }
             if o.extract_jumbf_set {
                 let p: Option<Vec<u8>> = jxt_box_payload_from_boxes(boxes, box_type_from_str("jumb"))
                 if p is .None { return 1 }
-                if !jxt_write_file(o.extract_jumbf, (p ?? Vec.new()).view_of()) { return 1 }
+                if !jxt_write_file(o.extract_jumbf, p ?? Vec.new()) { return 1 }
             }
         }
         return 0
@@ -592,32 +593,31 @@ pub fn jxltran_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys
         std.sys.Stdio.eprintln("jxltran: --set-exif/--set-xmp/--set-jumbf require container output (--container cannot be no).")
         return 1
     }
-    let output: Vec<u8> = Vec.new()
-    if !output_container {
+    let output: Vec<u8> = if !output_container {
         if is_container {
             let cs_opt: Option<Vec<u8>> = try { .Some(jxt_reassemble_codestream(boxes)?) } catch { e => {
                 std.sys.Stdio.eprintln("Error reassembling codestream from container")
                 .None
             } }
             if cs_opt is .None { return 1 }
-            output.push_bytes((cs_opt ?? Vec.new()).view_of())
+            cs_opt ?? Vec.new()
         } else {
-            output.push_bytes(codestream.view_of())
+            codestream
         }
+    } else if is_container {
+        jxt_serialize_boxes(boxes)
     } else {
-        if is_container {
-            output.push_bytes(jxt_serialize_boxes(boxes).view_of())
-        } else {
-            let sig_payload: Vec<u8> = Vec.new()
-            sig_payload.push_bytes([0x0d, 0x0a, 0x87, 0x0a])
-            let ftyp_payload: Vec<u8> = Vec.new()
-            ftyp_payload.push_bytes([0x6a, 0x78, 0x6c, 0x20, 0, 0, 0, 0, 0x6a, 0x78, 0x6c, 0x20])
-            output.push_bytes(write_box_payload(box_type_from_str("JXL "), sig_payload.view_of()).view_of())
-            output.push_bytes(write_box_payload(box_type_from_str("ftyp"), ftyp_payload.view_of()).view_of())
-            output.push_bytes(write_box_payload(box_type_from_str("jxlc"), codestream.view_of()).view_of())
-        }
+        let out: Vec<u8> = Vec.with_capacity(codestream.len() + 60)
+        let sig_payload: Vec<u8> = Vec.new()
+        sig_payload.push_bytes([0x0d, 0x0a, 0x87, 0x0a])
+        let ftyp_payload: Vec<u8> = Vec.new()
+        ftyp_payload.push_bytes([0x6a, 0x78, 0x6c, 0x20, 0, 0, 0, 0, 0x6a, 0x78, 0x6c, 0x20])
+        out.push_bytes(write_box_payload(box_type_from_str("JXL "), sig_payload.view_of()).view_of())
+        out.push_bytes(write_box_payload(box_type_from_str("ftyp"), ftyp_payload.view_of()).view_of())
+        out.push_bytes(write_box_payload(box_type_from_str("jxlc"), codestream.view_of()).view_of())
+        out
     }
-    if !jxt_write_file(o.file_out, output.view_of()) { return 1 }
+    if !jxt_write_file(o.file_out, output) { return 1 }
     if o.have_out {
         let line: str = jxt_build_undo_line(argv0, o.file_out, o, undo_state)
         jxt_print_undo_line(line)
@@ -669,7 +669,7 @@ pub fn jxt_box_file_for_info(boxes: Vec<Box>, is_container: bool, codestream: [u
             acc += len
         }
     }
-    BoxFile { is_container, boxes: boxes.clone(), codestream: Vec.new(), fragments, has_ftyp: false, ftyp_payload: Vec.new() }
+    BoxFile { is_container, boxes: boxes.clone(), fragments, has_ftyp: false, ftyp_payload: Vec.new() }
 }
 
 /// Placeholder image header for unreachable fallbacks.
