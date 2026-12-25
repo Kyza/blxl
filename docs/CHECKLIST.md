@@ -37,9 +37,9 @@ Last measured state (2026-12-25, trunk `b9e8117`; G2/G3 + encoder options + wasm
   6.1e-5 of `djxl` after the spline/PQ/XYB/IDCT fixes.
 - libjxl/conformance official testcases (`~/Projects/.reference/conformance/testcases`,
   40 `input.jxl`): **40 / 40** decode with `./bin/blxl`.
-- Decode benchmark (fair hyperfine, 20 runs, 3 warmup, `site/bench.json`): `jxl_cli` is fastest
-  on most decode rows today; `blxl` wins `green_queen_vardct_e3.jxl` at max threads. See
-  `docs/BENCH.md` and the showcase site for the full per-file tables.
+- Decode benchmark (fair hyperfine, 20 runs, 3 warmup, fresh `site/bench.json` on trunk `f4aed25`):
+  `jxl_cli` is fastest on 18 of 20 decode rows; `blxl` wins `green_queen_vardct_e3.jxl` at both
+  `--threads 1` and `max`. See `docs/BENCH.md` and the showcase site for the full per-file tables.
 - libjxl 0.13.0 `djxl` / `cjxl` are the output and CLI references; jxl-rs `jxl_cli` is the
   decoder source reference and the second benchmark target; libjxl-tiny `cjxl_tiny` and
   `jxltran` are the references for those tools.
@@ -784,7 +784,10 @@ than `jxl_cli`'s.
       codec.wasm 1,200,689 B vs ref djxl 362,768 B, ref cjxl 207,104 B, ref jxltran 986,664 B,
       ref cjxl_tiny 309,792 B, jxl_cli 80,877,936 B. Totals: ours 6 binaries 8,899,001 B
       (8,690.43 KiB) vs references 4 binaries 1,866,328 B (1,822.59 KiB) = 4.77x. Blood
-      binaries are currently larger than the C++ references, as measured
+      binaries are currently larger than the C++ references, as measured. Fresh measurement in
+      the regenerated `site/bench.json` (2026-12-25T13:22:36Z, after G2/G3/G4/G18/G19/G20/JPEG/IDCT
+      merges): ours 6 binaries 13,986,552 B vs references 8 binaries 13,820,355 B = 1.012x;
+      jxl_cli 80,877,936 B.
 - [x] `bench --help` / `-h` / `help` prints the full usage block and exits 0 without needing
       hyperfine/jxl_cli/djxl (verified from `/tmp` with `env -i HOME=... PATH=/nonexistent`);
       parser tests added in `bench/bench_tests.blood` (bench suite now 50 tests)
