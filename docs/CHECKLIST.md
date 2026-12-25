@@ -4,10 +4,10 @@ Definition of done for the Blood JPEG XL implementation. The deliverable is comp
 when every box below is checked, backed by `blood check`, `blood test`, `bandage`, and the
 measured decoder corpus results.
 
-Last measured state (2026-12-25, trunk `669f463`; 7-file parity merge):
+Last measured state (2026-12-25, trunk `c5b3e3c`; bench extras merge):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=506 executed=506 passed=506 failed=0 skipped=0 refused=0`
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=514 executed=514 passed=514 failed=0 skipped=0 refused=0`
 - `bandage` → `no findings in 157 files` (`1.0% duplicated, 27 suppressed`); `bandage complexity` → `no findings in 157 files` (`7 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
@@ -483,19 +483,27 @@ than `jxl_cli`'s.
 ## Benchmarks
 
 - [x] Blood benchmark harness (`bench/main.blood`) comparing blxl, libjxl `djxl`, jxl-rs `jxl_cli`
-- [ ] Benchmark the extra implementations from github.com/libjxl/bench plus libjxl
+- [x] Benchmark the extra implementations from github.com/libjxl/bench plus libjxl
       `fast_lossless` (kyza: "It includes more implementations that could be benchmarked by us."
       and "This also exists."): decoders `jxl-oxide` (Rust,
       `~/Projects/.reference/jxl-oxide/bin/jxl-oxide`, 7,912,472 B), `jxlatte` (Java,
       `~/Projects/.reference/jxlatte/jxlatte.jar`, 1,472,107 B, run with
       `~/.local/opt/jdk-21.0.13.1+2/bin/java`), `j40`/`dj40` (C,
       `~/Projects/.reference/j40/dj40`, 340,360 B); encoder `fast_lossless`/fjxl (C++,
-      `~/Projects/.reference/fast_lossless/fast_lossless`, 2,229,088 B). All four are built and
-      smoke-tested; harness extension (decode/encode rows, `--sizes`, site export fields,
-      `docs/BENCH.md`, tests) is in flight in subagent `sa-0-f92e07ce`. Site must then show the
-      new language groups: Rust · jxl-oxide, Java · jxlatte, C · j40, C++ · fast_lossless
+      `~/Projects/.reference/fast_lossless/fast_lossless`, 2,229,088 B). Harness merged at
+      `c5b3e3c` (branch commit `ad0fc8b`): `--jxl-oxide`, `--jxlatte`, `--j40`,
+      `--fast-lossless`, `--java`, six-decoder decode rows, fast_lossless encode row, four
+      reference size entries, site-export tools/decode/corpus/encode fields with multi-tool
+      winners and null cells for failures, `docs/BENCH.md` and `README.md` updated, plus the
+      site-export trailing-brace JSON bug fix and `--ignore-failure` handling. Measured on
+      `testdata/gradient_lossless.jxl`: 6 decode rows (jxl-oxide 2.10 ms, jxlatte 106.49 ms,
+      j40 0.94 ms at threads 1); on `flowers-lossless.png`: fast_lossless 11.28 ms / 542,763 B
+      vs blxl 72.85 ms / 470,913 B vs cjxl 320.70 ms / 445,655 B
+- [ ] Regenerate `site/bench.json` with the full site export and show the new implementations on
+      the showcase site (`Rust · jxl-oxide`, `Java · jxlatte`, `C · j40`, `C++ · fast_lossless`)
+      with their Linguist colours, updated size matrix and gate counts (514 tests)
 - [ ] Independent error and speed tests against kyza's real screenshots
-      (`~/Pictures/Screenshots`, 58 PNGs) for performance and error improvements on real-life
+      (`~/Pictures/Screenshots`, 59 PNGs) for performance and error improvements on real-life
       test data (kyza: "you running independent tests for error and speed against my screenshots
       folder? There is a really good idea. Just make sure you do not ever commit any of these
       screenshots or build tools around them. This would purely be for performance and error
