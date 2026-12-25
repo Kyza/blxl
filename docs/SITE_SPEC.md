@@ -366,7 +366,8 @@ provenance → limits → footer.
 A visible `.preview-gauge` panel (`#preview-gauge`) sits inside the preview card directly
 under `.preview-frame` / the revealer. It is rendered in `previewCard()` whenever a result
 exists and in `loadingCard()` while a job is in flight (with `measuring…` placeholders and
-class `preview-gauge-loading`). It always shows:
+class `preview-gauge-loading`, plus the note `live gauge · Blood wasm runs in the browser.`).
+It always shows:
 
 1. **Conversion quality** (`#gauge-quality`, `conversion quality`):
    - Encode (PNG/JPEG/WebP upload): the worker returns the exact source RGBA pixels it

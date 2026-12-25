@@ -2129,7 +2129,7 @@ function loadingCard() {
         span({ class: 'gauge-label' }, 'live speed'),
         span({ class: 'gauge-value muted' }, 'measuring wasm codec…'),
       ),
-      div({ class: 'gauge-note' }, 'live gauge · Blood wasm runs in the browser; C++/Rust numbers come from bench.json.'),
+      div({ class: 'gauge-note' }, 'live gauge · Blood wasm runs in the browser.'),
     ),
   )
 }
