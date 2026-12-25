@@ -510,14 +510,14 @@ reusable two-way comparison built with plain DOM + CSS (no library):
 - Recorded outcomes (`statusPanel('recorded outcomes', GATES_OUTCOMES)` — exact strings
   kept, tokens wrapped in `.tok.tok-good` / `.tok.tok-bad` / `.tok.tok-warn`):
   - `blood check → ok: check` (`ok: check` good/green)
-  - `blood test → picked=657 executed=657 passed=657 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
-    (`picked=657`, `executed=657`, `passed=657`, `failed=0` good/green; a non-zero
-    `failed=` is bad/red). Full output: `ok listed=0 picked=657 executed=657 passed=657
+  - `blood test → picked=661 executed=661 passed=661 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
+    (`picked=661`, `executed=661`, `passed=661`, `failed=0` good/green; a non-zero
+    `failed=` is bad/red). Full output: `ok listed=0 picked=661 executed=661 passed=661
     failed=0 skipped=0 refused=0`.
-  - `bandage → no findings in 174 files · 1.9% duplicated, 54 suppressed` (good/green) —
-    current full output: `no findings in 174 files` / `1.9% duplicated, 54 suppressed`;
-  - `bandage complexity → no findings in 174 files · 8 suppressed` (good/green) — current
-    full output: `no findings in 174 files` / `8 suppressed`
+  - `bandage → no findings in 175 files · 1.9% duplicated, 55 suppressed` (good/green) —
+    current full output: `no findings in 175 files` / `1.9% duplicated, 55 suppressed`;
+  - `bandage complexity → no findings in 175 files · 8 suppressed` (good/green) — current
+    full output: `no findings in 175 files` / `8 suppressed`
   - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings`
     (good/green)
 - Code panel with the `jxl_wasm/main.blood (blxl_decode)` snippet (unchanged ABI).
@@ -778,6 +778,7 @@ credit and per-suite LICENSE links. If unavailable the page shows `corpus unavai
 - Facts:
   - `lossless modular · 1–16 bit · 1/2/3/4 channels · multi-group`
   - `VarDCT lossy: cjxl -d > 0 · distance, --effort (quant field, CfL, AQ), --resampling/--already_downsampled, --epf, --gaborish, --faster_decoding, --intensity_target, --container; -d 0 stays lossless modular`
+  - `progressive: --progressive (-p) · --progressive_ac (3 passes, 4/2 downsampling) · --qprogressive_ac (2 passes, shift 1, downsampling 2) · --progressive_dc (VarDCT LF frames 1/2) · --group_order/--center_x/--center_y (center-first TOC)`
   - `VarDCT alpha: modular extra channel · Gray and Gray+alpha stay Gray; --strip_alpha on both paths (native cjxl; wasm converter still rejects RGBA VarDCT)`
   - `ANS entropy · MA-tree contexts · 14 predictors · RCT · palette · squeeze`
   - `ISOBMFF container · --container=0|1`
@@ -838,7 +839,7 @@ credit and per-suite LICENSE links. If unavailable the page shows `corpus unavai
 
 Statuses are rendered as badges in every option row and in the suite header counts.
 
-**cjxl (61):** 17 supported, 5 partial, 39 ignored, 0 rejected.
+**cjxl (61):** 24 supported, 5 partial, 32 ignored, 0 rejected.
 - supported: `-V/--version`, `--quiet`, `-v/--verbose`, `-h/--help`, `--container=0|1`,
   `--disable_output`, `--num_threads` (honored: caps encode workers; `-1` default, `0` = 1
   worker/no multithreading, `N` = min(N, pool width); the encode status line prints the
@@ -863,19 +864,29 @@ Statuses are rendered as badges in every option row and in the suite header coun
   requires `--resampling >= 0`; wasm converter ignores), `--epf` (native cjxl VarDCT: `-1`
   derives from distance, `0..3` explicit EPF iterations; wasm converter ignores),
   `--gaborish` (native cjxl VarDCT: `-1` libjxl default, `0` off, `1` on (inverse gaborish
-  in XYB); wasm converter ignores).
+  in XYB); wasm converter ignores), `-p/--progressive` (native cjxl: implies
+  `--progressive_ac`, `--progressive_dc=1` and `--group_order=1` when unset; wasm converter
+  ignores), `--progressive_ac` (native cjxl: 3 AC passes (2x2, 3x3, full; shift 0;
+  downsampling 4, 2) for VarDCT and modular; wasm converter ignores), `--qprogressive_ac`
+  (native cjxl: 2 AC passes (shift 1 then 0; downsampling 2) for VarDCT and modular; wasm
+  converter ignores), `--progressive_dc` (native cjxl VarDCT: `1` = one modular LF frame at
+  `lf_level` 1, `2` = two modular LF frames at `lf_level` 2 then 1; ignored for modular per
+  libjxl; `>2` or with resampling rejected; wasm converter ignores), `--group_order` (native
+  cjxl: `1` = center-first TOC group permutation, `0` = scanline order; wasm converter
+  ignores), `--center_x` / `--center_y` (native cjxl: center for center-first group
+  ordering; require `--group_order=1`; `-1` = image center; wasm converter ignores).
 - partial: `-d/--distance` (0 = lossless modular; >0 VarDCT lossy; the wasm converter
   follows the same rule: empty args/default distance 1.0 -> VarDCT), `-q/--quality` (mapped
   to distance; 100 = lossless), `-m/--modular` (1 = force modular lossless; 0 = encoder
   chooses), `-x/--dec-hints` (`-x key=value` supports `color_space`, `icc_pathname`,
   `exif`, `xmp`, `jumbf`, `strip`), `--allow_expert_options` (allows effort 11).
 - ignored (parsed and validated, no encoder effect): `-a/--alpha_distance`,
-  `-p/--progressive`, `--group_order`, `--compress_boxes`, `--brotli_effort`,
-  `-j/--lossless_jpeg` (JPEG input is decoded/re-encoded as modular pixels; lossless JPEG
-  transcode/reconstruction is not implemented), `--photon_noise_iso`,
+  `--compress_boxes`, `--brotli_effort`,
+  `-j/--lossless_jpeg` (parsed/validated only: JPEG input is decoded/re-encoded as modular
+  pixels; encoder-side lossless JPEG transcode/reconstruction is not implemented),
+  `--photon_noise_iso`,
   `--buffering`, `--jpeg_reconstruction_lfs`, `--allow_jpeg_reconstruction`,
-  `--keep_invisible`, `--center_x`, `--center_y`, `--progressive_ac`, `--qprogressive_ac`,
-  `--progressive_dc`, `--ec_resampling`, `--upsampling_mode`,
+  `--keep_invisible`, `--ec_resampling`, `--upsampling_mode`,
   `--override_bitdepth`, `--noise`, `--jpeg_reconstruction_cfl`, `--num_reps`,
   `--streaming_input`, `--streaming_output`, `--output_mode`, `--dots`, `--patches`,
   `--frame_indexing`, plus the 11 level-4 modular/experimental options
@@ -1001,9 +1012,11 @@ grayscale inputs are written as valid 3-component RGB JPEGs (the libjxl referenc
 
 - `encoder`: `VarDCT lossy uses the libjxl-tiny-derived encoder; native cjxl supports
   VarDCT alpha (modular extra channel), Gray/Gray+alpha, resampling, EPF/gaborish/
-  faster_decoding, intensity_target and CfL/AQ. No JPEG/GIF metadata passthrough; APNG/GIF
+  faster_decoding, intensity_target, CfL/AQ, progressive AC/DC (--progressive,
+  --progressive_ac, --qprogressive_ac, --progressive_dc) and center-first group order
+  (--group_order/--center_x/--center_y). No JPEG/GIF metadata passthrough; APNG/GIF
   input uses the first frame only; JPEG input is a pixel re-encode, not lossless transcode.
-  G20 remaining: frame settings, upsampling mode, progressive/group order, output streaming,
+  G20 remaining: frame settings, upsampling mode, output streaming,
   debug/stats, JPEG transcode. The wasm converter still rejects RGBA VarDCT and ignores
   native-only cjxl options.`
 - `decoder`: `120/120 corpus within 6.1e-5 (max 5.9773e-05). CMS converts matrix/TRC ICC
@@ -1017,12 +1030,13 @@ grayscale inputs are written as valid 3-component RGB JPEGs (the libjxl referenc
   --allow_partial_files are wired in djxl (--allow_partial_files native only);
   --reconstruct_jpeg/-J is supported in native djxl (wasm converter ignores). cjxl honors
   --codestream_level, --premultiply, --strip_alpha, --intensity_target, --resampling,
-  --already_downsampled, --epf, --gaborish, --faster_decoding and --effort (native; the
-  wasm converter only applies --distance/--quality, --effort, --container, --modular and
-  --num_threads). --downsampling is wired in native djxl (libjxl progressive-pass hint, full
-  output dimensions; ds8 DC pause) and mapped to downsampling_shift in the wasm converter.
-  Ignored flags: see option suites; all 11 cjxl -vvvv modular flags are parsed and validated
-  with no effect.`
+  --already_downsampled, --epf, --gaborish, --faster_decoding, --effort, --progressive/-p,
+  --progressive_ac, --qprogressive_ac, --progressive_dc, --group_order, --center_x and
+  --center_y (native; the wasm converter only applies --distance/--quality, --effort,
+  --container, --modular and --num_threads). --downsampling is wired in native djxl (libjxl
+  progressive-pass hint, full output dimensions; ds8 DC pause) and mapped to
+  downsampling_shift in the wasm converter. Ignored flags: see option suites; all 11 cjxl
+  -vvvv modular flags are parsed and validated with no effect.`
 - `performance`: `Two decode passes closed the post-parity gap: scratch reuse,
   straight-line 8/16/32-point IDCT kernels, f32 approx reciprocal correction and vector
   dequant fast path, then eight-column f32x8 IDCT for 64/128/256 blocks, vectorized
@@ -1035,7 +1049,7 @@ grayscale inputs are written as valid 3-component RGB JPEGs (the libjxl referenc
 - `site`: `no size cap; bounded by browser memory.`
 - Roadmap: `jxltran --brob=compress (Blood brotli has no encoder).`;
   `CMYK/LUT ICC profiles · remaining G20 encoder items (frame settings, upsampling mode,
-  progressive/group order, output streaming, debug/stats) · encoder-side JPEG transcode.`
+  output streaming, debug/stats) · encoder-side JPEG transcode.`
 
 ### 6.4 Footer
 
@@ -1324,16 +1338,17 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 - `every cjxl and djxl help option is present in the site option data`: the option
   completeness contract in Section 5.1 (50 cjxl + 28 djxl captured lines; 89 records).
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
-  absence of the old benchmark numbers in `site.js`, current gates (`picked=657`, `no
-  findings in 174 files`, `1.9% duplicated, 54 suppressed`, `bandage complexity → no findings
-  in 174 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
+  absence of the old benchmark numbers in `site.js`, current gates (`picked=661`, `no
+  findings in 175 files`, `1.9% duplicated, 55 suppressed`, `bandage complexity → no findings
+  in 175 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
   cjxl_tiny`), `--num_threads is honored by djxl and cjxl`, and sa-4 features. It also
   asserts the upfront `blockedBand()` (`blocked`/`BLOCKED ON BLOOD`, mounted between
   `hero()` and `converterBand()`, title `Blocked on Blood (0.0.23)`, the brotli, target-arch
   and pkg/image facts, both Blood issue URLs, the matching `LIMITATIONS` entry and the new
   `ROADMAP` items), the current hero badges/caveat, both `within 6.1e-5` tiles as `120 / 120`, the
   VarDCT encoder facts/callout (`modular + VarDCT`, `libjxl-tiny-derived`, native cjxl alpha
-  and Gray/Gray+alpha, wasm converter still rejects RGBA VarDCT), the new encoder facts
+  and Gray/Gray+alpha, wasm converter still rejects RGBA VarDCT, progressive AC/DC and
+  center-first group order), the new encoder facts
   (input formats, `ICC / Exif / XMP / JUMBF (CLI and library API)`, `-x color_space /
   icc_pathname / exif / xmp / jumbf / strip`, `EncodeOptions` G20 options), the new
   limitations/roadmap strings, the decoder gap list, encoder/decoder limits, the
@@ -1347,14 +1362,17 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   `--norender_spotcolors`, `--no_coalescing`, ICC notes, `--color_space`/`--display_nits`/
   `--allow_partial_files` supported, `--downsampling` supported, `--codestream_level`/
   `--premultiply` supported, `--effort`/`--strip_alpha`/`--intensity_target`/`--resampling`/
-  `--already_downsampled`/`--epf`/`--gaborish`/`--faster_decoding` supported, `-j`/
+  `--already_downsampled`/`--epf`/`--gaborish`/`--faster_decoding` supported,
+  `--progressive`/`--progressive_ac`/`--qprogressive_ac`/`--progressive_dc`/
+  `--group_order`/`--center_x`/`--center_y` supported, `--lossless_jpeg` ignored
+  (parsed/validated only), `-j`/
   `--pixels_to_jpeg` and `-q`/`--jpeg_quality` supported, `-J`/`--reconstruct_jpeg`
   supported, `--use_sjpeg` partial, `--output_format` note `png/apng, jpg/jpeg (lossless jbrd
   reconstruction when present), ...; exr rejected`, no `parsed; JPEG output unsupported` /
-  `parsed; JPEG reconstruction not implemented` notes, and status totals 41 supported / 9
-  partial / 39 ignored). It also asserts `statusEncoded` returns `encoded ${width} × ${height}`
+  `parsed; JPEG reconstruction not implemented` notes, and status totals 48 supported / 9
+  partial / 32 ignored). It also asserts `statusEncoded` returns `encoded ${width} × ${height}`
   (no `lossless` suffix) and rejects the superseded gate counts (including `picked=630`,
-  `picked=649`, `22 supported`, `6 partial`, `picked=627`, `no findings in 168 files`, `no
+  `picked=649`, `picked=657`, `22 supported`, `6 partial`, `picked=627`, `no findings in 168 files`, `no
   findings in 170 files`, `1.5% duplicated, 37 suppressed`, `2.0% duplicated`, `0.8%
   duplicated, 29 suppressed`), stale wasm-lossless caveats, rejected level-4 notes, old ICC
   notes, old partial/streaming gap text, the superseded `post-parity performance regression`
@@ -1395,8 +1413,8 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 
 - Initial load: `index.html` + `style.css` + `site.js` + `vendor/van-1.5.2.js`, then the
   two runtime data fetches `bench.json` and `corpus.json`. Measured: `index.html` 561 B,
-  `style.css` 43,784 B, `site.js` 159,953 B, `van-1.5.2.js` 4,864 B → 209,162 B
-  (~204.3 KiB) of code; `bench.json` 117,770 B (corpus.json 268 B when `testdata/corpus`
+  `style.css` 43,784 B, `site.js` 161,245 B, `van-1.5.2.js` 4,864 B → 209,893 B
+  (~205.0 KiB) of code; `bench.json` 117,770 B (corpus.json 268 B when `testdata/corpus`
   is absent, 31,331 B with the full corpus) fetched at mount. `codec.wasm` is fetched only
   inside the worker on first conversion.
 - `codec.wasm` is ~2.29 MB (2,405,735 B), lazy-loaded in the worker only; no codec call on
@@ -1411,11 +1429,11 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 ### Build/artifacts
 
 - A1. `blood check` → `ok: check`.
-- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=657
-  executed=657 passed=657 failed=0 skipped=0 refused=0` (includes the
+- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=661
+  executed=661 passed=661 failed=0 skipped=0 refused=0` (includes the
   site/bench tests and the merged VarDCT/parity/CMS/G18/G4/G19/G20/JPEG-output/JPEG-reconstruction tests).
-- A3. `bandage` → `no findings in 174 files` / `1.9% duplicated, 54 suppressed`;
-  `bandage complexity` → `no findings in 174 files` / `8 suppressed`;
+- A3. `bandage` → `no findings in 175 files` / `1.9% duplicated, 55 suppressed`;
+  `bandage complexity` → `no findings in 175 files` / `8 suppressed`;
   `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` →
   `ok: 0 lint findings`.
 - A4. `blood run site.main -- --codec ./bin/codec.wasm --out site/dist` creates the files
@@ -1494,8 +1512,8 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   dragenter puts `dragging` on the whole card with the accent border and dragleave removes
   it.
 - B15. Colour coding in the DOM: recorded-outcomes tokens `.tok-good` for `ok: check`,
-  `picked=657`, `executed=657`, `passed=657`, `failed=0`, `no findings in 174 files`,
-  `1.9% duplicated, 54 suppressed`, `bandage complexity → no findings in 174 files · 8
+  `picked=661`, `executed=661`, `passed=661`, `failed=0`, `no findings in 175 files`,
+  `1.9% duplicated, 55 suppressed`, `bandage complexity → no findings in 175 files · 8
   suppressed`, `ok: 0 lint findings`;
   `.tok-bad` for `conformance=fail` and `10 failed`; `.tok-warn`
   for `4 skipped`; conformance pills 10 PASS / 10 FAIL / 4 SKIP with 17 `.conf-over` and
