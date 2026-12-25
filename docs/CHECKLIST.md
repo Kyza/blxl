@@ -23,11 +23,11 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-image compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-25, trunk `1879fbd`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events + two decode performance passes + G12 downsampling + Exif orientation reset + fresh bench export + final site copy merged, all gates green):
+Last measured state (2026-12-25, trunk `31bc1ff`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + fresh bench export + site copy sync, all gates green):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=649 executed=649 passed=649 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 174 files` (`2.0% duplicated, 54 suppressed`); `bandage complexity` → `no findings in 174 files` (`8 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=657 executed=657 passed=657 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 174 files` (`1.9% duplicated, 54 suppressed`); `bandage complexity` → `no findings in 174 files` (`8 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - Blood toolchain: `workspace.blood` pins `toolchain: "0.0.23"`, CI (`.github/workflows/site.yml`)
   installs Blood 0.0.23, and `package.lock` pins `brotli`, `image` and `verify` at `v0.0.23`.
@@ -251,10 +251,19 @@ than `jxl_cli`'s.
       (`maxdiff 0.0`); `-d 0` stays Modular and `cjxl_tiny` output is unchanged. VarDCT alpha
       is rejected with a clear error (`VarDCT encoding does not support alpha channels; use
       --modular=1 or -d 0 to encode with modular lossless instead.`).
-- [ ] `cjxl` option semantics (`-e`, `--progressive_*`, `--resampling`, `--lossless_jpeg`,
-      `--modular`, `--effort`, …) — `-d` and `--effort` are now honored for VarDCT encoding;
-      `--progressive_*`, `--resampling`, `--lossless_jpeg` still parsed and ignored, except `--num_threads` which is honored
-      (merged at `ad65865`, commit `76e454e`): status line prints `jxl.reported_threads` and the
+- [ ] `cjxl` option semantics (`-e`, `--progressive_*`, `--group_order`, `--lossless_jpeg`,
+      `--modular`, `--effort`, …) — implemented: `-d`/`--quality`, `--modular`, `--effort`
+      (quant field, CfL at >=5, AQ at >=7, gaborish/EPF defaults), `--strip_alpha`,
+      `--intensity_target`, `--resampling`, `--already_downsampled`, `--epf`, `--gaborish`,
+      `--faster_decoding`, VarDCT alpha and Gray/Gray+alpha (merged at `dd88045`, commit
+      `4624330` / `sa-1-6deb7bfe`, with tests in `blxl/cli_tests.blood`,
+      `cli/parser_tests.blood` and `jxl/encode/encode_tests.blood`). Still parsed and ignored:
+      `--progressive*`, `--group_order`/`--center_x`/`--center_y`, `--lossless_jpeg`,
+      `--ec_resampling`, `--upsampling_mode`, `--photon_noise_iso`/`--noise`/`--dots`/
+      `--patches`, `--compress_boxes`/`--brotli_effort`, `--buffering`/`--output_mode`/
+      `--streaming_input`/`--streaming_output`, `--keep_invisible`, `--jpeg_reconstruction_*`/
+      `--allow_jpeg_reconstruction`, `--alpha_distance`, and the modular/experimental options.
+      `--num_threads` is honored (merged at `ad65865`, commit `76e454e`): status line prints `jxl.reported_threads` and the
       encode runs inside scoped `jxl.LimitedTasks` when `num_threads >= 0` (`-1` default, `0` = 1
       worker, `N` = min(N, pool)). Parent verification on `ad65865`: `flowers-lossless.png`
       prints `24 threads.` default, `1 threads.` for 1, `0 threads.` for 0, `4 threads.` for 4
@@ -446,6 +455,18 @@ than `jxl_cli`'s.
       `picked=638`, `no findings in 170 files`, `1.5% duplicated, 37 suppressed`,
       `bandage complexity ... 7 suppressed`; djxl 23/5/0, cjxl 9/6/46; hero wins corpus blxl 47
       / jxl_cli 137, featured blxl 4 / jxl_cli 16; size totals 14,265,007 B / 7.64x.
+- [x] Showcase site copy sync for trunk `31bc1ff`: gate counts updated to `picked=657
+      executed=657 passed=657 failed=0`, `bandage → no findings in 174 files · 1.9% duplicated,
+      54 suppressed`, `bandage complexity → no findings in 174 files · 8 suppressed`; djxl
+      `-J/--reconstruct_jpeg` and `.jpg`/`--output_format=jpg` lossless `jbrd` reconstruction
+      marked supported; cjxl option records updated for `--resampling`,
+      `--already_downsampled`, `--epf`, `--gaborish`, `--faster_decoding`,
+      `--intensity_target`, `--strip_alpha` and `--effort` (CfL/AQ); VarDCT alpha, Gray and
+      Gray+alpha copy; streaming `BOX`/`BOX_COMPLETE`/`FRAME_PROGRESSION`/
+      `JPEG_RECONSTRUCTION` events and `decode_codestream_f32_with_callback`. Option totals:
+      cjxl 17 supported / 5 partial / 39 ignored, djxl 24 supported / 4 partial / 0 ignored
+      (41/9/39 overall). Site regenerated to a scratch directory and `site/site_tests.blood`
+      passes.
 - [x] G4 partial progressive decode + G19 incremental streaming decoder API — merged at
       `544bc6f` (branch `e8a1e9f` / `sa-2-23f529d2`). `DecodeOptions.allow_partial_files:
       bool = false`; `read_frame_sections_impl(..., allow_partial)` tolerates missing TOC
@@ -486,8 +507,11 @@ than `jxl_cli`'s.
       and `decode_codestream16_with_options` (same rounding/dithering as the CLI 16-bit writer),
       `decode_codestream_frames_f32` (one image per visible frame), and `File.has_box`.
       Targeted tests: `blood test jxl/api/decoder_tests.blood jxl_wasm/main_tests.blood` →
-      `picked=46 executed=46 passed=46 failed=0`. Remaining G18 surface: image-out callbacks;
-      the JXL_DEC event subset is now implemented by G19 below.
+      `picked=46 executed=46 passed=46 failed=0`. Remaining G18 surface: output-buffer statuses
+      (`JXL_DEC_NEED_*_OUT_BUFFER`, `JXL_DEC_BOX_NEED_MORE_OUTPUT`,
+      `JXL_DEC_JPEG_NEED_MORE_OUTPUT`) are not emitted; image-out callbacks are provided by
+      `decode_codestream_f32_with_callback` and the JXL_DEC event subset is now implemented
+      by G19 and Library API parity below.
 - [x] Encoder library options (G20 partial) — merged at `8afdde8` (branch `c076c88` /
       `sa-0-2400ca9a`): `EncodeOptions` gains `frame_name: Vec<u8>`, `extra_channel_name:
       Vec<u8>`, `alpha_associated: bool`, `codestream_level: i64`; public `write_bytes` mirrors
@@ -502,15 +526,30 @@ than `jxl_cli`'s.
       rc 1; `--premultiply=2` → `premultiply must be one of: -1, 0, 1.` / `EncodeImageJXL() failed.`
       rc 1. Frame name and extra-channel name are library-only (libjxl `cjxl` has no flags either)
       and are covered by tests; a temporary tool encoding `frame_name=b"hello"` produced
-      `"name": "hello"` in reference `djxl --metadata_out` JSON. Remaining G20 surface: frame
-      settings object, upsampling mode, progressive/group order, resampling, output streaming,
-      debug/stats, JPEG transcode.
-- [ ] Library API parity — implemented: decoder options (downsampling, colour profile,
-      keep orientation, 16-bit output, per-frame output), incremental/streaming decoder API,
-      encoder options (frame name, extra-channel name, alpha association, codestream level) and
-      VarDCT encode, lossless JPEG reconstruction from `jbrd`, streaming box/progression/JPEG
-      reconstruction events. Remaining: image-out callbacks, full JXL_DEC event parity, remaining
-      G20 encoder options
+      `"name": "hello"` in reference `djxl --metadata_out` JSON. VarDCT library options added
+      in `dd88045` (commit `4624330` / `sa-1-6deb7bfe`): `VardctOptions` gains `epf`,
+      `gaborish`, `faster_decoding`, `resampling`, `already_downsampled`, `alpha`,
+      `alpha_associated` and `intensity_target`. Remaining G20 surface: frame settings object,
+      upsampling mode, progressive/group order, output streaming, debug/stats, JPEG transcode.
+- [x] Library API parity — decoder options (downsampling, colour profile, keep
+      orientation, 16-bit output, per-frame output), incremental/streaming decoder API
+      (`Decoder` events `EVENT_BASIC_INFO`, `EVENT_COLOR_ENCODING`, `EVENT_PREVIEW_IMAGE`,
+      `EVENT_JPEG_RECONSTRUCTION`, `EVENT_FRAME`, `EVENT_FULL_IMAGE`, `EVENT_BOX`,
+      `EVENT_BOX_COMPLETE`, `EVENT_FRAME_PROGRESSION`; box getters `get_box_type`,
+      `get_box_type_name`, `get_box_size_raw`, `get_box_size_contents`, `get_box_content`;
+      `get_jpeg_reconstruction()`), `decode_codestream_f32_with_callback` (image-out row
+      callback), encoder options (frame name, extra-channel name, alpha association,
+      codestream level), VarDCT encode, and lossless JPEG reconstruction from `jbrd` are
+      implemented. Box/progression events, box getters and the decode callback were merged at
+      `1879fbd` (commit `53e4317` / `sa-2-69d19195`); tests are in
+      `jxl/api/decoder_tests.blood` ("streaming decoder emits BOX/BOX_COMPLETE events and box
+      getters", "streaming decoder box events follow the subscription mask", "streaming flush
+      emits FRAME_PROGRESSION when subscribed", "streaming partial decode emits
+      FRAME_PROGRESSION before FULL_IMAGE", "decode callback delivers every row matching
+      decode_codestream_f32", "decode callback applies decode options"). Remaining encoder
+      G20 options are tracked in the G20 item above; output-buffer statuses
+      (`JXL_DEC_NEED_*_OUT_BUFFER`, `JXL_DEC_BOX_NEED_MORE_OUTPUT`,
+      `JXL_DEC_JPEG_NEED_MORE_OUTPUT`) are not emitted.
 
 ## Showcase site + wasm converter
 
@@ -530,12 +569,12 @@ than `jxl_cli`'s.
       revealer works (drag 50→75%, keyboard Home/Right/End → 0/1/100), zero console
       errors/warnings, zero horizontal overflow at 1280x900, 900x1200 and 420x900, no idle
       repaint loop (0 DOM mutations in 1 s), codec.wasm not loaded on initial page load
-- [ ] Enable GitHub Pages and publish `gh-pages` (deferred by kyza; needs repo admin) —
-      checked 2026-12-25: `https://kyza.github.io/blxl/` returns 404; `gh repo view Kyza/blxl`
-      reports `isPrivate: true`; `gh api repos/Kyza/blxl` reports `has_pages: false`; site
-      workflow run `51777672031` has `build` success but `deploy` skipped (the workflow's deploy
-      job requires `github.event.repository.private == false`). Making the repo public or
-      enabling Pages needs kyza's explicit decision.
+- [x] Enable GitHub Pages and publish `gh-pages` — repo is public and Pages is live at
+      `https://kyza.github.io/blxl/` (verified 2026-12-25: `gh api repos/Kyza/blxl` reports
+      `"private":false`, `"has_pages":true`, `"homepage":"https://kyza.github.io/blxl/"`;
+      the site returns HTTP 200; recent `site.yml` workflow runs on `trunk` completed with
+      conclusion `success`, including the deploy job now that
+      `github.event.repository.private == false`).
 - [x] Full `cjxl` option suite on the site: every option in `docs/reference/cjxl-help.txt` (50
       captured options) plus the 11 `-v -v -v -v` modular options (`CJXL_HELP_4`) = 61 option
       records, grouped like the help text, each with syntax, help description, implementation
@@ -738,10 +777,18 @@ than `jxl_cli`'s.
       `default encode matches -d 1: true`, RGBA `-d 1` → status 3 with exact error, RGBA
       `-d 0` → 126 B, spot default/norender both `600 400 6`, `spot pixel buffers differ
       count: 609653`.
-- [ ] Follow-ups from the VarDCT encoder: alpha input is rejected on VarDCT (use `-d 0` or
-      `--modular=1`); `--effort` only varies quant field and EPF iterations (adaptive quant,
-      CfL, AC strategy search and resampling are not implemented); grayscale input is expanded
-      to RGB output rather than written as Gray-color-space XYB.
+- [x] Follow-ups from the VarDCT encoder — merged at `dd88045` (commit `4624330` /
+      `sa-1-6deb7bfe`): VarDCT accepts alpha as a modular extra channel (with
+      `--premultiply`), Gray and Gray+alpha input stay Gray colour space, `--resampling`/
+      `--already_downsampled` downsample and signal upsampling on both VarDCT and modular
+      paths, `--epf`/`--gaborish`/`--faster_decoding` override the loop filter,
+      `--intensity_target` writes tone-mapping metadata and scales the opsin matrix, and
+      `--effort` maps to quant field, CfL (>=5), AQ (>=7) and gaborish/EPF defaults. Tests:
+      `blxl/cli_tests.blood` ("cjxl_run encodes alpha on the VarDCT path and honors
+      --strip_alpha", "cjxl_run honors VarDCT loop filter, resampling, effort and
+      intensity_target"), `jxl/encode/encode_tests.blood` and `cli/parser_tests.blood`.
+      Remaining: AC strategy search is still DCT8-only; the wasm showcase converter still
+      rejects RGBA VarDCT and ignores native-only cjxl options.
 - [x] Middle parity bundles merged at `7499774` (djxl output/decoder metadata, branch
       `71193c3` / `sa-0-33cdd69d`) and `eb69ae3` (cjxl options/inputs/metadata, branch
       `f387dcd` / `sa-1-8f73a64b`); post-merge test/bandage cleanup merged at `12eda77`
