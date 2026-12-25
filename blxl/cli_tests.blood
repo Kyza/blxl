@@ -2038,3 +2038,140 @@ test "djxl_run --downsampling limits progressive passes without rescaling" {
         assert bytes_differ(pds2, pds8)
     }
 }
+
+// ── cjxl progressive / group_order options ───────────────────────────────────────────────────
+
+priv fn cjxl_all_frame_headers(data: [u8]) -> Vec<jxl.FrameHeader> fails { jxl.Error } {
+    let file: jxl.File = jxl.parse_jxl_file(data)?
+    let br: jxl.BitReader = jxl.BitReader.new(file.codestream.view_of())
+    let header: jxl.FileHeader = jxl.read_file_header(mut br)?
+    let ctx: jxl.FrameHeaderContext = jxl.frame_header_context(header, false)
+    let out: Vec<jxl.FrameHeader> = Vec.new()
+    while true {
+        let fh: jxl.FrameHeader = jxl.read_frame_header(mut br, ctx)?
+        out.push(fh.clone())
+        if fh.is_last { break }
+        let toc: jxl.Toc = jxl.read_toc(mut br, fh.num_toc_entries())?
+        let total: u64 = 0
+        for e in toc.entries { total += e.to_u64() }
+        br.skip_bits(total * 8)?
+    }
+    out
+}
+
+priv fn cjxl_first_toc(data: [u8]) -> jxl.Toc fails { jxl.Error } {
+    let file: jxl.File = jxl.parse_jxl_file(data)?
+    let br: jxl.BitReader = jxl.BitReader.new(file.codestream.view_of())
+    let header: jxl.FileHeader = jxl.read_file_header(mut br)?
+    let ctx: jxl.FrameHeaderContext = jxl.frame_header_context(header, false)
+    let fh: jxl.FrameHeader = jxl.read_frame_header(mut br, ctx)?
+    jxl.read_toc(mut br, fh.num_toc_entries())?
+}
+
+priv fn cjxl_img_max_diff(a: jxl.DecodedImageF32, b: jxl.DecodedImageF32) -> f32 {
+    if a.data.len() != b.data.len() { return 1e9 }
+    let m: f32 = 0.0
+    for i in 0..a.data.len() {
+        let d: f32 = (a.data[i] - b.data[i]).abs()
+        if d > m { m = d }
+    }
+    m
+}
+
+test "cjxl_run honors progressive, progressive_dc and group_order options" {
+    let ppm: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient.ppm")? }
+    let big: std.bytes.Bytes = std.bytes.Bytes.new()
+    big.push_str("P6\n1100 260\n255\n")
+    for i in 0..(1100u64 * 260 * 3) {
+        big.push_byte(((i * 7 + i / 13) % 256).to_u8())
+    }
+    let big_ppm: Vec<u8> = big.into_vec()
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Fs.write("/in.ppm", ppm) ?? ()
+        std.sys.Fs.write("/big.ppm", big_ppm) ?? ()
+        // Modular lossless progressive AC passes: output changes, pixels stay lossless.
+        assert cjxl_run(["/in.ppm", "/m0.jxl", "-d", "0", "--quiet"]) == 0
+        let m0: Vec<u8> = std.sys.Fs.read("/m0.jxl") ?? Vec.new()
+        let m0_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(m0.view_of())?
+        assert cjxl_run(["/in.ppm", "/mpa.jxl", "-d", "0", "--progressive_ac", "--quiet"]) == 0
+        let mpa: Vec<u8> = std.sys.Fs.read("/mpa.jxl") ?? Vec.new()
+        assert cjxl_frame_header_of(mpa.view_of())?.passes.num_passes == 3
+        assert bytes_differ(m0, mpa)
+        let mpa_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(mpa.view_of())?
+        assert cjxl_img_max_diff(m0_img, mpa_img) == 0.0
+        assert cjxl_run(["/in.ppm", "/mqpa.jxl", "-d", "0", "--qprogressive_ac", "--quiet"]) == 0
+        let mqpa: Vec<u8> = std.sys.Fs.read("/mqpa.jxl") ?? Vec.new()
+        assert cjxl_frame_header_of(mqpa.view_of())?.passes.num_passes == 2
+        let mqpa_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(mqpa.view_of())?
+        assert cjxl_img_max_diff(m0_img, mqpa_img) == 0.0
+        // Modular progressive_dc is ignored by libjxl (flags only set for VarDCT).
+        assert cjxl_run(["/in.ppm", "/mdc.jxl", "-d", "0", "--progressive_dc=1", "--quiet"]) == 0
+        let mdc: Vec<u8> = std.sys.Fs.read("/mdc.jxl") ?? Vec.new()
+        assert !bytes_differ(m0, mdc)
+        // Modular group_order permutes the TOC for multi-group images and decodes identically.
+        assert cjxl_run(["/big.ppm", "/big0.jxl", "-d", "0", "--quiet"]) == 0
+        let big0: Vec<u8> = std.sys.Fs.read("/big0.jxl") ?? Vec.new()
+        assert cjxl_run(["/big.ppm", "/biggo.jxl", "-d", "0", "--group_order=1", "--quiet"]) == 0
+        let biggo: Vec<u8> = std.sys.Fs.read("/biggo.jxl") ?? Vec.new()
+        assert !cjxl_first_toc(big0.view_of())?.permuted
+        assert cjxl_first_toc(biggo.view_of())?.permuted
+        assert bytes_differ(big0, biggo)
+        let big0_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(big0.view_of())?
+        let biggo_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(biggo.view_of())?
+        assert cjxl_img_max_diff(big0_img, biggo_img) == 0.0
+        // VarDCT progressive AC passes and group_order: identical decoded pixels.
+        assert cjxl_run(["/in.ppm", "/v0.jxl", "-d", "1", "-e", "7", "--quiet"]) == 0
+        let v0: Vec<u8> = std.sys.Fs.read("/v0.jxl") ?? Vec.new()
+        let v0_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(v0.view_of())?
+        assert cjxl_run(["/in.ppm", "/vpa.jxl", "-d", "1", "-e", "7", "--progressive_ac", "--quiet"]) == 0
+        let vpa: Vec<u8> = std.sys.Fs.read("/vpa.jxl") ?? Vec.new()
+        assert cjxl_frame_header_of(vpa.view_of())?.passes.num_passes == 3
+        assert bytes_differ(v0, vpa)
+        let vpa_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(vpa.view_of())?
+        assert cjxl_img_max_diff(v0_img, vpa_img) == 0.0
+        assert cjxl_run(["/in.ppm", "/vqpa.jxl", "-d", "1", "-e", "7", "--qprogressive_ac", "--quiet"]) == 0
+        let vqpa: Vec<u8> = std.sys.Fs.read("/vqpa.jxl") ?? Vec.new()
+        assert cjxl_frame_header_of(vqpa.view_of())?.passes.num_passes == 2
+        let vqpa_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(vqpa.view_of())?
+        assert cjxl_img_max_diff(v0_img, vqpa_img) == 0.0
+        assert cjxl_run(["/big.ppm", "/vb0.jxl", "-d", "1", "-e", "7", "--quiet"]) == 0
+        let vb0: Vec<u8> = std.sys.Fs.read("/vb0.jxl") ?? Vec.new()
+        assert cjxl_run(["/big.ppm", "/vbgo.jxl", "-d", "1", "-e", "7", "--group_order=1", "--quiet"]) == 0
+        let vbgo: Vec<u8> = std.sys.Fs.read("/vbgo.jxl") ?? Vec.new()
+        assert !cjxl_first_toc(vb0.view_of())?.permuted
+        assert cjxl_first_toc(vbgo.view_of())?.permuted
+        assert bytes_differ(vb0, vbgo)
+        let vb0_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(vb0.view_of())?
+        let vbgo_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(vbgo.view_of())?
+        assert cjxl_img_max_diff(vb0_img, vbgo_img) == 0.0
+        // VarDCT progressive DC LF frames (1 and 2); decoded output is within tolerance of
+        // the default and the two-level output decodes identically to the one-level output.
+        assert cjxl_run(["/in.ppm", "/vdc1.jxl", "-d", "1", "-e", "7", "--progressive_dc=1", "--quiet"]) == 0
+        let vdc1: Vec<u8> = std.sys.Fs.read("/vdc1.jxl") ?? Vec.new()
+        let vdc1_hdrs: Vec<jxl.FrameHeader> = cjxl_all_frame_headers(vdc1.view_of())?
+        assert vdc1_hdrs.len() == 2
+        assert vdc1_hdrs[0].frame_type is .LFFrame && vdc1_hdrs[0].lf_level == 1
+        assert vdc1_hdrs[1].has_lf_frame()
+        let vdc1_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(vdc1.view_of())?
+        assert cjxl_img_max_diff(v0_img, vdc1_img) < 0.1
+        assert cjxl_run(["/in.ppm", "/vdc2.jxl", "-d", "1", "-e", "7", "--progressive_dc=2", "--quiet"]) == 0
+        let vdc2: Vec<u8> = std.sys.Fs.read("/vdc2.jxl") ?? Vec.new()
+        let vdc2_hdrs: Vec<jxl.FrameHeader> = cjxl_all_frame_headers(vdc2.view_of())?
+        assert vdc2_hdrs.len() == 3
+        assert vdc2_hdrs[0].frame_type is .LFFrame && vdc2_hdrs[0].lf_level == 2
+        assert vdc2_hdrs[1].frame_type is .LFFrame && vdc2_hdrs[1].lf_level == 1
+        assert vdc2_hdrs[2].has_lf_frame()
+        let vdc2_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(vdc2.view_of())?
+        assert cjxl_img_max_diff(vdc1_img, vdc2_img) == 0.0
+        // -p implies progressive_ac + progressive_dc=1 + group_order=1.
+        assert cjxl_run(["/in.ppm", "/vp.jxl", "-d", "1", "-e", "7", "-p", "--quiet"]) == 0
+        let vp: Vec<u8> = std.sys.Fs.read("/vp.jxl") ?? Vec.new()
+        let vp_hdrs: Vec<jxl.FrameHeader> = cjxl_all_frame_headers(vp.view_of())?
+        assert vp_hdrs.len() == 2
+        assert vp_hdrs[0].frame_type is .LFFrame && vp_hdrs[0].lf_level == 1
+        assert vp_hdrs[1].has_lf_frame() && vp_hdrs[1].passes.num_passes == 3
+        assert bytes_differ(v0, vp)
+        let vp_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(vp.view_of())?
+        assert cjxl_img_max_diff(v0_img, vp_img) < 0.1
+    }
+}
