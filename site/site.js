@@ -49,61 +49,6 @@ const CORPUS_DIFFS = [
   { file: 'conformance_test_images/animation_spline_5.jxl', error: '7.7337e-05', samples: '29' },
 ]
 
-const BENCHMARKS = [
-  {
-    file: 'zoltan_tasi_unsplash.jxl', meta: '896×1080',
-    t1: {
-      b: '33.54 ms · 28.849 MP/s (1.00x)', d: '43.22 ms · 22.388 MP/s (0.78x)', j: '34.45 ms · 28.088 MP/s (0.97x)',
-      bms: 33.54, dms: 43.22, jms: 34.45,
-      br: '17.12 (max 17.24)', dr: '43.81 (max 43.90)', jr: '19.85 (max 19.97)',
-    },
-    tmax: {
-      b: '15.87 ms · 60.975 MP/s (1.00x)', d: '24.07 ms · 40.208 MP/s (0.66x)', j: '16.30 ms · 59.353 MP/s (0.97x)',
-      bms: 15.87, dms: 24.07, jms: 16.30,
-      br: '39.27 (max 40.10)', dr: '52.79 (max 53.35)', jr: '31.84 (max 32.25)',
-    },
-  },
-  {
-    file: 'green_queen_vardct_e3.jxl', meta: '438×589',
-    t1: {
-      b: '8.48 ms · 30.427 MP/s (1.00x)', d: '12.85 ms · 20.076 MP/s (0.66x)', j: '9.91 ms · 26.044 MP/s (0.86x)',
-      bms: 8.48, dms: 12.85, jms: 9.91,
-      br: '7.40 (max 7.68)', dr: '19.14 (max 19.27)', jr: '10.49 (max 10.62)',
-    },
-    tmax: {
-      b: '5.96 ms · 43.303 MP/s (1.00x)', d: '9.08 ms · 28.420 MP/s (0.66x)', j: '7.46 ms · 34.559 MP/s (0.80x)',
-      bms: 5.96, dms: 9.08, jms: 7.46,
-      br: '11.80 (max 12.18)', dr: '20.67 (max 21.12)', jr: '12.48 (max 12.84)',
-    },
-  },
-  {
-    file: 'gradient_lossy.jxl', meta: '64×48',
-    t1: {
-      b: '0.83 ms · 3.694 MP/s (1.00x)', d: '2.51 ms · 1.225 MP/s (0.33x)', j: '1.28 ms · 2.406 MP/s (0.65x)',
-      bms: 0.83, dms: 2.51, jms: 1.28,
-      br: '3.91 (max 4.04)', dr: '9.53 (max 9.63)', jr: '6.62 (max 6.91)',
-    },
-    tmax: {
-      b: '0.95 ms · 3.230 MP/s (1.00x)', d: '3.23 ms · 0.951 MP/s (0.29x)', j: '1.87 ms · 1.643 MP/s (0.51x)',
-      bms: 0.95, dms: 3.23, jms: 1.87,
-      br: '3.91 (max 4.00)', dr: '9.51 (max 9.71)', jr: '6.80 (max 7.00)',
-    },
-  },
-  {
-    file: 'gradient_lossless.jxl', meta: '64×48',
-    t1: {
-      b: '1.05 ms · 2.922 MP/s (1.00x)', d: '2.78 ms · 1.104 MP/s (0.38x)', j: '1.43 ms · 2.142 MP/s (0.73x)',
-      bms: 1.05, dms: 2.78, jms: 1.43,
-      br: '3.88 (max 3.96)', dr: '9.17 (max 9.24)', jr: '5.91 (max 6.11)',
-    },
-    tmax: {
-      b: '1.10 ms · 2.785 MP/s (1.00x)', d: '3.52 ms · 0.874 MP/s (0.31x)', j: '1.92 ms · 1.601 MP/s (0.57x)',
-      bms: 1.10, dms: 3.52, jms: 1.92,
-      br: '3.93 (max 4.07)', dr: '9.51 (max 9.64)', jr: '6.14 (max 6.33)',
-    },
-  },
-]
-
 // Option reference data, captured from docs/reference/cjxl-help.txt and djxl-help.txt
 // (libjxl v0.13.0), plus the -v -v -v -v modular group. Every flag in those files must
 // appear here; site/site_tests.blood parses the help files and enforces it.
@@ -831,8 +776,8 @@ const DJXL_OPTIONS = [
     syntax: "--num_threads=N",
     name: "--num_threads",
     short: "",
-    status: "partial",
-    note: "validated; does not set pool width (use BLOOD_THREADS)",
+    status: "supported",
+    note: "caps decode/render workers: -1 default, 0 = 1 worker, N = min(N, pool)",
     token: "--num_threads=0",
     example: "./djxl in.jxl out.png --num_threads=0",
     desc: "Number of worker threads (-1 == use machine default, 0 == do not use multithreading).",
@@ -1114,8 +1059,8 @@ const ENCODER_FACTS = [
 const LIMITATIONS = [
   ['encoder', 'VarDCT lossy · multi-threaded encode: not yet. cjxl -d > 0 warns → lossless modular.'],
   ['decoder', '7/120 corpus > 6.1e-5 (max 0.00128). CMS/ICC · JPEG reconstruction · downsampling · incremental API: not yet.'],
-  ['cli', '--num_threads: parsed; pool uses BLOOD_THREADS. Ignored flags: see suites. cjxl -vvvv modular flags: rejected.'],
-  ['performance', 'Decode faster on 4/4 bench images at 1 and max threads. Corpus 184 files: 2.55× with threads.'],
+  ['cli', '--num_threads is honored by djxl (caps decode/render workers). Ignored flags: see option suites. cjxl -vvvv modular flags: rejected.'],
+  ['performance', 'Per-row decoder/encoder winners are highlighted in the benchmark tables; blxl is not fastest on every image.'],
   ['site', 'no size cap; bounded by browser memory.'],
 ]
 
@@ -1127,9 +1072,9 @@ const ROADMAP = [
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=402 executed=402 passed=402 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
-  'bandage → no findings in 111 files',
-  'blood lint jxl blxl djxl cjxl tools jxl_wasm site bench → ok: 0 lint findings',
+  'blood test → picked=453 executed=453 passed=453 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'bandage → no findings in 141 files',
+  'blood lint jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',
 ]
 
 const STATUS_LABELS = {
@@ -1153,7 +1098,6 @@ const ui = {
   hasResult: state(false),
   previewUrl: state(EMPTY_PIXEL),
   previewDims: state(''),
-  previewSmall: state(false),
   compareBefore: state(''),
   compareBeforeLabel: state('Original'),
   compareAfterLabel: state('Decoded'),
@@ -1165,7 +1109,11 @@ const ui = {
   dragging: state(false),
   copied: state(false),
   sampleActive: state(''),
-  benchThreads: state('tmax'),
+  benchThreads: state('max'),
+  benchData: state(null),
+  benchError: state(false),
+  corpusData: state(null),
+  corpusError: state(false),
 }
 
 const statusClass = derive(() => {
@@ -1177,7 +1125,6 @@ const statusClass = derive(() => {
 const previewClass = derive(() => {
   let cls = 'preview-img'
   if (ui.previewUrl.val !== EMPTY_PIXEL) cls += ' has-image'
-  if (ui.previewSmall.val) cls += ' small'
   return cls
 })
 const dropClass = derive(() => ui.dragging.val ? 'dropzone dragging' : 'dropzone')
@@ -1187,6 +1134,19 @@ const dropClass = derive(() => ui.dragging.val ? 'dropzone dragging' : 'dropzone
 // ---------------------------------------------------------------------------
 
 class KnownError extends Error {}
+
+function winIndex(values) {
+  let best = 0
+  for (let i = 1; i < values.length; i++) {
+    if (values[i] < values[best]) best = i
+  }
+  return values.length ? best : -1
+}
+
+function winFlags(values) {
+  const best = winIndex(values)
+  return values.map((v) => best >= 0 && v === values[best])
+}
 
 function formatBytes(n) {
   if (n < 1024) return `${n} B`
@@ -1295,8 +1255,6 @@ function statTile(key, value, extra = '') {
 function createRevealer(opts) {
   const width = Math.max(1, opts.width || 1)
   const height = Math.max(1, opts.height || 1)
-  const fit = Math.min(420 / width, 300 / height)
-  const dispW = Math.max(1, Math.round(width * fit))
   let pos = 50
 
   const afterWrap = div({ class: 'reveal-after' },
@@ -1318,7 +1276,7 @@ function createRevealer(opts) {
   const stage = div({
     class: 'reveal-stage',
     'data-reveal': '50',
-    style: `width: min(100%, ${dispW}px); aspect-ratio: ${width} / ${height}`,
+    style: `aspect-ratio: ${width} / ${height}`,
   },
     img({ class: 'reveal-img reveal-before', src: opts.before, alt: opts.beforeAlt || opts.beforeLabel, draggable: 'false' }),
     afterWrap,
@@ -1393,7 +1351,7 @@ function createRevealer(opts) {
 
   return div({ class: 'revealer' },
     stage,
-    div({ class: 'reveal-controls', style: `max-width: ${dispW}px` }, range),
+    div({ class: 'reveal-controls' }, range),
   )
 }
 
@@ -1806,31 +1764,144 @@ function resultsBand() {
 // Benchmarks
 // ---------------------------------------------------------------------------
 
-function benchChart() {
-  return () => {
-    const mode = ui.benchThreads.val
-    const maxMs = Math.max(...BENCHMARKS.flatMap((b) => [b[mode].bms, b[mode].dms, b[mode].jms]))
-    const bar = (name, cls, ms, text) => div({ class: 'bench-line' },
-      span({ class: 'name' }, name),
-      div({ class: 'bench-track' },
-        div({ class: `bench-bar ${cls}`, style: `--w: ${Math.max((ms / maxMs) * 100, 1.5).toFixed(2)}%` }),
-      ),
-      span({ class: 'bench-val' }, text),
-    )
-    return div({ class: 'bench-list' },
-      ...BENCHMARKS.map((b) => div({ class: 'bench-item' },
-        div({ class: 'bench-file' }, b.file, span(`  ${b.meta}`)),
-        bar('blxl', 'bar-blxl', b[mode].bms, b[mode].b),
-        bar('djxl', 'bar-djxl', b[mode].dms, b[mode].d),
-        bar('jxl_cli', 'bar-jxlrs', b[mode].jms, b[mode].j),
-      )),
-    )
+function benchUnavailable() {
+  return div({ class: 'bench-unavailable' }, 'benchmark data unavailable')
+}
+
+function benchData() {
+  return ui.benchData.val
+}
+
+function fmt(n, digits = 2) {
+  return Number(n).toFixed(digits)
+}
+
+function toolCellText(tool) {
+  if (!tool) return 'n/a'
+  return `${fmt(tool.mean_ms)} ms · ${fmt(tool.mps, 3)} MP/s (${fmt(tool.ratio)}x)`
+}
+
+function rssText(tool) {
+  if (!tool || tool.rss_mean_mib === null || tool.rss_mean_mib === undefined) return 'n/a'
+  return `${fmt(tool.rss_mean_mib)} (max ${fmt(tool.rss_max_mib)})`
+}
+
+function sizeText(tool) {
+  if (!tool || tool.output_bytes === null || tool.output_bytes === undefined) return 'n/a'
+  return `${tool.output_bytes} B · ${fmt(tool.bpp, 3)} bpp · ${fmt(tool.size_ratio)}x`
+}
+
+function corpusCellText(tool) {
+  if (!tool) return 'n/a'
+  return `${fmt(tool.mean_ms)} ms · ${fmt(tool.mps, 3)} MP/s`
+}
+
+function toolWinFlags(tools) {
+  const values = tools.map((t) => t ? t.mean_ms : Infinity)
+  if (!values.some((v) => Number.isFinite(v))) return tools.map(() => false)
+  return winFlags(values)
+}
+
+function winCell(text, isWin, label) {
+  return td({
+    class: isWin ? 'num win' : 'num',
+    'data-label': label,
+    title: isWin ? 'fastest (lowest mean ms)' : '',
+  }, text, isWin ? span({ class: 'win-mark', 'aria-hidden': 'true' }, '▲') : '')
+}
+
+function featuredRows() {
+  const b = benchData()
+  return b && b.decode && b.decode.rows ? b.decode.rows : []
+}
+
+function corpusRows() {
+  const b = benchData()
+  return b && b.corpus && b.corpus.rows ? b.corpus.rows : []
+}
+
+function encodeRows() {
+  const b = benchData()
+  return b && b.encode && b.encode.rows ? b.encode.rows : []
+}
+
+function winnerCounts(rows, mode) {
+  const counts = { blxl: 0, djxl: 0, jxl_cli: 0 }
+  for (const r of rows) {
+    const m = mode ? ((r.modes || {})[mode] || {}) : r
+    const flags = toolWinFlags([m.blxl, m.djxl, m.jxl_cli])
+    if (flags[0]) counts.blxl += 1
+    if (flags[1]) counts.djxl += 1
+    if (flags[2]) counts.jxl_cli += 1
   }
+  return counts
+}
+
+function benchHeadline() {
+  const rows = featuredRows()
+  if (!rows.length) return ''
+  const one = winnerCounts(rows, '1')
+  const max = winnerCounts(rows, 'max')
+  return `blxl wins ${one.blxl}/${rows.length} featured decodes at threads 1 and ${max.blxl}/${rows.length} at max.`
+}
+
+function benchCaption() {
+  const b = benchData()
+  if (!b) return 'source: ./bin/bench --site-json site/bench.json'
+  const t = b.tools || {}
+  return `source: ${b.command} · generated ${b.generated_utc} · ${b.hyperfine} · runs ${b.runs} · warmup ${b.warmup} · corpus runs ${b.corpus_runs} · blxl ${t.blxl} · djxl ${t.djxl} · jxl_cli ${t.jxl_cli}`
+}
+
+function benchCommands() {
+  const b = benchData()
+  const runs = b ? b.runs : '?'
+  const warmup = b ? b.warmup : '?'
+  return [
+    'blood build bench.main -o ./bin/bench',
+    `./bin/bench --site-json site/bench.json --runs ${runs} --warmup ${warmup} --threads both`,
+    './bin/bench --sizes',
+    './bin/bench --all',
+    './bin/bench --conformance',
+    './bin/bench --tiny',
+    './bin/bench --transcode FILE.jxl',
+  ]
+}
+
+function benchChart() {
+  const b = benchData()
+  if (!b || !b.decode) return benchUnavailable()
+  const rows = b.decode.rows || []
+  if (!rows.length) return benchUnavailable()
+  const mode = ui.benchThreads.val
+  const maxMs = Math.max(...rows.flatMap((r) => {
+    const m = r.modes[mode] || {}
+    return [m.blxl, m.djxl, m.jxl_cli].filter(Boolean).map((t) => t.mean_ms)
+  }), 0.000001)
+  const bar = (name, cls, tool, text) => div({ class: 'bench-line' },
+    span({ class: 'name' }, name),
+    div({ class: 'bench-track' },
+      div({ class: `bench-bar ${cls}`, style: `--w: ${Math.max(((tool ? tool.mean_ms : 0) / maxMs) * 100, 1.5).toFixed(2)}%` }),
+    ),
+    span({ class: 'bench-val' }, text),
+  )
+  return div({ class: 'bench-list' },
+    ...rows.map((r) => {
+      const m = r.modes[mode] || {}
+      return div({ class: 'bench-item' },
+        div({ class: 'bench-file' }, r.name, span(`  ${r.width}×${r.height}`)),
+        bar('blxl', 'bar-blxl', m.blxl, toolCellText(m.blxl)),
+        bar('djxl', 'bar-djxl', m.djxl, toolCellText(m.djxl)),
+        bar('jxl_cli', 'bar-jxlrs', m.jxl_cli, toolCellText(m.jxl_cli)),
+      )
+    }),
+  )
 }
 
 function benchTable(mode) {
+  const rows = featuredRows()
+  if (!rows.length) return benchUnavailable()
   return div({ class: 'table-scroll' },
-    table({ class: 'data-table bench-table' },
+    table({ class: 'data-table bench-table bench-decode-table' },
       thead(tr(
         th('file'),
         th({ class: 'num' }, 'blxl (Blood)'),
@@ -1840,73 +1911,331 @@ function benchTable(mode) {
         th({ class: 'num' }, 'djxl RSS (MiB)'),
         th({ class: 'num' }, 'jxl_cli RSS (MiB)'),
       )),
-      tbody(...BENCHMARKS.map((b) => {
-        const m = b[mode]
+      tbody(...rows.map((r) => {
+        const m = (r.modes || {})[mode] || {}
+        const flags = toolWinFlags([m.blxl, m.djxl, m.jxl_cli])
         return tr(
-          td({ 'data-label': 'file' }, `${b.file} (${b.meta})`),
-          td({ class: 'num', 'data-label': 'blxl (Blood)' }, m.b),
-          td({ class: 'num', 'data-label': 'libjxl (djxl)' }, m.d),
-          td({ class: 'num', 'data-label': 'jxl-rs (jxl_cli)' }, m.j),
-          td({ class: 'num', 'data-label': 'blxl RSS (MiB)' }, m.br),
-          td({ class: 'num', 'data-label': 'djxl RSS (MiB)' }, m.dr),
-          td({ class: 'num', 'data-label': 'jxl_cli RSS (MiB)' }, m.jr),
+          td({ 'data-label': 'file' }, `${r.name} (${r.width}×${r.height})`),
+          winCell(toolCellText(m.blxl), flags[0], 'blxl (Blood)'),
+          winCell(toolCellText(m.djxl), flags[1], 'libjxl (djxl)'),
+          winCell(toolCellText(m.jxl_cli), flags[2], 'jxl-rs (jxl_cli)'),
+          td({ class: 'num', 'data-label': 'blxl RSS (MiB)' }, rssText(m.blxl)),
+          td({ class: 'num', 'data-label': 'djxl RSS (MiB)' }, rssText(m.djxl)),
+          td({ class: 'num', 'data-label': 'jxl_cli RSS (MiB)' }, rssText(m.jxl_cli)),
         )
       })),
     ),
   )
 }
 
+function corpusTable() {
+  const rows = corpusRows()
+  if (!rows.length) return benchUnavailable()
+  return div({ class: 'table-scroll' },
+    table({ class: 'data-table bench-table corpus-bench-table' },
+      thead(tr(
+        th('suite'),
+        th('file'),
+        th({ class: 'num' }, 'size'),
+        th({ class: 'num' }, 'blxl (Blood)'),
+        th({ class: 'num' }, 'libjxl (djxl)'),
+        th({ class: 'num' }, 'jxl-rs (jxl_cli)'),
+      )),
+      tbody(...rows.map((r) => {
+        const flags = toolWinFlags([r.blxl, r.djxl, r.jxl_cli])
+        return tr(
+          td({ 'data-label': 'suite' }, r.suite),
+          td({ 'data-label': 'file' }, `${r.name} (${r.width}×${r.height})`),
+          td({ class: 'num', 'data-label': 'size' }, `${r.bytes} B`),
+          winCell(corpusCellText(r.blxl), flags[0], 'blxl (Blood)'),
+          winCell(corpusCellText(r.djxl), flags[1], 'libjxl (djxl)'),
+          winCell(corpusCellText(r.jxl_cli), flags[2], 'jxl-rs (jxl_cli)'),
+        )
+      })),
+    ),
+  )
+}
+
+function encodeTable(mode) {
+  const rows = encodeRows()
+  if (!rows.length) return benchUnavailable()
+  return div({ class: 'table-scroll' },
+    table({ class: 'data-table bench-table encode-table' },
+      thead(tr(
+        th('file'),
+        th({ class: 'num' }, 'blxl (Blood)'),
+        th({ class: 'num' }, 'libjxl (cjxl)'),
+        th({ class: 'num' }, 'blxl RSS (MiB)'),
+        th({ class: 'num' }, 'cjxl RSS (MiB)'),
+        th({ class: 'num' }, 'blxl size'),
+        th({ class: 'num' }, 'cjxl size'),
+      )),
+      tbody(...rows.map((r) => {
+        const m = (r.modes || {})[mode] || {}
+        const flags = toolWinFlags([m.blxl, m.cjxl])
+        return tr(
+          td({ 'data-label': 'file' }, `${r.name} (${r.width}×${r.height})`),
+          winCell(toolCellText(m.blxl), flags[0], 'blxl (Blood)'),
+          winCell(toolCellText(m.cjxl), flags[1], 'libjxl (cjxl)'),
+          td({ class: 'num', 'data-label': 'blxl RSS (MiB)' }, rssText(m.blxl)),
+          td({ class: 'num', 'data-label': 'cjxl RSS (MiB)' }, rssText(m.cjxl)),
+          td({ class: 'num', 'data-label': 'blxl size' }, sizeText(m.blxl)),
+          td({ class: 'num', 'data-label': 'cjxl size' }, sizeText(m.cjxl)),
+        )
+      })),
+    ),
+  )
+}
+
+function pairLabel(kind, entry) {
+  if (kind === 'tiny') return `PFM ${entry.width}×${entry.height} (-d ${entry.depth})`
+  const parts = String(entry.file || '').split('/')
+  return parts[parts.length - 1]
+}
+
+function pairTable(kind, entry) {
+  if (!entry || entry.status !== 'ok' || !entry.rows || !entry.rows.ours || !entry.rows.ref) {
+    return benchUnavailable()
+  }
+  const tools = [entry.rows.ours, entry.rows.ref]
+  const flags = toolWinFlags(tools)
+  return div({ class: 'table-scroll' },
+    table({ class: 'data-table bench-table pair-table' },
+      thead(tr(
+        th('input'),
+        th({ class: 'num' }, 'ours'),
+        th({ class: 'num' }, 'reference'),
+        th({ class: 'num' }, 'ours RSS (MiB)'),
+        th({ class: 'num' }, 'reference RSS (MiB)'),
+        th({ class: 'num' }, 'ours size'),
+        th({ class: 'num' }, 'reference size'),
+      )),
+      tbody(tr(
+        td({ 'data-label': 'input' }, pairLabel(kind, entry)),
+        winCell(toolCellText(entry.rows.ours), flags[0], 'ours'),
+        winCell(toolCellText(entry.rows.ref), flags[1], 'reference'),
+        td({ class: 'num', 'data-label': 'ours RSS (MiB)' }, rssText(entry.rows.ours)),
+        td({ class: 'num', 'data-label': 'reference RSS (MiB)' }, rssText(entry.rows.ref)),
+        td({ class: 'num', 'data-label': 'ours size' }, sizeText(entry.rows.ours)),
+        td({ class: 'num', 'data-label': 'reference size' }, sizeText(entry.rows.ref)),
+      )),
+    ),
+  )
+}
+
+function conformanceTable() {
+  const b = benchData()
+  if (!b || !b.conformance) return benchUnavailable()
+  const cases = b.conformance.cases || []
+  if (!cases.length) return benchUnavailable()
+  return div({ class: 'table-scroll' },
+    table({ class: 'data-table bench-table conformance-table' },
+      thead(tr(
+        th('test'),
+        th('status'),
+        th({ class: 'num' }, 'peak error'),
+        th({ class: 'num' }, 'rmse'),
+        th('message'),
+      )),
+      tbody(...cases.map((c) => {
+        const cmp = c.frame0_compare_npy || null
+        return tr(
+          td({ 'data-label': 'test' }, c.test_id),
+          td({ 'data-label': 'status' }, c.success ? 'PASS' : (c.skipped ? 'SKIP' : 'FAIL')),
+          td({ class: 'num', 'data-label': 'peak error' }, cmp ? fmt(cmp.actual_peak_error, 6) : 'n/a'),
+          td({ class: 'num', 'data-label': 'rmse' }, cmp ? fmt(cmp.actual_rmse, 6) : 'n/a'),
+          td({ 'data-label': 'message' }, c.message || ''),
+        )
+      })),
+    ),
+  )
+}
+
+function binaryBytes(sizesData, name) {
+  if (!sizesData || !sizesData.binaries) return 'n/a'
+  for (const e of sizesData.binaries) {
+    if (e.name === name) {
+      return e.bytes === null || e.bytes === undefined ? 'n/a' : String(e.bytes)
+    }
+  }
+  return 'n/a'
+}
+
+function sizesLines() {
+  const b = benchData()
+  if (!b || !b.sizes) return ['benchmark data unavailable']
+  const lines = []
+  for (const e of b.sizes.binaries) {
+    const bytes = e.bytes === null || e.bytes === undefined ? '-' : String(e.bytes)
+    lines.push(`${String(e.name).padEnd(16)} ${bytes.padStart(10)} B  path=${e.path}`)
+  }
+  const t = b.sizes.totals || {}
+  lines.push(`totals: ours ${t.ours_count ?? 0} binaries ${t.ours_bytes ?? 0} B | references ${t.reference_count ?? 0} binaries ${t.reference_bytes ?? 0} B | ratio ${t.ratio == null ? '-' : fmt(t.ratio) + 'x'} | jxl_cli ${t.jxl_cli_bytes ?? 0} B`)
+  return lines
+}
+
+function modesLines() {
+  const b = benchData()
+  if (!b) return ['benchmark data unavailable']
+  const sz = b.sizes || {}
+  const conf = b.conformance || {}
+  const summary = conf.summary || {}
+  const lines = [
+    `--sizes        blxl ${binaryBytes(sz, 'blxl')} B · djxl ${binaryBytes(sz, 'djxl')} B · cjxl ${binaryBytes(sz, 'cjxl')} B · codec.wasm ${binaryBytes(sz, 'codec.wasm')} B`,
+    `--all          decode=${featuredRows().length ? 'ok' : 'fail'} corpus=${corpusRows().length ? 'ok' : 'fail'} encode=${encodeRows().length ? 'ok' : 'fail'} sizes=${sz.binaries && sz.binaries.length ? 'ok' : 'fail'} conformance=${conf.status || 'skipped'} tiny=${b.tiny && b.tiny.status || 'skipped'} transcode=${b.transcode && b.transcode.status || 'skipped'}`,
+    `--conformance  ${summary.passed ?? 0} passed, ${summary.failed ?? 0} failed, ${summary.skipped ?? 0} skipped (${summary.total ?? 0} cases)`,
+  ]
+  if (b.tiny && b.tiny.status === 'ok' && b.tiny.rows) {
+    lines.push(`--tiny         cjxl_tiny ${toolCellText(b.tiny.rows.ours)} vs ref ${toolCellText(b.tiny.rows.ref)}`)
+  } else {
+    lines.push('--tiny         skipped')
+  }
+  if (b.transcode && b.transcode.status === 'ok' && b.transcode.rows) {
+    lines.push(`--transcode    jxltran ${toolCellText(b.transcode.rows.ours)} vs ref ${toolCellText(b.transcode.rows.ref)}`)
+  } else {
+    lines.push('--transcode    skipped')
+  }
+  for (const r of encodeRows()) {
+    for (const mode of ['1', 'max']) {
+      const m = (r.modes || {})[mode]
+      if (!m || !m.blxl || !m.cjxl) continue
+      lines.push(`--encode ${mode === '1' ? 't1  ' : 'tmax'}  ${r.name}: blxl ${fmt(m.blxl.mean_ms)} ms vs cjxl ${fmt(m.cjxl.mean_ms)} ms (size ${m.blxl.output_bytes} vs ${m.cjxl.output_bytes} B)`)
+    }
+  }
+  return lines
+}
+
+function corpusBrowser() {
+  return () => {
+    const d = ui.corpusData.val
+    if (!d) {
+      return div({ class: 'bench-unavailable' }, ui.corpusError.val ? 'corpus unavailable' : 'loading corpus…')
+    }
+    if (!d.available || !d.images || !d.images.length) {
+      return div({ class: 'bench-unavailable' }, 'corpus unavailable')
+    }
+    const suiteCounts = (d.suites || []).map((s) => `${s.name} ${s.images}`).join(' · ')
+    return details({ class: 'bench-details', id: 'corpus-browser' },
+      summary({ class: 'opt-group-summary' },
+        span(`corpus · ${d.images.length} images · ${d.source} ${d.release}`),
+        span({ class: 'opt-count' }, suiteCounts),
+      ),
+      div({ class: 'bench-table-block' },
+        div({ class: 'table-scroll' },
+          table({ class: 'data-table bench-table corpus-table' },
+            thead(tr(
+              th('suite'),
+              th('file'),
+              th({ class: 'num' }, 'dimensions'),
+              th({ class: 'num' }, 'bytes'),
+              th('download'),
+            )),
+            tbody(...d.images.map((e) => tr(
+              td({ 'data-label': 'suite' }, e.suite),
+              td({ 'data-label': 'file' }, e.name),
+              td({ class: 'num', 'data-label': 'dimensions' }, `${e.width}×${e.height}`),
+              td({ class: 'num', 'data-label': 'bytes' }, `${e.bytes} B`),
+              td({ 'data-label': 'download' }, a({ class: 'corpus-link', href: e.path, download: e.name.split('/').pop() }, e.path)),
+            ))),
+          ),
+        ),
+        ...(d.suites || []).filter((s) => s.license).map((s) =>
+          p({ class: 'corpus-credit' }, `${s.name} license: `, a({ class: 'corpus-link', href: s.license }, s.license)),
+        ),
+      ),
+    )
+  }
+}
+
 function benchmarksBand() {
   return band(
     'benchmarks',
     'BENCHMARKS',
-    'hyperfine 2.0.0 · 2026-12-24 · runs 20 · warmup 3 · 24 threads.',
+    'hyperfine · real corpus images.',
     '',
+    () => benchData() ? p({ class: 'caption' }, benchCaption()) : benchUnavailable(),
     div({ class: 'bench-legend' },
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-blxl' }), 'blxl (Blood)'),
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-djxl' }), 'libjxl (djxl)'),
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-jxlrs' }), 'jxl-rs (jxl_cli)'),
-      span({ class: 'legend-item' }, 'shorter = faster'),
+      span({ class: 'legend-item' }, 'shorter = faster · ▲ = fastest'),
       div({ class: 'tabs bench-tabs' },
-        button({ type: 'button', class: 'tab', 'aria-selected': () => ui.benchThreads.val === 't1' ? 'true' : 'false', onclick: () => { ui.benchThreads.val = 't1' } }, 'threads: 1'),
-        button({ type: 'button', class: 'tab', 'aria-selected': () => ui.benchThreads.val === 'tmax' ? 'true' : 'false', onclick: () => { ui.benchThreads.val = 'tmax' } }, 'threads: max'),
+        button({ type: 'button', class: 'tab', 'aria-selected': () => ui.benchThreads.val === '1' ? 'true' : 'false', onclick: () => { ui.benchThreads.val = '1' } }, 'threads: 1'),
+        button({ type: 'button', class: 'tab', 'aria-selected': () => ui.benchThreads.val === 'max' ? 'true' : 'false', onclick: () => { ui.benchThreads.val = 'max' } }, 'threads: max'),
       ),
     ),
-    benchChart(),
-    p({ class: 'muted small' }, 'blxl faster than both references on 4/4 images at 1 and max threads.'),
-    details({ class: 'bench-details' },
-      summary({ class: 'opt-group-summary' }, span('full tables · 20 runs · warmup 3 · hyperfine 2.0.0'), span({ class: 'opt-count' }, '2')),
-      div({ class: 'bench-table-block' },
-        p({ class: 'mini-label' }, 'threads: 1 (matched)'),
-        benchTable('t1'),
-        p({ class: 'mini-label' }, 'threads: max (machine default)'),
-        benchTable('tmax'),
-      ),
-    ),
-    codePanel('bench suite', [
-      'blood build bench.main -o ./bin/bench',
-      './bin/bench zoltan_tasi_unsplash.jxl --runs 20',
-      './bin/bench green_queen_vardct_e3.jxl --runs 20',
-      './bin/bench gradient_lossy.jxl --runs 20',
-      './bin/bench gradient_lossless.jxl --runs 20',
-      './bin/bench --sizes',
-      './bin/bench --all',
-      './bin/bench --conformance',
-      './bin/bench --tiny',
-      './bin/bench --transcode FILE.jxl',
-    ]),
-    codePanel('bench modes', [
-      '--sizes        blxl 1,841,896 B · djxl 1,060,224 B · cjxl 453,416 B · codec.wasm 1,131,005 B',
-      '--all          decode=ok corpus=ok encode=ok sizes=ok conformance=fail tiny=skipped transcode=skipped',
-      '--conformance  10 passed, 10 failed, 4 skipped (24 cases)',
-      '               ref.png is 8-bit quantized/dithered; djxl matches blxl to 6 decimals',
-      '--tiny         cjxl_tiny vs reference cjxl_tiny (skipped until built)',
-      '--transcode    jxltran vs reference jxltran (skipped until built)',
-      '--encode       flowers-lossless.png 203.88 vs 318.30 ms (1 thread)',
-      '               codec_wiki.png 1004.42 vs 796.04 ms (1 thread)',
-      'gb82 35 files  10,731,144 B in 15.97 s vs 9,459,644 B in 12.26 s (-d 0)',
-    ]),
-    p({ class: 'caption' }, 'source: README.md (Benchmarks) · docs/BENCH.md · docs/CHECKLIST.md'),
+    () => {
+      if (!benchData()) return ''
+      return p({ class: 'muted small' }, benchHeadline())
+    },
+    () => {
+      if (!benchData()) return ''
+      return details({ class: 'bench-details', id: 'featured-benchmarks' },
+        summary({ class: 'opt-group-summary' }, span(`featured decode chart + tables · ${featuredRows().length} real corpus images`), span({ class: 'opt-count' }, 'threads 1 + max')),
+        div({ class: 'bench-table-block' },
+          p({ class: 'mini-label' }, () => ui.benchThreads.val === '1' ? 'chart: threads: 1 (matched)' : 'chart: threads: max (machine default)'),
+          benchChart(),
+          p({ class: 'mini-label' }, 'threads: 1 (matched)'),
+          benchTable('1'),
+          p({ class: 'mini-label' }, 'threads: max (machine default)'),
+          benchTable('max'),
+        ),
+      )
+    },
+    () => {
+      if (!benchData()) return ''
+      const rows = corpusRows()
+      let totalB = 0, totalD = 0, totalJ = 0
+      for (const r of rows) {
+        if (r.blxl) totalB += r.blxl.mean_ms
+        if (r.djxl) totalD += r.djxl.mean_ms
+        if (r.jxl_cli) totalJ += r.jxl_cli.mean_ms
+      }
+      const n = rows.length || 1
+      const counts = winnerCounts(rows, null)
+      return details({ class: 'bench-details', id: 'corpus-benchmarks' },
+        summary({ class: 'opt-group-summary' },
+          span(`full corpus decode · ${rows.length} .jxl files`),
+          span({ class: 'opt-count' }, `mean ms blxl ${fmt(totalB / n)} · djxl ${fmt(totalD / n)} · jxl_cli ${fmt(totalJ / n)}`),
+        ),
+        div({ class: 'bench-table-block' },
+          p({ class: 'muted small' }, `wins: blxl ${counts.blxl} · djxl ${counts.djxl} · jxl_cli ${counts.jxl_cli} · total ms blxl ${fmt(totalB)} · djxl ${fmt(totalD)} · jxl_cli ${fmt(totalJ)} · threads 1 · runs ${benchData() ? benchData().corpus_runs : '?'} · warmup ${benchData() ? benchData().corpus_warmup : '?'}`),
+          corpusTable(),
+        ),
+      )
+    },
+    () => {
+      if (!benchData()) return ''
+      return details({ class: 'bench-details', id: 'encode-benchmarks' },
+        summary({ class: 'opt-group-summary' }, span(`encode · ${encodeRows().length} real PNG images`), span({ class: 'opt-count' }, 'blxl vs cjxl')),
+        div({ class: 'bench-table-block' },
+          p({ class: 'mini-label' }, 'threads: 1 (matched)'),
+          encodeTable('1'),
+          p({ class: 'mini-label' }, 'threads: max (machine default)'),
+          encodeTable('max'),
+        ),
+      )
+    },
+    () => {
+      const b = benchData()
+      if (!b) return ''
+      const confCount = b.conformance && b.conformance.cases ? b.conformance.cases.length : 0
+      return details({ class: 'bench-details', id: 'tiny-transcode-conformance' },
+        summary({ class: 'opt-group-summary' }, span('cjxl_tiny · jxltran · conformance'), span({ class: 'opt-count' }, String(confCount))),
+        div({ class: 'bench-table-block' },
+          p({ class: 'mini-label' }, 'cjxl_tiny encoder'),
+          pairTable('tiny', b.tiny),
+          p({ class: 'mini-label' }, 'jxltran transcode'),
+          pairTable('transcode', b.transcode),
+          p({ class: 'mini-label' }, 'conformance'),
+          conformanceTable(),
+        ),
+      )
+    },
+    () => codePanel('bench suite', benchCommands()),
+    () => codePanel('bench modes', modesLines()),
+    () => codePanel('binary sizes', sizesLines()),
+    corpusBrowser(),
   )
 }
 
@@ -2218,7 +2547,6 @@ function revokeUrls() {
   ui.downloadUrl.val = ''
   ui.downloadName.val = ''
   ui.previewDims.val = ''
-  ui.previewSmall.val = false
   ui.compareBefore.val = ''
   ui.compareBeforeLabel.val = 'Original'
   ui.compareAfterLabel.val = 'Decoded'
@@ -2289,7 +2617,6 @@ async function acceptReply(reply, fileName, inputLen, original) {
     ui.downloadUrl.val = ui.previewUrl.val
     ui.downloadName.val = outName
     ui.previewDims.val = `${reply.width} × ${reply.height}`
-    ui.previewSmall.val = Math.max(reply.width, reply.height) < 200
     if (original && original.url) {
       ui.compareBefore.val = original.url
       ui.compareBeforeLabel.val = original.beforeLabel || 'Native Reference'
@@ -2318,7 +2645,6 @@ async function acceptReply(reply, fileName, inputLen, original) {
     ui.downloadUrl.val = URL.createObjectURL(outBlob)
     ui.downloadName.val = outName
     ui.previewDims.val = `${reply.width} × ${reply.height}`
-    ui.previewSmall.val = Math.max(reply.width, reply.height) < 200
     if (originalUrl) {
       ui.compareBefore.val = originalUrl
       ui.compareBeforeLabel.val = original.beforeLabel || 'Original'
@@ -2404,6 +2730,21 @@ function mount() {
     limitsBand(),
     footerBand(),
   )
+
+  fetch('./bench.json')
+    .then((res) => {
+      if (!res.ok) throw new Error(String(res.status))
+      return res.json()
+    })
+    .then((data) => { ui.benchData.val = data })
+    .catch(() => { ui.benchError.val = true })
+  fetch('./corpus.json')
+    .then((res) => {
+      if (!res.ok) throw new Error(String(res.status))
+      return res.json()
+    })
+    .then((data) => { ui.corpusData.val = data })
+    .catch(() => { ui.corpusError.val = true })
 
   const inputEl = document.getElementById('file')
   inputEl.addEventListener('change', () => {

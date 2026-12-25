@@ -967,3 +967,130 @@ test "suite JSON report combines sizes, conformance and section statuses" {
     }
     assert decode_ok
 }
+
+test "site export parser accepts --site-json and rejects a missing path" {
+    let parsed: ParseResult = parse_bench_args(["--site-json", "site/bench.json", "--runs", "20", "--warmup", "3"])
+    assert parsed.ok
+    assert parsed.options.mode == .SiteJson
+    assert parsed.options.json_out == "site/bench.json"
+    assert parsed.options.runs == 20
+    assert parsed.options.warmup == 3
+    let missing: ParseResult = parse_bench_args(["--site-json"])
+    assert !missing.ok
+    assert missing.error == "--site-json requires an output path"
+    let flag_next: ParseResult = parse_bench_args(["--site-json", "--runs", "2"])
+    assert !flag_next.ok
+    assert flag_next.error == "--site-json requires an output path"
+}
+
+test "site document JSON has every benchmark section" {
+    let tools: SiteTools = SiteTools {
+        blxl: "./bin/blxl", djxl: "/usr/sbin/djxl", jxl_cli: "/r/jxl_cli",
+        cjxl: "./bin/cjxl", cjxl_ref: "/usr/sbin/cjxl",
+        cjxl_tiny: "./bin/cjxl_tiny", cjxl_tiny_ref: "/r/cjxl_tiny",
+        jxltran: "./bin/jxltran", jxltran_ref: "/r/jxltran",
+        codec_wasm: "./bin/codec.wasm", hyperfine: "/usr/bin/hyperfine",
+    }
+    let modes: Vec<str> = Vec.new()
+    modes.push("1")
+    modes.push("max")
+    let decode_rows: Vec<str> = Vec.new()
+    decode_rows.push("{\"suite\":\"jxl\",\"name\":\"photographic/candle.jxl\",\"path\":\"/c/jxl/photographic/candle.jxl\",\"width\":1000,\"height\":810,\"bytes\":10,\"modes\":{\"1\":{\"winner\":\"blxl\"}}}")
+    let corpus_rows: Vec<str> = Vec.new()
+    corpus_rows.push("{\"suite\":\"jxl\",\"name\":\"edge-cases/basic.jxl\",\"path\":\"/c/jxl/edge-cases/basic.jxl\",\"width\":1,\"height\":1,\"bytes\":1,\"blxl\":null,\"djxl\":null,\"jxl_cli\":null,\"winner\":\"\"}")
+    let encode_rows: Vec<str> = Vec.new()
+    encode_rows.push("{\"suite\":\"gb82\",\"name\":\"flowers-lossless.png\",\"path\":\"/c/gb82/flowers-lossless.png\",\"width\":1,\"height\":1,\"bytes\":1,\"modes\":{\"1\":{\"winner\":\"blxl\"}}}")
+    let doc: str = site_document_json(SiteExportDocument {
+        command: "./bin/bench --site-json site/bench.json",
+        generated_utc: "2026-12-24T00:00:00Z",
+        runs: 20,
+        warmup: 3,
+        modes,
+        hyperfine: "hyperfine 2.0.0",
+        corpus_root: "testdata/corpus",
+        tools,
+        decode_rows,
+        corpus_rows,
+        encode_rows,
+        tiny_json: "{\"status\":\"ok\"}",
+        transcode_json: "{\"status\":\"ok\"}",
+        sizes_text: "{\"binaries\":[],\"totals\":{}}",
+        conformance_status: "fail",
+        conformance_passed: 1,
+        conformance_failed: 1,
+        conformance_skipped: 1,
+        conformance_cases_json: "[]",
+    })
+    let root: std.json.Value = std.json.Value.parse(doc)?
+    assert root.get_view("schema") is .Some(_)
+    assert root.get_view("generated_utc") is .Some(_)
+    assert root.get_view("command") is .Some(_)
+    assert root.get_view("runs") is .Some(_)
+    assert root.get_view("warmup") is .Some(_)
+    assert root.get_view("threads") is .Some(_)
+    assert root.get_view("hyperfine") is .Some(_)
+    assert root.get_view("corpus_root") is .Some(_)
+    assert root.get_view("corpus_runs") is .Some(_)
+    assert root.get_view("tools") is .Some(_)
+    assert root.get_view("decode") is .Some(_)
+    assert root.get_view("corpus") is .Some(_)
+    assert root.get_view("encode") is .Some(_)
+    assert root.get_view("tiny") is .Some(_)
+    assert root.get_view("transcode") is .Some(_)
+    assert root.get_view("sizes") is .Some(_)
+    assert root.get_view("conformance") is .Some(_)
+    assert doc.contains("\"summary\":{\"passed\":1,\"failed\":1,\"skipped\":1,\"total\":3}")
+}
+
+test "site export JSON helpers emit stats, winners, tools and corpus cells" {
+    let s1: Stats = Stats { mean: 0.010, stddev: 0.001, min: 0.009, max: 0.012, median: 0.010 }
+    let s2: Stats = Stats { mean: 0.020, stddev: 0.002, min: 0.018, max: 0.022, median: 0.020 }
+    let s3: Stats = Stats { mean: 0.015, stddev: 0.001, min: 0.014, max: 0.016, median: 0.015 }
+    let mem: Stats = Stats { mean: 1048576.0, stddev: 1024.0, min: 1048576.0, max: 2097152.0, median: 1048576.0 }
+    assert winner3(.Some(s1), .Some(s2), .Some(s3)) == "blxl"
+    assert winner3(.Some(s2), .Some(s1), .Some(s3)) == "djxl"
+    assert winner3(.Some(s2), .Some(s3), .Some(s1)) == "jxl_cli"
+    assert winner3(.None, .None, .None) == ""
+    assert winner2(.Some(s1), .Some(s2), "blxl", "cjxl") == "blxl"
+    assert winner2(.Some(s2), .Some(s1), "blxl", "cjxl") == "cjxl"
+    assert winner2(.Some(s1), .None, "blxl", "cjxl") == "blxl"
+    assert winner2(.None, .None, "ours", "ref") == ""
+    let tool: str = tool_json("blxl (Blood)", .Some(s1), .Some(mem), 0.96768, 96.768, true, .None, 896, 1080, .None)
+    assert tool.contains("\"label\":\"blxl (Blood)\"")
+    assert tool.contains("\"mean_ms\":10")
+    assert tool.contains("\"stddev_ms\":1")
+    assert tool.contains("\"min_ms\":9")
+    assert tool.contains("\"max_ms\":12")
+    assert tool.contains("\"median_ms\":10")
+    assert tool.contains("\"mps\":96.76")
+    assert tool.contains("\"ratio\":1")
+    assert tool.contains("\"rss_mean_mib\":1")
+    assert tool.contains("\"rss_max_mib\":2")
+    let root: std.json.Value = std.json.Value.parse(tool)?
+    assert root.get_view("mean_ms") is .Some(_)
+    assert tool_json("blxl (Blood)", .None, .None, 1.0, 0.0, false, .None, 1, 1, .None) == "null"
+    let enc: str = tool_json("libjxl (cjxl)", .Some(s2), .Some(mem), 0.25, 40.0, true, .Some(470913), 576, 576, .Some(445655))
+    assert enc.contains("\"output_bytes\":470913")
+    assert enc.contains("\"bpp\":")
+    assert enc.contains("\"size_ratio\":")
+    let cell: str = corpus_tool_json(.Some(s1), 0.96768)
+    assert cell.contains("\"mean_ms\":10")
+    assert cell.contains("\"mps\":96.76")
+    assert corpus_tool_json(.None, 1.0) == "null"
+    assert site_mode_key(.One) == "1"
+    assert site_mode_key(.Max) == "max"
+    assert corpus_relative("testdata/corpus/jxl", "testdata/corpus/jxl/edge-cases/basic.jxl") == "edge-cases/basic.jxl"
+    assert corpus_relative("testdata/corpus/jxl", "other.jxl") == "other.jxl"
+    let tools: str = tools_json(SiteTools {
+        blxl: "./bin/blxl", djxl: "/usr/sbin/djxl", jxl_cli: "/r/jxl_cli",
+        cjxl: "./bin/cjxl", cjxl_ref: "/usr/sbin/cjxl",
+        cjxl_tiny: "./bin/cjxl_tiny", cjxl_tiny_ref: "/r/cjxl_tiny",
+        jxltran: "./bin/jxltran", jxltran_ref: "/r/jxltran",
+        codec_wasm: "./bin/codec.wasm", hyperfine: "/usr/bin/hyperfine",
+    })
+    let tools_root: std.json.Value = std.json.Value.parse(tools)?
+    assert tools_root.get_view("blxl") is .Some(_)
+    assert tools_root.get_view("hyperfine") is .Some(_)
+    assert SITE_FEATURED_JXL.len() == 10
+    assert SITE_ENCODE_PNGS.len() == 4
+}

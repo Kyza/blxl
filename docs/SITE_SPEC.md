@@ -56,14 +56,19 @@ count for total visible words, and visible text excluding `<pre>`, `<code>`, `<s
   words** (target 1,000–1,500) and **≤ ~900 prose words** excluding code/pre/svg.
 - **How the budget is met:** the complete cjxl/djxl option reference lives in collapsed
   `<details>` groups (`#cjxl-options`, `#djxl-options`), so every option exists in the DOM
-  and is reachable/searchable, while the initial page stays terse. Benchmark full tables
-  also live in a collapsed `<details>`; the chart carries the numbers.
-- Measured on 2026-12-24 in headless Chromium 159 over CDP with the same method across pages:
-  old blxl site 1,677 total / 1,355 prose words; this version 1,340 total / 899 prose words;
-  Blood's live site (`https://blood-lang.org/`) 1,580 total / 893 prose words. Per-band
-  visible-text/ prose for this version: hero 104/78, converter 111/68, results 202/92,
-  benchmarks 277/155, decoder 185/131, encoder 190/104, interfaces 95/61, provenance 78/78,
-  limits 112/112, footer 20/20.
+  and is reachable/searchable, while the initial page stays terse. All benchmark tables
+  (featured decode, 184-row full corpus, encode, tiny, transcode, conformance) and the
+  219-row corpus browser also live in collapsed `<details>`; the visible benchmark
+  headline, summary rows and legend carry the key numbers.
+- Measured on 2026-12-25 in headless Chromium 159 over CDP at 1280×900: this version
+  **1,482 total visible words / 799 visible prose words** (excluding `<pre>`, `<code>`,
+  `<svg>`, `<script>`, `<style>`, `.code-panel`, `.code` and closed `<details>` content).
+  For comparison, Blood's live site (`https://blood-lang.org/`) is 1,580 total / 893
+  prose words; the previous blxl site measured 1,340 total / 816 prose with the same
+  visible-prose method (the detached-clone `count_prose.py` expression, because it calls
+  `innerText` on a disconnected node, falls back to `textContent` and counts closed
+  `<details>` content: it reports 1,482 total / 6,589 prose for this version and 1,340 /
+  3,010 for the previous one).
 - Prefer visual evidence over sentences: stat tiles, tables, charts, bars, diagrams, code
   panels, copy buttons, animated reveal and interactive option builder.
 - At most one short line per band rail; every number has a source in the band's caption or
@@ -176,9 +181,14 @@ two-image comparison built with plain DOM + CSS (no library):
 - Keyboard on the handle: `ArrowLeft`/`ArrowDown` −1, `ArrowRight`/`ArrowUp` +1,
   `PageDown` −10, `PageUp` +10, `Home` 0, `End` 100. The range input also updates it.
 - Side labels `.reveal-tag-before` / `.reveal-tag-after` sit over the image.
-- Stage width is `min(100%, Wpx)` with `aspect-ratio: width / height`; the image scales to
-  fit a 420 × 300 box so small images upscale with `image-rendering: pixelated` and large
-  ones shrink without clipping.
+- Stage width is `100%` of the `.preview-frame` content area (`width: 100%` in CSS, no
+  inline width cap) with `aspect-ratio: width / height`; the stage and the single
+  `#preview` image span the full width of the right-hand `.preview-panel` column at
+  desktop and stacked mobile widths. There is no 420 × 300 display cap: `.preview-img`
+  is `width: 100%; height: auto; max-width: 100%` with no `max-height: 300px`, no
+  `.preview-img.small` 192 px rule and no `.reveal-controls` max-width. Images keep their
+  aspect ratio (`object-fit: fill` on the aspect-ratio stage; `contain` on the single
+  preview) and use `image-rendering: pixelated`.
 - **When shown:**
   - Uploaded raster (PNG/JPEG/WebP): left `Original` = object URL of the uploaded file;
     right `Decoded .jxl` = PNG from the worker's round-trip decode of the produced `.jxl`
@@ -208,50 +218,109 @@ two-image comparison built with plain DOM + CSS (no library):
   multiple_layers 0.000366, animation_spline 0.000154).` and
   `tolerance 6.1e-5 · 2026-12-24 · ./jxl_tools compare FILE.jxl`.
 - Gates code panel: `blood check && blood test`, `bandage`,
-  `blood lint jxl blxl djxl cjxl tools jxl_wasm site bench`.
+  `blood lint jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench`.
 - Recorded outcomes:
   - `blood check → ok: check`
-  - `blood test → picked=402 executed=402 passed=402 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
-  - `bandage → no findings in 111 files` (current full output: `no findings in 111 files` /
-    `1.6% duplicated, 25 suppressed`)
-  - `blood lint jxl blxl djxl cjxl tools jxl_wasm site bench → ok: 0 lint findings`
+  - `blood test → picked=453 executed=453 passed=453 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
+  - `bandage → no findings in 141 files` (current full output: `no findings in 141 files` /
+    `1.3% duplicated, 29 suppressed`; trunk has 140 files, this branch adds
+    `bench/site_export.blood`)
+  - `blood lint jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings`
 - Code panel with the `jxl_wasm/main.blood (blxl_decode)` snippet (unchanged ABI).
 - Source caption: `source: docs/CHECKLIST.md · README.md · jxl_wasm/main.blood`.
 
 ### 4.4 Benchmarks
 
-All numbers are the current measured results in `README.md` (hyperfine 2.0.0, 2026-12-24,
-24-thread machine, runs 20, warmup 3, `jxl_cli` at
-`~/Projects/.reference/jxl-rs/target/release/jxl_cli`), in mean ms · MP/s (speed ratio vs
-blxl), plus peak RSS mean (max) MiB. `benchThreads` toggles `threads: 1 (matched)` and
-`threads: max (machine default)`; bars are shorter = faster, global linear scale per mode.
+All benchmark data shown on the page comes from **`site/bench.json`**, produced by the bench
+tool's site-export mode:
 
-| File | threads | blxl (Blood) | libjxl (djxl) | jxl-rs (jxl_cli) | blxl RSS | djxl RSS | jxl_cli RSS |
-|---|---|---|---:|---:|---:|---:|---:|
-| `zoltan_tasi_unsplash.jxl` (896×1080) | 1 | 33.54 ms · 28.849 MP/s (1.00x) | 43.22 ms · 22.388 MP/s (0.78x) | 34.45 ms · 28.088 MP/s (0.97x) | 17.12 (max 17.24) | 43.81 (max 43.90) | 19.85 (max 19.97) |
-| `green_queen_vardct_e3.jxl` (438×589) | 1 | 8.48 ms · 30.427 MP/s (1.00x) | 12.85 ms · 20.076 MP/s (0.66x) | 9.91 ms · 26.044 MP/s (0.86x) | 7.40 (max 7.68) | 19.14 (max 19.27) | 10.49 (max 10.62) |
-| `gradient_lossy.jxl` (64×48) | 1 | 0.83 ms · 3.694 MP/s (1.00x) | 2.51 ms · 1.225 MP/s (0.33x) | 1.28 ms · 2.406 MP/s (0.65x) | 3.91 (max 4.04) | 9.53 (max 9.63) | 6.62 (max 6.91) |
-| `gradient_lossless.jxl` (64×48) | 1 | 1.05 ms · 2.922 MP/s (1.00x) | 2.78 ms · 1.104 MP/s (0.38x) | 1.43 ms · 2.142 MP/s (0.73x) | 3.88 (max 3.96) | 9.17 (max 9.24) | 5.91 (max 6.11) |
-| `zoltan_tasi_unsplash.jxl` (896×1080) | max | 15.87 ms · 60.975 MP/s (1.00x) | 24.07 ms · 40.208 MP/s (0.66x) | 16.30 ms · 59.353 MP/s (0.97x) | 39.27 (max 40.10) | 52.79 (max 53.35) | 31.84 (max 32.25) |
-| `green_queen_vardct_e3.jxl` (438×589) | max | 5.96 ms · 43.303 MP/s (1.00x) | 9.08 ms · 28.420 MP/s (0.66x) | 7.46 ms · 34.559 MP/s (0.80x) | 11.80 (max 12.18) | 20.67 (max 21.12) | 12.48 (max 12.84) |
-| `gradient_lossy.jxl` (64×48) | max | 0.95 ms · 3.230 MP/s (1.00x) | 3.23 ms · 0.951 MP/s (0.29x) | 1.87 ms · 1.643 MP/s (0.51x) | 3.91 (max 4.00) | 9.51 (max 9.71) | 6.80 (max 7.00) |
-| `gradient_lossless.jxl` (64×48) | max | 1.10 ms · 2.785 MP/s (1.00x) | 3.52 ms · 0.874 MP/s (0.31x) | 1.92 ms · 1.601 MP/s (0.57x) | 3.93 (max 4.07) | 9.51 (max 9.64) | 6.14 (max 6.33) |
+```
+./bin/bench --site-json site/bench.json --runs 20 --warmup 3 --threads both
+```
 
-- Headline: `blxl faster than both references on 4/4 images at 1 and max threads.`
-- Legend: `blxl (Blood)`, `libjxl (djxl)`, `jxl-rs (jxl_cli)`, `shorter = faster`;
-  thread tabs `threads: 1`, `threads: max`; full tables in a collapsed `<details>`.
-- Current bench suite shown in code panels: `./bin/bench --sizes` (blxl 1,841,896 B ·
-  djxl 1,060,224 B · cjxl 453,416 B · codec.wasm 1,131,005 B), `./bin/bench --all`
-  (`decode=ok corpus=ok encode=ok sizes=ok conformance=fail tiny=skipped transcode=skipped`),
-  `./bin/bench --conformance` (`10 passed, 10 failed, 4 skipped (24 cases)`; the 10 fails
-  are due to 8-bit quantized/dithered `ref.png` and libjxl `djxl` matches blxl's
-  max_abs/rmse to six decimals; 4 animation/grayscale_jpeg cases have no `ref.png`),
-  `./bin/bench --tiny` (cjxl_tiny comparison; skipped until built),
-  `./bin/bench --transcode` (jxltran comparison; skipped until built).
-- Encode benchmark facts: `flowers-lossless.png` 203.88 vs 318.30 ms (1 thread);
-  `codec_wiki.png` 1004.42 vs 796.04 ms (1 thread); gb82 35 files 10,731,144 B in 15.97 s
-  vs 9,459,644 B in 12.26 s at `-d 0`. Do not claim encoding is faster in every case.
-- Source caption: `source: README.md (Benchmarks) · docs/BENCH.md · docs/CHECKLIST.md`.
+`site/site.js` fetches `./bench.json` at runtime; there are no hardcoded benchmark numbers
+in `site.js`. If the fetch fails, every benchmark block shows the short note
+`benchmark data unavailable` instead of crashing. The document is
+`{"schema":"blxl-site-bench-v1", ...}` with `generated_utc`, `command`, `runs`, `warmup`,
+`threads`, `hyperfine`, `corpus_root`, `corpus_runs`, `corpus_warmup`, `tools`,
+`decode`, `corpus`, `encode`, `tiny`, `transcode`, `sizes` and `conformance`.
+
+- **Featured decode** (`decode`): **10 real `.jxl` files from `testdata/corpus/jxl/`** —
+  all four `photographic/*.jxl` plus diverse features/conformance files
+  (`features/green_queen_vardct_e3.jxl`, `features/green_queen_modular_e3.jxl`,
+  `features/bitdepth_16.jxl`, `conformance/bike_5.jxl`,
+  `conformance/alpha_nonpremultiplied.jxl`,
+  `conformance/patches_lossless.jxl`). The synthetic `gradient_lossy.jxl` /
+  `gradient_lossless.jxl` are converter samples only and never appear in a benchmark
+  table. Per file and per thread mode (`"1"`, `"max"`) the JSON carries width, height,
+  bytes, the exact per-tool commands and for `blxl`, `djxl`, `jxl_cli`: `mean_ms`,
+  `stddev_ms`, `min_ms`, `max_ms`, `median_ms`, `mps`, `ratio` (vs blxl), `rss_mean_mib`,
+  `rss_max_mib`, plus `winner`. The page shows a thread-toggled bar chart
+  (shorter = faster, global linear scale per mode) and both thread tables.
+- **Full corpus decode** (`corpus`): **all 184 `.jxl` files under `testdata/corpus/jxl/`**
+  measured at threads 1 with `runs=3`, `warmup=1` (hyperfine per file, blxl vs djxl vs
+  jxl_cli; metadata recorded in `corpus.runs` / `corpus.warmup`). Each row has `suite`,
+  `name` (relative to the jxl suite), `path`, `width`, `height`, `bytes`, `blxl`, `djxl`,
+  `jxl_cli` (`mean_ms`, `mps`) and `winner`. The page shows totals/averages and the full
+  184-row table inside a closed `<details>`.
+- **Encode** (`encode`): 4 real PNG images from `testdata/corpus/gb82/` and
+  `testdata/corpus/gb82-sc/` (`gb82/flowers-lossless.png`, `gb82/night-lossless.png`,
+  `gb82-sc/codec_wiki.png`, `gb82-sc/gui.png`) at threads 1 and max, `blxl` (our `cjxl`)
+  vs `libjxl` (`cjxl`) with `mean_ms`, `stddev_ms`, `min_ms`, `max_ms`, `median_ms`,
+  `mps`, `ratio`, `rss_mean_mib`, `rss_max_mib`, `output_bytes`, `bpp`, `size_ratio` and
+  `winner`. The page renders both thread tables inside a closed `<details>`.
+- **Tiny / transcode** (`tiny`, `transcode`): `cjxl_tiny` vs reference `cjxl_tiny`
+  (256×192 PFM sample, `-d 1.0`) and `jxltran` vs reference `jxltran`
+  (`--container=no` on a real corpus `.jxl`), both with the same statistics, output size,
+  commands and `winner`, rendered as tables.
+- **Sizes** (`sizes`): `bench --sizes` rows (`name`, `kind`, `path`, `bytes`, `kib`,
+  `reference`, `ratio`) and `totals` (`ours_bytes`, `ours_count`, `reference_bytes`,
+  `reference_count`, `jxl_cli_bytes`, `ratio`). Current measured sizes: blxl 2,758,568 B,
+  djxl 1,519,656 B, cjxl 458,152 B, jxltran 1,117,032 B, cjxl_tiny 582,056 B,
+  codec.wasm 1,133,825 B.
+- **Conformance** (`conformance`): `status`, `summary` (`passed`, `failed`, `skipped`,
+  `total`) and `cases` (the libjxl/bench-compatible rows). Current run: 10 passed, 10
+  failed, 4 skipped (24 cases); the 10 fails are due to 8-bit quantized/dithered
+  `ref.png` and libjxl `djxl` matches blxl's max_abs/rmse to six decimals.
+- **Win highlighting:** every benchmark table (featured decode, full corpus, encode,
+  tiny, transcode) marks the fastest cell per row (lowest `mean_ms`; all ties are
+  marked) with `td.win` (Blood accent background + inset accent border + bold) **and** a
+  visible `▲` mark (`span.win-mark`) plus `title="fastest (lowest mean ms)"` — never
+  colour alone. The pure JS helpers `winIndex(values)` and `winFlags(values)` compute the
+  winners; `toolWinFlags(tools)` maps them to the tool cells.
+- **Legend:** `blxl (Blood)`, `libjxl (djxl)`, `jxl-rs (jxl_cli)`,
+  `shorter = faster · ▲ = fastest`; thread tabs `threads: 1`, `threads: max`.
+- **Bench modes code panel** is derived from `bench.json`: `--sizes` values, `--all`
+  section statuses (`decode=... corpus=... encode=... sizes=... conformance=... tiny=...
+  transcode=...`; currently `decode=ok corpus=ok encode=ok sizes=ok conformance=fail
+  tiny=ok transcode=ok`), `--conformance` summary, `--tiny`, `--transcode` and
+  `--encode` rows.
+- Source caption: `source: <command> · generated <generated_utc> · <hyperfine> · runs N ·
+  warmup N · corpus runs 3 · blxl <path> · djxl <path> · jxl_cli <path>`.
+
+#### Corpus browser
+
+`site/main.blood` scans `testdata/corpus/{jxl,gb82,gb82-sc}` at build time, copies every
+image and each suite's `LICENSE` into `site/dist/corpus/<suite>/...` (skipping
+`archives/`, `.gitignore`, `README.md` and `generate_references.sh`) and writes
+`site/dist/corpus.json`:
+
+```json
+{"source":"imazen/codec-corpus","release":"v1.1.0","available":true,
+ "suites":[{"name":"jxl","available":true,"images":184,"license":"corpus/jxl/LICENSE"}, ...],
+ "images":[{"suite":"jxl","name":"conformance/bike.jxl",
+             "path":"corpus/jxl/conformance/bike.jxl",
+             "bytes":0,"width":0,"height":0}, ...]}
+```
+
+Dimensions come from the JXL file header (`jxl.parse_jxl_file` + `jxl.read_file_header`)
+for `.jxl` and from the PNG IHDR chunk for `.png`. When `testdata/corpus` is absent the
+generator still exits 0, prints a `note: corpus not found ...` line and writes
+`corpus.json` with `"available":false` and an empty `images` array. The page renders a
+closed `<details id="corpus-browser">` listing **all 219 images** (184 jxl + 25 gb82 + 10
+gb82-sc) with suite, dimensions, bytes and a downloadable link whose href is the served
+`corpus/<suite>/<name>` path, plus counts per suite and the `imazen/codec-corpus v1.1.0`
+credit and per-suite LICENSE links. If unavailable the page shows `corpus unavailable`.
 
 ### 4.5 Decoder
 
@@ -348,15 +417,17 @@ Statuses are rendered as badges in every option row and in the suite header coun
   `--modular_palette_colors`, `--modular_lossy_palette`, `-X/--pre-compact`,
   `-Y/--post-compact`, `-R/--responsive`.
 
-**djxl (28):** 13 supported, 5 partial, 10 ignored.
+**djxl (28):** 14 supported, 4 partial, 10 ignored.
 - supported: `-V/--version`, `--quiet`, `-v/--verbose`, `-h/--help`,
   `--bits_per_sample`, `--disable_output`, `--output_extra_channels`, `--output_frames`,
-  `--icc_out`, `--orig_icc_out`, `--background`, `--alpha_blend`, `--print_read_bytes`.
+  `--icc_out`, `--orig_icc_out`, `--background`, `--alpha_blend`, `--print_read_bytes`,
+  `--num_threads` (honored: caps decode/render workers; `-1` default, `0` = 1 worker/no
+  multithreading, `N` = min(N, pool width); the decode status line prints the effective
+  count).
 - partial: `--output_format` (png/apng, pnm family, npy, exif/xmp/jumbf; jpg/exr/pgx
-  rejected), `--num_threads` (validated; pool width comes from `BLOOD_THREADS`),
-  `--allow_partial_files` (tolerates truncated trailing box; no partial preview),
-  `--preview_out` (writes preview only for `.npy` output), `--metadata_out` (JSON for
-  `.npy` output).
+  rejected), `--allow_partial_files` (tolerates truncated trailing box; no partial
+  preview), `--preview_out` (writes preview only for `.npy` output), `--metadata_out`
+  (JSON for `.npy` output).
 - ignored: `--display_nits`, `--color_space`, `-s/--downsampling`, `-j/--pixels_to_jpeg`,
   `-J/--reconstruct_jpeg`, `-q/--jpeg_quality`, `--num_reps`, `--use_sjpeg`,
   `--norender_spotcolors`, `--no_coalescing`.
@@ -424,10 +495,10 @@ Statuses are rendered as badges in every option row and in the suite header coun
   modular.`
 - `decoder`: `7/120 corpus > 6.1e-5 (max 0.00128). CMS/ICC · JPEG reconstruction ·
   downsampling · incremental API: not yet.`
-- `cli`: `--num_threads: parsed; pool uses BLOOD_THREADS. Ignored flags: see suites.
-  cjxl -vvvv modular flags: rejected.`
-- `performance`: `Decode faster on 4/4 bench images at 1 and max threads. Corpus 184 files:
-  2.55× with threads.`
+- `cli`: `--num_threads is honored by djxl (caps decode/render workers). Ignored flags:
+  see option suites. cjxl -vvvv modular flags: rejected.`
+- `performance`: `Per-row decoder/encoder winners are highlighted in the benchmark tables;
+  blxl is not fastest on every image.`
 - `site`: `no size cap; bounded by browser memory.`
 - Roadmap: `VarDCT lossy encoder.`; `multi-threaded encoding.`;
   `CMS/ICC transforms · JPEG reconstruction · downsampling · incremental API · official
@@ -475,14 +546,15 @@ and `Back To Top` (smooth scroll unless `prefers-reduced-motion: reduce`).
 | Path | Role |
 |---|---|
 | `site/package.blood` | Package `site`, entry `site.main`; deps `jxl` and `blxl` (`.Path`), caps/test_caps `[.Fs, .Env, .Stdio, .Scheduler]`, batches `site` (`site/main.blood`) and `tests` (`site/site_tests.blood`, `site/site_crip_tests.blood`), test_dep crip v0.6.0 (`caps: [.Fs]`). |
-| `site/main.blood` | Native Blood site generator. Reads `site/*` assets and copies `testdata/` samples; decodes each sample with `jxl.parse_jxl_file` + `jxl.decode_codestream` and writes `samples/<base>.png` via `blxl.png_bytes` / `png_bytes_rgb` / `png_bytes_gray_alpha` / `png_bytes_gray`; writes `.nojekyll` and `codec.wasm`. Exits 1 with an `error: ...` stderr line on failure. |
+| `site/main.blood` | Native Blood site generator. Reads `site/*` assets and `site/bench.json`; copies `testdata/` samples; scans `testdata/corpus/{jxl,gb82,gb82-sc}`, copies images + LICENSE into `out/corpus/<suite>/...` and emits `out/corpus.json`; decodes each sample with `jxl.parse_jxl_file` + `jxl.decode_codestream` and writes `samples/<base>.png` via `blxl.png_bytes` / `png_bytes_rgb` / `png_bytes_gray_alpha` / `png_bytes_gray`; writes `.nojekyll` and `codec.wasm`. Exits 1 with an `error: ...` stderr line on failure. |
+| `site/bench.json` | Tracked `bench --site-json` export: every benchmark number and command the page shows (see Section 4.4). |
 | `site/index.html` | HTML shell: title `blxl — JPEG XL in Blood`, description, stylesheet, module script, `<div id="app">`, hidden file input. |
-| `site/style.css` | All styling, palette, animations, revealer, option suite, responsive rules. |
-| `site/site.js` | VanJS 1.5.2 app + main-thread glue + embedded option data. No codec call. |
+| `site/style.css` | All styling, palette, animations, full-width revealer/preview, win-cell highlight, option suite, responsive rules. |
+| `site/site.js` | VanJS 1.5.2 app + main-thread glue + embedded option data; fetches `./bench.json` and `./corpus.json` at runtime and renders all benchmark/chart/table/sizes/modes/conformance/corpus blocks from them. No codec call and no hardcoded benchmark numbers. |
 | `site/codec-worker.js` | Module worker: lazily loads `codec.wasm`, runs `blxl_decode`/`blxl_encode`, measures codec time, round-trip decodes encode output after timing, transfers buffers. |
 | `site/vendor/van-1.5.2.js` | VanJS 1.5.2 (4,864 B, MIT). |
-| `site/site_tests.blood` | Static asset + option-completeness + claims tests. |
-| `site/site_crip_tests.blood` | crip fault-injection tests for the generator over `std.sys.MemFs` (valid sample bytes are loaded from `testdata/gradient_lossless.jxl`; checks copied samples, reference PNGs, text outputs). |
+| `site/site_tests.blood` | Static asset + option-completeness + claims + bench.json/corpus tests. |
+| `site/site_crip_tests.blood` | crip fault-injection tests for the generator over `std.sys.MemFs` (valid sample bytes are loaded from `testdata/gradient_lossless.jxl`; seeds `site/bench.json`; checks copied samples, reference PNGs, text outputs and the unavailable `corpus.json`). |
 | `jxl_wasm/main.blood` | Wasm ABI (`blxl_decode`, `blxl_encode`), unchanged. |
 | `site/dist/` | Generated (not committed). |
 
@@ -493,6 +565,11 @@ index.html
 style.css
 site.js
 codec-worker.js
+bench.json
+corpus.json
+corpus/jxl/** (184 .jxl images + LICENSE)
+corpus/gb82/** (25 .png images + LICENSE)
+corpus/gb82-sc/** (10 .png images + LICENSE)
 vendor/van-1.5.2.js
 vendor/LICENSE
 codec.wasm
@@ -507,17 +584,28 @@ samples/has_permutation.jxl
 samples/has_permutation.png
 ```
 
+When `testdata/corpus` is absent, `corpus/**` is omitted and `corpus.json` contains
+`{"source":"imazen/codec-corpus","release":"v1.1.0","available":false,"suites":[...],"images":[]}`.
+
 ### 8.2 Generator (`site/main.blood`)
 
 1. Parse `--out DIR` (default `site/dist`) and `--codec FILE` (default `bin/codec.wasm`).
 2. Read `site/index.html`, `site/style.css`, `site/site.js`, `site/codec-worker.js`,
-   `site/vendor/van-1.5.2.js`, `site/vendor/LICENSE`; error + exit 1 on failure.
-3. Remove and recreate `out_dir`, `out_dir/vendor`, `out_dir/samples`.
-4. Write the six assets, `.nojekyll`, and for each of the four samples: copy the `.jxl`
-   and write the native reference `.png` (same base name).
-5. Read `--codec FILE` and write `out_dir/codec.wasm`.
-6. Print `wrote site to <out> (codec <out>/codec.wasm)` to stderr; exit 0.
-7. `main()` provides `std.tasks.PoolTasks`; `reference_png` requires `std.tasks.Tasks`;
+   `site/bench.json`, `site/vendor/van-1.5.2.js`, `site/vendor/LICENSE`; error + exit 1 on
+   failure.
+3. Remove and recreate `out_dir` and `out_dir/vendor`.
+4. Write the seven assets (`index.html`, `style.css`, `site.js`, `codec-worker.js`,
+   `bench.json`, `vendor/van-1.5.2.js`, `vendor/LICENSE`), `.nojekyll`, and for each of
+   the four samples: copy the `.jxl` and write the native reference `.png` (same base
+   name).
+5. Scan `testdata/corpus/{jxl,gb82,gb82-sc}`: copy every image (`.jxl`, `.png`, `.jpg`,
+   `.jpeg`, `.webp`) and each suite's `LICENSE` to `out_dir/corpus/<suite>/...`, parse
+   dimensions (JXL header or PNG IHDR), and write `out_dir/corpus.json`. Skip `archives/`,
+   `.gitignore`, `README.md`, `generate_references.sh`. A missing corpus prints a note and
+   writes `corpus.json` with `"available":false`.
+6. Read `--codec FILE` and write `out_dir/codec.wasm`.
+7. Print `wrote site to <out> (codec <out>/codec.wasm)` to stderr; exit 0.
+8. `main()` provides `std.tasks.PoolTasks`; `reference_png` requires `std.tasks.Tasks`;
    errors use `eprint_line` (`write_err_bytes_no_sigpipe(...) ?? ()`) so stderr faults do
    not change the exit code. All catches print `std.sys.IoKind.message(kind)` or
    `jxl.Error.message(e)`.
@@ -562,67 +650,101 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   canvas/surface.wasm/host.js.
 - `stylesheet uses the Blood ink palette, revealer and motion primitives`: palette tokens,
   no Catppuccin, responsive breakpoints, reduced-motion query, revealer/option/keyframe
-  classes.
+  classes, full-width preview rules (no `.preview-img.small`, no `max-width: 420px`, no
+  `max-height: 300px`, `.reveal-stage` `width: 100%`), and `.data-table td.win` /
+  `.win-mark` / `.corpus-link` / `.bench-unavailable`.
 - `page uses VanJS state and keeps codec calls in the worker`: import, state/derive, worker
-  creation/message, exact status strings, preview strings, no codec identifiers in
-  `site.js`, no setInterval/rAF, no size-limit strings.
+  creation/message, exact status strings, preview strings, fetches `./bench.json` and
+  `./corpus.json`, `benchmark data unavailable`, `winIndex`/`winFlags`/`winCell`,
+  corpus browser ids/classes, no old hardcoded benchmark numbers (`33.54 ms`, `28.849
+  MP/s`, `const BENCHMARKS`, `picked=402`, `no findings in 111 files`,
+  `pool uses BLOOD_THREADS`), no codec identifiers in `site.js`, no setInterval/rAF, no
+  size-limit strings.
 - `page has the draggable before/after revealer and motion hooks`: revealer function,
   slider role/ARIA, clipPath updates, pointer and keyboard handling, range input, motion
-  hooks, labels.
+  hooks, labels, full-width aspect-ratio stage with no `dispW` / `previewSmall`.
 - `codec worker measures around the codec call, round-trips and sets no size limits`:
   exact timing snippets, round-trip decode fields, error strings, no 1024/too large.
 - `vendored VanJS is the single-file MIT ES module`.
 - `every cjxl and djxl help option is present in the site option data`: the option
   completeness contract in Section 5.1 (50 cjxl + 28 djxl captured lines; 89 records).
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
-  all 12 current decode numbers per mode, hyperfine/date, conformance summary, bench
-  modes, current gates (`picked=402`, `no findings in 111 files`, `ok: 0 lint findings`),
-  and sa-4 features.
+  absence of the old benchmark numbers in `site.js`, current gates (`picked=453`, `no
+  findings in 141 files`, `ok: 0 lint findings`, lint list with `jxltran cjxl_tiny`),
+  `--num_threads is honored by djxl`, and sa-4 features.
+- `tracked bench.json carries every benchmark section and real images only`: schema,
+  metadata, `tools`, `decode`, `corpus`, `encode`, `tiny`, `transcode`, `sizes`,
+  `conformance` + summary; the four photographic files; no `gradient_lossy.jxl` /
+  `gradient_lossless.jxl`; at least 194 `"suite":"jxl","name":` rows (10 featured + 184
+  corpus).
 - `generator copies the HTML, VanJS, worker, codec and native reference assets`: generator
-  paths/strings, reference PNG helpers, jxl/blxl deps and Scheduler.
+  paths/strings including `site/bench.json`, `corpus.json`, `CORPUS_SUITES` (`gb82`,
+  `gb82-sc`), `testdata/corpus`, `write_corpus`, `scan_corpus_suite`,
+  `corpus_image_dimensions`, `LICENSE`, absence of `archives`/`.gitignore`; reference PNG
+  helpers, jxl/blxl deps and Scheduler.
 - `site_crip_tests.blood` (2 tests) attacks the generator's `std.sys.Fs` and
-  `std.sys.Stdio` over `std.sys.MemFs`, seeding valid `gradient_lossless.jxl` bytes to
-  exercise the native reference PNG path; success checks exact text outputs, copied sample
-  bytes and PNG signatures; stale files are removed; errors are clean exit 1 with stderr.
+  `std.sys.Stdio` over `std.sys.MemFs`, seeding valid `gradient_lossless.jxl` bytes and
+  `site/bench.json` to exercise the native reference PNG path; success checks exact text
+  outputs, copied sample bytes, PNG signatures, and the unavailable `corpus.json`
+  (`"available":false`); stale files are removed; errors are clean exit 1 with stderr.
+- `bench/bench_tests.blood` covers `--site-json` parsing, `winner2`/`winner3`, `tool_json`,
+  `corpus_tool_json`, `tools_json`, `site_mode_key`, `corpus_relative` and
+  `site_document_json` root/field shape.
 
 ### 8.6 Performance budgets
 
-- Initial load: `index.html` + `style.css` + `site.js` + `vendor/van-1.5.2.js` only.
-  Measured at implementation time: `index.html` 561 B, `style.css` 31,443 B,
-  `site.js` 90,491 B, `van-1.5.2.js` 4,864 B → total 127,359 B (~124.4 KiB), under
-  the 150 KiB budget. `codec.wasm` is fetched only inside the worker on first conversion.
+- Initial load: `index.html` + `style.css` + `site.js` + `vendor/van-1.5.2.js`, then the
+  two runtime data fetches `bench.json` and `corpus.json`. Measured: `index.html` 561 B,
+  `style.css` 32,107 B, `site.js` 103,148 B, `van-1.5.2.js` 4,864 B → 140,680 B
+  (~137.4 KiB) of code; `bench.json` 117,734 B and `corpus.json` 31,331 B fetched at
+  mount. `codec.wasm` is fetched only inside the worker on first conversion.
 - `codec.wasm` is ~1.13 MB, lazy-loaded in the worker only; no codec call on the main
   thread.
 - One worker and one wasm instance for the page lifetime; object URLs revoked; one
   conversion in flight at a time.
 - Zero network requests for user file data; only local static assets (`codec.wasm`,
-  JS/CSS, `samples/*`).
+  JS/CSS, `bench.json`, `corpus.json`, `samples/*`, `corpus/*` on demand).
 
 ## 9. Acceptance criteria
 
 ### Build/artifacts
 
 - A1. `blood check` → `ok: check`.
-- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `picked=402 executed=402
-  passed=402 failed=0 skipped=0 refused=0` (includes 9 site asset tests and 2 crip
-  generator tests; exact count may be higher only if new tests are added).
-- A3. `bandage` → `no findings in 111 files`; `blood lint jxl blxl djxl cjxl tools jxl_wasm
-  site bench` → `ok: 0 lint findings`.
-- A4. `blood run site.main -- --codec ./bin/codec.wasm --out site/dist` creates exactly the
-  files in Section 8.1, including all four reference PNGs; `codec.wasm` has zero imports
-  and exports `memory`, `blood_alloc`, `blood_free`, `blxl_decode`, `blxl_encode`.
+- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `picked=453 executed=453
+  passed=453 failed=0 skipped=0 refused=0` at trunk 4642034 (includes the new site/bench
+  tests).
+- A3. `bandage` → `no findings in 141 files` / `1.3% duplicated, 29 suppressed` (140 at
+  trunk plus the new `bench/site_export.blood`);
+  `blood lint jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` →
+  `ok: 0 lint findings`.
+- A4. `blood run site.main -- --codec ./bin/codec.wasm --out site/dist` creates the files
+  in Section 8.1, including all four reference PNGs, `bench.json`, `corpus.json` and all
+  219 corpus images + 3 LICENSE files under `corpus/`; `codec.wasm` has zero imports and
+  exports `memory`, `blood_alloc`, `blood_free`, `blxl_decode`, `blxl_encode`.
 - A5. `site/dist/samples/` has the four `.jxl` files (159, 458, 52, 2295 B) and four PNG
   references.
+- A6. `./bin/bench --site-json site/bench.json --runs 20 --warmup 3 --threads both`
+  produces a valid `blxl-site-bench-v1` JSON with `decode` (10 real corpus images, both
+  thread modes), `corpus` (184 rows), `encode` (4 real PNGs, both modes), `tiny`,
+  `transcode`, `sizes`, `conformance`; `site/main.blood` copies it to
+  `site/dist/bench.json`. A missing `testdata/corpus` still yields exit 0 and an
+  unavailable `corpus.json` (`site_crip_tests.blood` proves this on MemFs).
 
 ### Browser (headless Chromium 159 over CDP, local server)
 
 - B1. Page loads with zero console errors/warnings.
-- B2. Initial resource entries contain only `index.html`, `style.css`, `site.js`,
-  `vendor/van-1.5.2.js`; `codec.wasm` is absent until a conversion.
+- B2. Initial resource entries contain only `style.css`, `site.js`, `vendor/van-1.5.2.js`,
+  `bench.json` and `corpus.json`; `codec.wasm` is absent until a conversion.
 - B3. All four sample buttons decode; statuses, dims, stats and download labels match;
   each shows the revealer with both images loaded (`naturalWidth`/`naturalHeight` match
   decoded dims), labels `Native Reference` / `Wasm Decode`, `role="slider"`,
   `aria-valuenow="50"` initially, and the divider/clip-path.
+- B3a. Full-width preview: at 1280×900, 900×1200 and 420×900, `.reveal-stage` width /
+  `.preview-frame` content width is ~1.0 (measured 0.9996, 0.9997, 1.0), `#preview` width /
+  stage width is ~0.994 (image `width: 100%` inside stage borders), `.reveal-controls`
+  width == stage width, stage aspect matches the image's natural aspect, and the single
+  `#preview` image on an arbitrary uploaded `.jxl` also spans the frame content width
+  (358.84 / 359 px measured at 1280×900).
 - B4. Dragging with the mouse changes the percentage/clip-path (`50` → `75` in the
   verification run); keyboard `Home`/`ArrowRight`/`End` yields `0`/`1`/`100`.
 - B5. Uploading a PNG encodes; status `encoded W × H lossless`; revealer labels `Original`
@@ -630,11 +752,22 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 - B6. Both option suites are closed initially; opening shows all rows (61 cjxl, 28 djxl),
   filter works, and toggling options updates the builder command (e.g.
   `./cjxl photo.png photo.jxl --distance=1.0`; `./djxl in.jxl out.png --alpha_blend
-  --background=#ff0000`).
+  --background=#ff0000`). `--num_threads` is `supported` with the honored-worker note.
 - B7. No horizontal overflow at 1280×900, 900×1200, 420×900; no clipped text; revealer and
   option suite usable at all three widths.
 - B8. Idle DOM mutations over 1 s = 0 (MutationObserver) while CSS hero animation runs.
 - B9. `prefers-reduced-motion: reduce` disables non-essential motion and still reveals all
   content.
-- B10. Visible word count at 1280×900: ≤ ~1,580 total (measured 1,340) and ≤ ~900 prose
-  (measured 899).
+- B10. Visible word count at 1280×900: 1,482 total (≤ ~1,580) and 799 visible prose
+  (≤ ~900).
+- B11. Corpus browser renders 219 rows and 219 download links plus 3 LICENSE links; all
+  222 hrefs return HTTP 200; every row's suite/name/dimensions/bytes and href matches
+  `site/dist/corpus.json`; counts per suite are 184 jxl / 25 gb82 / 10 gb82-sc and the
+  `imazen/codec-corpus v1.1.0` credit is shown.
+- B12. Benchmark tables (decoded from `site/bench.json`): featured decode = 10 real
+  corpus images only (both modes), full corpus = 184 rows, encode = 4 rows per mode,
+  tiny/transcode = 1 row each, conformance = 24 rows; every row has a `td.win` cell on
+  the lowest `mean_ms` (ties all marked) with a `▲` mark; every shown ms/MP/s/ratio string
+  matches the JSON values; 214 win cells total in the verification run.
+- B13. If `bench.json` fetch fails, the benchmark blocks show `benchmark data unavailable`
+  and the page does not throw.

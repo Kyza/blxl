@@ -3,9 +3,11 @@ namespace site
 // Showcase site generator for blxl.
 //
 // `blood run site.main [-- --out DIR] [--codec FILE]` writes the static site:
-//   index.html, style.css, site.js, codec-worker.js,
+//   index.html, style.css, site.js, codec-worker.js, bench.json, corpus.json,
 //   vendor/van-1.5.2.js, vendor/LICENSE, codec.wasm, .nojekyll,
-//   samples/*.jxl and samples/*.png (native reference decodes).
+//   samples/*.jxl and samples/*.png (native reference decodes), and — when
+//   `testdata/corpus` is present — corpus/<suite>/** (every corpus image and
+//   LICENSE file).
 //
 // The page is plain HTML/CSS/JS driven by the vendored VanJS 1.5.2 library. The JPEG XL
 // codec runs in a Web Worker (`codec-worker.js`) over a separate `codec.wasm` built from
@@ -24,6 +26,24 @@ const SAMPLE_SOURCES: [str; 4] = [
     "testdata/jxl-rs/orientation2_flip_horizontal.jxl",
     "testdata/jxl-rs/has_permutation.jxl",
 ]
+
+const CORPUS_SUITES: [str; 3] = ["jxl", "gb82", "gb82-sc"]
+const CORPUS_ROOT: str = "testdata/corpus"
+const CORPUS_SOURCE: str = "imazen/codec-corpus"
+const CORPUS_RELEASE: str = "v1.1.0"
+
+priv struct CorpusEntry {
+    pub suite: str,
+    pub name: str,
+    pub bytes: u64,
+    pub width: u64,
+    pub height: u64,
+}
+
+priv struct CorpusDir {
+    pub path: str,
+    pub rel: str,
+}
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     provide { std.tasks.PoolTasks } {
@@ -64,6 +84,10 @@ priv fn run_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tas
         .Some(text) => text
         .None => { return 1 }
     }
+    let bench_json: str = match read_text("site/bench.json") {
+        .Some(text) => text
+        .None => { return 1 }
+    }
     let van_js: str = match read_text("site/vendor/van-1.5.2.js") {
         .Some(text) => text
         .None => { return 1 }
@@ -97,6 +121,7 @@ priv fn run_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tas
     if !write_text(out_dir, "style.css", style_css) { return 1 }
     if !write_text(out_dir, "site.js", site_js) { return 1 }
     if !write_text(out_dir, "codec-worker.js", worker_js) { return 1 }
+    if !write_text(out_dir, "bench.json", bench_json) { return 1 }
     if !write_text(vendor_dir, "van-1.5.2.js", van_js) { return 1 }
     if !write_text(vendor_dir, "LICENSE", van_license) { return 1 }
     // .nojekyll so GitHub Pages serves the files as-is.
@@ -128,6 +153,9 @@ priv fn run_main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tas
             return 1
         } }
     }
+
+    // Corpus browser: copy every corpus image (and LICENSE) and emit corpus.json.
+    if !write_corpus(out_dir) { return 1 }
 
     let codec: Vec<u8> = try { std.sys.Fs.read(codec_path)? } catch { std.sys.IoError { kind, .. } => {
         eprint_line("error: cannot read ${codec_path}: ${std.sys.IoKind.message(kind)} (build it first: blood build jxl_wasm.root --target wasm32-unknown-unknown --emit cdylib -o ${codec_path})")
@@ -164,6 +192,161 @@ priv fn reference_png(data: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { j
         return blxl.png_bytes_gray_alpha(img.width, img.height, img.data.view_of())
     }
     blxl.png_bytes_gray(img.width, img.height, img.data.view_of())
+}
+
+/// Scans the three corpus suites, copies images + LICENSE to `<out>/corpus/<suite>/...`
+/// and writes `<out>/corpus.json`. A missing corpus is not an error: corpus.json is
+/// written with `"available": false` and no images.
+priv fn write_corpus(out_dir: str) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    let corpus_out: str = std.path.join(out_dir, "corpus")
+    let all_entries: Vec<CorpusEntry> = Vec.new()
+    let suite_available: Vec<bool> = Vec.new()
+    let suite_counts: Vec<u64> = Vec.new()
+    let any_available: bool = false
+
+    for suite in CORPUS_SUITES {
+        let suite_src: str = std.path.join(CORPUS_ROOT, suite)
+        let exists: bool = try { std.sys.Fs.exists(suite_src)? } catch { std.sys.IoError { .. } => false }
+        if !exists {
+            suite_available.push(false)
+            suite_counts.push(0)
+            continue
+        }
+        any_available = true
+        suite_available.push(true)
+        let scanned: Option<Vec<CorpusEntry>> = scan_corpus_suite(suite, suite_src, corpus_out)
+        if scanned is .None {
+            eprint_line("error: cannot read corpus suite ${suite_src}")
+            return false
+        }
+        let entries: Vec<CorpusEntry> = scanned ?? Vec.new()
+        suite_counts.push(entries.len())
+        for entry in entries {
+            all_entries.push(entry.clone())
+        }
+    }
+
+    if !any_available {
+        eprint_line("note: corpus not found at ${CORPUS_ROOT}; writing an empty corpus.json")
+    }
+
+    let out: str = "{"
+    out.push("\"source\":")
+    out.push(std.json.encode(CORPUS_SOURCE))
+    out.push(",\"release\":")
+    out.push(std.json.encode(CORPUS_RELEASE))
+    out.push(",\"available\":")
+    out.push(if any_available { "true" } else { "false" })
+    out.push(",\"suites\":[")
+    for i in 0..CORPUS_SUITES.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"name\":")
+        out.push(std.json.encode(CORPUS_SUITES[i]))
+        out.push(",\"available\":")
+        out.push(if suite_available[i] { "true" } else { "false" })
+        out.push(",\"images\":${suite_counts[i]},\"license\":")
+        let lic: str = if suite_available[i] { "corpus/${CORPUS_SUITES[i]}/LICENSE" } else { "" }
+        out.push(std.json.encode(lic))
+        out.push("}")
+    }
+    out.push("],\"images\":[")
+    for i in 0..all_entries.len() {
+        if i > 0 { out.push(",") }
+        let e: CorpusEntry = all_entries[i]
+        out.push("{\"suite\":")
+        out.push(std.json.encode(e.suite))
+        out.push(",\"name\":")
+        out.push(std.json.encode(e.name))
+        out.push(",\"path\":")
+        out.push(std.json.encode("corpus/${e.suite}/${e.name}"))
+        out.push(",\"bytes\":${e.bytes},\"width\":${e.width},\"height\":${e.height}}")
+    }
+    out.push("]}")
+    write_text(out_dir, "corpus.json", out)
+}
+
+priv fn is_corpus_image(name: str) -> bool {
+    let lower: str = name
+    lower.ends_with(".jxl") || lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg") || lower.ends_with(".webp")
+}
+
+/// Iterative directory walk for one suite; copies image and LICENSE files and returns the
+/// image entries (name is the path relative to the suite root).
+priv fn scan_corpus_suite(suite: str, suite_src: str, corpus_out: str) -> Option<Vec<CorpusEntry>> needs { std.sys.Stdio, std.sys.Fs } {
+    let entries: Vec<CorpusEntry> = Vec.new()
+    let stack: Vec<CorpusDir> = Vec.new()
+    stack.push(CorpusDir { path: suite_src.clone(), rel: "" })
+    while stack.len() > 0 {
+        let cur: CorpusDir = stack.pop() ?? CorpusDir { path: "", rel: "" }
+        let list: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(cur.path)? } catch { std.sys.IoError { kind, .. } => {
+            eprint_line("error: cannot list ${cur.path}: ${std.sys.IoKind.message(kind)}")
+            return .None
+        } }
+        for e in list {
+            let src: str = std.path.join(cur.path, e.name)
+            let rel: str = if cur.rel.len() == 0 { e.name.clone() } else { "${cur.rel}/${e.name}" }
+            if e.kind is .Dir {
+                stack.push(CorpusDir { path: src, rel })
+            } else if e.kind is .File {
+                if is_corpus_image(e.name) {
+                    let data: Vec<u8> = try { std.sys.Fs.read(src)? } catch { std.sys.IoError { kind, .. } => {
+                        eprint_line("error: cannot read ${src}: ${std.sys.IoKind.message(kind)}")
+                        return .None
+                    } }
+                    let (width, height): (u64, u64) = corpus_image_dimensions(e.name, data.view_of()) ?? (0, 0)
+                    let dst: str = std.path.join(std.path.join(corpus_out, suite), rel)
+                    if !write_corpus_bytes(dst, data) { return .None }
+                    entries.push(CorpusEntry { suite: suite.clone(), name: rel, bytes: data.len(), width, height })
+                } else if e.name == "LICENSE" {
+                    let data: Vec<u8> = try { std.sys.Fs.read(src)? } catch { std.sys.IoError { kind, .. } => {
+                        eprint_line("error: cannot read ${src}: ${std.sys.IoKind.message(kind)}")
+                        return .None
+                    } }
+                    let dst: str = std.path.join(std.path.join(corpus_out, suite), "LICENSE")
+                    if !write_corpus_bytes(dst, data) { return .None }
+                }
+            }
+        }
+    }
+    .Some(entries)
+}
+
+priv fn write_corpus_bytes(dst: str, data: Vec<u8>) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    let parent: str = std.path.parent(dst) catch { std.NotFound { .. } => "." }
+    try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { kind, .. } => {
+        eprint_line("error: cannot create ${parent}: ${std.sys.IoKind.message(kind)}")
+        return false
+    } }
+    try { std.sys.Fs.write(dst, data)? } catch { std.sys.IoError { kind, .. } => {
+        eprint_line("error: cannot write ${dst}: ${std.sys.IoKind.message(kind)}")
+        return false
+    } }
+    true
+}
+
+/// Image dimensions from the JXL file header (JXL) or the PNG IHDR chunk (PNG).
+priv fn corpus_image_dimensions(name: str, data: [u8]) -> Option<(u64, u64)> needs { std.sys.Stdio } {
+    if name.ends_with(".jxl") {
+        let jf: jxl.File = try { jxl.parse_jxl_file(data)? } catch { e => {
+            eprint_line("error: cannot parse ${name}: ${jxl.Error.message(e)}")
+            return .None
+        } }
+        let br: jxl.BitReader = jxl.BitReader.new(jf.codestream.view_of())
+        let fh: jxl.FileHeader = try { jxl.read_file_header(mut br)? } catch { e => {
+            eprint_line("error: cannot read header of ${name}: ${jxl.Error.message(e)}")
+            return .None
+        } }
+        return .Some((fh.size.xsize.to_u64(), fh.size.ysize.to_u64()))
+    }
+    if name.ends_with(".png") && data.len() >= 24 {
+        if data[0] != 0x89 || data[1] != 0x50 || data[2] != 0x4E || data[3] != 0x47 {
+            return .None
+        }
+        let w: u64 = (data[16].to_u64() << 24) | (data[17].to_u64() << 16) | (data[18].to_u64() << 8) | data[19].to_u64()
+        let h: u64 = (data[20].to_u64() << 24) | (data[21].to_u64() << 16) | (data[22].to_u64() << 8) | data[23].to_u64()
+        return .Some((w, h))
+    }
+    .None
 }
 
 priv fn read_text(path: str) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
