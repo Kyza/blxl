@@ -24,7 +24,7 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-screenshot compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-25, trunk `8fca440`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel output + IDCT/dequant perf recovery + G12 downsampling + fresh bench export merged, all gates green):
+Last measured state (2026-12-25, trunk `b40c933`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel output + IDCT/dequant perf recovery + G12 downsampling + fresh bench export + final site copy merged, all gates green):
 
 - `blood check` → `ok: check`
 - `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=636 executed=636 passed=636 failed=0 skipped=0 refused=0`
@@ -413,16 +413,20 @@ than `jxl_cli`'s.
       `.png`, `-j -J` and `-q 90 -J` produce the exact contract errors. Alpha input produces a valid
       1024×1024 RGB JPEG; grayscale input produces a valid RGB JPEG (`pkg/image.jpeg_encode` has no
       grayscale mode, while the reference writes a single-component L JPEG).
-- [x] Showcase site copy refresh — first refresh merged at `5ccc59b` (branch `6ad8d36` /
-      `sa-0-faef5ac0`) for CMS/`--display_nits`, wasm wiring, G18, G4/G19, G20 and 627-test gate
-      counts. Final refresh merged at `1125a18` (branch `63cdc91` / `sa-0-9bcc5d03`) for the
-      630-test gates, JPEG pixel output (`--pixels_to_jpeg` and `--jpeg_quality` supported;
-      `--reconstruct_jpeg` and `--use_sjpeg` partial; djxl status totals 22 supported / 6 partial /
-      0 ignored; cjxl 9/6/46), recovered performance, `README.md:292`, and the fresh
-      `site/bench.json` numbers; `site/dist` rebuilt with full corpus (31,331 B `corpus.json`) and
-      served by restarted server `proc_72b6a36f6788` (pid 2020800). Headless CDP verification:
-      `consoleEvents=[]`, `exceptions=0`, `logEntries=[]`, `picked=630` and
-      `no findings in 169 files` rendered, old 627/168/0.8%/post-parity-regression strings absent.
+- [x] Showcase site copy refresh — first refresh merged at `5ccc59b` (CMS/`--display_nits`,
+      wasm wiring, G18, G4/G19, G20, 627 tests). Second refresh merged at `1125a18` (JPEG pixel
+      output, 630 tests, 22/6/0 djxl statuses). Final refresh merged at `b40c933` (branch
+      `5b0c633` / `sa-0-ca3a2ceb`): 636 tests, `--downsampling` supported (djxl 23 supported /
+      5 partial / 0 ignored; total 32/11/46), final bench totals (`14,042,307 B` vs
+      `13,820,355 B` = `1.02x`, `codec.wasm` 2,337,467 B, `bench.json` 175,696 B), no stale
+      630/22-supported/6-partial or `--downsampling progressive semantics` strings. `site/dist`
+      rebuilt in the main checkout with full corpus (31,331 B `corpus.json`) and served by
+      restarted server `proc_1ba1dfae047b` (pid 2262576). Headless CDP on
+      `http://127.0.0.1:8765/`: `consoleEvents=[]`, `exceptions=0`, `logEntries=[]`; rendered
+      `picked=636`, `no findings in 169 files`, `1.5% duplicated, 37 suppressed`,
+      `bandage complexity ... 7 suppressed`; djxl 23/5/0, cjxl 9/6/46; hero wins corpus
+      blxl 48 / jxl_cli 132 / j40 4, featured blxl 3 / jxl_cli 17; size totals 14,042,307 B /
+      1.02x.
 - [x] G4 partial progressive decode + G19 incremental streaming decoder API — merged at
       `544bc6f` (branch `e8a1e9f` / `sa-2-23f529d2`). `DecodeOptions.allow_partial_files:
       bool = false`; `read_frame_sections_impl(..., allow_partial)` tolerates missing TOC
