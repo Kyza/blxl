@@ -4,7 +4,7 @@ Definition of done for the Blood JPEG XL implementation. The deliverable is comp
 when every box below is checked, backed by `blood check`, `blood test`, `bandage`, and the
 measured decoder corpus results.
 
-Last measured state (2026-12-25, trunk `c79c432`; last pushed `471c3f7`):
+Last measured state (2026-12-25, trunk `5d16e90`; site follow-up merge):
 
 - `blood check` → `ok: check`
 - `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=500 executed=500 passed=500 failed=0 skipped=0 refused=0`
@@ -429,24 +429,40 @@ than `jxl_cli`'s.
       legends/tables use `Blood · blxl`, `C++ · libjxl`, `Rust · jxl-rs`, `C++ · libjxl-tiny`
       (`cjxl_tiny`, tiny encoder); libjxl-tiny is C++, so no `Rust (Tiny)` claim is emitted
       (`hasRustTinyClaim: false`).
-- [ ] Use GitHub Linguist colors for the site's languages (kyza: "For the site's colors, you
+- [x] Use GitHub Linguist colors for the site's languages (kyza: "For the site's colors, you
       should use the GitHub Linguist colors for the languages. So C++ in C++ pink and Rust in
-      Rust orange."): C++ `#f34b7d`, Rust `#dea584`, C `#555555`, Java `#b07219`, Blood =
-      Linguist's Blood color (check `github-linguist/linguist` `languages.yml`). Not done yet.
-- [ ] Live conversion gauge in the image previewer against the C++ and Rust versions (kyza:
+      Rust orange."): `--lang-blood: #dc1f3a` (Blood has no Linguist entry), `--lang-cpp:
+      #f34b7d`, `--lang-rust: #dea584`, `--lang-c: #555555`, `--lang-java: #b07219`. Applied to
+      the implementation legend, chart bars/legends/labels, table headers, binary-size matrix
+      headers/totals and gauge reference labels; hero `Blood implements:` chips stay Blood
+      crimson. Merged at `5d16e90` (branch commit `ae00d14`).
+- [x] Live conversion gauge in the image previewer against the C++ and Rust versions (kyza:
       "There should be a way to gauge how well it did converting live against the C++ and Rust
-      versions in the image previewer. Because I uploaded an image myself, and there's clear
-      visual error.") — show live error/quality metrics vs original/reference/native decode and
-      speed against libjxl (C++) / jxl-rs / jxl-oxide (Rust) benchmark data in the previewer.
-      Not implemented yet.
-- [ ] Fix the preview renderer for real uploaded screenshots: on
-      `/home/kyza/Pictures/Screenshots/screenshot-2026-12-10_23-44-06-agent.png` (2127×1521,
-      8-bit RGBA, alpha all 255) the CLI and wasm encode/decode are pixel-exact (max abs diff 0);
-      the wasm-encoded JXL matches the original under libjxl `djxl` (0.0), jxl-rs (7.4e-8) and
-      jxl-oxide (3.0e-8); browser upload through the site produced a 2,317,525-byte JXL whose
-      pixels differ from the original by ≤2 due to canvas color conversion, and kyza confirmed
-      "Through your tests, I opened up the file, and it looks perfect. The issue is the
-      renderer." — investigate and fix the preview renderer path.
+      versions in the image previewer."): `.preview-gauge` under the preview (and a loading
+      gauge while busy) shows (1) live quality/error — encode compares wasm round-trip pixels
+      against the exact source RGBA returned by the worker, decode compares against the native
+      JXL render when available, else the bundled sample reference PNG, else "no reference
+      available"; prints `lossless ✓ · max Δ 0 · 0 pixels differ · vs original PNG` or
+      `max Δ N · P pixels differ · PSNR X dB · <reference>`; (2) live speed from
+      `reply.elapsedMs` in ms/MP/MP/s; (3) benchmark comparison from `bench.json` for the current
+      thread mode: decode vs `C++ · libjxl djxl`, `Rust · jxl-rs jxl_cli`, optional
+      `Rust · jxl-oxide`; encode vs `C++ · libjxl cjxl`, optional `C++ · fast_lossless`;
+      exact featured row by basename or corpus median, `live vs <tool>: Nx`, and the note that
+      C++/Rust numbers are recorded in `bench.json` because only Blood wasm runs in the browser.
+      Merged at `5d16e90` (branch commit `ae00d14`).
+- [x] Fix the preview renderer for real uploaded screenshots: `site/codec-worker.js`
+      `readPixels` now uses WebCodecs `ImageDecoder` + `VideoFrame.copyTo(pixels, { format:
+      'RGBA' })` first, then guarded `createImageBitmap(blob, { colorSpaceConversion: 'none' })`
+      + sRGB `OffscreenCanvas` (`{ colorSpace: 'srgb' }`) fallback. Native JXL previews are
+      checked against the wasm-decoded pixels (`NATIVE_RENDER_TOLERANCE = 8`); a mismatch or
+      probe failure falls back to the canvas preview with badge `render: canvas (native JXL
+      mismatch)` / `render: canvas (native JXL unavailable)` and a gauge note, with no console
+      errors. Verified over CDP: the user's 2127×1521 screenshot uploads with gauge
+      `lossless ✓ · max Δ 0 · 0 pixels differ · vs original PNG`, produces 882,958 B, and
+      `./bin/blxl decode` matches the original with `maxDiff 0, diffPixels 0`; simulated native
+      mismatch (`max Δ 255`) and no-native paths both fall back cleanly; 0 console messages.
+      The old 8765 server was also serving a deleted `site/dist` inode and was restarted on the
+      rebuilt site. Merged at `5d16e90` (branch commit `ae00d14`).
 
 ## Benchmarks
 
