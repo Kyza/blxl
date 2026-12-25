@@ -24,11 +24,11 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-screenshot compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-25, trunk `27d9172`; VarDCT lossy cjxl encoder + low-hanging parity batch merged):
+Last measured state (2026-12-25, trunk `12eda77`; middle djxl/cjxl parity bundles merged and gate-clean):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=542 executed=542 passed=542 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 158 files` (`0.9% duplicated, 25 suppressed`); `bandage complexity` → `no findings in 158 files` (`7 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=587 executed=587 passed=587 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 165 files` (`0.7% duplicated, 27 suppressed`); `bandage complexity` → `no findings in 165 files` (`7 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
   decode, **0** shape mismatches; **120 / 120** match `djxl` within 6.1e-5 max abs error
@@ -594,8 +594,29 @@ than `jxl_cli`'s.
       `--modular=1`); `--effort` only varies quant field and EPF iterations (adaptive quant,
       CfL, AC strategy search and resampling are not implemented); grayscale input is expanded
       to RGB output rather than written as Gray-color-space XYB.
-- [ ] Follow-ups from the middle parity bundles (merged locally at `7499774` and `eb69ae3`,
-      gate cleanup in progress): Blood `pkg/image` decodes pixels only, so JPEG/GIF ICC/Exif/XMP
+- [x] Middle parity bundles merged at `7499774` (djxl output/decoder metadata, branch
+      `71193c3` / `sa-0-33cdd69d`) and `eb69ae3` (cjxl options/inputs/metadata, branch
+      `f387dcd` / `sa-1-8f73a64b`); post-merge test/bandage cleanup merged at `12eda77`
+      (branch `a4130f5` / `sa-0-18eef8e1`):
+      - G9/G21 ICC synthesis + `--icc_out`/`--orig_icc_out` (`jxl/color/icc_encode.blood`):
+        parent verified `gradient_lossless.jxl` → 504 B each, `cmp=0` vs libjxl; `with_icc.jxl`
+        → 544 B each, `cmp=0`; `DecodedImage.orig_icc` and output `icc` are distinct fields.
+      - G6 `--no_coalescing` (`DecodeOptions.coalescing`): parent verified 5 frame files on
+        `multiple_layers_noise_spline.jxl`, names and byte sizes matching libjxl.
+      - G10 APNG: parent verified `animation_spline/input.jxl` → 60 frames, 320×320, APNG
+        chunks (`acTL`/`fcTL`/`fdAT`), max pixel diff 1 vs libjxl; single-frame PNG stays plain.
+      - G11 PNG ancillary chunks + adaptive filtering: parent verified gradient PNG chunks
+        `IHDR,sRGB,gAMA,cHRM,IDAT,IEND` (same kinds as libjxl).
+      - G13/G15/G16/G17 cjxl: parent verified `gray2.png` → `bits=2`, `icc_in.png` →
+        `want_icc=yes`, PFM float32, PAM, JPEG and GIF (first frame), `metadata_out` JSON
+        byte-identical to libjxl, `-x color_space=DisplayP3` → 516 B ICC identical to libjxl,
+        `--container=2` exact error, valid modular options accepted, `--num_threads=-2` error
+        has no `Use` line.
+      - G31/G32 covered by tests: extra channel names, `jxli` box, `jhgm` gain map.
+      - Binaries rebuilt at `12eda77`: `bin/blxl` 4,320,744 B; `bin/cjxl` 2,991,784 B;
+        `bin/djxl` 1,992,232 B; `bin/codec.wasm` 1,797,389 B.
+- [ ] Follow-ups from the middle parity bundles (merged at `7499774`, `eb69ae3`, `12eda77`):
+      Blood `pkg/image` decodes pixels only, so JPEG/GIF ICC/Exif/XMP
       metadata passthrough is not implemented (PNG metadata is parsed in `blxl/input.blood`);
       APNG/GIF animation input decodes only the first/default frame (encoder is single-frame);
       JPEG input is decoded and re-encoded as lossless modular pixels (libjxl JPEG transcode /
