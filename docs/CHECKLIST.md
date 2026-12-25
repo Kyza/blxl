@@ -661,9 +661,15 @@ than `jxl_cli`'s.
       `testdata/gradient_lossless.jxl`: 6 decode rows (jxl-oxide 2.10 ms, jxlatte 106.49 ms,
       j40 0.94 ms at threads 1); on `flowers-lossless.png`: fast_lossless 11.28 ms / 542,763 B
       vs blxl 72.85 ms / 470,913 B vs cjxl 320.70 ms / 445,655 B
-- [ ] Regenerate `site/bench.json` with the full site export and show the new implementations on
+- [x] Regenerate `site/bench.json` with the full site export and show the new implementations on
       the showcase site (`Rust · jxl-oxide`, `Java · jxlatte`, `C · j40`, `C++ · fast_lossless`)
-      with their Linguist colours, updated size matrix and gate counts (514 tests)
+      with their Linguist colours, updated size matrix and gate counts — done repeatedly, final
+      regeneration on trunk `8fca440` (`2026-12-25T14:19:42.688808196Z`, `175,696 B`, 20 runs,
+      3 warmup, threads `['1','max']`) and final site copy merged at `b40c933` (636 tests,
+      djxl 23/5/0, cjxl 9/6/46). Decode winners: `jxl_cli` 17/20, `blxl` 3/20
+      (`green_queen_vardct_e3.jxl` modes `1` and `max`, `bitdepth_16.jxl` max). Size totals:
+      ours 6 binaries 14,042,307 B vs references 8 binaries 13,820,355 B = 1.02x;
+      `jxl_cli` 80,877,936 B; `codec.wasm` 2,337,467 B.
 - [x] Independent error and speed tests against kyza's real screenshots
       (`~/Pictures/Screenshots`, 59 PNGs) for performance and error improvements on real-life
       test data (kyza: "you running independent tests for error and speed against my screenshots
