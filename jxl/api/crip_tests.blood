@@ -1,0 +1,160 @@
+namespace jxl
+
+// Fault injection over the jxl package's service boundary: the decoder's only service is
+// std.sys.Fs (codestreams come from a file) plus std.tasks.Tasks for its workers. Every attack
+// on the read must end in either an exact decode or a clean error, never a trap or wrong pixels.
+
+@derive(Copy, crip.FsRival) priv struct Foe {}
+
+/// testdata/gradient_lossless.jxl: 64x48 lossless RGB.
+priv const GRADIENT_JXL: [u8; 159] = [
+    255, 10, 203, 64, 64, 113, 33, 8, 0, 1, 0, 72, 2, 75, 40, 163,
+    140, 91, 46, 22, 90, 98, 225, 181, 187, 99, 40, 140, 133, 223, 40, 204,
+    197, 194, 182, 130, 130, 130, 130, 130, 130, 35, 26, 235, 20, 160, 160, 160,
+    160, 160, 16, 161, 66, 252, 223, 24, 23, 69, 140, 140, 136, 172, 236, 208,
+    9, 201, 49, 34, 34, 6, 147, 184, 225, 130, 27, 1, 0, 2, 66, 0,
+    3, 4, 225, 13, 160, 217, 206, 0, 192, 200, 65, 229, 76, 30, 77, 96,
+    119, 132, 254, 159, 147, 179, 217, 12, 164, 246, 22, 15, 84, 26, 38, 97,
+    84, 138, 172, 36, 19, 80, 42, 76, 183, 37, 94, 90, 96, 204, 109, 87,
+    255, 252, 255, 63, 255, 255, 255, 255, 17, 254, 232, 255, 218, 54, 94, 49,
+    1, 97, 158, 50, 12, 79, 66, 169, 203, 128, 129, 55, 166, 186, 0,
+]
+
+/// The fixture codestream as a Vec, which `Fs.write` takes.
+priv fn gradient_bytes() -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(GRADIENT_JXL.len())
+    b.push_bytes(GRADIENT_JXL)
+    b.into_vec()
+}
+
+/// Reads and decodes a codestream from `path`. Answers "" only for an exact 64x48 RGB decode,
+/// "io: ..." or "decode: ..." for a clean failure.
+priv fn decode_from_file(path: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => return "io: ${std.sys.IoKind.message(kind)}",
+    }
+    let img: DecodedImage = try { decode_codestream(data.view_of())? } catch {
+        e => return "decode: ${Error.message(e)}",
+    }
+    if img.width != 64 || img.height != 48 || img.channels != 3 {
+        return "shape ${img.width}x${img.height}x${img.channels}"
+    }
+    for y in 0..48u64 {
+        for x in 0..64u64 {
+            let base: u64 = (y * 64 + x) * 3
+            if img.data[base].to_u64() != (x * 4) % 256 { return "pixel at ${x},${y}" }
+            if img.data[base + 1].to_u64() != (y * 5) % 256 { return "pixel at ${x},${y}" }
+            if img.data[base + 2].to_u64() != ((x + y) * 3) % 256 { return "pixel at ${x},${y}" }
+        }
+    }
+    ""
+}
+
+test "a fault at the codestream read never traps and never decodes wrong pixels" {
+    provide { crip.Plot.Live } {
+        let report = crip.assault("fs read decode", .{ target: "Fs", max_runs: 400 }) {
+            provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+                std.sys.Fs.make_dir_all("/in") ?? ()
+                std.sys.Fs.write("/in/gradient.jxl", gradient_bytes()) ?? ()
+                provide { Foe.Fs } {
+                    let outcome: str = decode_from_file("/in/gradient.jxl")
+                    crip.Plot.restart()
+                    let attacked: bool = crip.Plot.plan() != "no attack"
+                    crip.Plot.truce()
+                    if crip.Plot.crashed() {
+                        .None
+                    } else if outcome == "" {
+                        .None
+                    } else if !attacked {
+                        .Some("untouched decode failed: ${outcome}")
+                    } else if outcome.starts_with("io:") || outcome.starts_with("decode:") {
+                        .None
+                    } else {
+                        .Some(outcome)
+                    }
+                }
+            }
+        }
+        report.assert_survived()
+    }
+}
+
+test "a fault at a missing codestream read reports an error and never decodes" {
+    provide { crip.Plot.Live } {
+        let report = crip.assault("fs missing decode", .{ target: "Fs", max_runs: 400 }) {
+            provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+                provide { Foe.Fs } {
+                    let outcome: str = decode_from_file("/in/missing.jxl")
+                    crip.Plot.restart()
+                    let attacked: bool = crip.Plot.plan() != "no attack"
+                    crip.Plot.truce()
+                    if crip.Plot.crashed() {
+                        .None
+                    } else if outcome == "" {
+                        .Some("decoded a missing file")
+                    } else if !attacked && !outcome.starts_with("io:") {
+                        .Some("missing file did not report an io error: ${outcome}")
+                    } else if outcome.starts_with("io:") || outcome.starts_with("decode:") {
+                        .None
+                    } else {
+                        .Some(outcome)
+                    }
+                }
+            }
+        }
+        report.assert_survived()
+    }
+}
+
+test "a fault at the float decode read never traps and never decodes wrong shape" {
+    provide { crip.Plot.Live } {
+        let report = crip.assault("fs read decode f32", .{ target: "Fs", max_runs: 400 }) {
+            provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+                std.sys.Fs.make_dir_all("/in") ?? ()
+                std.sys.Fs.write("/in/gradient.jxl", gradient_bytes()) ?? ()
+                provide { Foe.Fs } {
+                    let outcome: str = decode_f32_from_file("/in/gradient.jxl")
+                    crip.Plot.restart()
+                    let attacked: bool = crip.Plot.plan() != "no attack"
+                    crip.Plot.truce()
+                    if crip.Plot.crashed() {
+                        .None
+                    } else if outcome == "" {
+                        .None
+                    } else if !attacked {
+                        .Some("untouched f32 decode failed: ${outcome}")
+                    } else if outcome.starts_with("io:") || outcome.starts_with("decode:") {
+                        .None
+                    } else {
+                        .Some(outcome)
+                    }
+                }
+            }
+        }
+        report.assert_survived()
+    }
+}
+
+/// Reads and decodes a codestream through decode_codestream_f32. Answers "" only for an exact
+/// 64x48x3 single-frame decode, "io: ..." or "decode: ..." for a clean failure.
+priv fn decode_f32_from_file(path: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => return "io: ${std.sys.IoKind.message(kind)}",
+    }
+    let img: DecodedImageF32 = try { decode_codestream_f32(data.view_of())? } catch {
+        e => return "decode: ${Error.message(e)}",
+    }
+    if img.width != 64 || img.height != 48 || img.channels != 3 || img.num_frames != 1 {
+        return "shape ${img.width}x${img.height}x${img.channels}x${img.num_frames}"
+    }
+    if img.data.len() != 64 * 48 * 3 { return "sample count ${img.data.len()}" }
+    for y in 0..48u64 {
+        for x in 0..64u64 {
+            let base: u64 = (y * 64 + x) * 3
+            if (img.data[base] * 255.0 - ((x * 4) % 256).to_f32()).abs() > 0.51 { return "pixel at ${x},${y}" }
+            if (img.data[base + 1] * 255.0 - ((y * 5) % 256).to_f32()).abs() > 0.51 { return "pixel at ${x},${y}" }
+            if (img.data[base + 2] * 255.0 - (((x + y) * 3) % 256).to_f32()).abs() > 0.51 { return "pixel at ${x},${y}" }
+        }
+    }
+    ""
+}

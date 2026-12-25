@@ -1,0 +1,200 @@
+namespace blxl
+
+// Fault injection over blxl's service boundaries: the CLI entry points read and write through
+// std.sys.Fs, report through std.sys.Stdio, and read std.sys.Env for their program name.
+// Under every attack they must either succeed with exact output or return a non-zero status.
+
+@derive(Copy, crip.FsRival, crip.StdioRival, crip.EnvRival, crip.ProcessRival) priv struct Foe {}
+
+/// testdata/gradient_lossless.jxl: 64x48 lossless RGB.
+priv const GRADIENT_JXL: [u8; 159] = [
+    255, 10, 203, 64, 64, 113, 33, 8, 0, 1, 0, 72, 2, 75, 40, 163,
+    140, 91, 46, 22, 90, 98, 225, 181, 187, 99, 40, 140, 133, 223, 40, 204,
+    197, 194, 182, 130, 130, 130, 130, 130, 130, 35, 26, 235, 20, 160, 160, 160,
+    160, 160, 16, 161, 66, 252, 223, 24, 23, 69, 140, 140, 136, 172, 236, 208,
+    9, 201, 49, 34, 34, 6, 147, 184, 225, 130, 27, 1, 0, 2, 66, 0,
+    3, 4, 225, 13, 160, 217, 206, 0, 192, 200, 65, 229, 76, 30, 77, 96,
+    119, 132, 254, 159, 147, 179, 217, 12, 164, 246, 22, 15, 84, 26, 38, 97,
+    84, 138, 172, 36, 19, 80, 42, 76, 183, 37, 94, 90, 96, 204, 109, 87,
+    255, 252, 255, 63, 255, 255, 255, 255, 17, 254, 232, 255, 218, 54, 94, 49,
+    1, 97, 158, 50, 12, 79, 66, 169, 203, 128, 129, 55, 166, 186, 0,
+]
+
+/// A 2x2 RGB PPM: "P6\n2 2\n255\n" then red, green, blue and (128, 64, 32).
+priv const SMALL_PPM: [u8; 23] = [
+    80, 54, 10, 50, 32, 50, 10, 50, 53, 53, 10,
+    255, 0, 0, 0, 255, 0, 0, 0, 255, 128, 64, 32,
+]
+
+priv fn to_vec(bytes: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    b.push_bytes(bytes)
+    b.into_vec()
+}
+
+/// The expected decoded pixels of GRADIENT_JXL.
+priv fn gradient_rgb() -> Vec<u8> {
+    let rgb: Vec<u8> = Vec.with_capacity(64 * 48 * 3)
+    for y in 0..48u64 {
+        for x in 0..64u64 {
+            rgb.push(((x * 4) % 256).to_u8())
+            rgb.push(((y * 5) % 256).to_u8())
+            rgb.push((((x + y) * 3) % 256).to_u8())
+        }
+    }
+    rgb
+}
+
+/// Compares a PPM written by decode_command / djxl_run with the exact expected bytes.
+priv fn check_ppm(path: str) -> Option<str> needs { std.sys.Fs } {
+    let out: Vec<u8> = std.sys.Fs.read(path) ?? Vec.new()
+    let expected: Vec<u8> = ppm_bytes(64, 48, gradient_rgb().view_of())
+    if out.len() != expected.len() {
+        return .Some("output is ${out.len()} bytes, expected ${expected.len()}")
+    }
+    for i in 0..expected.len() {
+        if out[i] != expected[i] { return .Some("output differs at byte ${i}") }
+    }
+    .None
+}
+
+/// The 159-byte fixture as a Vec.
+priv fn gradient_bytes() -> Vec<u8> {
+    to_vec(GRADIENT_JXL)
+}
+
+priv fn decode_scene() -> Option<str> needs { crip.Plot, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let rc: u8 = decode_command("/in/gradient.jxl", "/out/gradient.ppm")
+    crip.Plot.restart()
+    let attacked: bool = crip.Plot.plan() != "no attack"
+    crip.Plot.truce()
+    if crip.Plot.crashed() {
+        .None
+    } else if rc == 0 {
+        check_ppm("/out/gradient.ppm")
+    } else if !attacked {
+        .Some("untouched decode_command returned ${rc}")
+    } else {
+        .None
+    }
+}
+
+test "a fault at decode_command never traps and a successful output is exact" {
+    provide { crip.Plot.Live } {
+        let report = crip.assault("decode_command", .{ max_runs: 400 }) {
+            provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+                std.sys.Fs.make_dir_all("/in") ?? ()
+                std.sys.Fs.make_dir_all("/out") ?? ()
+                std.sys.Fs.write("/in/gradient.jxl", gradient_bytes()) ?? ()
+                provide { Foe.Fs, Foe.Stdio } {
+                    decode_scene()
+                }
+            }
+        }
+        report.assert_survived()
+    }
+}
+
+test "a fault at decode_command with a missing input reports an error" {
+    provide { crip.Plot.Live } {
+        let report = crip.assault("decode_command missing", .{ max_runs: 400 }) {
+            provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+                provide { Foe.Fs, Foe.Stdio } {
+                    let rc: u8 = decode_command("/in/missing.jxl", "/out/gradient.ppm")
+                    crip.Plot.restart()
+                    let attacked: bool = crip.Plot.plan() != "no attack"
+                    crip.Plot.truce()
+                    if crip.Plot.crashed() {
+                        .None
+                    } else if rc == 0 {
+                        .Some("decoded a missing input")
+                    } else if !attacked && (std.sys.Fs.exists("/out/gradient.ppm") ?? false) {
+                        .Some("wrote output for a missing input")
+                    } else {
+                        .None
+                    }
+                }
+            }
+        }
+        report.assert_survived()
+    }
+}
+
+priv fn djxl_scene() -> Option<str> needs { crip.Plot, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+    let args: Vec<str> = ["/in/gradient.jxl", "/out/gradient_djxl.ppm"]
+    let rc: u8 = djxl_run(args.view_of())
+    crip.Plot.restart()
+    let attacked: bool = crip.Plot.plan() != "no attack"
+    crip.Plot.truce()
+    if crip.Plot.crashed() {
+        .None
+    } else if rc == 0 {
+        check_ppm("/out/gradient_djxl.ppm")
+    } else if !attacked {
+        .Some("untouched djxl_run returned ${rc}")
+    } else {
+        .None
+    }
+}
+
+test "a fault at djxl_run never traps and a successful output is exact" {
+    provide { crip.Plot.Live } {
+        let report = crip.assault("djxl_run", .{ max_runs: 400 }) {
+            provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
+                std.sys.Fs.make_dir_all("/in") ?? ()
+                std.sys.Fs.make_dir_all("/out") ?? ()
+                std.sys.Fs.write("/in/gradient.jxl", gradient_bytes()) ?? ()
+                provide { Foe.Fs, Foe.Stdio, Foe.Env } {
+                    djxl_scene()
+                }
+            }
+        }
+        report.assert_survived()
+    }
+}
+
+/// Decodes `path` back and checks it is the 2x2 RGB image in SMALL_PPM.
+priv fn check_small_jxl(path: str) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let data: Vec<u8> = std.sys.Fs.read(path) ?? Vec.new()
+    if data.len() == 0 { return .Some("empty encoded file") }
+    let img: jxl.DecodedImage = try { jxl.decode_codestream(data.view_of())? } catch {
+        e => return .Some("encoded output does not decode: ${jxl.Error.message(e)}"),
+    }
+    if img.width != 2 || img.height != 2 || img.channels != 3 {
+        return .Some("encoded shape ${img.width}x${img.height}x${img.channels}")
+    }
+    if img.data.len() != 12 { return .Some("encoded sample count ${img.data.len()}") }
+    for i in 0..12u64 {
+        if img.data[i] != SMALL_PPM[11 + i] { return .Some("encoded sample ${i} differs") }
+    }
+    .None
+}
+
+test "a fault at cjxl_run never traps and a successful output decodes back" {
+    provide { crip.Plot.Live } {
+        let report = crip.assault("cjxl_run", .{ max_runs: 400 }) {
+            provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.Tasks.Deterministic } {
+                std.sys.Fs.make_dir_all("/in") ?? ()
+                std.sys.Fs.make_dir_all("/out") ?? ()
+                std.sys.Fs.write("/in/small.ppm", to_vec(SMALL_PPM)) ?? ()
+                provide { Foe.Fs, Foe.Stdio, Foe.Env } {
+                    let args: Vec<str> = ["-d", "0", "/in/small.ppm", "/out/small.jxl"]
+                    let rc: u8 = cjxl_run(args.view_of())
+                    crip.Plot.restart()
+                    let attacked: bool = crip.Plot.plan() != "no attack"
+                    crip.Plot.truce()
+                    if crip.Plot.crashed() {
+                        .None
+                    } else if rc == 0 {
+                        check_small_jxl("/out/small.jxl")
+                    } else if !attacked {
+                        .Some("untouched cjxl_run returned ${rc}")
+                    } else {
+                        .None
+                    }
+                }
+            }
+        }
+        report.assert_survived()
+    }
+}
