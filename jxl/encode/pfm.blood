@@ -1,0 +1,179 @@
+namespace jxl
+
+// Portable FloatMap (PFM) input for the VarDCT encoder. Mirrors
+// `libjxl-tiny/encoder/read_pfm.cc` (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors):
+// `PF` is RGB, `Pf` is grayscale, the scale factor must be 1.0 or -1.0 (sign selects big-endian
+// vs little-endian sample bytes), and rows are stored bottom-up.
+
+/// A parsed PFM image. `data` is interleaved (RGB or gray) and top row first.
+pub struct PfmImage {
+    pub width: u64,
+    pub height: u64,
+    pub channels: u64,
+    pub data: Vec<f32>,
+}
+
+@derive(Copy)
+priv struct PfmHeader {
+    width: u64,
+    height: u64,
+    channels: u64,
+    big_endian: bool,
+    data_offset: u64,
+}
+
+priv const PFM_HEADER_MAX: u64 = 4096
+
+priv fn pfm_is_digit(c: u8) -> bool {
+    c >= 48 && c <= 57
+}
+
+priv fn pfm_is_whitespace(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13
+}
+
+priv fn pfm_parse_header(bytes: [u8]) -> PfmHeader fails { Error } {
+    if bytes.len() < 2 { fail Error.InvalidSignature }
+    let b0: u8 = bytes[0]
+    let b1: u8 = bytes[1]
+    let channels: u64 = if b0 == 80 && b1 == 70 {
+        3
+    } else if b0 == 80 && b1 == 102 {
+        1
+    } else {
+        fail Error.InvalidSignature
+    }
+    let n: u64 = bytes.len()
+    let pos: u64 = 2
+    // One whitespace after the magic.
+    if pos >= n || !pfm_is_whitespace(bytes[pos]) { fail Error.Unsupported }
+    pos += 1
+    // Width.
+    if pos >= n || !pfm_is_digit(bytes[pos]) { fail Error.Unsupported }
+    let width: u64 = 0
+    while pos < n && pfm_is_digit(bytes[pos]) {
+        if width > 1000000000u64 { fail Error.InvalidImageSize }
+        width = width * 10 + (bytes[pos].to_u64() - 48)
+        pos += 1
+    }
+    if width > 1000000000u64 { fail Error.InvalidImageSize }
+    // Blank between width and height: only ' ' or '\n', as in read_pfm.cc.
+    if pos >= n || !(bytes[pos] == 32 || bytes[pos] == 10) { fail Error.Unsupported }
+    pos += 1
+    // Height.
+    if pos >= n || !pfm_is_digit(bytes[pos]) { fail Error.Unsupported }
+    let height: u64 = 0
+    while pos < n && pfm_is_digit(bytes[pos]) {
+        if height > 1000000000u64 { fail Error.InvalidImageSize }
+        height = height * 10 + (bytes[pos].to_u64() - 48)
+        pos += 1
+    }
+    if height > 1000000000u64 { fail Error.InvalidImageSize }
+    if pos >= n || !pfm_is_whitespace(bytes[pos]) { fail Error.Unsupported }
+    pos += 1
+    // Signed scale factor.
+    let negative: bool = false
+    if pos >= n { fail Error.Unsupported }
+    if bytes[pos] == 45 {
+        negative = true
+        pos += 1
+    } else if bytes[pos] == 43 {
+        pos += 1
+    }
+    if pos >= n || (!pfm_is_digit(bytes[pos]) && bytes[pos] != 46) { fail Error.Unsupported }
+    let scale: f64 = 0.0
+    while pos < n && pfm_is_digit(bytes[pos]) {
+        scale = scale * 10.0 + (bytes[pos].to_u64() - 48).to_f64()
+        pos += 1
+    }
+    if pos < n && bytes[pos] == 46 {
+        pos += 1
+        let place: f64 = 0.1
+        while pos < n && pfm_is_digit(bytes[pos]) {
+            scale += (bytes[pos].to_u64() - 48).to_f64() * place
+            place *= 0.1
+            pos += 1
+        }
+    }
+    if negative { scale = -scale }
+    if scale != 1.0 && scale != -1.0 { fail Error.Unsupported }
+    let big_endian: bool = scale > 0.0
+    if pos >= n || !pfm_is_whitespace(bytes[pos]) { fail Error.Unsupported }
+    pos += 1
+    if width == 0 || height == 0 { fail Error.InvalidImageSize }
+    PfmHeader { width: width, height: height, channels: channels, big_endian: big_endian, data_offset: pos }
+}
+
+priv fn pfm_sample(bytes: [u8], o: u64, big_endian: bool) -> f32 {
+    let raw: u32 = if big_endian {
+        (bytes[o].to_u32() << 24) | (bytes[o + 1].to_u32() << 16) | (bytes[o + 2].to_u32() << 8) | bytes[o + 3].to_u32()
+    } else {
+        bytes[o].to_u32() | (bytes[o + 1].to_u32() << 8) | (bytes[o + 2].to_u32() << 16) | (bytes[o + 3].to_u32() << 24)
+    }
+    std.f32.from_bits(raw)
+}
+
+/// Parses a PFM file. Errors: `.InvalidSignature` for a bad magic, `.Unsupported` for a
+/// malformed header or a scale factor other than ±1.0, `.InvalidImageSize` for zero or
+/// oversized dimensions, `.OutOfBounds` for truncated pixel data.
+pub fn parse_pfm(bytes: [u8]) -> PfmImage fails { Error } {
+    let h: PfmHeader = pfm_parse_header(bytes)?
+    let samples: u64 = h.width.saturating_mul(h.height).saturating_mul(h.channels)
+    let needed: u64 = samples.saturating_mul(4)
+    if h.data_offset.saturating_add(needed) > bytes.len() { fail Error.OutOfBounds { bytes: needed } }
+    let data: Vec<f32> = Vec.with_capacity(samples)
+    let row_samples: u64 = h.width * h.channels
+    for y in 0..h.height {
+        let in_row: u64 = h.height - 1 - y
+        let row_base: u64 = h.data_offset + in_row * row_samples * 4
+        for x in 0..row_samples {
+            data.push(pfm_sample(bytes, row_base + x * 4, h.big_endian))
+        }
+    }
+    PfmImage { width: h.width, height: h.height, channels: h.channels, data: data }
+}
+
+priv const PFM_CHUNK: u64 = 1048576
+
+/// Reads and parses a PFM file from the filesystem, streaming the pixel data in chunks so the
+/// whole file is never resident in memory.
+pub fn read_pfm(path: str) -> PfmImage needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd);
+    let total: u64 = std.sys.Fs.size(fd)?
+    let header_len: u64 = if total < PFM_HEADER_MAX { total } else { PFM_HEADER_MAX }
+    let hbuf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(header_len)
+    let got: u64 = std.sys.Fs.read_at(fd, 0, header_len, mut hbuf)?
+    let hbytes: [u8] = hbuf.view_of()
+    let h: PfmHeader = pfm_parse_header(hbytes[0..got])?
+    let samples: u64 = h.width.saturating_mul(h.height).saturating_mul(h.channels)
+    let needed: u64 = samples.saturating_mul(4)
+    if h.data_offset.saturating_add(needed) > total { fail Error.OutOfBounds { bytes: needed } }
+    let data: Vec<f32> = Vec.filled(samples, 0.0)
+    let row_samples: u64 = h.width * h.channels
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(PFM_CHUNK)
+    let at: u64 = h.data_offset
+    let remaining: u64 = needed
+    let row: u64 = 0
+    let col: u64 = 0
+    while remaining > 0 {
+        let want: u64 = if remaining < PFM_CHUNK { remaining } else { PFM_CHUNK }
+        std.bytes.Bytes.clear(mut buf)
+        let n: u64 = std.sys.Fs.read_at(fd, at, want, mut buf)?
+        if n != want || n % 4 != 0 { fail Error.OutOfBounds { bytes: needed } }
+        let view: [u8] = buf.view_of()
+        let count: u64 = n / 4
+        for j in 0..count {
+            let target: u64 = (h.height - 1 - row) * row_samples + col
+            data[target] = pfm_sample(view, j * 4, h.big_endian)
+            col += 1
+            if col == row_samples {
+                col = 0
+                row += 1
+            }
+        }
+        at += n
+        remaining -= n
+    }
+    PfmImage { width: h.width, height: h.height, channels: h.channels, data: data }
+}

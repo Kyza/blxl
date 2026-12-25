@@ -1,0 +1,329 @@
+namespace jxl
+
+// Tests for the "tiny" VarDCT encoder: round-trips through the Blood decoder, error handling,
+// determinism, randomized sizes, and PFM input under filesystem faults.
+
+priv fn gradient_rgb(w: u64, h: u64) -> Vec<f32> {
+    let rgb: Vec<f32> = Vec.with_capacity(w * h * 3)
+    for y in 0..h {
+        for x in 0..w {
+            let fx: f32 = if w > 1 { x.to_f32() / (w - 1).to_f32() } else { 0.0 }
+            let fy: f32 = if h > 1 { y.to_f32() / (h - 1).to_f32() } else { 0.0 }
+            rgb.push(fx)
+            rgb.push(fy)
+            rgb.push(0.25)
+        }
+    }
+    rgb
+}
+
+priv fn photo_rgb(w: u64, h: u64) -> Vec<f32> {
+    let rgb: Vec<f32> = Vec.with_capacity(w * h * 3)
+    for y in 0..h {
+        for x in 0..w {
+            let fx: f32 = x.to_f32() / w.to_f32()
+            let fy: f32 = y.to_f32() / h.to_f32()
+            let r: f32 = 0.5 + 0.4 * (2.0 * 3.14159265 * fx).sin() * (2.0 * 3.14159265 * fy).cos()
+            let g: f32 = 0.5 + 0.3 * (2.0 * 3.14159265 * (fx + fy)).sin()
+            let b: f32 = 0.4 + 0.35 * (2.0 * 3.14159265 * fy).cos()
+            rgb.push(r)
+            rgb.push(g)
+            rgb.push(b)
+        }
+    }
+    rgb
+}
+
+@derive(Copy)
+priv struct RoundtripStats {
+    bytes: u64,
+    max_err: f32,
+    mean_err: f64,
+}
+
+priv fn roundtrip(w: u64, h: u64, rgb: [f32], distance: f32) -> RoundtripStats needs { std.tasks.Tasks } fails { Error } {
+    let encoded: Vec<u8> = encode_tiny_f32(w, h, rgb, distance)?
+    assert encoded.len() >= 2
+    assert encoded[0] == 0xff
+    assert encoded[1] == 0x0a
+    let decoded: DecodedImageF32 = decode_codestream_f32(encoded.view_of())?
+    assert decoded.width == w
+    assert decoded.height == h
+    assert decoded.channels == 3
+    assert decoded.data.len() == rgb.len()
+    let max_err: f32 = 0.0
+    let sum_err: f64 = 0.0
+    for i in 0..rgb.len() {
+        let e: f32 = (decoded.data[i] - rgb[i]).abs()
+        if e > max_err { max_err = e }
+        sum_err += e.to_f64()
+    }
+    RoundtripStats { bytes: encoded.len(), max_err: max_err, mean_err: sum_err / rgb.len().to_f64() }
+}
+
+priv fn check_gradient(w: u64, h: u64, max_allowed: f32, mean_allowed: f64, distance: f32) -> RoundtripStats needs { std.tasks.Tasks } fails { Error } {
+    let rgb: Vec<f32> = gradient_rgb(w, h)
+    let s: RoundtripStats = roundtrip(w, h, rgb.view_of(), distance)?
+    assert s.max_err <= max_allowed
+    assert s.mean_err <= mean_allowed
+    s
+}
+
+priv fn check_photo(w: u64, h: u64, max_allowed: f32, mean_allowed: f64, distance: f32) -> RoundtripStats needs { std.tasks.Tasks } fails { Error } {
+    let rgb: Vec<f32> = photo_rgb(w, h)
+    let s: RoundtripStats = roundtrip(w, h, rgb.view_of(), distance)?
+    assert s.max_err <= max_allowed
+    assert s.mean_err <= mean_allowed
+    s
+}
+
+// ── Round-trips ────────────────────────────────────────────────────────────────────────────────
+
+test "tiny encoder round-trips 1x1" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let _ = check_gradient(1, 1, 0.01, 0.005, 1.0)?
+    }
+}
+
+test "tiny encoder round-trips tiny and odd sizes" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let _ = check_gradient(3, 5, 0.2, 0.05, 1.0)?
+        let _ = check_gradient(8, 8, 0.15, 0.03, 1.0)?
+        let _ = check_gradient(17, 9, 0.1, 0.02, 1.0)?
+        let _ = check_gradient(63, 47, 0.08, 0.01, 1.0)?
+    }
+}
+
+test "tiny encoder round-trips multi-group images" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let _ = check_gradient(300, 260, 0.04, 0.006, 1.0)?
+        let _ = check_gradient(512, 300, 0.04, 0.005, 1.0)?
+    }
+}
+
+test "tiny encoder round-trips a photo-like image" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let _ = check_photo(128, 96, 0.1, 0.01, 1.0)?
+        let _ = check_photo(63, 47, 0.12, 0.015, 1.0)?
+    }
+}
+
+test "tiny encoder distance trades size for error" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let low: RoundtripStats = check_photo(64, 64, 0.1, 0.01, 0.5)?
+        let mid: RoundtripStats = check_photo(64, 64, 0.15, 0.015, 1.0)?
+        let high: RoundtripStats = check_photo(64, 64, 0.2, 0.03, 2.0)?
+        // The distance mapping clamps the scale (so size is not strictly monotone between 0.5
+        // and 1.0), but error always grows and distance 2.0 is smaller than both.
+        assert high.bytes < low.bytes
+        assert high.bytes < mid.bytes
+        assert low.mean_err < mid.mean_err
+        assert mid.mean_err < high.mean_err
+    }
+}
+
+test "tiny encoder output is deterministic" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let rgb: Vec<f32> = photo_rgb(37, 29)
+        let a: Vec<u8> = encode_tiny_f32(37, 29, rgb.view_of(), 1.0)?
+        let b: Vec<u8> = encode_tiny_f32(37, 29, rgb.view_of(), 1.0)?
+        assert a.len() == b.len()
+        for i in 0..a.len() {
+            assert a[i] == b[i]
+        }
+        let c: Vec<u8> = encode_tiny_f32(37, 29, rgb.view_of(), 2.0)?
+        assert c.len() < a.len()
+    }
+}
+
+test "tiny encoder rejects invalid inputs" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let rgb: Vec<f32> = gradient_rgb(4, 4)
+        let zero_w: bool = try {
+            let _ = encode_tiny_f32(0, 4, rgb.view_of(), 1.0)?
+            false
+        } catch { Error.InvalidImageSize => true, e => fail e }
+        assert zero_w
+        let zero_h: bool = try {
+            let _ = encode_tiny_f32(4, 0, rgb.view_of(), 1.0)?
+            false
+        } catch { Error.InvalidImageSize => true, e => fail e }
+        assert zero_h
+        let too_big: bool = try {
+            let _ = encode_tiny_f32(0x40000000, 1, rgb.view_of(), 1.0)?
+            false
+        } catch { Error.ImageSizeTooLarge => true, e => fail e }
+        assert too_big
+        let short_rgb: bool = try {
+            let few: Vec<f32> = Vec.filled(20, 0.0f32)
+            let _ = encode_tiny_f32(4, 4, few.view_of(), 1.0)?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert short_rgb
+        let zero_dist: bool = try {
+            let _ = encode_tiny_f32(4, 4, rgb.view_of(), 0.0)?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert zero_dist
+        let neg_dist: bool = try {
+            let _ = encode_tiny_f32(4, 4, rgb.view_of(), -1.0)?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert neg_dist
+        let nan_dist: f32 = 0.0 / 0.0
+        let nan_rejected: bool = try {
+            let _ = encode_tiny_f32(4, 4, rgb.view_of(), nan_dist)?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert nan_rejected
+        // Distances below the minimum are clamped to 0.03 and still encode.
+        let clamped: RoundtripStats = check_gradient(8, 8, 0.05, 0.01, 0.01)?
+        assert clamped.bytes > 0
+    }
+}
+
+test "tiny encoder round-trips random smooth images" {
+    verify.property(name: "encode_tiny_roundtrip", seed: 0x5449_4e59u64, trials: 12u64, shrink_replays: 32u64) { mut t =>
+        let width: u64 = t.uint_span(1u64, 32u64)
+        let height: u64 = t.uint_span(1u64, 32u64)
+        let r0: f32 = t.pick(64u64).to_f32() / 64.0
+        let g0: f32 = t.pick(64u64).to_f32() / 64.0
+        let b0: f32 = t.pick(64u64).to_f32() / 64.0
+        let distance: f32 = 0.5 + t.pick(4u64).to_f32() * 0.5
+        let rgb: Vec<f32> = Vec.with_capacity(width * height * 3)
+        for y in 0..height {
+            for x in 0..width {
+                let fx: f32 = if width > 1 { x.to_f32() / (width - 1).to_f32() } else { 0.0 }
+                let fy: f32 = if height > 1 { y.to_f32() / (height - 1).to_f32() } else { 0.0 }
+                rgb.push(r0 + (1.0 - r0) * fx)
+                rgb.push(g0 + (1.0 - g0) * fy)
+                rgb.push(b0)
+            }
+        }
+        let res: Option<RoundtripStats> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            try {
+                .Some(roundtrip(width, height, rgb.view_of(), distance)?)
+            } catch {
+                e => {
+                    let _ = Error.message(e)
+                    .None
+                }
+            }
+        }
+        if res is .None { return false }
+        let s: RoundtripStats = res ?? RoundtripStats { bytes: 0, max_err: 0.0, mean_err: 0.0 }
+        s.bytes > 0 && s.mean_err < 0.1 && s.max_err < 0.6
+    }
+}
+
+// ── PFM + encoder under filesystem faults (crip) ─────────────────────────────────────────────
+
+@derive(Copy, crip.FsRival)
+priv struct TinyFoe {}
+
+priv fn pfm_roundtrip_bytes(w: u64, h: u64, rgb: [f32]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("PF")
+    b.push_byte(10)
+    b.push_str("${w} ${h}\n")
+    b.push_str("-1.0")
+    b.push_byte(10)
+    for y in 0..h {
+        let fy: u64 = h - 1 - y
+        for x in 0..w {
+            let o: u64 = (fy * w + x) * 3
+            for c in 0..3u64 {
+                b.push_u32_le(std.f32.to_bits(rgb[o + c]))
+            }
+        }
+    }
+    b.into_vec()
+}
+
+priv fn tiny_pfm_scene() -> Option<str> needs { std.sys.Fs, std.tasks.Tasks, crip.Plot } {
+    let rgb: Vec<f32> = photo_rgb(16, 12)
+    let file_bytes: Vec<u8> = pfm_roundtrip_bytes(16, 12, rgb.view_of())
+    let setup: bool = try {
+        std.sys.Fs.write("/tiny_scene.pfm", file_bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !setup { return .Some("setup write failed") }
+    provide { TinyFoe.Fs } {
+        let pfm_res: Option<PfmImage> = try {
+            .Some(read_pfm("/tiny_scene.pfm")?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            e => {
+                let _ = Error.message(e)
+                .None
+            }
+        }
+        let attacked: bool = crip.Plot.calls().any({ c => c.hit is .Some(_) })
+        if !attacked && pfm_res is .None { return .Some("untouched run failed to read the PFM") }
+        if pfm_res is .Some(pfm) {
+            if pfm.width != 16 || pfm.height != 12 || pfm.channels != 3 || pfm.data.len() != rgb.len() {
+                return .Some("read_pfm returned wrong shape")
+            }
+            for i in 0..rgb.len() {
+                if pfm.data[i] != rgb[i] { return .Some("read_pfm returned wrong samples") }
+            }
+            // Encoding does not touch the filesystem, so a clean read must encode and decode.
+            let enc_res: Option<Vec<u8>> = try {
+                .Some(encode_tiny_f32(pfm.width, pfm.height, pfm.data.view_of(), 1.0)?)
+            } catch {
+                e => {
+                    let _ = Error.message(e)
+                    .None
+                }
+            }
+            if enc_res is .None { return .Some("encode failed after a clean read_pfm") }
+            let encoded: Vec<u8> = enc_res ?? Vec.new()
+            let dec_res: Option<DecodedImageF32> = try {
+                .Some(decode_codestream_f32(encoded.view_of())?)
+            } catch {
+                e => {
+                    let _ = Error.message(e)
+                    .None
+                }
+            }
+            if dec_res is .None { return .Some("decode failed after a clean encode") }
+            if dec_res is .Some(dec) {
+                if dec.width != 16 || dec.height != 12 || dec.channels != 3 || dec.data.len() != rgb.len() {
+                    return .Some("decode returned wrong shape")
+                }
+                let max_err: f32 = 0.0
+                for i in 0..rgb.len() {
+                    let e: f32 = (dec.data[i] - rgb[i]).abs()
+                    if e > max_err { max_err = e }
+                }
+                if max_err > 0.2 { return .Some("decoded image too far from input: ${max_err}") }
+            }
+        }
+        crip.Plot.truce()
+        // The encoder is read-only: the PFM file must be intact after every run.
+        let after: Vec<u8> = try {
+            std.sys.Fs.read("/tiny_scene.pfm")?
+        } catch {
+            std.sys.IoError { .. } => Vec.new()
+        }
+        if after.len() != file_bytes.len() { return .Some("PFM file length changed") }
+        for i in 0..file_bytes.len() {
+            if after[i] != file_bytes[i] { return .Some("PFM file bytes changed") }
+        }
+        .None
+    }
+}
+
+test "tiny encoder encodes a PFM read under filesystem faults" {
+    provide { std.tasks.Tasks.Deterministic } {
+        provide { crip.Plot.Live } {
+            crip.assault("tiny_pfm_encode", .{}) {
+                provide { std.sys.MemFs } {
+                    tiny_pfm_scene()
+                }
+            }.assert_survived()
+        }
+    }
+}
