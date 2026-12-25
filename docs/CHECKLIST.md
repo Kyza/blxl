@@ -770,10 +770,37 @@ than `jxl_cli`'s.
       JPEG input is decoded and re-encoded as lossless modular pixels (libjxl JPEG transcode /
       `jbrd` reconstruction remains G1); PFM/float input at `-d 0` encodes float32 modular
       samples while VarDCT quantizes float input to 16-bit.
-- [ ] Investigate cross-decoder compatibility of our encoder output: some third-party
-      decoders reject or mismatch our modular output while libjxl `cjxl -d 0` output decodes.
-      Determine whether our modular ANS/multi-group output is valid-but-unusual or has a
-      conformance edge case.
+- [x] Cross-decoder compatibility of our encoder output: jxl-oxide 0.12.6 rejected 6 of the 35
+      public corpus PNGs encoded with `./bin/cjxl IN OUT.jxl -d 0`
+      (`gb82-sc/codec_wiki.png`, `gmessages.png`, `gui.png`, `imac_dark.png`, `imac_g3.png`,
+      `imessage.png`) with `ERROR jxl_oxide: failed to render image: frame error: modular stream
+      error: entropy decoder error: error from bitstream: I/O error: unexpected end of file`;
+      `blxl`, libjxl `djxl` and jxl-rs `jxl_cli` accepted all 35. Root cause: jxl-oxide's
+      `GlobalModular::parse` (`crates/jxl-frame/src/data/lf_global.rs`) calls
+      `gmodular.decode(bitstream, 0, ...)` without the `is_empty()` check its LF-group/pass-group
+      paths have, and `TransformedModularSubimage::decode_inner` (`crates/jxl-modular/src/image.rs`)
+      calls `Decoder::begin()` unconditionally; for ANS (`Coder::begin` in
+      `crates/jxl-coding/src/lib.rs`) that reads a 32-bit initial state. Our multi-group LfGlobal
+      has the shared MA tree and GroupHeader but zero decoded channels (all image channels exceed
+      `group_dim`) and therefore no entropy stream; instrumented jxl-oxide showed
+      `stream_index=0 channels=0` with `bitstate=(0,0,18368)` for `gui.png`, so the 32-bit read
+      hit EOF. Determination: valid-but-unusual, not an encoder conformance violation —
+      ISO/IEC 18181-1 H.2 and libjxl's `ModularDecode` (`if (num_chans == 0) return true`) return
+      before reading an ANS state, as does our `decode_modular_subbitstream`; jxl-oxide 0.12.6
+      mishandles a zero-channel ANS GlobalModular (its own `lf_group.rs`/`pass_group.rs` paths
+      check `is_empty()`). libjxl output passed only because its empty GlobalModular entropy code
+      is a prefix code, whose `begin()` is a no-op. Fix: `write_section_symbols` in
+      `jxl/encode/modular.blood` now writes the 32-bit ANS initial state (`0x130000`, also the
+      required final state) even for an empty section; decoders that skip zero-channel streams
+      ignore the 4 bytes and jxl-oxide's `begin()`/`finalize()` accept it. Regression test:
+      `jxl/encode/encode_tests.blood` "multi-group rct writes the ANS initial state in an empty
+      LfGlobal". Verification: all 35 PNGs decode OK with blxl, djxl, jxl_cli and jxl-oxide
+      (0 failures) and all 4 decoders are pixel-exact against the source PNGs (35/35); 35-PNG
+      total 9,358,455 B vs libjxl 9,459,644 B (0.989x; +24 B from 4 B in each of the 6
+      empty-LfGlobal files, under the 9,459,644 B cap); 4 site encode samples: flowers 444,102
+      vs 445,655, night 148,383 vs 176,696, codec_wiki 192,713 vs 199,164, gui 40,231 vs 44,754.
+      Gates: `blood check` ok; `BLOOD_NO_VERDICT_CACHE=1 blood test` 657/657 passed; `bandage`
+      and `bandage complexity` no findings; `blood lint` 0 findings.
 - [x] Improve compression on real images (generic, not per-image tuning): the encoder now
       beats libjxl `cjxl -d 0` on the 35-PNG corpus (9,358,431 B vs 9,459,644 B = 0.989x) and
       on all 4 site encode samples; encode time increased to 50.59 s (24 threads) / 173.09 s
