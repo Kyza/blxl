@@ -788,7 +788,7 @@ const DJXL_OPTIONS = [
     name: "--output_format",
     short: "",
     status: "partial",
-    note: "png/apng, pnm family, pgx, npy, exif/xmp/jumbf; jpg rejected",
+    note: "png/apng, jpg/jpeg, pnm family, pgx, npy, exif/xmp/jumbf; exr rejected",
     token: "--output_format=png",
     example: "./djxl in.jxl out.png --output_format=png",
     desc: "Set the output format. This overrides the output format detected from a potential file extension in the OUTPUT filename. Must be one of png, apng, jpg, jpeg, npy, pgx, pam, pgm, ppm, pnm, pfm, exr, exif, xmp, xml, jumb, jumbf when converted to lower case.",
@@ -897,8 +897,8 @@ const DJXL_OPTIONS = [
     syntax: "-j, --pixels_to_jpeg",
     name: "--pixels_to_jpeg",
     short: "-j",
-    status: "ignored",
-    note: "parsed; JPEG output unsupported",
+    status: "supported",
+    note: "native djxl: decodes to pixels and writes a lossy JPEG via pkg/image jpeg_encode (baseline 4:4:4, default quality 95); skips the lossless-reconstruction fallback warning; wasm converter ignores",
     token: "--pixels_to_jpeg",
     example: "./djxl in.jxl out.jpg --pixels_to_jpeg",
     desc: "By default, if the input JXL is a recompressed JPEG file, djxl reconstructs that JPEG file. This flag causes the decoder to instead decode to pixels and encode a new (lossy) JPEG.",
@@ -908,8 +908,8 @@ const DJXL_OPTIONS = [
     syntax: "-J, --reconstruct_jpeg",
     name: "--reconstruct_jpeg",
     short: "-J",
-    status: "ignored",
-    note: "parsed; JPEG reconstruction not implemented",
+    status: "partial",
+    note: "native djxl: validates that output is JPEG and that --pixels_to_jpeg/--jpeg_quality are absent, then reports Error: could not decode losslessly to JPEG. (exit 1); lossless jbrd reconstruction is not implemented; wasm converter ignores",
     token: "--reconstruct_jpeg",
     example: "./djxl in.jxl out.jpg --reconstruct_jpeg",
     desc: "Losslessly reconstruct a JPEG if possible, and fail otherwise.",
@@ -919,8 +919,8 @@ const DJXL_OPTIONS = [
     syntax: "-q N, --jpeg_quality=N",
     name: "--jpeg_quality",
     short: "-q",
-    status: "ignored",
-    note: "parsed; JPEG output unsupported",
+    status: "supported",
+    note: "native djxl: JPEG quality 1..100 (0 clamps to 1, default 95; >100 fails with Encode failed); implies --pixels_to_jpeg; wasm converter ignores",
     token: "--jpeg_quality=95",
     example: "./djxl in.jxl out.jpg --jpeg_quality=95",
     desc: "Sets the JPEG output quality, default is 95. Setting this option implies --pixels_to_jpeg.",
@@ -985,8 +985,8 @@ const DJXL_OPTIONS = [
     syntax: "--use_sjpeg",
     name: "--use_sjpeg",
     short: "",
-    status: "ignored",
-    note: "parsed; JPEG output unsupported",
+    status: "partial",
+    note: "accepted; pkg/image has no sjpeg path, so the normal JPEG encoder is used; wasm converter ignores",
     token: "--use_sjpeg",
     example: "./djxl in.jxl out.jpg --use_sjpeg",
     desc: "Use sjpeg instead of libjpeg for JPEG output.",
@@ -1118,22 +1118,22 @@ const ENCODER_FACTS = [
 
 const LIMITATIONS = [
   ['encoder', 'VarDCT lossy uses the libjxl-tiny-derived encoder; VarDCT rejects alpha (use -d 0 or --modular=1 for modular lossless). No JPEG/GIF metadata passthrough; APNG/GIF input uses the first frame only; JPEG input is a pixel re-encode, not lossless transcode. G20 remaining: frame settings, upsampling mode, progressive/group order, resampling, output streaming, debug/stats, JPEG transcode.'],
-  ['decoder', '120/120 corpus within 6.1e-5 (max 5.9773e-05). CMS converts matrix/TRC ICC profiles and --display_nits applies the Rec.2408 tone map; CMYK/LUT ICC profiles are not converted. Still missing: JPEG reconstruction/output, image-out callbacks, --downsampling progressive semantics, post-parity performance regression.'],
+  ['decoder', '120/120 corpus within 6.1e-5 (max 5.9773e-05). CMS converts matrix/TRC ICC profiles and --display_nits applies the Rec.2408 tone map; CMYK/LUT ICC profiles are not converted. JPEG pixel output is implemented (-j/--pixels_to_jpeg, -q/--jpeg_quality, .jpg/.jpeg, --output_format=jpg|jpeg; grayscale input writes 3-component RGB). Still missing: lossless JPEG reconstruction from jbrd · image-out callbacks · --downsampling progressive semantics.'],
   ['cli', '--num_threads is honored by djxl and cjxl. --color_space, --display_nits and --allow_partial_files are wired in djxl (--allow_partial_files native only); --codestream_level and --premultiply are wired in cjxl (native only); --downsampling is parsed but native djxl ignores it (wasm uses downsampling_shift). Ignored flags: see option suites; all 11 cjxl -vvvv modular flags are parsed and validated with no effect.'],
-  ['performance', 'Post-parity decode regression is still open; per-row decoder/encoder winners are highlighted in the benchmark tables and blxl is not fastest on every image.'],
+  ['performance', 'Post-parity decode regression was recovered in the IDCT and dequant kernels (scratch reuse, straight-line 8/16/32-point IDCT kernels, f32 approx reciprocal correction, vector dequant fast path); wasm is still somewhat slower than pre-parity on some files because parity-required FMA lowers to software fmaf. Per-row decoder/encoder winners are highlighted in the benchmark tables and blxl is not fastest on every image.'],
   ['site', 'no size cap; bounded by browser memory.'],
 ]
 
 const ROADMAP = [
   'jxltran --brob=compress (Blood brotli has no encoder).',
-  'CMYK/LUT ICC profiles · JPEG reconstruction/output · image-out callbacks · remaining G20 encoder items · --downsampling progressive semantics · post-parity performance regression.',
+  'CMYK/LUT ICC profiles · lossless JPEG reconstruction from jbrd · image-out callbacks · remaining G20 encoder items · --downsampling progressive semantics.',
 ]
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=627 executed=627 passed=627 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
-  'bandage → no findings in 168 files · 0.8% duplicated, 29 suppressed',
-  'bandage complexity → no findings in 168 files · 7 suppressed',
+  'blood test → picked=630 executed=630 passed=630 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'bandage → no findings in 169 files · 1.5% duplicated, 37 suppressed',
+  'bandage complexity → no findings in 169 files · 7 suppressed',
   'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',
 ]
 
@@ -3065,7 +3065,7 @@ function decoderBand() {
     ),
     div({ class: 'callout warn' },
       span({ class: 'callout-title' }, 'not yet'),
-      'JPEG reconstruction/output · image-out callbacks · --downsampling progressive semantics · post-parity performance regression.',
+      'lossless JPEG reconstruction from jbrd · image-out callbacks · --downsampling progressive semantics.',
     ),
     codePanel('Blood · blxl commands', [
       './blxl info FILE.jxl',

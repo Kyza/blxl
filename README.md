@@ -289,7 +289,7 @@ Defaults, flags, output shapes and JSON schemas are in [docs/BENCH.md](docs/BENC
 
 - VarDCT lossy encoding uses the libjxl-tiny-derived encoder: it does not match libjxl's full VarDCT quality decisions, and VarDCT does not support alpha (use `-d 0` or `--modular=1` for RGBA).
 - `jxltran --brob=compress`: unsupported because the Blood brotli package has no encoder; prints the reference-compatible error and exits non-zero.
-- General CMS/ICC colour transforms, JPEG reconstruction, incremental decoder API and the remaining `djxl` flags are not implemented yet.
+- General CMS/ICC colour transforms and `--display_nits` tone mapping are implemented (matrix/TRC ICC profiles are converted; CMYK/LUT ICC profiles are not). JPEG pixel output (`-j`/`--pixels_to_jpeg`, `-q`/`--jpeg_quality`, `.jpg`/`.jpeg`, `--output_format=jpg|jpeg`) is implemented, while lossless JPEG reconstruction from `jbrd` is not. The incremental/streaming decoder API is implemented with a documented event subset, and the remaining parsed-only `djxl` flags and JPEG reconstruction are listed in [docs/CHECKLIST.md](docs/CHECKLIST.md).
 - `bench --conformance` compares against 8-bit `ref.png` references, and libjxl `djxl` gets the same failures.
 - Blood 0.0.22 has no per-architecture conditional compilation (`@cfg`/`target_arch`), so the x86-AVX2 libjxl reciprocal parity shim (`jxl/vardct/approx_rcp.blood`) compiles into every target, including wasm32, until Blood supports target conditions.
 - The full list is in [docs/CHECKLIST.md](docs/CHECKLIST.md).
