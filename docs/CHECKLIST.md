@@ -634,8 +634,8 @@ tasks); `blood test`'s 30 s default timeout per test applies, so use `target`, `
 
 - [x] #1 Decoder: modular lossless path — commented with resolution, closed
 - [x] #3 Encoder: modular lossless cjxl — commented with resolution, closed
-- [x] #2 Decoder: VarDCT path — status comment posted (partial, measured results)
-- [x] #4 Encoder: VarDCT lossy cjxl — status comment posted (not started)
-- [x] #5 CLI: blxl/cjxl/djxl drop-in parity — status comment posted (partial)
-- [x] #6 Showcase site + wasm converter — status comment posted (built, Pages deferred)
-- [x] #7 Benchmarks vs libjxl and jxl-rs — status comment posted (decode done, encode pending)
+- [x] #2 Decoder: VarDCT path — resolution comment posted, closed as completed
+- [x] #4 Encoder: VarDCT lossy cjxl — status comment posted (not started), left open
+- [x] #5 CLI: blxl/cjxl/djxl drop-in parity — resolution comment posted, closed as completed
+- [x] #6 Showcase site + wasm converter — resolution comment posted, closed as completed (Pages deferred)
+- [x] #7 Benchmarks vs libjxl and jxl-rs — resolution comment posted, closed as completed
