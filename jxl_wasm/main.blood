@@ -54,7 +54,12 @@ namespace jxl_wasm
 // Decoder options: parsed and validated by the shared pure djxl parser (`--num_threads` limits
 // workers through jxl.LimitedTasks / jxl.effective_worker_limit; `--downsampling=N` maps
 // N in {1, 2, 4, 8} to the decoder's `downsampling_shift` 0..3;
-// `--norender_spotcolors` sets `DecodeOptions.render_spotcolors` to false). Note: libjxl's native djxl uses
+// `--norender_spotcolors` sets `DecodeOptions.render_spotcolors` to false;
+// `--color_space=<desc>` is decoded by jxl.parse_color_space_description into
+// `DecodeOptions.output_color` with `use_output_color = true`, and a description the parser
+// rejects is a status-3 `Failed to parse color space <desc>.`; `--display_nits=N` sets
+// `DecodeOptions.desired_intensity_target` to N when N > 0 and is ignored otherwise).
+// Note: libjxl's native djxl uses
 // --downsampling as a progressive-pass hint that keeps full output dimensions, while this wasm
 // showcase uses the decoder's `downsampling_shift` feature, so the output dimensions really are
 // 1/2^shift. Values other than 1/2/4/8 are accepted by the parser and treated as no downsampling.
@@ -109,8 +114,7 @@ priv fn write_cli_error(mut out: [u8], message: str) -> u32 {
     need.to_u32()
 }
 
-/// Decodes with explicit `DecodeOptions` (worker limit and output downsampling shift) and
-/// returns 8-bit interleaved samples.
+/// Decodes with explicit `DecodeOptions` and returns 8-bit interleaved samples.
 priv fn decode_with_options(data: [u8], options: jxl.DecodeOptions, mut out: [u8]) -> u32 needs { std.tasks.Tasks } {
     if out.len() < 16 { return 0 }
     let jf: jxl.File = try { jxl.parse_jxl_file(data)? } catch { e => {
@@ -260,10 +264,22 @@ priv fn blxl_decode_args_inner(data: [u8], args: [u8], mut out: [u8]) -> u32 nee
     if blxl_cli.validate_num_threads(cli_options.num_threads) is .Some(message) {
         return write_cli_error(mut out, message)
     }
+    let use_output_color: bool = cli_options.color_space.len() > 0
+    let output_color: jxl.ColorEncoding = if use_output_color {
+        match jxl.parse_color_space_description(cli_options.color_space) {
+            .Some(c) => c,
+            .None => return write_cli_error(mut out, "Failed to parse color space ${cli_options.color_space}."),
+        }
+    } else {
+        jxl.ColorEncoding.default()
+    }
     let options: jxl.DecodeOptions = jxl.DecodeOptions {
         num_threads: cli_options.num_threads,
         downsampling_shift: downsampling_shift_for(cli_options.downsampling),
         render_spotcolors: cli_options.render_spotcolors,
+        output_color,
+        use_output_color,
+        desired_intensity_target: if cli_options.display_nits > 0.0 { cli_options.display_nits.to_f32() } else { 0.0f32 },
     }
     decode_with_options(data, options, mut out)
 }

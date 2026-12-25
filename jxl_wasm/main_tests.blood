@@ -56,6 +56,19 @@ priv fn bytes_differ(a: [u8], b: [u8]) -> bool {
     false
 }
 
+priv fn find_testdata(rel: str) -> Option<str> needs { std.sys.Fs } {
+    let roots: Vec<str> = Vec.new()
+    roots.push("testdata")
+    roots.push("../testdata")
+    roots.push("../../testdata")
+    for i in 0..roots.len() {
+        let path: str = std.path.join(roots[i], rel)
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if exists { return .Some(path) }
+    }
+    .None
+}
+
 priv fn expect_encode_error(data: [u8], args: str, message: str) needs { std.tasks.Tasks } {
     let args_bytes: Vec<u8> = std.bytes.of_str(args)
     let out: Vec<u8> = Vec.filled(BIG, 0u8)
@@ -323,7 +336,7 @@ test "blxl_decode_args validates, applies and ignores djxl options" {
                 assert resp[k] == base[k]
             }
         }
-        let ignored: str = "--quiet --allow_partial_files --pixels_to_jpeg --reconstruct_jpeg --use_sjpeg --no_coalescing --output_extra_channels --output_frames --alpha_blend --background=white --print_read_bytes --disable_output --num_reps=2 --bits_per_sample=16 --display_nits=1000 --color_space=srgb --output_format=png --preview_out=p.npy --icc_out=i.icc --orig_icc_out=o.icc --metadata_out=m.json --jpeg_quality=80 -v"
+        let ignored: str = "--quiet --allow_partial_files --pixels_to_jpeg --reconstruct_jpeg --use_sjpeg --no_coalescing --output_extra_channels --output_frames --alpha_blend --background=white --print_read_bytes --disable_output --num_reps=2 --bits_per_sample=16 --output_format=png --preview_out=p.npy --icc_out=i.icc --orig_icc_out=o.icc --metadata_out=m.json --jpeg_quality=80 -v"
         let ignored_resp: Vec<u8> = decode_ok(codestream.view_of(), ignored)
         assert ignored_resp.len() == base.len()
         for i in 0..base.len() {
@@ -474,6 +487,94 @@ test "blxl_decode_args honors --norender_spotcolors" {
         assert plain.len() == 16 + ref8.data.len()
         for i in 0..ref8.data.len() {
             assert plain[16 + i] == ref8.data[i]
+        }
+    }
+}
+
+test "blxl_decode_args honors --color_space" {
+    provide { std.tasks.PoolTasks } {
+        let enc: jxl.ColorEncoding = jxl.parse_color_space_description("DisplayP3") ?? jxl.ColorEncoding.default()
+        let image: Vec<u8> = make_image(4, 4, 3)
+        let samples: Vec<u32> = Vec.with_capacity(4 * 4 * 3)
+        for i in 0..(4u64 * 4u64 * 3u64) {
+            samples.push(image[12 + i].to_u32())
+        }
+        let enc_options: jxl.EncodeOptions = jxl.EncodeOptions {
+            container: false,
+            squeeze: false,
+            color_encoding: enc,
+            use_color_encoding: true,
+        }
+        let codestream: Vec<u8> = jxl.encode_modular_lossless_with_metadata(4, 4, 3, samples.view_of(), 8, enc_options, [], Vec.new())?
+        let default_dec: Vec<u8> = decode_ok(codestream.view_of(), "")
+        let converted: Vec<u8> = decode_ok(codestream.view_of(), "--color_space=RGB_D65_SRG_Per_SRG")
+        assert read_u32(default_dec.view_of(), 0) == 0
+        assert read_u32(converted.view_of(), 0) == 0
+        assert read_u32(converted.view_of(), 4) == 4
+        assert read_u32(converted.view_of(), 8) == 4
+        assert read_u32(converted.view_of(), 12) == 3
+        assert bytes_differ(default_dec.view_of(), converted.view_of())
+        let jf: jxl.File = jxl.parse_jxl_file(codestream.view_of())?
+        let output_color: jxl.ColorEncoding = jxl.parse_color_space_description("RGB_D65_SRG_Per_SRG") ?? jxl.ColorEncoding.default()
+        let ref32: jxl.DecodedImageF32 = jxl.decode_codestream_f32_with_options(jf.codestream.view_of(), jxl.DecodeOptions {
+            output_color,
+            use_output_color: true,
+        })?
+        let ref8: jxl.DecodedImage = jxl.decoded_f32_to_u8(ref32)
+        assert converted.len() == 16 + ref8.data.len()
+        for i in 0..ref8.data.len() {
+            assert converted[16 + i] == ref8.data[i]
+        }
+    }
+}
+
+test "blxl_decode_args reports color_space and display_nits option errors" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(4, 4, 3)
+        let codestream: Vec<u8> = encode_ok(data.view_of(), "")
+        expect_decode_error(codestream.view_of(), "--color_space=bogus", "Failed to parse color space bogus.")
+        expect_decode_error(codestream.view_of(), "--color_space=RGB_D65_SRG_Rel_bogus", "Failed to parse color space RGB_D65_SRG_Rel_bogus.")
+        expect_decode_error(codestream.view_of(), "--display_nits=abc", "Unable to interpret as double: abc.\nError parsing flag --display_nits=abc")
+        let base: Vec<u8> = decode_ok(codestream.view_of(), "")
+        let neg: Vec<u8> = decode_ok(codestream.view_of(), "--display_nits=-1")
+        assert neg.len() == base.len()
+        for i in 0..base.len() {
+            assert neg[i] == base[i]
+        }
+        let zero: Vec<u8> = decode_ok(codestream.view_of(), "--display_nits=0")
+        assert zero.len() == base.len()
+        for i in 0..base.len() {
+            assert zero[i] == base[i]
+        }
+    }
+}
+
+test "blxl_decode_args --display_nits tone maps HDR files" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let path_opt: Option<str> = find_testdata("corpus/jxl/features/hdr_pq_test.jxl")
+        if path_opt is .None {
+            let _ = dbg("skipping wasm display_nits HDR test: testdata/corpus not fetched (run ./jxl_tools corpus fetch)")
+            return
+        }
+        let data: Vec<u8> = std.sys.Fs.read(path_opt ?? "")?
+        let width: u64 = 1024
+        let height: u64 = 1024
+        let wasm_out: Vec<u8> = Vec.filled(16 + width * height * 3, 0u8)
+        let args_100: Vec<u8> = std.bytes.of_str("--display_nits=100")
+        let rc: u32 = blxl_decode_args_inner(data.view_of(), args_100.view_of(), mut wasm_out.view_of_mut())
+        assert rc.to_u64() == 16 + width * height * 3
+        assert read_u32(wasm_out.view_of(), 0) == 0
+        assert read_u32(wasm_out.view_of(), 4) == width.to_u32()
+        assert read_u32(wasm_out.view_of(), 8) == height.to_u32()
+        assert read_u32(wasm_out.view_of(), 12) == 3
+        let jf: jxl.File = jxl.parse_jxl_file(data.view_of())?
+        let ref32: jxl.DecodedImageF32 = jxl.decode_codestream_f32_with_options(jf.codestream.view_of(), jxl.DecodeOptions {
+            desired_intensity_target: 100.0f32,
+        })?
+        let ref8: jxl.DecodedImage = jxl.decoded_f32_to_u8(ref32)
+        assert wasm_out.len() == 16 + ref8.data.len()
+        for i in 0..ref8.data.len() {
+            assert wasm_out[16 + i] == ref8.data[i]
         }
     }
 }
