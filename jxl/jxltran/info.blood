@@ -1,0 +1,577 @@
+namespace jxl
+
+// `--info` and `--info-structure` output for jxltran.
+// Ported from the reference jxltran sources src/jxltran.cc (PrintJxlInfoStdout) and
+// src/toc_layout.cc (PrintBitstreamStructureJson), with src/toc_group_order.cc helpers.
+
+pub fn jxt_write_stdout(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn jxt_orientation_display_dims(orientation: u32, storage_w: u32, storage_h: u32) -> (u32, u32) {
+    if orientation >= 5 && orientation <= 8 {
+        return (storage_h, storage_w)
+    }
+    (storage_w, storage_h)
+}
+
+pub fn jxt_storage_pixel_to_display(orientation: u32, sx: i64, sy: i64, storage_w: u32, storage_h: u32) -> (i64, i64) {
+    let sw: i64 = storage_w.to_i64()
+    let sh: i64 = storage_h.to_i64()
+    let o: u32 = if orientation < 1 || orientation > 8 { 1 } else { orientation }
+    if o == 1 { return (sx, sy) }
+    if o == 2 { return (sw - 1 - sx, sy) }
+    if o == 3 { return (sw - 1 - sx, sh - 1 - sy) }
+    if o == 4 { return (sx, sh - 1 - sy) }
+    if o == 5 { return (sy, sx) }
+    if o == 6 { return (sh - 1 - sy, sx) }
+    if o == 7 { return (sh - 1 - sy, sw - 1 - sx) }
+    (sy, sw - 1 - sx)
+}
+
+pub fn jxt_display_pixel_to_storage(orientation: u32, dx: i64, dy: i64, storage_w: u32, storage_h: u32) -> (i64, i64) {
+    let sw: i64 = storage_w.to_i64()
+    let sh: i64 = storage_h.to_i64()
+    let o: u32 = if orientation < 1 || orientation > 8 { 1 } else { orientation }
+    if o == 1 { return (dx, dy) }
+    if o == 2 { return (sw - 1 - dx, dy) }
+    if o == 3 { return (sw - 1 - dx, sh - 1 - dy) }
+    if o == 4 { return (dx, sh - 1 - dy) }
+    if o == 5 { return (dy, dx) }
+    if o == 6 { return (dy, sh - 1 - dx) }
+    if o == 7 { return (sw - 1 - dy, sh - 1 - dx) }
+    (sw - 1 - dy, dx)
+}
+
+/// Converts a storage-space rectangle to its display-space axis-aligned bounding box.
+pub fn jxt_storage_rect_to_display_aabb(orientation: u32, storage_w: u32, storage_h: u32, sx0: i64, sy0: i64, rect_w: u64, rect_h: u64) -> (i64, i64, u64, u64) {
+    if rect_w == 0 || rect_h == 0 { return (0, 0, 0, 0) }
+    let x0: i64 = sx0
+    let y0: i64 = sy0
+    let x1: i64 = sx0 + rect_w.to_i64() - 1
+    let y1: i64 = sy0 + rect_h.to_i64() - 1
+    let corners: [(i64, i64); 4] = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
+    let min_dx: i64 = std.i64.MAX
+    let min_dy: i64 = std.i64.MAX
+    let max_dx: i64 = std.i64.MIN
+    let max_dy: i64 = std.i64.MIN
+    for c in corners {
+        let (dx, dy) = jxt_storage_pixel_to_display(orientation, c.0, c.1, storage_w, storage_h)
+        if dx < min_dx { min_dx = dx }
+        if dy < min_dy { min_dy = dy }
+        if dx > max_dx { max_dx = dx }
+        if dy > max_dy { max_dy = dy }
+    }
+    (min_dx, min_dy, (max_dx - min_dx + 1).to_u64(), (max_dy - min_dy + 1).to_u64())
+}
+
+/// Converts a display-space rectangle to the storage-space canvas crop rectangle.
+pub fn jxt_display_crop_to_storage_canvas(orientation: u32, storage_w: u32, storage_h: u32, display_x: i32, display_y: i32, display_w: u32, display_h: u32) -> (i32, i32, u32, u32) fails { Error } {
+    if display_w == 0 || display_h == 0 { fail Error.InvalidImageSize }
+    let x0: i64 = display_x.to_i64()
+    let y0: i64 = display_y.to_i64()
+    let x1: i64 = x0 + display_w.to_i64() - 1
+    let y1: i64 = y0 + display_h.to_i64() - 1
+    let corners: [(i64, i64); 4] = [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
+    let min_sx: i64 = std.i64.MAX
+    let min_sy: i64 = std.i64.MAX
+    let max_sx: i64 = std.i64.MIN
+    let max_sy: i64 = std.i64.MIN
+    for c in corners {
+        let (sx, sy) = jxt_display_pixel_to_storage(orientation, c.0, c.1, storage_w, storage_h)
+        if sx < min_sx { min_sx = sx }
+        if sy < min_sy { min_sy = sy }
+        if sx > max_sx { max_sx = sx }
+        if sy > max_sy { max_sy = sy }
+    }
+    let rw: i64 = max_sx - min_sx + 1
+    let rh: i64 = max_sy - min_sy + 1
+    if rw <= 0 || rh <= 0 { fail Error.InvalidImageSize }
+    (min_sx.to_i32(), min_sy.to_i32(), rw.to_u32(), rh.to_u32())
+}
+
+/// Converts a display-space AABB minimum to storage-space crop origin for a fixed rect size.
+pub fn jxt_display_aabb_min_to_storage_crop_origin(orientation: u32, storage_w: u32, storage_h: u32, display_min_x: i64, display_min_y: i64, rect_w: u64, rect_h: u64) -> (i32, i32) fails { Error } {
+    let sw: i64 = storage_w.to_i64()
+    let sh: i64 = storage_h.to_i64()
+    let fw: i64 = rect_w.to_i64()
+    let fh: i64 = rect_h.to_i64()
+    let sx0: i64 = 0
+    let sy0: i64 = 0
+    if orientation == 1 {
+        sx0 = display_min_x
+        sy0 = display_min_y
+    } else if orientation == 2 {
+        sx0 = sw - fw - display_min_x
+        sy0 = display_min_y
+    } else if orientation == 3 {
+        sx0 = sw - fw - display_min_x
+        sy0 = sh - fh - display_min_y
+    } else if orientation == 4 {
+        sx0 = display_min_x
+        sy0 = sh - fh - display_min_y
+    } else if orientation == 5 {
+        sy0 = display_min_x
+        sx0 = display_min_y
+    } else if orientation == 6 {
+        sy0 = sh - fh - display_min_x
+        sx0 = display_min_y
+    } else if orientation == 7 {
+        sy0 = sh - fh - display_min_x
+        sx0 = sw - fw - display_min_y
+    } else if orientation == 8 {
+        sy0 = display_min_x
+        sx0 = sw - fw - display_min_y
+    } else {
+        fail Error.InvalidEnum { value: orientation }
+    }
+    if sx0 < std.i32.MIN.to_i64() || sx0 > std.i32.MAX.to_i64() || sy0 < std.i32.MIN.to_i64() || sy0 > std.i32.MAX.to_i64() {
+        fail Error.SizeOverflow
+    }
+    (sx0.to_i32(), sy0.to_i32())
+}
+
+// ── --info ──────────────────────────────────────────────────────────────────────────────────────
+
+pub fn jxt_frame_type_slug(ft: u32) -> str {
+    if ft == 0 { return "regular" }
+    if ft == 1 { return "lf" }
+    if ft == 2 { return "ref_only" }
+    if ft == 3 { return "skip_prog" }
+    "unknown"
+}
+
+pub fn jxt_blend_mode_slug(m: u32) -> str {
+    if m == 0 { return "replace" }
+    if m == 1 { return "add" }
+    if m == 2 { return "blend" }
+    if m == 3 { return "alpha_weighted_add" }
+    if m == 4 { return "mul" }
+    "unknown"
+}
+
+pub fn jxt_icc_is_cmyk(icc: [u8]) -> bool {
+    if icc.len() < 20 { return false }
+    let c0: u8 = ascii_lower(icc[16])
+    let c1: u8 = ascii_lower(icc[17])
+    let c2: u8 = ascii_lower(icc[18])
+    let c3: u8 = ascii_lower(icc[19])
+    c0 == 'c' && c1 == 'm' && c2 == 'y' && c3 == 'k'
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn metadata_has_explicit_black_extra(m: JxtImageMetadata) -> bool {
+    for ec in m.ec_info {
+        if !ec.d_alpha && ec.ec_type == 4 { return true }
+    }
+    false
+}
+
+pub fn jxt_extra_channel_type_slug(t: u32) -> str {
+    if t == 0 { return "alpha" }
+    if t == 1 { return "depth" }
+    if t == 2 { return "spot" }
+    if t == 3 { return "selection" }
+    if t == 4 { return "black" }
+    if t == 5 { return "cfa" }
+    if t == 6 { return "thermal" }
+    if t == 15 { return "nonoptional" }
+    if t == 16 { return "optional" }
+    "unknown"
+}
+
+/// Builds the full `--info` text (without the trailing verbose TOC layout).
+pub fn jxl_info_text(parsed: JxtParsedCodestream) -> str {
+    let out: str = ""
+    let image: JxtImageHeader = parsed.image
+    let im: JxtImageMetadata = image.metadata
+    let orient: u32 = if im.orientation < 1 || im.orientation > 8 { 1 } else { im.orientation }
+    let canvas_w: u32 = image.size.width
+    let canvas_h: u32 = image.size.height
+    let (dw, dh) = jxt_orientation_display_dims(orient, canvas_w, canvas_h)
+    out.push("dimensions: ${dw} x ${dh}\n")
+    out.push("exif_orientation: ${orient}\n")
+    out.push("animation: ${yes_no(im.have_animation)}\n")
+    out.push("xyb_encoded: ${yes_no(im.xyb_encoded)}\n")
+
+    let icc_cmyk: bool = im.colour_encoding.want_icc && jxt_icc_is_cmyk(image.icc.view_of())
+    let mclabel: str = "RGB"
+    if im.xyb_encoded {
+        mclabel = "XYB"
+    } else {
+        let any_ycbcr: bool = false
+        let regular_without_ycbcr: bool = false
+        for fu in parsed.frames {
+            let ft: u32 = fu.frame.frame_type
+            if ft != JXT_FRAME_TYPE_REGULAR && ft != JXT_FRAME_TYPE_SKIP_PROG { continue }
+            if fu.frame.do_ycbcr { any_ycbcr = true } else { regular_without_ycbcr = true }
+        }
+        if any_ycbcr && regular_without_ycbcr {
+            mclabel = "mixed"
+        } else if any_ycbcr {
+            mclabel = "YCbCr"
+        } else if im.colour_encoding.colour_space == 1 {
+            mclabel = "Grey"
+        } else {
+            mclabel = "RGB"
+        }
+    }
+    let cmyk_rgb_main: bool = icc_cmyk && !im.xyb_encoded && mclabel == "RGB"
+    let mclabel_out: str = if cmyk_rgb_main { "CMY" } else { mclabel }
+    out.push("main_colour: label=${mclabel_out} bits=${im.bit_depth.bits_per_sample}")
+    out.push(" float_sample=${yes_no(im.bit_depth.float_sample)}")
+    if im.bit_depth.float_sample {
+        out.push(" exp_bits=${im.bit_depth.exp_bits}")
+    }
+    out.push(" want_icc=${yes_no(im.colour_encoding.want_icc)}\n")
+    if icc_cmyk {
+        out.push("icc_data_space: CMYK\n")
+    }
+    out.push("num_extra: ${im.ec_info.len()}\n")
+    {
+        let tm: JxtToneMapping = im.tone_mapping
+        if im.all_default {
+            out.push("tone_mapping: default (image metadata all_default)\n")
+        } else if tm.all_default {
+            out.push("tone_mapping: default\n")
+        } else {
+            out.push("tone_mapping: intensity_target=${fmt_g9(f16_bits_to_f32(tm.intensity_target).to_f64())}")
+            out.push(" min_nits=${fmt_g9(f16_bits_to_f32(tm.min_nits).to_f64())}")
+            out.push(" relative_to_max_display=${json_bool(tm.relative_to_max_display)}")
+            out.push(" linear_below=${fmt_g9(f16_bits_to_f32(tm.linear_below).to_f64())}\n")
+        }
+    }
+    let has_alpha_channel: bool = for ec in im.ec_info {
+        if ec.d_alpha || ec.ec_type == 0 { break true }
+    } else {
+        false
+    }
+    out.push("has_alpha_channel: ${yes_no(has_alpha_channel)}\n")
+    for i in 0..im.ec_info.len() {
+        let ec: JxtExtraChannelInfo = im.ec_info[i]
+        out.push("extra_channel: ${i} d_alpha=${yes_no(ec.d_alpha)}")
+        if !ec.d_alpha {
+            let tslug: str = jxt_extra_channel_type_slug(ec.ec_type)
+            out.push(" type=${tslug} dim_shift=${ec.dim_shift} bits=${ec.bit_depth.bits_per_sample}")
+            out.push(" float_sample=${yes_no(ec.bit_depth.float_sample)}")
+            if ec.bit_depth.float_sample {
+                out.push(" exp_bits=${ec.bit_depth.exp_bits}")
+            }
+            out.push(" name_hex=${hex_encode(ec.name.view_of())}")
+            if ec.ec_type == 0 {
+                out.push(" alpha_associated=${yes_no(ec.alpha_associated)}")
+            }
+            if ec.ec_type == 2 {
+                out.push(" spot_rgb_solidity=${fmt_g9(f16_bits_to_f32(ec.spot_red).to_f64())},${fmt_g9(f16_bits_to_f32(ec.spot_green).to_f64())},${fmt_g9(f16_bits_to_f32(ec.spot_blue).to_f64())},${fmt_g9(f16_bits_to_f32(ec.spot_solidity).to_f64())}")
+            }
+            if ec.ec_type == 5 {
+                out.push(" cfa_channel=${ec.cfa_channel}")
+            }
+        } else {
+            out.push(" type=alpha(implicit) dim_shift=${ec.dim_shift}")
+        }
+        out.push("\n")
+    }
+    if cmyk_rgb_main && !metadata_has_explicit_black_extra(im) {
+        out.push("implicit_cmyk_k: yes\n")
+    }
+    for i in 0..parsed.frames.len() {
+        let fu: JxtFramedUnit = parsed.frames[i]
+        let fh: JxtFrameHeader = fu.frame
+        let sx0: i64 = 0
+        let sy0: i64 = 0
+        let rw: u64 = canvas_w.to_u64()
+        let rh: u64 = canvas_h.to_u64()
+        if fh.have_crop {
+            let x0: i32 = if fh.frame_type != JXT_FRAME_TYPE_REF_ONLY { jxl.unpack_signed(fh.ux0) } else { 0 }
+            let y0: i32 = if fh.frame_type != JXT_FRAME_TYPE_REF_ONLY { jxl.unpack_signed(fh.uy0) } else { 0 }
+            sx0 = x0.to_i64()
+            sy0 = y0.to_i64()
+            rw = fh.crop_width.to_u64()
+            rh = fh.crop_height.to_u64()
+        }
+        let (dx, dy, dtw, dth) = jxt_storage_rect_to_display_aabb(orient, canvas_w, canvas_h, sx0, sy0, rw, rh)
+        out.push("frame_region: ${i} ${dtw}x${dth}")
+        if dx >= 0 { out.push("+${dx}") } else { out.push("${dx}") }
+        if dy >= 0 { out.push("+${dy}\n") } else { out.push("${dy}\n") }
+        let up: u32 = if fh.upsampling < 1 { 1 } else { fh.upsampling }
+        out.push("frame_upsampling: ${i} ${up}\n")
+        let ft: u32 = fh.frame_type
+        let encslug: str = if ft == JXT_FRAME_TYPE_REGULAR || ft == JXT_FRAME_TYPE_SKIP_PROG {
+            if fh.encoding == JXT_ENC_MODULAR { "modular" } else { "vardct" }
+        } else {
+            "-"
+        }
+        out.push("frame_layer: ${i} type=${jxt_frame_type_slug(ft)} encoding=${encslug}")
+        if ft == JXT_FRAME_TYPE_REGULAR || ft == JXT_FRAME_TYPE_SKIP_PROG {
+            let dur: u32 = if im.have_animation { fh.duration } else { 0 }
+            out.push(" blend=${jxt_blend_mode_slug(fh.blending_info.mode)} duration=${dur} alpha_ch=${fh.blending_info.alpha_channel}")
+            out.push(" clamp=${if fh.blending_info.clamp { 1u32 } else { 0u32 }}")
+            out.push(" source=${fh.blending_info.source}")
+            out.push(" target=${if !fh.is_last { fh.save_as_reference } else { 0 }}")
+            out.push(" is_last=${if fh.is_last { 1u32 } else { 0u32 }}")
+        } else {
+            out.push(" blend=skip duration=0")
+        }
+        if fh.name.len() > 0 {
+            out.push(" name_hex=${hex_encode(fh.name.view_of())}")
+        }
+        out.push("\n")
+        if ft != JXT_FRAME_TYPE_LF && ft != JXT_FRAME_TYPE_REF_ONLY {
+            let ew: [f32; 6] = jxt_gab_effective_weights6(fh.encoding == JXT_ENC_MODULAR, fh.restoration.all_default, fh.restoration)
+            out.push("gab_effective: ${i} ${fmt_g9(ew[0].to_f64())},${fmt_g9(ew[1].to_f64())},${fmt_g9(ew[2].to_f64())},${fmt_g9(ew[3].to_f64())},${fmt_g9(ew[4].to_f64())},${fmt_g9(ew[5].to_f64())}\n")
+            let epf_it: u32 = jxt_epf_iters_effective_for_info(fh)
+            out.push("epf_iters: ${i} ${epf_it}\n")
+            let amp: Option<f32> = jxt_epf_effective_amplitude_for_info(fh.encoding == JXT_ENC_MODULAR, fh.restoration.all_default, fh.restoration)
+            if amp is .Some(v) {
+                out.push("epf_amp_effective: ${i} ${fmt_g9(v.to_f64())}\n")
+            }
+            let vardct: bool = fh.encoding != JXT_ENC_MODULAR
+            out.push("epf_uniform_applies: ${i} ${if vardct && epf_it > 0 { 1u32 } else { 0u32 }}\n")
+            if vardct && epf_it > 0 {
+                let u: f32 = jxt_epf_sharp_uniformity_for_info(fh.restoration.all_default, fh.restoration)
+                out.push("epf_uniform_effective: ${i} ${fmt_g9(u.to_f64())}\n")
+            }
+            if vardct && fu.lf_global_quantizer_parsed {
+                out.push("lf_global_scale: ${i} ${fu.lf_global_global_scale}\n")
+            }
+            if fu.lf_global_noise_lut_abs_valid {
+                if fu.lf_global_noise_raw_valid {
+                    let lut: [f32; 8] = decode_noise_lut_bits(fu.lf_global_noise_raw_bytes)
+                    out.push("noise_lut: ${i}")
+                    for v in lut { out.push(" ${fmt_g9(v.to_f64())}") }
+                    out.push("\n")
+                    out.push("noise_lut_hex: ${i} ${hex_encode(fu.lf_global_noise_raw_bytes)}")
+                    out.push("\n")
+                } else {
+                    out.push("noise_lut: ${i} none\n")
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Prints `--info` to stdout.
+pub fn print_jxl_info(parsed: JxtParsedCodestream, verbose: bool) needs { std.sys.Stdio } {
+    let out: str = jxl_info_text(parsed)
+    if verbose {
+        let v: str = toc_layout_verbose_text(parsed)
+        out.push(v)
+    }
+    let _: bool = jxt_write_stdout(out)
+}
+
+/// Builds the `-v --info` TOC layout lines (reference PrintCodestreamTocLayoutVerbose).
+pub fn toc_layout_verbose_text(parsed: JxtParsedCodestream) -> str {
+    let out: str = ""
+    let cw: u32 = parsed.image.size.width
+    let ch: u32 = parsed.image.size.height
+    for fi in 0..parsed.frames.len() {
+        let fu: JxtFramedUnit = parsed.frames[fi]
+        let tm: JxtFrameTocMetrics = compute_jxt_frame_toc_metrics(fu.frame, parsed.image.metadata, cw, ch)
+        out.push("toc_verbose: frame ${fi} toc_entries=${tm.num_toc_entries} permutation=${yes_no(fu.toc_perm.len() > 0)} num_groups=${tm.num_groups} num_dc_groups=${tm.num_dc_groups} num_passes=${tm.num_passes} group_dim=${tm.group_dim}\n")
+        if fu.toc_decoded_sizes.len() == 0 {
+            out.push("toc_verbose: frame ${fi}: (no decoded TOC sizes)\n")
+            continue
+        }
+        if fu.toc_decoded_sizes.len() != tm.num_toc_entries {
+            out.push("toc_verbose: frame ${fi}: WARNING sizes.size=${fu.toc_decoded_sizes.len()} != expected toc_entries=${tm.num_toc_entries}\n")
+        }
+        if fu.toc_perm.len() > 0 && fu.toc_perm.len() != fu.toc_decoded_sizes.len() {
+            out.push("toc_verbose: frame ${fi}: WARNING perm.size=${fu.toc_perm.len()} != sizes.size=${fu.toc_decoded_sizes.len()}\n")
+        }
+        let n: u64 = if fu.toc_decoded_sizes.len() < tm.num_toc_entries { fu.toc_decoded_sizes.len() } else { tm.num_toc_entries }
+        let body0_byte: u64 = fu.original_frame_byte_offset + (fu.toc_start_bit + fu.toc_bit_length) / 8
+        let body_cursor: u64 = 0
+        for stream in 0..n {
+            let sz: u32 = fu.toc_decoded_sizes[stream]
+            let logical: u64 = if fu.toc_perm.len() == 0 { stream } else if stream < fu.toc_perm.len() { fu.toc_perm[stream].to_u64() } else { stream }
+            let abs_byte: u64 = body0_byte + body_cursor
+            let label: str = toc_logical_section_label(tm, fu.frame, logical)
+            out.push("toc_verbose: frame ${fi} offset ${abs_byte} stream[${stream}] logical[${logical}] size ${sz} ${label}\n")
+            body_cursor += sz.to_u64()
+        }
+    }
+    out
+}
+
+// ── --info-structure ───────────────────────────────────────────────────────────────────────────
+
+/// Logical TOC section label (reference TocLogicalSectionLabel in toc_layout.cc).
+pub fn toc_logical_section_label(m: JxtFrameTocMetrics, fh: JxtFrameHeader, logical: u64) -> str {
+    if m.num_toc_entries != 0 && logical >= m.num_toc_entries {
+        return "invalid_logical"
+    }
+    if m.all_in_one_section {
+        return "combined"
+    }
+    let ndc: u64 = m.num_dc_groups
+    if logical == 0 {
+        return "lf_global"
+    }
+    if logical >= 1 && logical <= ndc {
+        let dci: u64 = logical - 1
+        let gx: u64 = dci % m.xsize_dc_groups
+        let gy: u64 = dci / m.xsize_dc_groups
+        let x0b: u64 = gx * m.group_dim
+        let y0b: u64 = gy * m.group_dim
+        let wb: u64 = std.num.min(m.group_dim, if m.xsize_blocks > x0b { m.xsize_blocks - x0b } else { 0 })
+        let hb: u64 = std.num.min(m.group_dim, if m.ysize_blocks > y0b { m.ysize_blocks - y0b } else { 0 })
+        let x0p: u64 = x0b * 8
+        let y0p: u64 = y0b * 8
+        let wp: u64 = wb * 8
+        let hp: u64 = hb * 8
+        return "lf_group ${dci} (${wp}x${hp}+${x0p}+${y0p})"
+    }
+    let global_ac: u64 = ndc + 1
+    if logical == global_ac {
+        return if fh.encoding == JXT_ENC_VARDCT { "hf_global" } else { "pass_global" }
+    }
+    let ac0: u64 = 2 + ndc
+    let rel: u64 = logical - ac0
+    let ng: u64 = m.num_groups
+    let pass: u64 = rel / ng
+    let grp: u64 = rel % ng
+    let gx: u64 = grp % m.xsize_groups
+    let gy: u64 = grp / m.xsize_groups
+    let x0: u64 = gx * m.group_dim
+    let y0: u64 = gy * m.group_dim
+    let w: u64 = std.num.min(m.group_dim, if m.xsize > x0 { m.xsize - x0 } else { 0 })
+    let h: u64 = std.num.min(m.group_dim, if m.ysize > y0 { m.ysize - y0 } else { 0 })
+    "hf_pass ${pass} group ${grp} (${w}x${h}+${x0}+${y0})"
+}
+
+/// Builds the `--info-structure` JSON line (including trailing newline).
+pub fn info_structure_json(file_size: u64, bf: BoxFile, codestream_byte_length: u64, parsed: JxtParsedCodestream) -> str {
+    let out: str = "{"
+    out.push("\"version\":1,\"file_size\":${file_size},\"container_file\":${json_bool(bf.is_container)},")
+    out.push("\"boxes\":[")
+    for i in 0..bf.boxes.len() {
+        if i > 0 { out.push(",") }
+        let b: Box = bf.boxes[i]
+        out.push("{")
+        out.push("\"index\":${i},\"type\":\"${json_escape(b.box_type)}")
+        out.push("\",\"byte_start\":${b.offset},\"byte_end_exclusive\":${b.offset + b.size}")
+        out.push(",\"header_bytes\":${b.header_bytes}")
+        out.push(",\"payload_byte_start\":${b.offset + b.header_bytes}")
+        out.push(",\"payload_byte_end_exclusive\":${b.offset + b.size}")
+        if b.type_is("brob") && b.payload.len() >= 4 {
+            let inner: [u8] = b.payload.view_of()[0..4]
+            out.push(",\"brob_inner_type\":\"${json_escape(inner)}\"")
+        }
+        if b.type_is("jxlp") && b.payload.len() >= 4 {
+            let word: u32 = read_be32(b.payload.view_of(), 0)
+            out.push(",\"jxlp_counter\":${word & 0x7fffffff},\"jxlp_is_last\":${json_bool((word & 0x80000000) != 0)}")
+        }
+        if b.type_is("ftyp") && b.payload.len() >= 8 {
+            let brand: [u8] = b.payload.view_of()[0..4]
+            out.push(",\"ftyp_major_brand\":\"${json_escape(brand)}\"")
+            out.push(",\"ftyp_minor_version\":${read_be32(b.payload.view_of(), 4)}")
+        }
+        out.push("}")
+    }
+    out.push("],")
+
+    out.push("\"codestream_fragments\":[")
+    let has_jxlc: bool = false
+    let has_jxlp: bool = false
+    for b in bf.boxes {
+        if b.type_is("jxlc") { has_jxlc = true }
+        if b.type_is("jxlp") { has_jxlp = true }
+    }
+    let frag_ix: u64 = 0
+    let cs_acc: u64 = 0
+    if has_jxlc && !has_jxlp {
+        for b in bf.boxes {
+            if !b.type_is("jxlc") { continue }
+            if frag_ix > 0 { out.push(",") }
+            frag_ix += 1
+            let len: u64 = b.payload.len()
+            out.push("{\"kind\":\"jxlc\",\"codestream_byte_start\":${cs_acc},\"codestream_byte_end\":${cs_acc + len},\"file_payload_byte_start\":${b.offset + b.header_bytes},\"file_payload_byte_end_exclusive\":${b.offset + b.size}}")
+            cs_acc += len
+        }
+    } else if has_jxlp && !has_jxlc {
+        // jxlp fragments sorted by counter
+        let order: Vec<u64> = Vec.new()
+        for i in 0..bf.boxes.len() {
+            if bf.boxes[i].type_is("jxlp") && bf.boxes[i].payload.len() >= 4 { order.push(i) }
+        }
+        order.sort_by { a, b => {
+            let ka: u32 = read_be32(bf.boxes[a].payload.view_of(), 0) & 0x7fffffff
+            let kb: u32 = read_be32(bf.boxes[b].payload.view_of(), 0) & 0x7fffffff
+            ka.cmp(kb)
+        } }
+        for idx in order {
+            let b: Box = bf.boxes[idx]
+            if frag_ix > 0 { out.push(",") }
+            frag_ix += 1
+            let word: u32 = read_be32(b.payload.view_of(), 0)
+            let payload_len: u64 = b.payload.len() - 4
+            out.push("{\"kind\":\"jxlp\",\"jxlp_counter\":${word & 0x7fffffff},\"jxlp_is_last\":${json_bool((word & 0x80000000) != 0)}")
+            out.push(",\"codestream_byte_start\":${cs_acc},\"codestream_byte_end\":${cs_acc + payload_len}")
+            out.push(",\"file_payload_byte_start\":${b.offset + b.header_bytes + 4},\"file_payload_byte_end_exclusive\":${b.offset + b.size}}")
+            cs_acc += payload_len
+        }
+    } else if !bf.is_container {
+        out.push("{\"kind\":\"bare\",\"codestream_byte_start\":0,\"codestream_byte_end\":${codestream_byte_length},\"file_payload_byte_start\":0,\"file_payload_byte_end_exclusive\":${file_size}}")
+    }
+    out.push("],")
+
+    out.push("\"codestream\":{")
+    out.push("\"byte_length\":${codestream_byte_length},\"width\":${parsed.image.size.width},\"height\":${parsed.image.size.height},")
+    let ih_end: u64 = if parsed.frames.len() > 0 { parsed.frames[0].original_frame_byte_offset } else { codestream_byte_length }
+    out.push("\"image_header\":{\"byte_start\":0,\"byte_end_exclusive\":${ih_end}},")
+    out.push("\"frames\":[")
+    let cw: u32 = parsed.image.size.width
+    let ch: u32 = parsed.image.size.height
+    for fi in 0..parsed.frames.len() {
+        if fi > 0 { out.push(",") }
+        let fu: JxtFramedUnit = parsed.frames[fi]
+        let fb: u64 = fu.original_frame_byte_offset
+        let frame_end: u64 = fb + fu.full_frame_byte_len
+        let fh_bit0: u64 = fb * 8
+        let toc_bit0: u64 = fh_bit0 + fu.toc_start_bit
+        let body_bit0: u64 = toc_bit0 + fu.toc_bit_length
+        let body_bit1: u64 = body_bit0 + fu.body_bit_length
+        let tm: JxtFrameTocMetrics = compute_jxt_frame_toc_metrics(fu.frame, parsed.image.metadata, cw, ch)
+        out.push("{\"index\":${fi},")
+        if fu.frame.name.len() > 0 {
+            out.push("\"name_hex\":\"${hex_encode(fu.frame.name.view_of())}\",")
+        }
+        out.push("\"byte_start\":${fb},\"byte_end_exclusive\":${frame_end},")
+        out.push("\"width\":${tm.xsize},\"height\":${tm.ysize},")
+        out.push("\"frame_header\":{\"bit_start\":${fh_bit0},\"bit_end\":${toc_bit0}")
+        out.push(",\"byte_start\":${fb},\"byte_end_exclusive\":${(toc_bit0 + 7) / 8}},")
+        out.push("\"toc\":{\"bit_start\":${toc_bit0},\"bit_end\":${body_bit0}")
+        out.push(",\"byte_start\":${toc_bit0 / 8},\"byte_end_exclusive\":${(body_bit0 + 7) / 8}},")
+        out.push("\"body\":{\"bit_start\":${body_bit0},\"bit_end\":${body_bit1}")
+        out.push(",\"byte_start\":${body_bit0 / 8},\"byte_end_exclusive\":${(body_bit1 + 7) / 8}}")
+        out.push(",\"toc_sections\":[")
+        if fu.toc_decoded_sizes.len() > 0 {
+            let n: u64 = if fu.toc_decoded_sizes.len() < tm.num_toc_entries { fu.toc_decoded_sizes.len() } else { tm.num_toc_entries }
+            let body0_byte: u64 = fu.original_frame_byte_offset + (fu.toc_start_bit + fu.toc_bit_length) / 8
+            let body_cursor: u64 = 0
+            for stream in 0..n {
+                if stream > 0 { out.push(",") }
+                let sz: u32 = fu.toc_decoded_sizes[stream]
+                let logical: u64 = if fu.toc_perm.len() == 0 { stream } else if stream < fu.toc_perm.len() { fu.toc_perm[stream].to_u64() } else { stream }
+                let abs_byte: u64 = body0_byte + body_cursor
+                let label: str = toc_logical_section_label(tm, fu.frame, logical)
+                out.push("{\"stream_slot\":${stream},\"logical\":${logical},\"size_bytes\":${sz},\"byte_start\":${abs_byte},\"byte_end_exclusive\":${abs_byte + sz.to_u64()},")
+                out.push("\"label\":\"${json_escape(std.bytes.of_str(label).view_of())}\"}")
+                body_cursor += sz.to_u64()
+            }
+        }
+        out.push("]}")
+    }
+    out.push("]}")
+    out.push("}\n")
+    out
+}

@@ -1,0 +1,544 @@
+namespace jxl
+
+// Ported from the reference jxltran FrameHeader reader/writer (ISO/IEC 18181-1 Annex D/G).
+// Sources: jxltran src/frame_header.cc, src/frame_header.h, src/restoration_filter.cc.
+
+pub const JXT_FRAME_TYPE_REGULAR: u32 = 0
+pub const JXT_FRAME_TYPE_LF: u32 = 1
+pub const JXT_FRAME_TYPE_REF_ONLY: u32 = 2
+pub const JXT_FRAME_TYPE_SKIP_PROG: u32 = 3
+
+pub const JXT_ENC_VARDCT: u32 = 0
+pub const JXT_ENC_MODULAR: u32 = 1
+
+pub const JXT_FLAG_NOISE: u64 = 1
+pub const JXT_FLAG_PATCHES: u64 = 2
+pub const JXT_FLAG_SPLINES: u64 = 16
+pub const JXT_FLAG_USE_LF_FRAME: u64 = 32
+
+@derive(Copy, Eq)
+pub struct JxtBlendingInfo {
+    pub mode: u32 = 0,
+    pub alpha_channel: u32 = 0,
+    pub clamp: bool = false,
+    pub source: u32 = 0,
+}
+
+@derive(Eq)
+pub struct JxtPasses {
+    pub num_passes: u32 = 1,
+    pub num_ds: u32 = 0,
+    pub shift: [u32; 8] = [0; 8],
+    pub downsample: [u32; 8] = [0; 8],
+    pub last_pass: [u32; 8] = [0; 8],
+}
+
+pub fn JxtPasses.default() -> JxtPasses {
+    JxtPasses {}
+}
+
+pub struct JxtFrameHeader {
+    pub all_default: bool = false,
+    pub packed_all_default: bool = false,
+    pub frame_type: u32 = 0,
+    pub encoding: u32 = 0,
+    pub flags: u64 = 0,
+    pub do_ycbcr: bool = false,
+    pub jpeg_upsampling: [u32; 3] = [0; 3],
+    pub upsampling: u32 = 1,
+    pub ec_upsampling: Vec<u32>,
+    pub group_size_shift: u32 = 1,
+    pub x_qm_scale: u32 = 3,
+    pub b_qm_scale: u32 = 2,
+    pub passes: JxtPasses,
+    pub lf_level: u32 = 0,
+    pub have_crop: bool = false,
+    pub ux0: u32 = 0,
+    pub uy0: u32 = 0,
+    pub crop_width: u32 = 0,
+    pub crop_height: u32 = 0,
+    pub blending_info: JxtBlendingInfo = JxtBlendingInfo {},
+    pub ec_blending_info: Vec<JxtBlendingInfo>,
+    pub duration: u32 = 0,
+    pub timecode: u32 = 0,
+    pub is_last: bool = true,
+    pub save_as_reference: u32 = 0,
+    pub save_before_ct: bool = false,
+    pub save_before_ct_present: bool = false,
+    pub name: Vec<u8>,
+    pub restoration: JxtRestorationFilter,
+    pub rf_start_bit: u64 = 0,
+    pub frame_extensions_start_bit: u64 = 0,
+    pub rf_ext_end_bit: u64 = 0,
+    pub rf_reencode: bool = false,
+    pub frame_extensions_mask: u64 = 0,
+}
+
+pub fn JxtFrameHeader.new() -> JxtFrameHeader {
+    JxtFrameHeader {
+        ec_upsampling: Vec.new(),
+        ec_blending_info: Vec.new(),
+        passes: JxtPasses.default(),
+        blending_info: JxtBlendingInfo {},
+        name: Vec.new(),
+        restoration: JxtRestorationFilter.default(),
+    }
+}
+
+pub fn jxt_pack_signed(s: i32) -> u32 {
+    if s >= 0 { (s.to_u32()) * 2 } else { (-s).to_u32() * 2 - 1 }
+}
+
+// ── Passes ──────────────────────────────────────────────────────────────────────────────────────
+
+pub fn read_jxt_passes(mut br: BitReader) -> JxtPasses fails { Error } {
+    let p: JxtPasses = JxtPasses.default()
+    p.num_passes = read_u32_dist(mut br, U32Dist.imm(1), U32Dist.imm(2), U32Dist.imm(3), U32Dist.off(3, 4))?
+    if p.num_passes == 0 || p.num_passes > 8 { fail Error.InvalidEnum { value: p.num_passes } }
+    if p.num_passes != 1 {
+        p.num_ds = read_u32_dist(mut br, U32Dist.imm(0), U32Dist.imm(1), U32Dist.imm(2), U32Dist.off(1, 3))?
+        if p.num_ds >= p.num_passes { fail Error.NumPassesTooLarge }
+        for i in 0..(p.num_passes - 1) {
+            p.shift[i] = br.read(2)?.to_u32()
+        }
+        for i in 0..p.num_ds {
+            p.downsample[i] = read_u32_dist(mut br, U32Dist.imm(1), U32Dist.imm(2), U32Dist.imm(4), U32Dist.imm(8))?
+        }
+        for i in 0..p.num_ds {
+            p.last_pass[i] = read_u32_dist(mut br, U32Dist.imm(0), U32Dist.imm(1), U32Dist.imm(2), U32Dist.off(3, 0))?
+        }
+    }
+    p
+}
+
+pub fn write_jxt_passes(mut bw: BitWriter, p: JxtPasses) {
+    write_u32_dist(mut bw, p.num_passes, U32Dist.imm(1), U32Dist.imm(2), U32Dist.imm(3), U32Dist.off(3, 4))
+    if p.num_passes != 1 {
+        write_u32_dist(mut bw, p.num_ds, U32Dist.imm(0), U32Dist.imm(1), U32Dist.imm(2), U32Dist.off(1, 3))
+        for i in 0..(p.num_passes - 1) {
+            bw.write(p.shift[i].to_u64(), 2)
+        }
+        for i in 0..p.num_ds {
+            write_u32_dist(mut bw, p.downsample[i], U32Dist.imm(1), U32Dist.imm(2), U32Dist.imm(4), U32Dist.imm(8))
+        }
+        for i in 0..p.num_ds {
+            write_u32_dist(mut bw, p.last_pass[i], U32Dist.imm(0), U32Dist.imm(1), U32Dist.imm(2), U32Dist.off(3, 0))
+        }
+    }
+}
+
+// ── Blending info ──────────────────────────────────────────────────────────────────────────────
+
+pub fn read_jxt_blending_info(mut br: BitReader, num_extra: u32, is_partial_frame: bool) -> JxtBlendingInfo fails { Error } {
+    let bi: JxtBlendingInfo = JxtBlendingInfo {}
+    bi.mode = read_u32_dist(mut br, U32Dist.imm(0), U32Dist.imm(1), U32Dist.imm(2), U32Dist.off(2, 3))?
+    let has_alpha: bool = num_extra > 0 && (bi.mode == 2 || bi.mode == 3)
+    let has_clamp: bool = num_extra > 0 && (bi.mode == 2 || bi.mode == 3 || bi.mode == 4)
+    if has_alpha {
+        bi.alpha_channel = read_u32_dist(mut br, U32Dist.imm(0), U32Dist.imm(1), U32Dist.imm(2), U32Dist.off(3, 3))?
+    }
+    if has_clamp { bi.clamp = br.read(1)? != 0 }
+    if bi.mode != 0 || is_partial_frame {
+        bi.source = br.read(2)?.to_u32()
+    }
+    bi
+}
+
+pub fn write_jxt_blending_info(mut bw: BitWriter, bi: JxtBlendingInfo, num_extra: u32, is_partial_frame: bool) {
+    write_u32_dist(mut bw, bi.mode, U32Dist.imm(0), U32Dist.imm(1), U32Dist.imm(2), U32Dist.off(2, 3))
+    let has_alpha: bool = num_extra > 0 && (bi.mode == 2 || bi.mode == 3)
+    let has_clamp: bool = num_extra > 0 && (bi.mode == 2 || bi.mode == 3 || bi.mode == 4)
+    if has_alpha {
+        write_u32_dist(mut bw, bi.alpha_channel, U32Dist.imm(0), U32Dist.imm(1), U32Dist.imm(2), U32Dist.off(3, 3))
+    }
+    if has_clamp {
+        bw.write(if bi.clamp { 1 } else { 0 }, 1)
+    }
+    if bi.mode != 0 || is_partial_frame {
+        bw.write(bi.source.to_u64(), 2)
+    }
+}
+
+pub fn jxt_frame_needs_blending_source_field(fh: JxtFrameHeader, canvas_w: u32, canvas_h: u32) -> bool {
+    let normal: bool = fh.frame_type == JXT_FRAME_TYPE_REGULAR || fh.frame_type == JXT_FRAME_TYPE_SKIP_PROG
+    if !fh.have_crop || !normal { return false }
+    let x0: i32 = if fh.frame_type != JXT_FRAME_TYPE_REF_ONLY { jxl.unpack_signed(fh.ux0) } else { 0 }
+    let y0: i32 = if fh.frame_type != JXT_FRAME_TYPE_REF_ONLY { jxl.unpack_signed(fh.uy0) } else { 0 }
+    let iw: i32 = canvas_w.to_i32()
+    let ih: i32 = canvas_h.to_i32()
+    let is_partial: bool = false
+    if x0 > 0 { return true }
+    if y0 > 0 { return true }
+    if fh.crop_width.to_i32() + x0 < iw { return true }
+    if fh.crop_height.to_i32() + y0 < ih { return true }
+    is_partial
+}
+
+pub fn jxt_compute_full_frame(fh: JxtFrameHeader, canvas_w: u32, canvas_h: u32) -> bool {
+    if !fh.have_crop { return true }
+    let x0: i32 = if fh.frame_type != JXT_FRAME_TYPE_REF_ONLY { jxl.unpack_signed(fh.ux0) } else { 0 }
+    let y0: i32 = if fh.frame_type != JXT_FRAME_TYPE_REF_ONLY { jxl.unpack_signed(fh.uy0) } else { 0 }
+    x0 <= 0 && y0 <= 0 && x0 + fh.crop_width.to_i32() >= canvas_w.to_i32() && y0 + fh.crop_height.to_i32() >= canvas_h.to_i32()
+}
+
+// ── Read ────────────────────────────────────────────────────────────────────────────────────────
+
+pub fn materialize_all_default_frame_header(meta: JxtImageMetadata) -> JxtFrameHeader {
+    let fh: JxtFrameHeader = JxtFrameHeader.new()
+    fh.all_default = false
+    fh.packed_all_default = true
+    fh.frame_type = JXT_FRAME_TYPE_REGULAR
+    fh.encoding = JXT_ENC_VARDCT
+    fh.flags = 0
+    fh.do_ycbcr = false
+    fh.jpeg_upsampling = [0, 0, 0]
+    fh.upsampling = 1
+    for _ in 0..meta.ec_info.len() { fh.ec_upsampling.push(1) }
+    fh.group_size_shift = 1
+    fh.x_qm_scale = 3
+    fh.b_qm_scale = 2
+    fh.passes = JxtPasses.default()
+    fh.lf_level = 0
+    fh.have_crop = false
+    fh.ux0 = 0
+    fh.uy0 = 0
+    fh.crop_width = 0
+    fh.crop_height = 0
+    fh.blending_info = JxtBlendingInfo {}
+    for _ in 0..meta.ec_info.len() { fh.ec_blending_info.push(JxtBlendingInfo {}) }
+    fh.duration = 0
+    fh.timecode = 0
+    fh.is_last = true
+    fh.save_as_reference = 0
+    fh.save_before_ct = false
+    fh.save_before_ct_present = false
+    fh.name = Vec.new()
+    fh.restoration = JxtRestorationFilter.default()
+    fh.restoration.all_default = true
+    fh.rf_reencode = false
+    fh.rf_start_bit = 0
+    fh.frame_extensions_start_bit = 0
+    fh.rf_ext_end_bit = 0
+    fh.frame_extensions_mask = 0
+    fh
+}
+
+pub fn jxt_frame_header_packs_as_one_default_bit(fh: JxtFrameHeader, meta: JxtImageMetadata) -> bool {
+    let r: JxtFrameHeader = materialize_all_default_frame_header(meta)
+    if fh.rf_reencode != r.rf_reencode { return false }
+    if fh.restoration.all_default != r.restoration.all_default { return false }
+    if fh.frame_extensions_mask != r.frame_extensions_mask { return false }
+    if fh.frame_type != r.frame_type { return false }
+    if fh.encoding != r.encoding { return false }
+    if fh.flags != r.flags { return false }
+    if fh.do_ycbcr != r.do_ycbcr { return false }
+    if fh.jpeg_upsampling != r.jpeg_upsampling { return false }
+    if fh.upsampling != r.upsampling { return false }
+    if fh.ec_upsampling != r.ec_upsampling { return false }
+    if fh.group_size_shift != r.group_size_shift { return false }
+    if fh.x_qm_scale != r.x_qm_scale || fh.b_qm_scale != r.b_qm_scale { return false }
+    if fh.passes.num_passes != r.passes.num_passes || fh.passes.num_ds != r.passes.num_ds { return false }
+    if fh.passes.num_passes != 1 {
+        if fh.passes.shift != r.passes.shift || fh.passes.downsample != r.passes.downsample || fh.passes.last_pass != r.passes.last_pass { return false }
+    }
+    if fh.lf_level != r.lf_level { return false }
+    if fh.have_crop != r.have_crop || fh.ux0 != r.ux0 || fh.uy0 != r.uy0 || fh.crop_width != r.crop_width || fh.crop_height != r.crop_height { return false }
+    if fh.blending_info.mode != r.blending_info.mode || fh.blending_info.alpha_channel != r.blending_info.alpha_channel || fh.blending_info.clamp != r.blending_info.clamp || fh.blending_info.source != r.blending_info.source { return false }
+    if fh.ec_blending_info.len() != r.ec_blending_info.len() { return false }
+    for i in 0..fh.ec_blending_info.len() {
+        let a: JxtBlendingInfo = fh.ec_blending_info[i]
+        let b: JxtBlendingInfo = r.ec_blending_info[i]
+        if a.mode != b.mode || a.alpha_channel != b.alpha_channel || a.clamp != b.clamp || a.source != b.source { return false }
+    }
+    if fh.duration != r.duration || fh.timecode != r.timecode { return false }
+    if fh.is_last != r.is_last { return false }
+    if fh.save_as_reference != r.save_as_reference { return false }
+    if fh.save_before_ct_present != r.save_before_ct_present || fh.save_before_ct != r.save_before_ct { return false }
+    if fh.name != r.name { return false }
+    true
+}
+
+/// Reads a frame header. `br` is positioned at the start of the frame (byte-aligned).
+pub fn read_jxt_frame_header(mut br: BitReader, meta: JxtImageMetadata, canvas_w: u32, canvas_h: u32) -> JxtFrameHeader fails { Error } {
+    let packed: bool = br.read(1)? != 0
+    if packed {
+        return materialize_all_default_frame_header(meta)
+    }
+    let fh: JxtFrameHeader = JxtFrameHeader.new()
+    fh.all_default = false
+    fh.packed_all_default = false
+    fh.frame_type = br.read(2)?.to_u32()
+    fh.encoding = br.read(1)?.to_u32()
+    fh.flags = read_varint(mut br)?
+    let use_lf_frame: bool = (fh.flags & JXT_FLAG_USE_LF_FRAME) != 0
+    let normal_frame: bool = fh.frame_type == JXT_FRAME_TYPE_REGULAR || fh.frame_type == JXT_FRAME_TYPE_SKIP_PROG
+    if !meta.xyb_encoded {
+        fh.do_ycbcr = br.read(1)? != 0
+    }
+    if fh.do_ycbcr && !use_lf_frame {
+        for c in 0..3 {
+            fh.jpeg_upsampling[c] = br.read(2)?.to_u32()
+        }
+    }
+    if !use_lf_frame {
+        fh.upsampling = read_u32_dist(mut br, U32Dist.imm(1), U32Dist.imm(2), U32Dist.imm(4), U32Dist.imm(8))?
+        for _ in 0..meta.ec_info.len() {
+            fh.ec_upsampling.push(read_u32_dist(mut br, U32Dist.imm(1), U32Dist.imm(2), U32Dist.imm(4), U32Dist.imm(8))?)
+        }
+    }
+    if fh.encoding == JXT_ENC_MODULAR {
+        fh.group_size_shift = br.read(2)?.to_u32()
+    }
+    if meta.xyb_encoded && fh.encoding == JXT_ENC_VARDCT {
+        fh.x_qm_scale = br.read(3)?.to_u32()
+        fh.b_qm_scale = br.read(3)?.to_u32()
+    }
+    if fh.frame_type != JXT_FRAME_TYPE_REF_ONLY {
+        fh.passes = read_jxt_passes(mut br)?
+    }
+    if fh.frame_type == JXT_FRAME_TYPE_LF {
+        fh.lf_level = 1 + br.read(2)?.to_u32()
+    }
+    if fh.frame_type != JXT_FRAME_TYPE_LF {
+        fh.have_crop = br.read(1)? != 0
+        if fh.have_crop {
+            if fh.frame_type != JXT_FRAME_TYPE_REF_ONLY {
+                fh.ux0 = read_u32_dist(mut br, U32Dist.bits(8), U32Dist.off(11, 256), U32Dist.off(14, 2304), U32Dist.off(30, 18688))?
+                fh.uy0 = read_u32_dist(mut br, U32Dist.bits(8), U32Dist.off(11, 256), U32Dist.off(14, 2304), U32Dist.off(30, 18688))?
+            }
+            fh.crop_width = read_u32_dist(mut br, U32Dist.bits(8), U32Dist.off(11, 256), U32Dist.off(14, 2304), U32Dist.off(30, 18688))?
+            fh.crop_height = read_u32_dist(mut br, U32Dist.bits(8), U32Dist.off(11, 256), U32Dist.off(14, 2304), U32Dist.off(30, 18688))?
+        }
+    }
+    if normal_frame {
+        let is_partial: bool = jxt_frame_needs_blending_source_field(fh, canvas_w, canvas_h)
+        fh.blending_info = read_jxt_blending_info(mut br, meta.ec_info.len().to_u32(), is_partial)?
+        for _ in 0..meta.ec_info.len() {
+            fh.ec_blending_info.push(read_jxt_blending_info(mut br, meta.ec_info.len().to_u32(), is_partial)?)
+        }
+        if meta.have_animation {
+            fh.duration = read_u32_dist(mut br, U32Dist.imm(0), U32Dist.imm(1), U32Dist.bits(8), U32Dist.bits(32))?
+        }
+        if meta.animation.have_timecodes {
+            fh.timecode = br.read(32)?.to_u32()
+        }
+        fh.is_last = br.read(1)? != 0
+    } else {
+        fh.is_last = false
+    }
+    if fh.frame_type != JXT_FRAME_TYPE_LF && !fh.is_last {
+        fh.save_as_reference = br.read(2)?.to_u32()
+    }
+    {
+        let full_frame: bool = jxt_compute_full_frame(fh, canvas_w, canvas_h)
+        let resets_canvas: bool = full_frame && fh.blending_info.mode == 0
+        let can_reference: bool = !fh.is_last && fh.frame_type != JXT_FRAME_TYPE_LF && (fh.duration == 0 || fh.save_as_reference != 0)
+        fh.save_before_ct_present = fh.frame_type == JXT_FRAME_TYPE_REF_ONLY || (resets_canvas && can_reference)
+        if fh.save_before_ct_present {
+            fh.save_before_ct = br.read(1)? != 0
+        } else {
+            fh.save_before_ct = !normal_frame
+        }
+    }
+    let name_len: u32 = read_u32_dist(mut br, U32Dist.imm(0), U32Dist.bits(4), U32Dist.off(5, 16), U32Dist.off(10, 48))?
+    for _ in 0..name_len {
+        fh.name.push(br.read(8)?.to_u8())
+    }
+    fh.rf_start_bit = br.total_bits_read()
+    fh.rf_reencode = false
+    fh.restoration = read_jxt_restoration_filter(mut br, fh.encoding == JXT_ENC_MODULAR)?
+    fh.frame_extensions_start_bit = br.total_bits_read()
+    fh.frame_extensions_mask = read_varint(mut br)?
+    skip_frame_header_extension_payloads(mut br, fh.frame_extensions_mask)?
+    fh.rf_ext_end_bit = br.total_bits_read()
+    fh
+}
+
+priv fn skip_frame_header_extension_payloads(mut br: BitReader, mask: u64) fails { Error } {
+    if mask == 0 { return }
+    let count: u64 = jxt_popcount64(mask)
+    let counts: Vec<u64> = Vec.with_capacity(count)
+    for _ in 0..count {
+        counts.push(read_varint(mut br)?)
+    }
+    for bc in counts {
+        br.skip_bits(bc)?
+    }
+}
+
+// ── Write ───────────────────────────────────────────────────────────────────────────────────────
+
+/// Writes from `have_crop` through the restoration filter and frame extensions.
+pub fn write_jxt_frame_header_from_crop(mut bw: BitWriter, fh: JxtFrameHeader, meta: JxtImageMetadata, original: [u8], frame_base_byte: u64, canvas_w: u32, canvas_h: u32) -> bool {
+    let normal_frame: bool = fh.frame_type == JXT_FRAME_TYPE_REGULAR || fh.frame_type == JXT_FRAME_TYPE_SKIP_PROG
+    if fh.frame_type != JXT_FRAME_TYPE_LF {
+        bw.write(if fh.have_crop { 1 } else { 0 }, 1)
+        if fh.have_crop {
+            if fh.frame_type != JXT_FRAME_TYPE_REF_ONLY {
+                write_u32_dist(mut bw, fh.ux0, U32Dist.bits(8), U32Dist.off(11, 256), U32Dist.off(14, 2304), U32Dist.off(30, 18688))
+                write_u32_dist(mut bw, fh.uy0, U32Dist.bits(8), U32Dist.off(11, 256), U32Dist.off(14, 2304), U32Dist.off(30, 18688))
+            }
+            write_u32_dist(mut bw, fh.crop_width, U32Dist.bits(8), U32Dist.off(11, 256), U32Dist.off(14, 2304), U32Dist.off(30, 18688))
+            write_u32_dist(mut bw, fh.crop_height, U32Dist.bits(8), U32Dist.off(11, 256), U32Dist.off(14, 2304), U32Dist.off(30, 18688))
+        }
+    }
+    if normal_frame {
+        let is_partial: bool = jxt_frame_needs_blending_source_field(fh, canvas_w, canvas_h)
+        write_jxt_blending_info(mut bw, fh.blending_info, meta.ec_info.len().to_u32(), is_partial)
+        for i in 0..meta.ec_info.len() {
+            let bi: JxtBlendingInfo = if i < fh.ec_blending_info.len() { fh.ec_blending_info[i] } else { fh.blending_info }
+            write_jxt_blending_info(mut bw, bi, meta.ec_info.len().to_u32(), is_partial)
+        }
+        if meta.have_animation {
+            write_u32_dist(mut bw, fh.duration, U32Dist.imm(0), U32Dist.imm(1), U32Dist.bits(8), U32Dist.bits(32))
+        }
+        if meta.animation.have_timecodes {
+            bw.write(fh.timecode.to_u64(), 32)
+        }
+        bw.write(if fh.is_last { 1 } else { 0 }, 1)
+    }
+    if fh.frame_type != JXT_FRAME_TYPE_LF && !fh.is_last {
+        bw.write(fh.save_as_reference.to_u64(), 2)
+    }
+    {
+        let full_frame: bool = jxt_compute_full_frame(fh, canvas_w, canvas_h)
+        let resets_canvas: bool = full_frame && fh.blending_info.mode == 0
+        let can_reference: bool = !fh.is_last && fh.frame_type != JXT_FRAME_TYPE_LF && (fh.duration == 0 || fh.save_as_reference != 0)
+        let sbc_present: bool = fh.frame_type == JXT_FRAME_TYPE_REF_ONLY || (resets_canvas && can_reference)
+        if sbc_present {
+            bw.write(if fh.save_before_ct { 1 } else { 0 }, 1)
+        }
+    }
+    write_u32_dist(mut bw, fh.name.len().to_u32(), U32Dist.imm(0), U32Dist.bits(4), U32Dist.off(5, 16), U32Dist.off(10, 48))
+    for b in fh.name { bw.write(b.to_u64(), 8) }
+    if fh.rf_reencode {
+        if !write_jxt_restoration_filter(mut bw, fh.encoding == JXT_ENC_MODULAR, fh.restoration) {
+            return false
+        }
+        if fh.frame_extensions_start_bit < fh.rf_ext_end_bit {
+            let base: u64 = frame_base_byte * 8
+            append_bits_range(mut bw, original, base + fh.frame_extensions_start_bit, fh.rf_ext_end_bit - fh.frame_extensions_start_bit)
+        }
+    } else if original.len() > 0 && fh.rf_start_bit != fh.rf_ext_end_bit {
+        let base: u64 = frame_base_byte * 8
+        append_bits_range(mut bw, original, base + fh.rf_start_bit, fh.rf_ext_end_bit - fh.rf_start_bit)
+    } else {
+        if !write_jxt_restoration_filter(mut bw, fh.encoding == JXT_ENC_MODULAR, fh.restoration) {
+            return false
+        }
+        write_jxt_varint(mut bw, fh.frame_extensions_mask)
+        if fh.frame_extensions_mask != 0 {
+            return false
+        }
+    }
+    true
+}
+
+/// Writes a frame header.
+pub fn write_jxt_frame_header(mut bw: BitWriter, fh: JxtFrameHeader, meta: JxtImageMetadata, original: [u8], frame_base_byte: u64, canvas_w: u32, canvas_h: u32) -> bool {
+    let pack: bool = jxt_frame_header_packs_as_one_default_bit(fh, meta)
+    bw.write(if pack { 1 } else { 0 }, 1)
+    if pack { return true }
+    bw.write(fh.frame_type.to_u64(), 2)
+    bw.write(fh.encoding.to_u64(), 1)
+    write_jxt_varint(mut bw, fh.flags)
+    let use_lf_frame: bool = (fh.flags & JXT_FLAG_USE_LF_FRAME) != 0
+    if !meta.xyb_encoded {
+        bw.write(if fh.do_ycbcr { 1 } else { 0 }, 1)
+    }
+    if fh.do_ycbcr && !use_lf_frame {
+        for c in 0..3 {
+            bw.write(fh.jpeg_upsampling[c].to_u64(), 2)
+        }
+    }
+    if !use_lf_frame {
+        write_u32_dist(mut bw, fh.upsampling, U32Dist.imm(1), U32Dist.imm(2), U32Dist.imm(4), U32Dist.imm(8))
+        for i in 0..meta.ec_info.len() {
+            let eu: u32 = if i < fh.ec_upsampling.len() { fh.ec_upsampling[i] } else { 1 }
+            write_u32_dist(mut bw, eu, U32Dist.imm(1), U32Dist.imm(2), U32Dist.imm(4), U32Dist.imm(8))
+        }
+    }
+    if fh.encoding == JXT_ENC_MODULAR {
+        bw.write(fh.group_size_shift.to_u64(), 2)
+    }
+    if meta.xyb_encoded && fh.encoding == JXT_ENC_VARDCT {
+        bw.write(fh.x_qm_scale.to_u64(), 3)
+        bw.write(fh.b_qm_scale.to_u64(), 3)
+    }
+    if fh.frame_type != JXT_FRAME_TYPE_REF_ONLY {
+        write_jxt_passes(mut bw, fh.passes)
+    }
+    if fh.frame_type == JXT_FRAME_TYPE_LF {
+        bw.write((fh.lf_level - 1).to_u64(), 2)
+    }
+    write_jxt_frame_header_from_crop(mut bw, fh, meta, original, frame_base_byte, canvas_w, canvas_h)
+}
+
+// ── Geometry ────────────────────────────────────────────────────────────────────────────────────
+
+@derive(Eq)
+pub struct JxtFrameTocMetrics {
+    pub num_toc_entries: u64 = 0,
+    pub all_in_one_section: bool = false,
+    pub num_groups: u64 = 0,
+    pub num_dc_groups: u64 = 0,
+    pub num_passes: u64 = 1,
+    pub group_dim: u64 = 0,
+    pub xsize: u64 = 0,
+    pub ysize: u64 = 0,
+    pub xsize_blocks: u64 = 0,
+    pub ysize_blocks: u64 = 0,
+    pub xsize_groups: u64 = 0,
+    pub ysize_groups: u64 = 0,
+    pub xsize_dc_groups: u64 = 0,
+    pub ysize_dc_groups: u64 = 0,
+}
+
+pub fn jxt_div_ceil(a: u64, b: u64) -> u64 {
+    (a + b - 1) / b
+}
+
+pub fn jxt_num_toc_entries_from_groups(num_groups: u64, num_dc_groups: u64, num_passes: u64) -> u64 {
+    if num_groups == 1 && num_passes == 1 { return 1 }
+    (2 + num_dc_groups + 0 * num_groups + 0) + num_groups * num_passes
+}
+
+pub fn compute_jxt_frame_toc_metrics(fh: JxtFrameHeader, meta: JxtImageMetadata, canvas_w: u32, canvas_h: u32) -> JxtFrameTocMetrics {
+    let m: JxtFrameTocMetrics = JxtFrameTocMetrics {}
+    let xsize_px: u64 = if fh.have_crop { fh.crop_width.to_u64() } else { canvas_w.to_u64() }
+    let ysize_px: u64 = if fh.have_crop { fh.crop_height.to_u64() } else { canvas_h.to_u64() }
+    if fh.frame_type == JXT_FRAME_TYPE_LF && fh.lf_level > 0 {
+        let shift: u32 = 3 * fh.lf_level
+        xsize_px = jxt_div_ceil(xsize_px, 1u64 << shift)
+        ysize_px = jxt_div_ceil(ysize_px, 1u64 << shift)
+    }
+    let up: u64 = if fh.upsampling > 0 { fh.upsampling.to_u64() } else { 1 }
+    let gs: u32 = if fh.group_size_shift > 3 { 3 } else { fh.group_size_shift }
+    let max_h: u64 = 0
+    let max_v: u64 = 0
+    let use_lf_frame: bool = (fh.flags & JXT_FLAG_USE_LF_FRAME) != 0
+    if !meta.xyb_encoded && fh.do_ycbcr && !use_lf_frame {
+        let h_table: [u64; 4] = [0, 1, 1, 0]
+        let v_table: [u64; 4] = [0, 1, 0, 1]
+        for c in 0..3 {
+            let mode: u32 = if fh.jpeg_upsampling[c] > 3 { 0 } else { fh.jpeg_upsampling[c] }
+            if h_table[mode] > max_h { max_h = h_table[mode] }
+            if v_table[mode] > max_v { max_v = v_table[mode] }
+        }
+    }
+    m.group_dim = 128u64 << gs.to_u64()
+    m.xsize = jxt_div_ceil(xsize_px, up)
+    m.ysize = jxt_div_ceil(ysize_px, up)
+    m.xsize_blocks = jxt_div_ceil(m.xsize, 8 << max_h) << max_h
+    m.ysize_blocks = jxt_div_ceil(m.ysize, 8 << max_v) << max_v
+    m.xsize_groups = jxt_div_ceil(m.xsize, m.group_dim)
+    m.ysize_groups = jxt_div_ceil(m.ysize, m.group_dim)
+    m.xsize_dc_groups = jxt_div_ceil(m.xsize_blocks, m.group_dim)
+    m.ysize_dc_groups = jxt_div_ceil(m.ysize_blocks, m.group_dim)
+    m.num_groups = m.xsize_groups * m.ysize_groups
+    m.num_dc_groups = m.xsize_dc_groups * m.ysize_dc_groups
+    m.num_passes = fh.passes.num_passes.to_u64()
+    m.all_in_one_section = m.num_groups == 1 && m.num_passes == 1
+    m.num_toc_entries = jxt_num_toc_entries_from_groups(m.num_groups, m.num_dc_groups, m.num_passes)
+    m
+}

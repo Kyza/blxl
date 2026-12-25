@@ -1,0 +1,379 @@
+Usage: /home/kyza/Projects/.reference/jxltran/build/jxltran INPUT [OUTPUT] [OPTIONS...]
+ INPUT
+    The JPEG XL input file.
+ OUTPUT
+    The JPEG XL output file (omit with --info, --info-structure, --extract-*, and other read-only modes).
+
+Inspect and extract (no OUTPUT file):
+ --info
+    Print oriented display dimensions, animation flag, and one frame_region line per frame (WxH+X+Y in display space, same orientation as dimensions), then exit. No OUTPUT file; cannot be combined with transform or remux options.
+ --info-structure
+    Print one JSON object with BMFF box byte spans, codestream fragment mapping, and per-frame header / TOC / body / TOC-section layout (codestream byte offsets), then exit. No OUTPUT file; same combination rules as --info (cannot be combined with --info).
+ --extract-icc=FILE
+    Write the codestream-embedded ICC profile to FILE (when present) and exit. No OUTPUT file; same combination rules as --info (only optional -v/--verbose).
+ --extract-exif=FILE
+    Write the first Exif box payload to FILE (raw TIFF Exif block) and exit.
+    brob-wrapped Exif is decompressed when jxltran is built with brotli. No
+    OUTPUT file; same combination rules as --extract-icc.
+ --extract-xmp=FILE
+    Write the first XMP metadata box (type xml ) payload to FILE and exit.
+    brob-wrapped XMP is decompressed when built with brotli. No OUTPUT; same
+    rules as --extract-icc.
+ --extract-jumbf=FILE
+    Write the first JUMBF box (type jumb) payload to FILE and exit.
+    brob-wrapped JUMBF is decompressed when built with brotli. No OUTPUT; same
+    rules as --extract-icc.
+ --extract-splines=FILE
+    Write LF-global spline geometry and quantized coefficients as text and exit.
+    Format matches --set-splines-from. Optional --frames selects codestream frames.
+    No OUTPUT; same combination rules as --extract-icc.
+
+Container and metadata boxes:
+ --container=keep|no|yes|if-needed
+    Container output mode (default: keep).
+    keep      : preserve input format (container or bare codestream).
+    no        : output only the bare codestream. Drops the ISOBMFF
+    wrapper and all metadata boxes (Exif, XMP, JUMBF, …).
+    Multiple jxlp payloads are concatenated in counter
+    order, producing the same codestream bytes as after
+    --jxlp merge (merge is implied; --jxlp is ignored for
+    bare output).
+    yes       : always wrap in a container.
+    if-needed : use container only when metadata boxes are present.
+ --jxlp=keep|sort|merge
+    jxlp box handling when the output is a container (default: keep).
+    keep  : keep jxlp boxes unchanged in the written container.
+    sort  : reorder jxlp boxes by counter (normalize OOO delivery).
+    merge : sort and merge all jxlp into a single jxlc box.
+ --strip=exif|xmp|jumbf|jbrd|all[,...]
+    Strip metadata boxes from the container (comma-separated list).
+    exif  : strip Exif boxes (and brob wrappers around them).
+    xmp   : strip XMP boxes (xml  type).
+    jumbf : strip JUMBF boxes.
+    jbrd  : strip JPEG bitstream reconstruction data.
+    all   : strip all non-structural metadata.
+ --box-order=keep|before-codestream|after-codestream|TYPE[,TYPE...]
+    Position of boxes in the output container (default: keep).
+    keep               : preserve input box order.
+    before-codestream  : all metadata precedes the codestream.
+    after-codestream   : all metadata follows the codestream.
+    TYPE[,TYPE...]     : explicit order (e.g. exif,jbrd,jxlc,xmp);
+    unspecified boxes are appended at the end.
+    Known aliases: exif, xmp, jumbf, jbrd, jxlc, jxlp, jxli, jxll,
+    brob, ftyp; or any raw 4-char box type.
+ --brob=keep|compress[:TYPE[,...]]|decompress
+    brob (brotli-compressed box) handling (default: keep).
+    keep               : preserve brob boxes unchanged.
+    compress           : compress all eligible metadata
+    (Exif/XMP/JUMBF) into brob format.
+    compress:TYPE[,...]: compress only the listed types,
+    e.g. compress:xmp or compress:xmp,jumbf.
+    decompress         : decompress brob boxes to their original form.
+
+Replace metadata from files:
+ --set-exif=FILE
+    Replace (or add) the Exif metadata box with the contents of FILE. Removes
+    any existing Exif and brob-wrapped Exif boxes. Bare codestream input is wrapped
+    in a minimal container.
+ --set-xmp=FILE
+    Replace (or add) the XMP box (xml ) with the contents of FILE; same semantics
+    as --set-exif.
+ --set-jumbf=FILE
+    Replace (or add) the JUMBF box (jumb) with the contents of FILE; same semantics
+    as --set-exif.
+
+Image header:
+ --set-orientation=1..8|90|180|270
+    Set the orientation field in the image header.
+    Orientation values (Exif semantics):
+    1 = normal (no transform)
+    2 = flip horizontally
+    3 = rotate 180 (alias: 180)
+    4 = flip vertically
+    5 = transpose (rotate 90 CW + flip H)
+    6 = rotate 90 clockwise (alias: 90)
+    7 = flip H + rotate 90 CW
+    8 = rotate 90 counter-clockwise (alias: 270)
+    Aliases 90, 180, 270 are degrees of rotation clockwise.
+ --set-orientation-relative=1..8|90|180|270
+    Like --set-orientation, but |delta| is composed *after* the file's
+    current orientation tag (Exif semantics). Example: if the file is
+    90° CCW (8) and you pass --set-orientation-relative=6 (90° CW), the
+    result is identity (1). Value 1 leaves the orientation tag unchanged.
+    Rotation aliases 90, 180, 270 are clockwise degrees (same as
+    --set-orientation). Mutually exclusive with --set-orientation.
+ --set-bits-per-sample=1..32
+    Set the bits_per_sample field in the image header (1..32).
+    For XYB-encoded images this is primarily a decoder output-precision
+    hint and does not change compressed XYB coefficients. For non-XYB
+    images it is part of the coded representation and may change decoded
+    samples when altered. Combine with --set-main-float and --set-main-exp
+    for float main samples.
+ --set-main-float=0|1
+    Set the main image header float_sample flag (0 = integer, 1 = float).
+    When set to 1, use --set-main-exp for exponent bits (2..8). Validates
+    the resulting BitDepth bundle like extra channels.
+ --set-main-exp=2..8
+    Set exponent bits for float main image samples (only meaningful when
+    float_sample is true).
+ --set-num-loops=N
+    Set the animation loop count (0 = loop forever).
+    Only valid for animated images (have_animation=true).
+ --set-tps=N[/D]|P%
+    Set the animation ticks-per-second.
+    Absolute: N or N/D (positive integers), e.g. 24, 25, 30, 60, or
+    30000/1001 (NTSC).
+    Relative: P% scales the file's current TPS (from the image header),
+    e.g. 50% for half speed, 200% for double.
+    Only valid for animated images (have_animation=true).
+ --set-intensity-target=NITS|default
+    Set ToneMapping intensity_target (upper bound on scene intensity, in nits).
+    Pass 'default' to store the implicit default bundle (255 nits with libjxl's other tone-mapping defaults), which omits an explicit ToneMapping
+    block when the rest of the header matches. If the image header is packed
+    (all_default), jxltran expands it in memory to decoder defaults so this flag
+    can still be applied.
+ --set-extra-channel=INDEX:key=val,...
+    Edit one ImageMetadata ExtraChannelInfo bundle (JPEG XL part1 image header).
+    Format: 0-based index, then comma-separated key=value pairs. Keys: d_alpha (0|1 compact default-alpha),
+    type (alpha|depth|spot|selection|black|cfa|thermal|optional|nonoptional), bits, float (0|1), exp (float exponent bits),
+    assoc / alpha_associated (0|1), name_hex (even hex UTF-8), cfa (uint), spot_r, spot_g, spot_b, spot_solidity / spot_a.
+    num_extra and dim_shift cannot be changed. Repeat the flag for multiple channels.
+ --opsin-exposure=EV
+    XYB only: exposure in stops (linear RGB after XYB→RGB). Reversible via
+    a non-default OpsinInverseMatrix (CustomTransformData). Range about ±10.
+    Combine with --opsin-temperature / --opsin-tint / --opsin-hue. reversible_undo
+    uses --opsin-inverse with the same magnitudes (not negated).
+ --opsin-temperature=T
+    XYB only: white balance warmth in arbitrary units −100..+100 (warm = positive).
+    Applied on the decoder inverse opsin matrix (like a Lightroom Temperature slider).
+ --opsin-tint=T
+    XYB only: green vs magenta tint, −100..+100 (green = positive).
+ --opsin-hue=T
+    XYB only: HSL-like hue shift: rotate decoder linear RGB about Rec. 709 luma,
+    −100..+100 maps to −90°..+90° (avoids ±180° ambiguity).
+ --opsin-bias-x=B
+    XYB only: add a delta to the X opsin bias field (CustomTransformData; about −0.003..+0.003; small values have a large decoder effect).
+    reversible_undo emits the additive inverse (implicit-default minus stored F16) with --check_reversible.
+ --opsin-bias-y=D
+    XYB only: add a delta to the Y opsin bias field (about −0.003..+0.003).
+ --opsin-bias-b=D
+    XYB only: add a delta to the B opsin bias field (about −0.03..+0.03).
+ --opsin-quant-bias-0=D
+    XYB only: add a delta to quant_biases[0] (about −2..+2).
+ --opsin-quant-bias-1=D
+    XYB only: add a delta to quant_biases[1] (about −2..+2).
+ --opsin-quant-bias-2=D
+    XYB only: add a delta to quant_biases[2] (about −2..+2).
+ --opsin-quant-bias-3=D
+    XYB only: add a delta to quant_biases[3] (about −2..+2).
+ --opsin-inverse
+    XYB only: apply the exact inverse of a prior opsin slider pass. Use the same
+    --opsin-exposure / --opsin-temperature / --opsin-tint / --opsin-hue *values*
+    as the forward run (do not negate). At least one of those sliders must be set.
+
+Crop:
+ --crop=WxH or WxHXY
+    Reversible metadata-only canvas resize / crop. WxH is the new canvas
+    size. X and Y are optional signed offsets: output pixel (px,py) shows
+    input pixel (px+X, py+Y). Coordinates are in display space (as decoders
+    such as djxl show the image after applying the orientation tag); when
+    the tag is identity, this matches codestream pixel coordinates. Any
+    signed combination is allowed (e.g. 500x500+200-300 on a 600x600 image
+    can add padding on the right/bottom). Encoded frame dimensions stay as in
+    the bitstream; when a frame has no crop, it is treated as full-canvas for
+    positioning. LF and ReferenceOnly frames are not modified. No compressed
+    sample data is re-encoded.
+
+Frames (selection, order, append):
+ --frames=N[,N...]
+    Apply the frame-level operations below only to the listed codestream frame
+    indices (0-based, in codestream order; match the first number on each
+    `frame_region:` line from --info). Omit --frames to affect every regular or
+    skip-progressive frame (LF and reference-only frames are always left unchanged).
+    With --keep-listed-frames and no --keep-frames, the same list selects which
+    frames to retain (legacy); prefer --keep-frames for that case so --frames can
+    still mean “filter only” independently.
+ --keep-frames=N[,N...]
+    With --keep-listed-frames only: codestream frame indices to keep, in output
+    order (reorder and/or subset; first occurrence wins; duplicate indices are
+    deduplicated). Other frame-level operations still use --frames when given.
+    When --keep-listed-frames is set and --keep-frames is omitted, --frames supplies
+    the keep list (backward compatible).
+ --keep-listed-frames
+    Rewrite the codestream to contain only the frames listed in --keep-frames
+    (or in --frames when --keep-frames is omitted), in the order given (reorder
+    and/or subset; first occurrence of each index wins; duplicates are deduplicated).
+    Verbatim compressed frame data is preserved; the last kept frame must be regular or
+    skip-progressive.
+    Decoding the result can fail if a kept frame still depends on a dropped reference
+    or blend source. Requires OUTPUT and (--keep-frames or --frames).
+ --append-jxl=FILE
+    After reading INPUT, concatenate the codestream frames of FILE after those of INPUT.
+    The output canvas is max(INPUT, FILE) in width and height; frames that used implicit full-canvas
+    geometry on the smaller side get an explicit crop to that side's canvas size at origin (0,0).
+    Compatibility is only: same number of extra channels; both XYB or both non-XYB;
+    when non-XYB, the main bit depth must match. The last frame of INPUT
+    is rewritten with is_last=false; FILE's image header bytes are skipped. Decoder output may still
+    fail if appended frames depend on reference state that does not match the end of INPUT. Requires OUTPUT.
+ --append-jxl-skip-compat-check
+    With --append-jxl only: skip the XYB / bit-depth / extra-channel header compatibility check (may produce invalid output).
+ --append-dummy-tail
+    Append a fixed minimal 42×3 modular all-zero terminal frame after INPUT's frames (skips header compatibility vs INPUT). After merge the previous frame saves to reference slot 1 and the tail uses kAdd with blending source 1 (zeros added to that slot). Requires OUTPUT; do not use with --append-jxl.
+
+Frame blend, timing, names, and layout:
+ --set-frame-blends=SPEC[,SPEC...]
+    Per-frame blend overrides. Each SPEC is INDEX:MODE with optional ,FIELD=VAL
+    tails: alpha=N, clamp=0|1|true|false, source=N, target=N (comma-separated within one
+    frame). target= sets save_as_reference (reference slot 0–3) and is only allowed when
+    the frame is not last in the codestream. Values are written as given (decoder behavior may vary if they do not
+    match the bitstream rules for the chosen mode). MODE is 0–4 or replace|add|blend|alpha_weighted_add|mul. Separate frames
+    with a comma only when the next token looks like a new INDEX: e.g.
+    0:blend,alpha=0,clamp=1,1:add
+    Optional fields apply only when serialized for that mode (see ReadBlendingInfo).
+ --set-frame-durations=INDEX:TICKS[,INDEX:TICKS...]
+    Set frame duration (animation ticks) on regular / skip-progressive frames.
+    Requires have_animation in the codestream.
+ --set-frame-names=INDEX:VALUE[,INDEX:VALUE...]
+    Set per-frame name bytes (UTF-8) on regular / skip-progressive frames.
+    VALUE : even-length hex (same encoding as `name_hex=` from --info), an unquoted
+    literal when it is not even-length all-hex (no spaces), or a double-quoted
+    literal for spaces, commas, hex-like ASCII, etc. (use \" and \\ inside quotes).
+    Use INDEX: with nothing after ':' to clear. Indices refer to codestream order
+    after other edits in this run (e.g. after --keep-listed-frames).
+ --set-frame-types=INDEX:TYPE[:FIELD=N...][,INDEX:TYPE...]
+    Change the frame type of specific codestream frames. TYPE is one of:
+    regular    : display frame (composited or is_last)
+    ref_only   : saved to a reference slot but not displayed
+    skip_prog  : like regular but used in progressive scans
+    LF frame conversions are not supported. Triggers a full frame-header
+    re-encode. Useful for debugging: turn a reference-only patch frame into
+    a regular frame to make its pixel content visible to decoders.
+    INDEX addresses the input codestream: this runs before
+    --keep-listed-frames, so a retyped frame may become the last kept one.
+    Conversions whose output could not be decoded are refused: a partial
+    frame whose reference slot a later frame still reads, a patch source
+    leaving ref_only, a frame with more than one pass entering it, or a
+    displayed frame needing blending the colour encoding cannot support.
+    A reference-only header carries no blending info, is_last, origin or
+    duration, so leaving that type invents defaults. Optional :FIELD=N
+    suffixes set them back -- last, sbct, blend, src, alpha, clamp, dur,
+    x0, y0 -- which is what --check_reversible emits to undo the change.
+ --set-frame-region=INDEX:WxH+X+Y[,INDEX:WxH+X+Y...]
+    Reposition a regular or skip-progressive frame's display rectangle (WxH+X+Y in
+    the same oriented display space as `jxltran --info` and --crop). Width and height
+    must match the frame's current display size (move only). Applied before --crop in
+    this run. LF and reference-only frames are rejected; a full-canvas frame cannot
+    be moved.
+
+Codestream signal (TOC, noise, filtering, splines):
+ --group_order=keep|0|1|progressive|custom
+    TOC section order in regular / skip-progressive frames.
+    keep         : leave permutation and sizes unchanged.
+    0            : strip TOC permutation (logical order in the bitstream).
+    1            : center-first AC group order (matches cjxl --group_order=1; rewrites
+    stream-order section bytes and the TOC permutation).
+    progressive  : if stream order is non-progressive (HF spatial groups appear
+    before lf_global and every lf_group have been signaled),
+    strip permutation like 0; otherwise keep (e.g. center-first
+    order that still signals all LF data before HF).
+    custom       : AC groups in the order given by --group_order_list (implied
+    by that option).
+ --group_order_list=G[,G...]
+    AC group load order: raster group indices (row-major), loaded first in this order
+    in every pass. Groups not listed follow in center-first order (see --center_x /
+    --center_y). LF data stays in front, so the frame remains progressively decodable.
+    Implies --group_order=custom.
+ --center_x=X
+    With --group_order=1, image X coordinate (pixels) for the center used to pick the
+    starting side of the center-first spiral (-1 = image center, matching cjxl). Ignored for other modes.
+ --center_y=Y
+    With --group_order=1, image Y coordinate for the spiral center (-1 = image center).
+    Ignored for other modes.
+ --set-photon-noise-iso=ISO
+    Rewrite the synthetic noise LUT in regular / skip-progressive frames (modular
+    or VarDCT), using the same ISO-based model as libjxl (cjxl --photon_noise_iso).
+    0 clears the kNoise flag and removes the 80-bit LUT from DC global. Each
+    edited frame must have no patches or splines. When DC-global size changes,
+    the TOC permutation entropy is copied verbatim from the input and only the
+    U32 size codewords are re-encoded. Compressed sample values are unchanged.
+ --set-photon-noise-weights=WEIGHTS
+    Like --set-photon-noise-iso but set the 8×10-bit LUT directly: either eight
+    comma-separated floats (same scale as the ISO model LUT) or 20 hex digits for
+    the verbatim 10-byte bitstream block. All-zero / empty LUT removes kNoise.
+    Mutually exclusive with --set-photon-noise-iso on the same run.
+ --lf-dc-quant-mul=X,Y,B
+    Multiply the three LF channel dequantization factors in DC global (after photon noise, same bundle as libjxl DequantMatrices::DecodeDC). Each factor must be a finite positive float; 1 leaves that channel unchanged. Default implicit wire values are 1/32, 1/4, 1/2 per channel. Requires a successful LF-global prefix parse, no spline edit on the frame, and no TOC strip / center-first shuffle (TOC permutation may be non-empty).
+ --lf-global-scale=N
+    VarDCT only: set the quantizer global_scale U32 in LF-global (same QuantizerParams bundle as libjxl immediately after LF dequant). Integer 1..32768; leaves quant_dc unchanged from the input. Same spline / TOC-strip constraints as --lf-dc-quant-mul.
+ --set-epf-iters=N
+    Set edge-preserving filter (EPF) iteration count (0–3) in the frame restoration
+    bundle (same 2-bit field as libjxl). VarDCT fully-specified defaults use 2;
+    modular defaults use 0. Enabling EPF on modular sets epf_sigma_for_modular to 1.0
+    when it was unset/zero. LF and reference-only frames are skipped.
+ --set-epf-amplitude-scale=F
+    Scale overall EPF strength by factor F (>1 stronger, <1 weaker).
+    VarDCT: multiplies effective epf_quant_mul (implicit 0.46 when
+    epf_sigma_custom is false). Modular: multiplies epf_sigma_for_modular
+    (implicit 1.0). Values within tolerance of decoder defaults snap to
+    implicit encoding (VarDCT: epf_sigma_custom off; modular: sigma 1.0).
+    Skipped on frames with epf_iters==0 and on LF / reference-only frames.
+ --set-epf-uniformity=U
+    VarDCT only (ignored on modular). When EPF is on, sets epf_sharp_lut by mixing
+    the decoder default ramp {0,1/7,…,1} with all ones: U=0 keeps the implicit
+    ramp (epf_sharp_custom off), U=1 is all ones, U=0.5 is in between. LF and
+    reference-only frames are skipped.
+ --gab-blur=A
+    Reversible Gaborish blur (A>=0). Per XYB channel, s=w1+w2 is moved in
+    logit space (s clamped to [-0.45, 2]); blur and sharpen use opposite
+    steps so the same A cancels. From the default kernel sum, sharpen A=1
+    moves s halfway toward the minimum (max sharp). Weights matching the
+    implicit encoder defaults snap to gab_custom off. Effective baseline
+    matches --info gab_effective: gab off → 0; packed restoration
+    all_default → implicit default gab (libjxl defaults); gab on implicit →
+    same; custom → stored weights.
+    LF and reference-only frames are skipped. Mutually exclusive with
+    --gab-sharpen and --gab-weights.
+ --gab-sharpen=A
+    Reversible Gaborish sharpen (A>=0): inverse of --gab-blur in logit(s)
+    with the same A. libjxl rejects only near-singular kernels where
+    |1+4*(w1+w2)| < 1e-8 per channel. LF and reference-only frames are
+    skipped. Mutually exclusive with --gab-blur and --gab-weights.
+ --gab-weights=x1,x2,y1,y2,b1,b2
+    Set all six Gaborish weights (comma-separated, unnormalized).
+    Order: gab_x_weight1, gab_x_weight2, gab_y_weight1, gab_y_weight2,
+    gab_b_weight1, gab_b_weight2. Values may be negative if each channel
+    still satisfies |1+4*(w1+w2)| >= 1e-8 after normalization. LF and
+    reference-only frames are skipped. Mutually exclusive with --gab-blur and
+    --gab-sharpen.
+ --set-splines-from=FILE
+    Replace LF-global spline bundles from FILE (from --extract-splines), or insert
+    new splines when the frame has no kSplines flag (the flag is then set). Requires
+    a successful LF-global prefix parse. Re-encoded spline entropy may use any
+    bit length; the frame body stays byte-aligned with trailing zero bits when
+    needed (downstream bit phase may shift). Incompatible with stripped TOC
+    permutation on the same pass.
+ --clear-splines-frames=LIST
+    Remove LF-global spline bundles on the listed codestream frame indices (comma-
+    separated, 0-based). Inverse of --set-splines-from when those frames had no splines
+    before insertion. Mutually exclusive with --set-splines-from on the same pass.
+    Standalone use is not in the reversible-undo scope.
+ --lf-global-chunk0-tail-trim-bytes=LIST
+    After --clear-splines-frames in the same pass, shrink LF-global physical TOC
+    section 0 by LIST trailing whole zero bytes (syntax: FRAME:BYTES with BYTES
+    1 or 2, comma-separated). Required for exact byte-for-byte undo when spline
+    insert/remove left extra zero padding vs the pre-edit codestream. Each FRAME
+    must be listed in --clear-splines-frames.
+
+Debugging:
+ -v, --verbose
+    Log codestream header parse and rewrite to stderr.
+    Each line: BYTE+BIT | field | value. Positions are absolute from the start of the codestream (reads) or from the start of the written codestream (writes), split as byte offset + bit index within that byte.
+ --check_reversible
+    After writing OUTPUT, verify lossless codestream round-trip: identity copy
+    (no codestream-changing flags), or the emitted reversible_undo steps vs the
+    codestream snapshot before transforms. --container remux (bare or ISOBMFF)
+    and --group_order TOC rewrites use the same check. Prints reversible_check:
+    not_reversible | ok | mismatch.
+
+ -h, --help
+    Prints this help message. All options are shown above.

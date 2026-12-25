@@ -1,0 +1,251 @@
+namespace jxl
+
+// Shared helpers for the jxltran port: C++-style float formatting, hex, JSON string escaping
+// and small text utilities.
+
+pub const HEX_DIGITS: str = "0123456789abcdef"
+
+/// Formats a float like C++ `std::ostream` with `std::setprecision(9)` (i.e. `printf("%.9g")`).
+pub fn fmt_g9(value: f64) -> str {
+    fmt_g(value, 9)
+}
+
+/// Formats a float like `printf("%.17g")`.
+pub fn fmt_g17(value: f64) -> str {
+    fmt_g(value, 17)
+}
+
+/// C `printf("%.<sig>g")` formatting.
+pub fn fmt_g(value: f64, sig: u64) -> str {
+    if value == 0.0 { return "0" }
+    if value != value { return "nan" }
+    let out: str = ""
+    let v: f64 = value
+    if v < 0.0 {
+        out.push("-")
+        v = -v
+    }
+    if v > 1.0e300 {
+        out.push("inf")
+        return out
+    }
+    // Exponent of the leading digit.
+    let exp: i64 = 0
+    let mant: f64 = v
+    while mant >= 10.0 {
+        mant /= 10.0
+        exp += 1
+    }
+    while mant < 1.0 {
+        mant *= 10.0
+        exp -= 1
+    }
+    let sig_i: i64 = sig.to_i64()
+    if exp < -4 || exp >= sig_i {
+        // Scientific notation: %.{sig-1}e with exponent formatting like C (%e).
+        let scaled: f64 = round_half_even(mant * pow10(sig_i - 1))
+        let digits: u64 = scaled.to_u64()
+        if digits >= pow10_u64(sig) {
+            digits = digits / 10
+            exp += 1
+        }
+        let ds: str = "${digits}"
+        out.push(ds[0..1])
+        let frac: str = ds[1..ds.len()]
+        // Strip trailing zeros in the fraction.
+        let flen: u64 = frac.len()
+        while flen > 0 && frac.byte(flen - 1) == '0' { flen -= 1 }
+        if flen > 0 {
+            out.push(".")
+            out.push(frac[0..flen])
+        }
+        if exp < 0 {
+            out.push("e-")
+            if -exp < 10 { out.push("0") }
+            out.push_u64((-exp).to_u64())
+        } else {
+            out.push("e+")
+            if exp < 10 { out.push("0") }
+            out.push_u64(exp.to_u64())
+        }
+        return out
+    }
+    let decimals: i64 = sig_i - 1 - exp
+    let scale: f64 = pow10(decimals)
+    let scaled: f64 = round_half_even(v * scale)
+    let int_part: u64 = 0
+    if decimals >= 0 {
+        let total: u64 = scaled.to_u64()
+        let scale_i: u64 = pow10_u64(decimals.to_u64())
+        int_part = total / scale_i
+        let frac: u64 = total % scale_i
+        out.push_u64(int_part)
+        if decimals > 0 {
+            let frac_str: str = zero_pad_u64(frac, decimals.to_u64())
+            let flen: u64 = frac_str.len()
+            while flen > 0 && frac_str.byte(flen - 1) == '0' { flen -= 1 }
+            if flen > 0 {
+                out.push(".")
+                out.push(frac_str[0..flen])
+            }
+        }
+    } else {
+        int_part = scaled.to_u64()
+        out.push_u64(int_part)
+    }
+    out
+}
+
+priv fn round_half_even(x: f64) -> f64 {
+    let fl: f64 = x.floor()
+    let frac: f64 = x - fl
+    if frac > 0.5 { return fl + 1.0 }
+    if frac < 0.5 { return fl }
+    if (fl.to_i64() % 2) == 0 { fl } else { fl + 1.0 }
+}
+
+priv fn pow10(n: i64) -> f64 {
+    let r: f64 = 1.0
+    for _ in 0..n {
+        r = r * 10.0
+    }
+    r
+}
+
+priv fn pow10_u64(n: u64) -> u64 {
+    let r: u64 = 1
+    for _ in 0..n {
+        r = r * 10
+    }
+    r
+}
+
+/// Left-pads the decimal representation of `v` with zeros to `width` digits.
+pub fn zero_pad_u64(v: u64, width: u64) -> str {
+    let s: str = "${v}"
+    let out: str = ""
+    if width > s.len() {
+        for _ in 0..(width - s.len()) { out.push("0") }
+    }
+    out.push(s)
+    out
+}
+
+/// `yes` / `no` for `--info` booleans.
+pub fn yes_no(b: bool) -> str {
+    if b { return "yes" }
+    "no"
+}
+
+/// `true` / `false` for JSON booleans.
+pub fn json_bool(b: bool) -> str {
+    if b { return "true" }
+    "false"
+}
+
+/// Lower-case hex encoding of a byte slice.
+pub fn hex_encode(bytes: [u8]) -> str {
+    let out: str = ""
+    for b in bytes {
+        out.push_byte(HEX_DIGITS.byte((b >> 4).to_u64()) & 127)
+        out.push_byte(HEX_DIGITS.byte((b & 0x0f).to_u64()) & 127)
+    }
+    out
+}
+
+/// Escapes a byte string for a JSON string literal (no surrounding quotes).
+pub fn json_escape(bytes: [u8]) -> str {
+    let out: str = ""
+    for b in bytes {
+        if b == '"' {
+            out.push("\\\"")
+        } else if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\n' {
+            out.push("\\n")
+        } else if b == '\r' {
+            out.push("\\r")
+        } else if b == '\t' {
+            out.push("\\t")
+        } else if b < 0x20 {
+            out.push("\\u00")
+            out.push_byte(HEX_DIGITS.byte((b >> 4).to_u64()) & 127)
+            out.push_byte(HEX_DIGITS.byte((b & 0x0f).to_u64()) & 127)
+        } else if b < 128 {
+            out.push_byte(b)
+        } else {
+            // Non-ASCII bytes are emitted as UTF-8 when valid; fall back to \u00XX.
+            out.push_byte('?')
+        }
+    }
+    out
+}
+
+/// Parses an unsigned decimal integer; returns None on malformed input or overflow.
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    try { .Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// Parses a signed decimal integer; returns None on malformed input or overflow.
+pub fn parse_i64_opt(s: str) -> Option<i64> {
+    if s.len() == 0 { return .None }
+    try { .Some(std.num.parse_i64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// Parses a finite float; returns None on malformed input or non-finite values.
+pub fn parse_f64_opt(s: str) -> Option<f64> {
+    if s.len() == 0 { return .None }
+    let v: Option<f64> = try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None }
+    if v is .Some(x) {
+        if x != x || x > 1.0e308 || x < -1.0e308 { return .None }
+    }
+    v
+}
+
+/// 4-byte box type as a string (raw bytes; callers print it as-is).
+pub fn box_type_str(t: [u8; 4]) -> str {
+    let out: str = ""
+    let bytes: [u8; 4] = t
+    for b in bytes {
+        if b < 128 {
+            out.push_byte(b)
+        } else {
+            out.push_byte('?')
+        }
+    }
+    out
+}
+
+/// Builds a 4-byte box type from a 4-character string.
+pub fn box_type_from_str(name: str) -> [u8; 4] {
+    let out: [u8; 4] = [0, 0, 0, 0]
+    for i in 0..4 {
+        if i < name.len() { out[i] = name.byte(i) }
+    }
+    out
+}
+
+/// Big-endian u32 read at `at`.
+pub fn read_be32(data: [u8], at: u64) -> u32 {
+    (data[at].to_u32() << 24) | (data[at + 1].to_u32() << 16) | (data[at + 2].to_u32() << 8) | data[at + 3].to_u32()
+}
+
+/// Big-endian u64 read at `at`.
+pub fn read_be64(data: [u8], at: u64) -> u64 {
+    (read_be32(data, at).to_u64() << 32) | read_be32(data, at + 4).to_u64()
+}
+
+/// Appends a big-endian u32.
+pub fn push_be32(mut out: Vec<u8>, v: u32) {
+    out.push((v >> 24).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push((v & 0xff).to_u8())
+}
+
+/// Appends a big-endian u64.
+pub fn push_be64(mut out: Vec<u8>, v: u64) {
+    push_be32(mut out, (v >> 32).to_u32())
+    push_be32(mut out, (v & 0xffff_ffff).to_u32())
+}

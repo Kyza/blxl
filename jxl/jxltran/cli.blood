@@ -1,0 +1,685 @@
+namespace jxl
+
+// Entry point and pipeline for the jxltran CLI.
+// Ported from the reference jxltran sources, chiefly src/jxltran.cc (main), with
+// src/operations.cc, src/box.cc, src/codestream.cc and src/reversible_undo.cc.
+
+pub const JXT_UNSUPPORTED_MSG: str = "is not supported in this Blood port"
+
+pub fn jxt_read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch { e => {
+        std.sys.Stdio.eprintln("Failed to open '${path}' for reading")
+        .None
+    } }
+}
+
+pub fn jxt_write_file(path: str, data: [u8]) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let buf: Vec<u8> = Vec.with_capacity(data.len())
+    buf.push_bytes(data)
+    try {
+        std.sys.Fs.write(path, buf)?
+        true
+    } catch { e => {
+        std.sys.Stdio.eprintln("Failed to open '${path}' for writing")
+        false
+    } }
+}
+
+pub fn jxt_icc_looks_like_icc1(icc: [u8]) -> bool {
+    if icc.len() < 128 { return false }
+    if (icc[0] & 0x80) != 0 { return false }
+    let lim: u64 = if icc.len() < 128 { icc.len() } else { 128 }
+    for i in 0..lim {
+        if i + 4 <= icc.len() && icc[i] == 'a' && icc[i + 1] == 'c' && icc[i + 2] == 's' && icc[i + 3] == 'p' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn jxt_box_payload_from_boxes(boxes: Vec<Box>, want: [u8; 4]) -> Option<Vec<u8>> needs { std.sys.Stdio } {
+    for b in boxes {
+        let eff: [u8; 4] = jxt_effective_box_type(b)
+        if eff == want {
+            if b.type_is("brob") {
+                if b.payload.len() < 4 {
+                    std.sys.Stdio.eprintln("brob box too small")
+                    return .None
+                }
+                try {
+                    let dec: Vec<u8> = brotli.decompress(b.payload.view_of()[4..b.payload.len()], brotli.DEFAULT_MAX_OUT)?
+                    return .Some(dec)
+                } catch { e => {
+                    std.sys.Stdio.eprintln("Brotli decompression failed")
+                    return .None
+                } }
+            }
+            let out: Vec<u8> = Vec.new()
+            out.push_bytes(b.payload.view_of())
+            return .Some(out)
+        }
+    }
+    std.sys.Stdio.eprintln("jxltran: no metadata box of type '${box_type_str(want)}' found in container")
+    .None
+}
+
+/// Validates option combinations in the same order and with the same messages as the reference.
+pub fn jxt_validate_cli(mut o: JxltranOptions) -> bool needs { std.sys.Stdio } {
+    if o.group_order_list_set {
+        if o.group_order != GROUP_ORDER_KEEP && o.group_order != GROUP_ORDER_CUSTOM {
+            std.sys.Stdio.eprintln("jxltran: --group_order_list only goes with --group_order=custom (or no --group_order)")
+            return false
+        }
+        o.group_order = GROUP_ORDER_CUSTOM
+    } else if o.group_order == GROUP_ORDER_CUSTOM {
+        std.sys.Stdio.eprintln("jxltran: --group_order=custom needs --group_order_list=G,G,...")
+        return false
+    }
+    let meta_extract: bool = o.extract_exif_set || o.extract_xmp_set || o.extract_jumbf_set
+    let meta_set: bool = o.set_exif_set || o.set_xmp_set || o.set_jumbf_set
+    if jxt_gab_option_count(o) > 1 {
+        std.sys.Stdio.eprintln("jxltran: use at most one of --gab-blur, --gab-sharpen, --gab-weights")
+        return false
+    }
+    if o.frames_set && !o.keep_listed_frames && jxt_gab_option_count(o) == 0 && !jxt_needs_photon_noise_any(o) && !o.lf_dc_quant_mul_set && !o.lf_global_scale_set && !o.set_splines_from_set && !o.clear_splines_frames_set && !o.lf_chunk0_tail_trim_set && o.group_order == GROUP_ORDER_KEEP && !jxt_needs_epf_iters(o) && !jxt_needs_epf_amp(o) && !jxt_needs_epf_uniformity(o) && !jxt_needs_set_frame_blends(o) && !jxt_needs_set_frame_durations(o) && !jxt_needs_set_frame_names(o) && !o.set_frame_types_set && !jxt_needs_set_frame_regions(o) {
+        std.sys.Stdio.eprintln("jxltran: --frames requires at least one of --gab-blur, --gab-sharpen, --gab-weights, --set-epf-iters, --set-epf-amplitude-scale, --set-epf-uniformity, --set-photon-noise-iso, --set-photon-noise-weights, --lf-dc-quant-mul, --lf-global-scale, --set-splines-from, --clear-splines-frames, --lf-global-chunk0-tail-trim-bytes, --set-frame-names, --set-frame-types, --set-frame-region, or a\nnon-default --group_order")
+        return false
+    }
+    if o.keep_frames_set && !o.keep_listed_frames {
+        std.sys.Stdio.eprintln("jxltran: --keep-frames is only valid together with --keep-listed-frames")
+        return false
+    }
+    if o.keep_listed_frames {
+        if !o.keep_frames_set && !o.frames_set {
+            std.sys.Stdio.eprintln("jxltran: --keep-listed-frames requires --keep-frames or --frames")
+            return false
+        }
+        if !o.have_out {
+            std.sys.Stdio.eprintln("jxltran: --keep-listed-frames requires an OUTPUT file")
+            return false
+        }
+    }
+    if o.append_jxl_set && !o.have_out {
+        std.sys.Stdio.eprintln("jxltran: --append-jxl requires OUTPUT.")
+        return false
+    }
+    if o.append_dummy_tail && !o.have_out {
+        std.sys.Stdio.eprintln("jxltran: --append-dummy-tail requires OUTPUT.")
+        return false
+    }
+    if o.append_jxl_skip_compat_check && !o.append_jxl_set {
+        std.sys.Stdio.eprintln("jxltran: --append-jxl-skip-compat-check requires --append-jxl")
+        return false
+    }
+    if o.append_dummy_tail && o.append_jxl_set {
+        std.sys.Stdio.eprintln("jxltran: do not combine --append-dummy-tail with --append-jxl")
+        return false
+    }
+    if o.set_splines_from_set && o.clear_splines_frames_set {
+        std.sys.Stdio.eprintln("jxltran: do not combine --set-splines-from with --clear-splines-frames")
+        return false
+    }
+    if o.lf_chunk0_tail_trim_set && !o.clear_splines_frames_set && !o.lf_global_scale_set {
+        std.sys.Stdio.eprintln("jxltran: --lf-global-chunk0-tail-trim-bytes requires --clear-splines-frames or --lf-global-scale in the same invocation")
+        return false
+    }
+    if ((o.extract_exif_set && o.set_exif_set) || (o.extract_xmp_set && o.set_xmp_set) || (o.extract_jumbf_set && o.set_jumbf_set)) {
+        std.sys.Stdio.eprintln("jxltran: cannot combine --extract-* and --set-* for the same metadata type.")
+        return false
+    }
+    if o.set_orientation != 0 && o.rel_orientation != 0 {
+        std.sys.Stdio.eprintln("jxltran: use only one of --set-orientation and --set-orientation-relative")
+        return false
+    }
+    if o.info && o.info_structure {
+        std.sys.Stdio.eprintln("jxltran: use only one of --info and --info-structure.")
+        return false
+    }
+    let inspect_mode: bool = o.info || o.info_structure || o.extract_icc_set || o.extract_splines_set || meta_extract
+    if inspect_mode && o.have_out {
+        std.sys.Stdio.eprintln("jxltran: --info, --info-structure, and --extract-* options do not take an output file; omit OUTPUT.")
+        return false
+    }
+    if inspect_mode && jxt_info_mode_uses_non_default(o) {
+        std.sys.Stdio.eprintln("jxltran: --info, --info-structure, and --extract-* cannot be combined with other options (only optional -v/--verbose).")
+        return false
+    }
+    if meta_set && (o.info || o.info_structure || o.extract_icc_set || meta_extract) {
+        std.sys.Stdio.eprintln("jxltran: --set-exif/--set-xmp/--set-jumbf cannot be combined with --info, --info-structure, --extract-icc, or --extract-exif/xmp/jumbf.")
+        return false
+    }
+    if meta_set && !o.have_out {
+        std.sys.Stdio.eprintln("jxltran: --set-exif, --set-xmp, and --set-jumbf require OUTPUT.")
+        return false
+    }
+    if o.check_reversible && !o.have_out {
+        std.sys.Stdio.eprintln("jxltran: --check_reversible requires an OUTPUT file argument")
+        return false
+    }
+    if o.opsin_inverse && !jxt_needs_opsin_slider_args(o) {
+        std.sys.Stdio.eprintln("jxltran: --opsin-inverse requires at least one of --opsin-exposure, --opsin-temperature, --opsin-tint, --opsin-hue")
+        return false
+    }
+    if o.photon_iso_set && o.photon_weights_set {
+        std.sys.Stdio.eprintln("jxltran: use only one of --set-photon-noise-iso and --set-photon-noise-weights")
+        return false
+    }
+    if !o.info && !o.info_structure && !o.have_out && !o.extract_icc_set && !o.extract_splines_set && !meta_extract {
+        std.sys.Stdio.eprintln("No output file specified.")
+        return false
+    }
+    true
+}
+
+/// Applies codestream transforms in the reference order. `cs` is the parsed codestream.
+pub fn jxt_apply_codestream_transforms(o: JxltranOptions, mut cs: JxtParsedCodestream, original: [u8], mut undo: JxtUndoState) -> bool needs { std.sys.Stdio } {
+    let input_orient: u32 = if cs.image.metadata.orientation < 1 || cs.image.metadata.orientation > 8 { 1 } else { cs.image.metadata.orientation }
+    let input_sw: u32 = cs.image.size.width
+    let input_sh: u32 = cs.image.size.height
+    if jxt_needs_header_mod(o) {
+        if !jxt_apply_header_mod(o, mut cs, mut undo) { return false }
+    }
+    if jxt_needs_opsin_adjust(o) {
+        std.sys.Stdio.eprintln("jxltran: --opsin-* ${JXT_UNSUPPORTED_MSG}")
+        return false
+    }
+    if jxt_needs_set_frame_regions(o) {
+        for pr in o.set_frame_regions {
+            if !jxt_apply_set_frame_region(mut cs, pr.frame_index, input_orient, pr.x, pr.y, pr.w, pr.h, mut undo) { return false }
+        }
+    }
+    if o.crop_set {
+        let crop_x: i32 = o.crop_x
+        let crop_y: i32 = o.crop_y
+        let crop_w: u32 = o.crop_w
+        let crop_h: u32 = o.crop_h
+        if input_orient != 1 {
+            let conv: Option<(i32, i32, u32, u32)> = jxt_display_crop_to_storage_canvas_checked(input_orient, input_sw, input_sh, o.crop_x, o.crop_y, o.crop_w, o.crop_h)
+            if conv is .None { return false }
+            let c = conv ?? (0, 0, 0, 0)
+            crop_x = c.0
+            crop_y = c.1
+            crop_w = c.2
+            crop_h = c.3
+        }
+        let crop_noop: bool = crop_w == input_sw && crop_h == input_sh && crop_x == 0 && crop_y == 0
+        if !crop_noop {
+            if !jxt_apply_crop(mut cs, crop_x, crop_y, crop_w, crop_h, mut undo) { return false }
+        }
+    }
+    if jxt_gab_option_count(o) > 0 {
+        let gopt: Option<JxtGabArgs> = jxt_parse_gab_args(o)
+        if gopt is .None { return false }
+        if !jxt_apply_gab_args(mut cs, o, gopt ?? JxtGabArgs {}, mut undo) { return false }
+    }
+    if jxt_needs_epf_iters(o) {
+        if !jxt_apply_epf_iters(mut cs, o, o.epf_iters, mut undo) { return false }
+    }
+    if jxt_needs_epf_amp(o) {
+        if !jxt_apply_epf_amp_scale(mut cs, o, o.epf_amp, mut undo) { return false }
+    }
+    if jxt_needs_epf_uniformity(o) {
+        let (ok, _changed) = jxt_apply_epf_sharp_uniformity(mut cs, o, o.epf_uniform, mut undo)
+        if !ok { return false }
+    }
+    if o.set_splines_from_set || o.clear_splines_frames_set || o.lf_chunk0_tail_trim_set {
+        std.sys.Stdio.eprintln("jxltran: spline options are not supported in this Blood port")
+        return false
+    }
+    if jxt_needs_photon_noise_any(o) {
+        std.sys.Stdio.eprintln("jxltran: --set-photon-noise-iso/--set-photon-noise-weights are not supported in this Blood port")
+        return false
+    }
+    if o.lf_dc_quant_mul_set || o.lf_global_scale_set {
+        std.sys.Stdio.eprintln("jxltran: --lf-dc-quant-mul/--lf-global-scale are not supported in this Blood port")
+        return false
+    }
+    if o.group_order == GROUP_ORDER_0 {
+        let (ok, _changed) = jxt_apply_group_order_0(mut cs, o, original, mut undo, false)
+        if !ok { return false }
+    } else if o.group_order == GROUP_ORDER_PROGRESSIVE {
+        let (ok, _changed) = jxt_apply_group_order_0(mut cs, o, original, mut undo, true)
+        if !ok { return false }
+    } else if o.group_order == GROUP_ORDER_1 {
+        let (ok, _changed) = jxt_apply_group_order_center(mut cs, o, original, mut undo, false)
+        if !ok { return false }
+    } else if o.group_order == GROUP_ORDER_CUSTOM {
+        let (ok, _changed) = jxt_apply_group_order_center(mut cs, o, original, mut undo, true)
+        if !ok { return false }
+    }
+    if o.set_frame_types_set {
+        std.sys.Stdio.eprintln("jxltran: --set-frame-types is not supported in this Blood port")
+        return false
+    }
+    let keep_order_sel: Vec<u32> = if o.keep_frames_set { o.keep_frames_ordered.clone() } else { o.frames_ordered.clone() }
+    let keep_and_blends: bool = o.keep_listed_frames && jxt_needs_set_frame_blends(o)
+    if keep_and_blends {
+        if !jxt_apply_keep_listed_frames(mut cs, keep_order_sel, mut undo) { return false }
+        // Remap blend overrides through the keep order.
+        if !jxt_remap_frame_blends_for_keep_order(mut cs, o.set_frame_blends, keep_order_sel, mut undo) { return false }
+    }
+    if jxt_needs_set_frame_blends(o) && !keep_and_blends {
+        if !jxt_apply_frame_blends(mut cs, o.set_frame_blends, mut undo) { return false }
+    }
+    if jxt_needs_set_frame_durations(o) {
+        if !jxt_apply_frame_durations(mut cs, o.set_frame_durations) { return false }
+        undo.cs_ok = false
+    }
+    if o.keep_listed_frames && !keep_and_blends {
+        if !jxt_apply_keep_listed_frames(mut cs, keep_order_sel, mut undo) { return false }
+    }
+    if jxt_needs_set_frame_names(o) {
+        if !jxt_apply_frame_names(mut cs, o.set_frame_names, mut undo) { return false }
+    }
+    true
+}
+
+/// Wrapper around display crop conversion that prints the reference error on failure.
+pub fn jxt_display_crop_to_storage_canvas_checked(orientation: u32, sw: u32, sh: u32, dx: i32, dy: i32, dw: u32, dh: u32) -> Option<(i32, i32, u32, u32)> needs { std.sys.Stdio } {
+    try {
+        let r = jxt_display_crop_to_storage_canvas(orientation, sw, sh, dx, dy, dw, dh)?
+        .Some(r)
+    } catch { e => {
+        std.sys.Stdio.eprintln("jxltran: --crop: converted display-space rectangle is invalid")
+        .None
+    } }
+}
+
+/// Remaps blend overrides using the keep order (reference RemapFrameBlendOverridesForKeepOrder).
+pub fn jxt_remap_frame_blends_for_keep_order(mut cs: JxtParsedCodestream, overrides: Vec<JxtFrameBlendOverride>, order_in: Vec<u32>, mut undo: JxtUndoState) -> bool needs { std.sys.Stdio } {
+    let n_after: u64 = cs.frames.len()
+    let order: Vec<u64> = Vec.new()
+    for idx in order_in {
+        let seen: bool = false
+        for prior in order {
+            if prior == idx.to_u64() { seen = true }
+        }
+        if !seen { order.push(idx.to_u64()) }
+    }
+    let old_to_new: Vec<u64> = Vec.filled(n_after, 0xffff_ffff_ffff_ffff)
+    for j in 0..order.len() { old_to_new[order[j]] = j }
+    let out: Vec<JxtFrameBlendOverride> = Vec.new()
+    for ov in overrides {
+        if ov.frame_index >= order.len() {
+            std.sys.Stdio.eprintln("jxltran: --set-frame-blends: frame index ${ov.frame_index} out of range for keep remap (codestream had ${order.len()} frames before keep)")
+            return false
+        }
+        let ni: u64 = old_to_new[ov.frame_index]
+        let o2: JxtFrameBlendOverride = ov
+        o2.frame_index = ni
+        out.push(o2)
+    }
+    jxt_apply_frame_blends(mut cs, out, mut undo)
+}
+
+/// Builds the display-space frame AABB for `--info`/`--set-frame-region`.
+pub fn jxt_frame_display_aabb(cs: JxtParsedCodestream, frame_index: u64, orientation: u32) -> (i64, i64, u64, u64) {
+    let fh: JxtFrameHeader = cs.frames[frame_index].frame
+    let cw: u32 = cs.image.size.width
+    let ch: u32 = cs.image.size.height
+    let sx0: i64 = if fh.have_crop && fh.frame_type != JXT_FRAME_TYPE_REF_ONLY { jxl.unpack_signed(fh.ux0).to_i64() } else { 0 }
+    let sy0: i64 = if fh.have_crop && fh.frame_type != JXT_FRAME_TYPE_REF_ONLY { jxl.unpack_signed(fh.uy0).to_i64() } else { 0 }
+    let rw: u64 = if fh.have_crop { fh.crop_width.to_u64() } else { cw.to_u64() }
+    let rh: u64 = if fh.have_crop { fh.crop_height.to_u64() } else { ch.to_u64() }
+    jxt_storage_rect_to_display_aabb(orientation, cw, ch, sx0, sy0, rw, rh)
+}
+
+/// Runs the full jxltran CLI. Returns the process exit code.
+// bandage-ignore-next-line high-complexity -- CLI pipeline mirrors jxltran.cc main option order
+pub fn jxltran_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let argv0: str = jxt_argv0()
+    let o: JxltranOptions = JxltranOptions.default()
+    if !parse_jxltran_args(args, mut o) {
+        std.sys.Stdio.eprintln("Use '${argv0} -h' for more information.")
+        return 1
+    }
+    if o.help || !o.have_in {
+        jxt_print_help(argv0, JXLTRAN_HELP_BODY)
+        return 0
+    }
+    if !jxt_validate_cli(mut o) { return 1 }
+
+    // File input.
+    let input_opt: Option<Vec<u8>> = jxt_read_file(o.file_in)
+    if input_opt is .None { return 1 }
+    let input: Vec<u8> = input_opt ?? Vec.new()
+    let input_was_container: bool = is_container(input.view_of())
+    let is_container: bool = input_was_container
+    let is_codestream: bool = is_bare_codestream(input.view_of())
+    if !is_container && !is_codestream {
+        std.sys.Stdio.eprintln("Input file is not a JPEG XL file.")
+        return 1
+    }
+    let boxes: Vec<Box> = Vec.new()
+    let codestream: Vec<u8> = Vec.new()
+    if is_container {
+        let bf: BoxFile = try { parse_box_file(input.view_of())? } catch { e => {
+            std.sys.Stdio.eprintln("Error parsing container boxes")
+            return 1
+        } }
+        boxes = bf.boxes
+    } else {
+        codestream = input.clone()
+    }
+
+    let meta_set: bool = o.set_exif_set || o.set_xmp_set || o.set_jumbf_set
+    let meta_extract: bool = o.extract_exif_set || o.extract_xmp_set || o.extract_jumbf_set
+    let undo_state: JxtUndoState = JxtUndoState.new()
+    if o.strip != 0 || o.jxlp != JXLP_KEEP || o.box_order != BOX_ORDER_KEEP || o.brob != BROB_KEEP || o.append_jxl_set || meta_set {
+        undo_state.box_ok = false
+    }
+    let inspect_mode: bool = o.info || o.info_structure || o.extract_icc_set || o.extract_splines_set || meta_extract
+
+    // Metadata set on bare input wraps into a minimal container first.
+    if meta_set && !input_was_container {
+        let sig_payload: Vec<u8> = Vec.new()
+        sig_payload.push_bytes([0x0d, 0x0a, 0x87, 0x0a])
+        let ftyp_payload: Vec<u8> = Vec.new()
+        ftyp_payload.push_bytes([0x6a, 0x78, 0x6c, 0x20, 0, 0, 0, 0, 0x6a, 0x78, 0x6c, 0x20])
+        boxes.push(Box.new(box_type_from_str("JXL "), move sig_payload))
+        boxes.push(Box.new(box_type_from_str("ftyp"), move ftyp_payload))
+        boxes.push(Box.new(box_type_from_str("jxlc"), codestream.clone()))
+        is_container = true
+    }
+
+    // ── Inspect / extract modes ────────────────────────────────────────────────────────────────
+    if inspect_mode {
+        if meta_extract && !input_was_container {
+            std.sys.Stdio.eprintln("jxltran: --extract-exif, --extract-xmp, and --extract-jumbf require a JXL container input.")
+            return 1
+        }
+        if o.info || o.info_structure || o.extract_icc_set || o.extract_splines_set {
+            let cs_bytes: Vec<u8> = if input_was_container {
+                try { jxt_reassemble_codestream(boxes)? } catch { e => {
+                    std.sys.Stdio.eprintln("Error reassembling codestream from container")
+                    return 1
+                } }
+            } else {
+                codestream.clone()
+            }
+            let parsed_opt: Option<JxtParsedCodestream> = try { .Some(read_jxt_codestream(cs_bytes.view_of())?) } catch { e => {
+                std.sys.Stdio.eprintln("Error parsing codestream")
+                .None
+            } }
+            if parsed_opt is .None { return 1 }
+            let parsed: JxtParsedCodestream = parsed_opt ?? JxtParsedCodestream { image: jxt_empty_image_header(), frames: Vec.new() }
+            if o.extract_icc_set {
+                if !parsed.image.metadata.colour_encoding.want_icc {
+                    std.sys.Stdio.eprintln("jxltran: codestream has no embedded ICC profile (colour_encoding.want_icc is false).")
+                    return 1
+                }
+                if !jxt_icc_looks_like_icc1(parsed.image.icc.view_of()) {
+                    std.sys.Stdio.eprintln("jxltran: embedded ICC could not be expanded to a valid ICC.1 profile (internal ICC codec mismatch).")
+                    return 1
+                }
+                if !jxt_write_file(o.extract_icc, parsed.image.icc.view_of()) { return 1 }
+            }
+            if o.extract_splines_set {
+                std.sys.Stdio.eprintln("jxltran: --extract-splines is not supported in this Blood port")
+                return 1
+            }
+            if o.info_structure {
+                let json: str = info_structure_json(input.len(), jxt_box_file_for_info(boxes, input_was_container, cs_bytes.view_of()), cs_bytes.len(), parsed)
+                jxt_write_stdout(json)
+            }
+            if o.info {
+                print_jxl_info(parsed, o.verbose)
+            }
+        }
+        if meta_extract {
+            if o.extract_exif_set {
+                let p: Option<Vec<u8>> = jxt_box_payload_from_boxes(boxes, box_type_from_str("Exif"))
+                if p is .None { return 1 }
+                if !jxt_write_file(o.extract_exif, (p ?? Vec.new()).view_of()) { return 1 }
+            }
+            if o.extract_xmp_set {
+                let p: Option<Vec<u8>> = jxt_box_payload_from_boxes(boxes, box_type_from_str("xml "))
+                if p is .None { return 1 }
+                if !jxt_write_file(o.extract_xmp, (p ?? Vec.new()).view_of()) { return 1 }
+            }
+            if o.extract_jumbf_set {
+                let p: Option<Vec<u8>> = jxt_box_payload_from_boxes(boxes, box_type_from_str("jumb"))
+                if p is .None { return 1 }
+                if !jxt_write_file(o.extract_jumbf, (p ?? Vec.new()).view_of()) { return 1 }
+            }
+        }
+        return 0
+    }
+
+    // ── Box pipeline ───────────────────────────────────────────────────────────────────────────
+    if is_container && o.strip != 0 {
+        boxes = jxt_strip_boxes(boxes, o.strip)
+    }
+    if is_container && o.brob != BROB_KEEP {
+        if o.brob == BROB_DECOMPRESS {
+            let dec: Option<Vec<Box>> = jxt_decompress_brob_boxes(boxes)
+            if dec is .None { return 1 }
+            boxes = dec ?? Vec.new()
+        } else {
+            std.sys.Stdio.eprintln("jxltran: brotli compression is not available in this build; --brob=compress is not supported")
+            return 1
+        }
+    }
+    if is_container && o.jxlp != JXLP_KEEP {
+        if o.jxlp == JXLP_SORT {
+            let s: Option<Vec<Box>> = try { .Some(jxt_sort_jxlp_boxes(boxes)?) } catch { e => {
+                std.sys.Stdio.eprintln("Error sorting jxlp boxes")
+                .None
+            } }
+            if s is .None { return 1 }
+            boxes = jxt_patch_ftyp_minor_version(s ?? Vec.new(), 0)
+        } else {
+            let m: Option<Vec<Box>> = try { .Some(jxt_merge_jxlp_boxes(boxes)?) } catch { e => {
+                std.sys.Stdio.eprintln("Error merging jxlp boxes")
+                .None
+            } }
+            if m is .None { return 1 }
+            boxes = jxt_patch_ftyp_minor_version(m ?? Vec.new(), 0)
+        }
+    }
+    if is_container && o.box_order != BOX_ORDER_KEEP {
+        boxes = jxt_reorder_boxes(boxes, o.box_order.to_u32(), o.box_order_types)
+    }
+    if is_container {
+        if o.set_exif_set {
+            let pf: Option<Vec<u8>> = jxt_read_file(o.set_exif)
+            if pf is .None { return 1 }
+            boxes = jxt_replace_metadata_box(boxes, box_type_from_str("Exif"), pf ?? Vec.new())
+        }
+        if o.set_xmp_set {
+            let pf: Option<Vec<u8>> = jxt_read_file(o.set_xmp)
+            if pf is .None { return 1 }
+            boxes = jxt_replace_metadata_box(boxes, box_type_from_str("xml "), pf ?? Vec.new())
+        }
+        if o.set_jumbf_set {
+            let pf: Option<Vec<u8>> = jxt_read_file(o.set_jumbf)
+            if pf is .None { return 1 }
+            boxes = jxt_replace_metadata_box(boxes, box_type_from_str("jumb"), pf ?? Vec.new())
+        }
+    }
+
+    if o.append_jxl_set || o.append_dummy_tail {
+        let primary_cs: Vec<u8> = if is_container {
+            let opt: Option<Vec<u8>> = jxt_reassemble_codestream_opt(boxes)
+            if opt is .None { return 1 }
+            opt ?? Vec.new()
+        } else {
+            codestream.clone()
+        }
+        let append_cs: Vec<u8> = if o.append_dummy_tail {
+            let v: Vec<u8> = Vec.with_capacity(JXT_DUMMY_TAIL.len())
+            v.push_bytes(JXT_DUMMY_TAIL)
+            v
+        } else {
+            let v_opt: Option<Vec<u8>> = jxt_read_file(o.append_jxl)
+            if v_opt is .None { return 1 }
+            let v: Vec<u8> = v_opt ?? Vec.new()
+            let is_cont: bool = jxl.is_container(v.view_of())
+            let is_raw: bool = jxl.is_bare_codestream(v.view_of())
+            if !is_cont && !is_raw {
+                std.sys.Stdio.eprintln("jxltran: --append-jxl: not a JPEG XL file")
+                return 1
+            }
+            if is_cont {
+                let bf_opt: Option<BoxFile> = try { .Some(parse_box_file(v.view_of())?) } catch { JxtBoxError.InvalidSignature => .None, JxtBoxError.InvalidBox => .None }
+                let reass_opt: Option<Vec<u8>> = match bf_opt {
+                    .Some(bf) => jxt_reassemble_codestream_opt(bf.boxes),
+                    .None => .None,
+                }
+                if reass_opt is .None { return 1 }
+                reass_opt ?? Vec.new()
+            } else {
+                v
+            }
+        }
+        let skip_compat: bool = o.append_dummy_tail || o.append_jxl_skip_compat_check
+        let label: str = if o.append_dummy_tail { "--append-dummy-tail" } else { "--append-jxl" }
+        let merged_opt: Option<Vec<u8>> = try { .Some(jxt_append_codestream_merge(primary_cs.view_of(), append_cs.view_of(), skip_compat, label)?) } catch { JxtAppendError.Failed => .None }
+        if merged_opt is .None { return 1 }
+        let merged_cs: Vec<u8> = merged_opt ?? Vec.new()
+        if is_container {
+            boxes = jxt_replace_codestream_in_boxes(boxes, merged_cs)
+        } else {
+            codestream = merged_cs
+        }
+    }
+
+    // ── Codestream transforms ─────────────────────────────────────────────────────────────────
+    let needs_cs: bool = jxt_needs_header_mod(o) || o.crop_set || jxt_gab_option_count(o) > 0 || jxt_needs_photon_noise_any(o) || o.lf_dc_quant_mul_set || o.lf_global_scale_set || o.set_splines_from_set || o.clear_splines_frames_set || o.lf_chunk0_tail_trim_set || jxt_needs_epf_iters(o) || jxt_needs_epf_amp(o) || jxt_needs_epf_uniformity(o) || o.group_order != GROUP_ORDER_KEEP || jxt_needs_opsin_adjust(o) || o.keep_listed_frames || jxt_needs_set_frame_blends(o) || jxt_needs_set_frame_durations(o) || jxt_needs_set_frame_names(o) || o.set_frame_types_set || jxt_needs_set_frame_regions(o)
+    if needs_cs {
+        if is_container && o.have_out {
+            // The reference assembles the pre-transform snapshot before assembling the
+            // codestream to transform; jxlp warnings are emitted on each assembly.
+            try { let _pre: Vec<u8> = jxt_reassemble_codestream(boxes)? } catch { e => {
+                std.sys.Stdio.eprintln("Error reassembling codestream from container")
+                return 1
+            } }
+        }
+        let cs_in: Vec<u8> = if is_container {
+            try { jxt_reassemble_codestream(boxes)? } catch { e => {
+                std.sys.Stdio.eprintln("Error reassembling codestream from container")
+                return 1
+            } }
+        } else {
+            codestream.clone()
+        }
+        let edit_opt: Option<JxtCodestreamEdit> = jxltran_transform_codestream(o, cs_in.view_of())
+        if edit_opt is .None { return 1 }
+        let edit: JxtCodestreamEdit = edit_opt ?? JxtCodestreamEdit { bytes: Vec.new(), undo: JxtUndoState.new() }
+        let new_cs: Vec<u8> = edit.bytes
+        edit.undo.box_ok = undo_state.box_ok
+        undo_state = edit.undo
+        if is_container {
+            boxes = jxt_replace_codestream_in_boxes(boxes, new_cs)
+        } else {
+            codestream = new_cs
+        }
+    }
+
+    // ── Output container decision ──────────────────────────────────────────────────────────────
+    let output_container: bool = if o.container == CONTAINER_KEEP {
+        is_container
+    } else if o.container == CONTAINER_NO {
+        false
+    } else if o.container == CONTAINER_YES {
+        true
+    } else {
+        is_container && jxt_has_metadata_boxes(boxes)
+    }
+    if meta_set && !output_container {
+        std.sys.Stdio.eprintln("jxltran: --set-exif/--set-xmp/--set-jumbf require container output (--container cannot be no).")
+        return 1
+    }
+    let output: Vec<u8> = Vec.new()
+    if !output_container {
+        if is_container {
+            let cs_opt: Option<Vec<u8>> = try { .Some(jxt_reassemble_codestream(boxes)?) } catch { e => {
+                std.sys.Stdio.eprintln("Error reassembling codestream from container")
+                .None
+            } }
+            if cs_opt is .None { return 1 }
+            output.push_bytes((cs_opt ?? Vec.new()).view_of())
+        } else {
+            output.push_bytes(codestream.view_of())
+        }
+    } else {
+        if is_container {
+            output.push_bytes(jxt_serialize_boxes(boxes).view_of())
+        } else {
+            let sig_payload: Vec<u8> = Vec.new()
+            sig_payload.push_bytes([0x0d, 0x0a, 0x87, 0x0a])
+            let ftyp_payload: Vec<u8> = Vec.new()
+            ftyp_payload.push_bytes([0x6a, 0x78, 0x6c, 0x20, 0, 0, 0, 0, 0x6a, 0x78, 0x6c, 0x20])
+            output.push_bytes(write_box_payload(box_type_from_str("JXL "), sig_payload.view_of()).view_of())
+            output.push_bytes(write_box_payload(box_type_from_str("ftyp"), ftyp_payload.view_of()).view_of())
+            output.push_bytes(write_box_payload(box_type_from_str("jxlc"), codestream.view_of()).view_of())
+        }
+    }
+    if !jxt_write_file(o.file_out, output.view_of()) { return 1 }
+    if o.have_out {
+        let line: str = jxt_build_undo_line(argv0, o.file_out, o, undo_state)
+        jxt_print_undo_line(line)
+    }
+    0
+}
+
+pub struct JxtCodestreamEdit {
+    pub bytes: Vec<u8>,
+    pub undo: JxtUndoState,
+}
+
+/// Reads the codestream, applies all requested transforms and writes it back.
+pub fn jxltran_transform_codestream(o: JxltranOptions, original: [u8]) -> Option<JxtCodestreamEdit> needs { std.sys.Stdio } {
+    let parsed_opt: Option<JxtParsedCodestream> = try { .Some(read_jxt_codestream(original)?) } catch { e => {
+        std.sys.Stdio.eprintln("Error parsing codestream")
+        .None
+    } }
+    if parsed_opt is .None { return .None }
+    let cs: JxtParsedCodestream = parsed_opt ?? JxtParsedCodestream { image: jxt_empty_image_header(), frames: Vec.new() }
+    let undo: JxtUndoState = jxt_undo_capture_pre(cs)
+    if !jxt_apply_codestream_transforms(o, mut cs, original, mut undo) { return .None }
+    try {
+        let bytes: Vec<u8> = write_jxt_codestream(cs, original)?
+        .Some(JxtCodestreamEdit { bytes, undo })
+    } catch { e => {
+        std.sys.Stdio.eprintln("Error writing codestream")
+        .None
+    } }
+}
+
+/// Rebuilds a BoxFile for `--info-structure` (boxes from input; fragments recomputed).
+pub fn jxt_box_file_for_info(boxes: Vec<Box>, is_container: bool, codestream: [u8]) -> BoxFile {
+    let fragments: Vec<CodestreamFragment> = Vec.new()
+    let has_jxlc: bool = false
+    let has_jxlp: bool = false
+    for b in boxes {
+        if b.type_is("jxlc") { has_jxlc = true }
+        if b.type_is("jxlp") { has_jxlp = true }
+    }
+    if !is_container {
+        fragments.push(CodestreamFragment { kind: KIND_BARE, jxlp_counter: 0, jxlp_is_last: false, codestream_start: 0, codestream_end: codestream.len(), file_payload_start: 0, file_payload_end: codestream.len() })
+    } else if has_jxlc && !has_jxlp {
+        let acc: u64 = 0
+        for b in boxes {
+            if !b.type_is("jxlc") { continue }
+            let len: u64 = b.payload.len()
+            fragments.push(CodestreamFragment { kind: KIND_JXLC, jxlp_counter: 0, jxlp_is_last: false, codestream_start: acc, codestream_end: acc + len, file_payload_start: b.offset + b.header_bytes, file_payload_end: b.offset + b.size })
+            acc += len
+        }
+    }
+    BoxFile { is_container, boxes: boxes.clone(), codestream: Vec.new(), fragments, has_ftyp: false, ftyp_payload: Vec.new() }
+}
+
+/// Placeholder image header for unreachable fallbacks.
+pub fn jxt_empty_image_header() -> JxtImageHeader {
+    JxtImageHeader {
+        size: JxtSizeHeader { width: 0, height: 0 },
+        metadata: JxtImageMetadata.default(),
+        icc_start_bit: 0,
+        icc_end_bit: 0,
+        icc: Vec.new(),
+        end_bit: 0,
+    }
+}

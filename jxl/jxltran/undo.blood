@@ -1,0 +1,345 @@
+namespace jxl
+
+// Reversible-undo command line builder for the jxltran CLI.
+// Ported from the reference jxltran source src/reversible_undo.cc (and reversible_undo.h).
+
+@derive(Copy)
+pub struct JxtFrameRegionUndo {
+    pub frame_index: u64 = 0,
+    pub display_w: u64 = 0,
+    pub display_h: u64 = 0,
+    pub old_display_x: i64 = 0,
+    pub old_display_y: i64 = 0,
+}
+
+pub struct JxtFrameNameUndo {
+    pub frame_index: u64 = 0,
+    pub old_name: Vec<u8>,
+}
+
+@derive(Copy)
+pub struct JxtBlendUndo {
+    pub frame_index: u64 = 0,
+    pub num_extra: u32 = 0,
+    pub is_last: bool = false,
+    pub main: JxtBlendingInfo = JxtBlendingInfo {},
+    pub save_as_reference: u32 = 0,
+    pub ec_match_main: bool = true,
+}
+
+pub struct JxtExtraChannelUndo {
+    pub index: u64 = 0,
+    pub ec: JxtExtraChannelInfo,
+}
+
+pub struct JxtUndoState {
+    pub box_ok: bool = true,
+    pub cs_ok: bool = true,
+    pub has_any: bool = false,
+    // Pre-header snapshot.
+    pub orient_before: u32 = 1,
+    pub bit_depth_before: JxtBitDepth = JxtBitDepth { float_sample: false, bits_per_sample: 8, exp_bits: 5 },
+    pub have_anim_before: bool = false,
+    pub loops_before: u32 = 0,
+    pub tps_num_before: u32 = 0,
+    pub tps_den_before: u32 = 0,
+    pub tone_before: JxtToneMapping,
+    pub tm_all_default_before: bool = false,
+    // Flags.
+    pub undo_orientation: bool = false,
+    pub undo_main_bit_depth: bool = false,
+    pub undo_loops: bool = false,
+    pub undo_tps: bool = false,
+    pub undo_intensity: bool = false,
+    pub undo_extra_channels: bool = false,
+    pub extra_channel_undos: Vec<JxtExtraChannelUndo>,
+    pub crop_undo: bool = false,
+    pub crop_old_w: u32 = 0,
+    pub crop_old_h: u32 = 0,
+    pub crop_dx: i32 = 0,
+    pub crop_dy: i32 = 0,
+    pub gab_undo: bool = false,
+    pub gab_undo_sharpen: bool = false,
+    pub gab_undo_amount: f32 = 0.0,
+    pub epf_mask: u32 = 0,
+    pub epf_prior_iters: u32 = 0,
+    pub epf_prior_ok: bool = false,
+    pub epf_amp_undo: bool = false,
+    pub epf_amp_factor: f32 = 1.0,
+    pub frame_region_undos: Vec<JxtFrameRegionUndo>,
+    pub frame_name_undos: Vec<JxtFrameNameUndo>,
+    pub blend_undos: Vec<JxtBlendUndo>,
+    pub keep_reorder_undo: bool = false,
+    pub keep_inverse: Vec<u64>,
+}
+
+pub fn JxtUndoState.new() -> JxtUndoState {
+    JxtUndoState {
+        bit_depth_before: JxtBitDepth { float_sample: false, bits_per_sample: 8, exp_bits: 5 },
+        tone_before: JxtToneMapping {},
+        extra_channel_undos: Vec.new(),
+        frame_region_undos: Vec.new(),
+        frame_name_undos: Vec.new(),
+        blend_undos: Vec.new(),
+        keep_inverse: Vec.new(),
+    }
+}
+
+/// Captures pre-transform header state for the undo command line.
+pub fn jxt_undo_capture_pre(cs: JxtParsedCodestream) -> JxtUndoState {
+    let u: JxtUndoState = JxtUndoState.new()
+    let m: JxtImageMetadata = cs.image.metadata
+    u.orient_before = if m.orientation >= 1 && m.orientation <= 8 { m.orientation } else { 1 }
+    u.bit_depth_before = m.bit_depth
+    if m.have_animation {
+        u.have_anim_before = true
+        u.loops_before = m.animation.num_loops
+        u.tps_num_before = m.animation.tps_numerator
+        u.tps_den_before = m.animation.tps_denominator
+    }
+    u.tone_before = m.tone_mapping
+    u.tm_all_default_before = m.tone_mapping.all_default
+    u
+}
+
+/// Shell-quotes a path with single quotes (reference ShellQuotePath).
+/// Formats a signed integer with an explicit sign (C `%+d`).
+pub fn fmt_signed(v: i64) -> str {
+    if v >= 0 { return "+${v}" }
+    "${v}"
+}
+
+pub fn jxt_shell_quote(s: str) -> str {
+    let out: str = "'"
+    for i in 0..s.len() {
+        if s.byte(i) == '\'' {
+            out.push("'\\''")
+        } else {
+            let c: u8 = s.byte(i)
+            if c < 128 {
+                out.push_byte(c)
+            } else {
+                let d: std.text.Decoded = s.decode_char(i)
+                out.push(s[i..i + d.len])
+            }
+        }
+    }
+    out.push("'")
+    out
+}
+
+pub fn jxt_lower_hex(bytes: [u8]) -> str {
+    let hexd: str = "0123456789abcdef"
+    let out: str = ""
+    for b in bytes {
+        out.push_byte(hexd.byte((b >> 4).to_u64()) & 127)
+        out.push_byte(hexd.byte((b & 15).to_u64()) & 127)
+    }
+    out
+}
+
+priv fn jxt_name_even_hex_ascii(name: [u8]) -> bool {
+    if name.len() == 0 || (name.len() % 2) != 0 { return false }
+    for b in name {
+        if hex_nibble(b) < 0 { return false }
+    }
+    true
+}
+
+priv fn jxt_name_unquoted_ok(name: [u8]) -> bool {
+    if name.len() == 0 { return false }
+    for b in name {
+        if b < 33 || b > 126 { return false }
+        if b == ',' || b == ':' { return false }
+    }
+    !jxt_name_even_hex_ascii(name)
+}
+
+priv fn jxt_name_quoted_ok(name: [u8]) -> bool {
+    if name.len() == 0 { return false }
+    for b in name {
+        if b < 32 || b > 126 { return false }
+    }
+    !jxt_name_unquoted_ok(name)
+}
+
+pub fn jxt_append_frame_name_token(mut out: str, name: [u8]) {
+    if name.len() == 0 { return }
+    if jxt_name_unquoted_ok(name) {
+        for b in name { out.push_byte(b & 127) }
+    } else if jxt_name_quoted_ok(name) {
+        out.push("\"")
+        for b in name {
+            if b == '\\' || b == '"' { out.push_byte('\\' & 127) }
+            out.push_byte(b & 127)
+        }
+        out.push("\"")
+    } else {
+        out.push(jxt_lower_hex(name))
+    }
+}
+
+/// Builds the undo command line, or "" when no undo line should be printed.
+pub fn jxt_build_undo_line(argv0: str, out_file: str, o: JxltranOptions, u: JxtUndoState) -> str {
+    if !u.box_ok || !u.cs_ok || !u.has_any { return "" }
+    if o.check_reversible { return "" }
+    if u.crop_undo && (u.frame_region_undos.len() > 0 || u.gab_undo || u.epf_mask != 0) { return "" }
+    let cmd: str = jxt_shell_quote(argv0)
+    cmd.push(" ")
+    cmd.push(jxt_shell_quote(out_file))
+    if u.keep_reorder_undo {
+        cmd.push(" --keep-listed-frames --keep-frames=")
+        let first: bool = true
+        for idx in u.keep_inverse {
+            if !first { cmd.push(",") }
+            first = false
+            cmd.push("${idx}")
+        }
+    }
+    if u.undo_orientation {
+        cmd.push(" --set-orientation=${u.orient_before}")
+    }
+    if u.undo_main_bit_depth {
+        cmd.push(" --set-bits-per-sample=${u.bit_depth_before.bits_per_sample}")
+        if u.bit_depth_before.float_sample {
+            cmd.push(" --set-main-float=1")
+            cmd.push(" --set-main-exp=${u.bit_depth_before.exp_bits}")
+        } else {
+            cmd.push(" --set-main-float=0")
+        }
+    }
+    if u.undo_loops && u.have_anim_before {
+        cmd.push(" --set-num-loops=${u.loops_before}")
+    }
+    if u.undo_tps && u.have_anim_before {
+        cmd.push(" --set-tps=${u.tps_num_before}/${u.tps_den_before}")
+    }
+    if u.undo_intensity {
+        if u.tone_before.all_default {
+            cmd.push(" --set-intensity-target=default")
+        } else if !u.tone_before.relative_to_max_display && u.tone_before.min_nits == 0u16 && u.tone_before.linear_below == 0u16 {
+            let nits: f32 = f16_bits_to_f32(u.tone_before.intensity_target)
+            cmd.push(" --set-intensity-target=${fmt_g9(nits.to_f64())}")
+        }
+    }
+    if u.undo_extra_channels {
+        for pr in u.extra_channel_undos {
+            let spec: str = jxt_extra_channel_undo_spec(pr.index, pr.ec)
+            if spec.len() == 0 { return "" }
+            cmd.push(" --set-extra-channel=${spec}")
+        }
+    }
+    for pr in u.frame_region_undos {
+        cmd.push(" --set-frame-region=${pr.frame_index}:${pr.display_w}x${pr.display_h}${fmt_signed(pr.old_display_x)}${fmt_signed(pr.old_display_y)}")
+    }
+    if u.crop_undo {
+        cmd.push(" --crop=${u.crop_old_w}x${u.crop_old_h}${fmt_signed(-u.crop_dx.to_i64())}${fmt_signed(-u.crop_dy.to_i64())}")
+    }
+    if u.gab_undo {
+        if u.gab_undo_sharpen {
+            cmd.push(" --gab-sharpen=${fmt_g9(u.gab_undo_amount.to_f64())}")
+        } else {
+            cmd.push(" --gab-blur=${fmt_g9(u.gab_undo_amount.to_f64())}")
+        }
+    }
+    if u.epf_mask == 1 {
+        if !u.epf_prior_ok { return "" }
+        cmd.push(" --set-epf-iters=${u.epf_prior_iters}")
+        if o.frames_set {
+            cmd.push(" --frames=")
+            for i in 0..o.frames.len() {
+                if i > 0 { cmd.push(",") }
+                cmd.push("${o.frames[i]}")
+            }
+        }
+    } else if u.epf_mask == 2 {
+        if !u.epf_amp_undo { return "" }
+        let inv: f32 = 1.0f32 / u.epf_amp_factor
+        cmd.push(" --set-epf-amplitude-scale=${fmt_g9(inv.to_f64())}")
+    } else if u.epf_mask != 0 {
+        return ""
+    }
+    if u.frame_name_undos.len() > 0 {
+        cmd.push(" --set-frame-names=")
+        let n: u64 = u.frame_name_undos.len()
+        for k in 0..n {
+            let fnu: JxtFrameNameUndo = u.frame_name_undos[n - 1 - k]
+            if k > 0 { cmd.push(",") }
+            cmd.push("${fnu.frame_index}:")
+            jxt_append_frame_name_token(mut cmd, fnu.old_name.view_of())
+        }
+    }
+    if u.blend_undos.len() > 0 {
+        let sorted: Vec<JxtBlendUndo> = Vec.new()
+        for b in u.blend_undos { sorted.push(b) }
+        for b in sorted {
+            if !b.ec_match_main { return "" }
+        }
+        sorted.sort_by { a, b => a.frame_index.cmp(b.frame_index) }
+        cmd.push(" --set-frame-blends=")
+        for k in 0..sorted.len() {
+            if k > 0 { cmd.push(",") }
+            let b: JxtBlendUndo = sorted[k]
+            cmd.push("${b.frame_index}:${jxt_blend_slug_undo(b.main.mode)}")
+            if b.num_extra > 0 {
+                cmd.push(",alpha=${b.main.alpha_channel},clamp=${json_bool(b.main.clamp)},source=${b.main.source}")
+            }
+            if !b.is_last {
+                cmd.push(",target=${b.save_as_reference & 3u32}")
+            }
+        }
+    }
+    cmd.push(" ")
+    cmd.push(jxt_shell_quote("INPUT_RESTORED.jxl"))
+    cmd
+}
+
+pub fn jxt_blend_slug_undo(m: u32) -> str {
+    if m == 0 { return "replace" }
+    if m == 1 { return "add" }
+    if m == 2 { return "blend" }
+    if m == 3 { return "alpha_weighted_add" }
+    if m == 4 { return "mul" }
+    "unknown"
+}
+
+pub fn jxt_extra_channel_undo_spec(index: u64, ec: JxtExtraChannelInfo) -> str {
+    let spec: str = "${index}:"
+    if ec.d_alpha {
+        spec.push("d_alpha=1")
+        return spec
+    }
+    spec.push("d_alpha=0")
+    let slug: str = jxt_extra_channel_type_slug(ec.ec_type)
+    if slug == "unknown" { return "" }
+    spec.push(",type=${slug},bits=${ec.bit_depth.bits_per_sample},float=${if ec.bit_depth.float_sample { 1u32 } else { 0u32 }}")
+    if ec.bit_depth.float_sample {
+        spec.push(",exp=${ec.bit_depth.exp_bits}")
+    }
+    if ec.ec_type == 0 {
+        spec.push(",assoc=${if ec.alpha_associated { 1u32 } else { 0u32 }}")
+    }
+    if ec.name.len() > 0 {
+        spec.push(",name_hex=${jxt_lower_hex(ec.name.view_of())}")
+    }
+    if ec.ec_type == 2 {
+        spec.push(",spot_r=${fmt_g17(f16_bits_to_f32(ec.spot_red).to_f64())},spot_g=${fmt_g17(f16_bits_to_f32(ec.spot_green).to_f64())},spot_b=${fmt_g17(f16_bits_to_f32(ec.spot_blue).to_f64())},spot_solidity=${fmt_g17(f16_bits_to_f32(ec.spot_solidity).to_f64())}")
+    }
+    if ec.ec_type == 5 {
+        spec.push(",cfa=${ec.cfa_channel}")
+    }
+    spec
+}
+
+/// Prints the undo line in the reference format (splitting on " --").
+pub fn jxt_print_undo_line(line: str) needs { std.sys.Stdio } {
+    if line.len() == 0 { return }
+    let out: str = ""
+    let pretty: str = line.replace(" --", "\n  --")
+    if pretty == line {
+        out.push("reversible_undo: ${line}\n")
+    } else {
+        out.push("reversible_undo:\n  ${pretty}\n")
+    }
+    let _: bool = jxt_write_stdout(out)
+}
