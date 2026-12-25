@@ -182,8 +182,10 @@ than `jxl_cli`'s.
 - [x] WebAssembly converter (`jxl_wasm`: `blxl_decode`, `blxl_encode`, wasm32-unknown-unknown)
 - [x] Serve the site from a local HTTP server for development
       (`python3 -m http.server 8765 --bind 127.0.0.1` in `site/dist`; http://127.0.0.1:8765)
-- [ ] Verify the wasm converter in a real browser (decode + encode round-trip) — verified with a
-      Node DOM-mock harness only
+- [x] Verify the wasm converter in a real browser (decode + encode round-trip) — verified in
+      Helium 0.23.3.1 (Chromium 159) headless: bundled sample decodes (`decoded 64 × 48`),
+      uploaded PNG encodes (`encoded 8 × 8 lossless`), and the WebGPU→Canvas 2D fallback
+      renders the page when WebGPU canvas import fails
 - [ ] Enable GitHub Pages and publish `gh-pages` (deferred by kyza; needs repo admin)
 
 ## Benchmarks
