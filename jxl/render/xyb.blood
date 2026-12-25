@@ -121,13 +121,13 @@ pub fn xyb_to_linear_rgb(p: XybParams, x: f32, y: f32, b: f32) -> [f32; 3] {
     let scaled_l: f32 = l0 * p.intensity_scale
     let scaled_m: f32 = m0 * p.intensity_scale
     let scaled_s: f32 = s0 * p.intensity_scale
-    let l: f32 = l2.fma(scaled_l, p.scaled_bias[0])
-    let m: f32 = m2.fma(scaled_m, p.scaled_bias[1])
-    let s: f32 = s2.fma(scaled_s, p.scaled_bias[2])
+    let l: f32 = fma32(l2, scaled_l,  p.scaled_bias[0])
+    let m: f32 = fma32(m2, scaled_m,  p.scaled_bias[1])
+    let s: f32 = fma32(s2, scaled_s,  p.scaled_bias[2])
 
-    let r: f32 = p.mat[0].fma(l, p.mat[1].fma(m, p.mat[2] * s))
-    let g: f32 = p.mat[3].fma(l, p.mat[4].fma(m, p.mat[5] * s))
-    let b2: f32 = p.mat[6].fma(l, p.mat[7].fma(m, p.mat[8] * s))
+    let r: f32 = fma32(p.mat[0], l,  fma32(p.mat[1], m,  p.mat[2] * s))
+    let g: f32 = fma32(p.mat[3], l,  fma32(p.mat[4], m,  p.mat[5] * s))
+    let b2: f32 = fma32(p.mat[6], l,  fma32(p.mat[7], m,  p.mat[8] * s))
     [r, g, b2]
 }
 
@@ -257,7 +257,7 @@ priv fn xyb_convert_inplace(mut c0: [f32], mut c1: [f32], mut c2: [f32], params:
 /// Converts XYB pixels `start..start+len` into interleaved RGB at `dst[0..3*len]`, matching the
 /// SIMD/scalar split of `xyb_convert_inplace` bit for bit.
 @overflow(wrap)
-priv fn xyb_interleave_range(mut dst: [f32], c0: [f32], c1: [f32], c2: [f32], start: u64, len: u64, params: XybParams, tf_kind: u32, info: OutputColorInfo) {
+pub fn xyb_interleave_range(mut dst: [f32], c0: [f32], c1: [f32], c2: [f32], start: u64, len: u64, params: XybParams, tf_kind: u32, info: OutputColorInfo) {
     let x: u64 = 0
     if tf_kind != 3 {
         let bias0 = std.simd.f32x8.splat(params.bias_cbrt[0])
@@ -348,6 +348,34 @@ pub fn xyb_to_interleaved_rgb(channels: Vec<ImageF32>, info: OutputColorInfo, bi
         xyb_interleave_range(mut data.view_of_mut(), channels[0].data, channels[1].data, channels[2].data, 0, n, params, tf_kind, info)
     }
     DecodedImageF32 { width: w, height: h, channels: 3, num_frames: 1, bit_depth, data, icc: Vec.new() }
+}
+
+/// Converts rows `row0..row0+rows` of the XYB planes into `dst[0..rows*w*3]` as interleaved
+/// RGB, matching `xyb_to_interleaved_rgb` bit for bit.
+@overflow(wrap)
+pub fn xyb_interleave_rows(mut dst: [f32], channels: Vec<ImageF32>, info: OutputColorInfo, row0: u64, rows: u64) needs { std.tasks.Tasks } {
+    if rows == 0 || channels.len() < 3 { return }
+    let w: u64 = channels[0].width
+    if w == 0 { return }
+    let params: XybParams = XybParams.new(info.opsin, info.intensity_target)
+    let tf_kind: u32 = match info.tf {
+        .Srgb => 0u32,
+        .Bt709 => 1u32,
+        .Gamma { g } => if g == 1.0 { 2u32 } else { 3u32 },
+        .Pq { .. } => 3u32,
+        .Hlg { .. } => 3u32,
+    }
+    let c0: [f32] = channels[0].data
+    let c1: [f32] = channels[1].data
+    let c2: [f32] = channels[2].data
+    let workers: u64 = std.tasks.Tasks.width()
+    if rows * w >= PARALLEL_MIN_SAMPLES && workers > 1 {
+        std.tasks.par_for_chunks_mut<f32>(mut dst, w * 3, |ly: u64, mut row: [f32]| {
+            xyb_interleave_range(mut row, c0, c1, c2, (row0 + ly) * w, w, params, tf_kind, info)
+        })
+    } else {
+        xyb_interleave_range(mut dst, c0, c1, c2, row0 * w, rows * w, params, tf_kind, info)
+    }
 }
 
 /// Copies channel `c` of every decoded band back into its full-frame plane.

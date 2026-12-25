@@ -21,10 +21,13 @@ pub struct PassDecodeData {
 
 // ── Small helpers ─────────────────────────────────────────────────────────────────────────────
 
+@overflow(wrap)
+@inline(always)
 pub fn shrc(x: u64, s: u64) -> u64 {
     if x == 0 { 0 } else { ((x - 1) >> s) + 1 }
 }
 
+@inline(always)
 pub fn predict_num_nonzeros(nzeros_row: [u8; 32], bx: u64, by: u64) -> u64 {
     if bx == 0 {
         if by == 0 { 32 } else { nzeros_row[0].to_u64() }
@@ -157,7 +160,7 @@ pub fn dequant_channel(scaled_dequant: f32, dequant_matrix: [f32], bias_c: f32, 
         let mul: f32 = dequant_matrix[j] * scaled_dequant
         let dequant: f32 = adjust_quant_bias(qblock_c[j], bias_c, bias_num) * mul
         if has_cfl {
-            block_c[j] = cfl_mul.fma(block_y[j], dequant)
+            block_c[j] = fma32(cfl_mul, block_y[j],  dequant)
         } else {
             block_c[j] = dequant
         }
@@ -232,6 +235,7 @@ priv fn copy_pixels_row(mut pixels: Vec<ImageF32>, c: u64, src: [f32], width: u6
 
 /// Which colour channels are active at block `(bx, by)` for the given chroma shifts.
 @overflow(wrap)
+@inline(always)
 priv fn channel_active(sbx: [u64; 3], sby: [u64; 3], hshift: [u64; 3], vshift: [u64; 3], bx: u64, by: u64) -> [bool; 3] {
     [
         (sbx[0] << hshift[0].to_u32()) == bx && (sby[0] << vshift[0].to_u32()) == by,

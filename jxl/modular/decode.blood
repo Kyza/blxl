@@ -144,13 +144,91 @@ priv fn prediction_data_at(data: [i32], base: u64, row: u64, w: u64, y: u64, x: 
 /// Predicts, decodes and stores one modular pixel.
 @overflow(wrap)
 @inline(always)
-priv fn decode_modular_pixel(mut data: [i32], base: u64, x: u64, y: u64, pd: PredictionData, has_wp: bool, mut wp_state: WeightedPredictorState, tree: Tree, mut reader: SymbolReader, mut br: BitReader, references: [i32], num_ref_props: u64, mut property_buffer: [i32; 256]) -> i32 fails { Error } {
-    let pred: PredictionResult = tree_predict(tree, pd, mut wp_state, has_wp, x, y, references, num_ref_props, mut property_buffer)
-    let dec: i32 = reader.read_signed(tree.histograms, mut br, pred.context.to_u64())?
+priv fn decode_modular_pixel(mut data: [i32], base: u64, x: u64, y: u64, pd: PredictionData, has_wp: bool, mut wp_state: WeightedPredictorState, tree: Tree, ptree: PrunedTree, mode: u64, fast420: bool, mut reader: SymbolReader, mut br: BitReader, references: [i32], num_ref_props: u64, mut property_buffer: [i32; 256]) -> i32 fails { Error } {
+    let pred: PredictionResult = predict_pruned(ptree, pd, mut wp_state, has_wp, x, y, references, num_ref_props, mut property_buffer, mode)
+    let dec: i32 = if fast420 {
+        reader.read_signed_clustered_config_420(tree.histograms, mut br, pred.context.to_u64())?
+    } else {
+        reader.read_signed_clustered(tree.histograms, mut br, pred.context.to_u64())?
+    }
     let val: i32 = (pred.guess + pred.multiplier.to_i64() * dec.to_i64()).to_i32()
     if has_wp { wp_state.update_errors(val, x, y) }
     data[base] = val
     val
+}
+
+/// Predicts, decodes and stores one modular pixel for a fixed single leaf (no tree lookup).
+@overflow(wrap)
+@inline(always)
+priv fn decode_modular_pixel_leaf(mut data: [i32], base: u64, x: u64, y: u64, pd: PredictionData, has_wp: bool, mut wp_state: WeightedPredictorState, predictor: Predictor, offset: i32, multiplier: u32, cluster: u64, fast420: bool, histograms: Histograms, mut reader: SymbolReader, mut br: BitReader) -> i32 fails { Error } {
+    let wp_pred: i64 = if has_wp {
+        let (p, _prop) = wp_state.predict_and_property(x, y, pd)
+        p
+    } else {
+        0
+    }
+    let dec: i32 = if fast420 {
+        reader.read_signed_clustered_config_420(histograms, mut br, cluster)?
+    } else {
+        reader.read_signed_clustered(histograms, mut br, cluster)?
+    }
+    let guess: i64 = predictor.predict_one(pd, wp_pred) + offset.to_i64()
+    let val: i32 = (guess + multiplier.to_i64() * dec.to_i64()).to_i32()
+    if has_wp { wp_state.update_errors(val, x, y) }
+    data[base] = val
+    val
+}
+
+/// Decodes one whole channel whose pruned tree is a single leaf. When the leaf's cluster has a
+/// single symbol that needs no extra bits, fills the channel directly (jxl-rs `NoTreeZero`).
+@overflow(wrap)
+priv fn decode_modular_channel_fixed_leaf(mut buffers: [ModularChannel], bid: u64, w: u64, h: u64, has_wp: bool, predictor: Predictor, offset: i32, multiplier: u32, cluster: u64, fast420: bool, histograms: Histograms, mut reader: SymbolReader, mut br: BitReader, wp_header: WeightedHeader) -> () fails { Error } {
+    if !reader.has_lz77() && predictor is .Zero {
+        match histograms.cluster_code_single(cluster) {
+            .Some(sym) => {
+                let uint: HybridUint = histograms.uint(cluster)
+                if sym < uint.split_token {
+                    let val: i32 = (offset.to_i64() + multiplier.to_i64() * unpack_signed(sym).to_i64()).to_i32()
+                    let data: [i32] = buffers[bid].data.view_of_mut()
+                    for y in 0..h {
+                        std.slice.fill(mut data[y * w..y * w + w], val)
+                    }
+                    return
+                }
+            },
+            .None => {},
+        }
+    }
+    let wp_state: WeightedPredictorState = WeightedPredictorState.new(wp_header, w)
+    for y in 0..h {
+        let row: u64 = y * w
+        let data: [i32] = buffers[bid].data.view_of_mut()
+        if y == 0 || w <= 4 {
+            for x in 0..w {
+                let base: u64 = row + x
+                let pd: PredictionData = prediction_data_at(data, base, row, w, y, x)
+                let _ = decode_modular_pixel_leaf(mut data, base, x, y, pd, has_wp, mut wp_state, predictor, offset, multiplier, cluster, fast420, histograms, mut reader, mut br)?
+            }
+            continue
+        }
+        for x in 0..2u64 {
+            let base: u64 = row + x
+            let pd: PredictionData = prediction_data_at(data, base, row, w, y, x)
+            let _ = decode_modular_pixel_leaf(mut data, base, x, y, pd, has_wp, mut wp_state, predictor, offset, multiplier, cluster, fast420, histograms, mut reader, mut br)?
+        }
+        let pd: PredictionData = prediction_data_at(data, row + 2, row, w, y, 2)
+        for x in 2..w - 2 {
+            let base: u64 = row + x
+            let val: i32 = decode_modular_pixel_leaf(mut data, base, x, y, pd, has_wp, mut wp_state, predictor, offset, multiplier, cluster, fast420, histograms, mut reader, mut br)?
+            let toptop: i32 = if y > 1 { data[base - 2 * w + 1] } else { data[base - w + 1] }
+            pd = PredictionData.update_for_interior_row(pd, val, data[base - w + 3], toptop)
+        }
+        for x in w - 2..w {
+            let base: u64 = row + x
+            let pd: PredictionData = prediction_data_at(data, base, row, w, y, x)
+            let _ = decode_modular_pixel_leaf(mut data, base, x, y, pd, has_wp, mut wp_state, predictor, offset, multiplier, cluster, fast420, histograms, mut reader, mut br)?
+        }
+    }
 }
 
 /// Decodes one whole channel: channel `channel_ids[chan_idx]` of `buffers`, using `chan_idx` as
@@ -161,8 +239,20 @@ pub fn decode_modular_channel(mut buffers: [ModularChannel], channel_ids: [u64],
     let w: u64 = buffers[bid].width
     let h: u64 = buffers[bid].height
     if w == 0 || h == 0 { return }
-    let num_ref_props: u64 = num_ref_properties(tree.num_properties, chan_idx)
-    let has_wp: bool = tree_needs_weighted_predictor(tree)
+    let ptree: PrunedTree = prune_tree(tree, chan_idx, stream_id)
+    let num_ref_props: u64 = if ptree.uses_reference_properties() { num_ref_properties(tree.num_properties, chan_idx) } else { 0 }
+    let has_wp: bool = pruned_tree_needs_weighted_predictor(ptree)
+    let fast420: bool = tree.histograms.can_use_config_420_fast_path()
+    let mode: u64 = if ptree.fast_props.len() == 0 { 0u64 } else if ptree.fast_lut.len() == 2048 { 1u64 } else { 2u64 }
+    if mode == 0u64 {
+        match ptree.nodes[0] {
+            .Leaf { predictor, offset, multiplier, id } => {
+                decode_modular_channel_fixed_leaf(mut buffers, bid, w, h, has_wp, predictor, offset, multiplier, id.to_u64(), fast420, tree.histograms, mut reader, mut br, wp_header)?
+                return
+            },
+            .Split { .. } => fail Error.InvalidProperty { value: 0u32 },
+        }
+    }
     let wp_state: WeightedPredictorState = WeightedPredictorState.new(wp_header, w)
     let property_buffer: [i32; 256] = [0; 256]
     property_buffer[0] = chan_idx.to_i32()
@@ -178,7 +268,7 @@ pub fn decode_modular_channel(mut buffers: [ModularChannel], channel_ids: [u64],
             for x in 0..w {
                 let base: u64 = row + x
                 let pd: PredictionData = prediction_data_at(data, base, row, w, y, x)
-                let _ = decode_modular_pixel(mut data, base, x, y, pd, has_wp, mut wp_state, tree, mut reader, mut br, references.view_of(), num_ref_props, mut property_buffer)?
+                let _ = decode_modular_pixel(mut data, base, x, y, pd, has_wp, mut wp_state, tree, ptree, mode, fast420, mut reader, mut br, references.view_of(), num_ref_props, mut property_buffer)?
             }
             continue
         }
@@ -186,13 +276,13 @@ pub fn decode_modular_channel(mut buffers: [ModularChannel], channel_ids: [u64],
         for x in 0..2u64 {
             let base: u64 = row + x
             let pd: PredictionData = prediction_data_at(data, base, row, w, y, x)
-            let _ = decode_modular_pixel(mut data, base, x, y, pd, has_wp, mut wp_state, tree, mut reader, mut br, references.view_of(), num_ref_props, mut property_buffer)?
+            let _ = decode_modular_pixel(mut data, base, x, y, pd, has_wp, mut wp_state, tree, ptree, mode, fast420, mut reader, mut br, references.view_of(), num_ref_props, mut property_buffer)?
         }
         // Interior columns: neighbours update incrementally.
         let pd: PredictionData = prediction_data_at(data, row + 2, row, w, y, 2)
         for x in 2..w - 2 {
             let base: u64 = row + x
-            let val: i32 = decode_modular_pixel(mut data, base, x, y, pd, has_wp, mut wp_state, tree, mut reader, mut br, references.view_of(), num_ref_props, mut property_buffer)?
+            let val: i32 = decode_modular_pixel(mut data, base, x, y, pd, has_wp, mut wp_state, tree, ptree, mode, fast420, mut reader, mut br, references.view_of(), num_ref_props, mut property_buffer)?
             let toptop: i32 = if y > 1 { data[base - 2 * w + 1] } else { data[base - w + 1] }
             pd = PredictionData.update_for_interior_row(pd, val, data[base - w + 3], toptop)
         }
@@ -200,7 +290,7 @@ pub fn decode_modular_channel(mut buffers: [ModularChannel], channel_ids: [u64],
         for x in w - 2..w {
             let base: u64 = row + x
             let pd: PredictionData = prediction_data_at(data, base, row, w, y, x)
-            let _ = decode_modular_pixel(mut data, base, x, y, pd, has_wp, mut wp_state, tree, mut reader, mut br, references.view_of(), num_ref_props, mut property_buffer)?
+            let _ = decode_modular_pixel(mut data, base, x, y, pd, has_wp, mut wp_state, tree, ptree, mode, fast420, mut reader, mut br, references.view_of(), num_ref_props, mut property_buffer)?
         }
     }
 }

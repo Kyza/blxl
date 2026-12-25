@@ -109,26 +109,94 @@ priv fn render_noise_subregion_channel(
     }
 }
 
+/// Horizontal 5-tap sums of one raw noise row, with mirrored edges of radius 2.
+@overflow(wrap)
+priv fn noise_hsum_row(raw: [u16], row_base: u64, width: u64, mut dst: [i32]) {
+    if width == 0 { return }
+    let s0: u64 = 0
+    for dx in 0..5u64 {
+        s0 += raw[row_base + mirror_index(dx.to_i64() - 2, width)].to_u64()
+    }
+    dst[0] = s0.to_i32()
+    for x in 1..width {
+        let out_col: u64 = if x >= 3u64 { x - 3u64 } else { mirror_index(x.to_i64() - 3, width) }
+        let in_col: u64 = if x + 2u64 < width { x + 2u64 } else { mirror_index(x.to_i64() + 2, width) }
+        dst[x] = dst[x - 1] - raw[row_base + out_col].to_i32() + raw[row_base + in_col].to_i32()
+    }
+}
+
 /// 5x5 noise convolution: `fma(sum_5x5, 0.16/65536, center * (-4.0/65536))`,
 /// with mirrored edges of radius 2. Writes `width * height` values into `out`.
 pub fn convolve_noise_into(raw: [u16], width: u64, height: u64, mut out: Vec<f32>) {
     if width == 0 || height == 0 { return }
+    // Sliding ring of horizontal sums for the last five raw rows.
+    let ring: Vec<i32> = Vec.filled(5 * width, 0)
+    let next_row: u64 = 0
+    let dst: [f32] = out.view_of_mut()
+    for y in 0..height {
+        let target: u64 = if y + 2 < height { y + 2 } else { height - 1 }
+        while next_row <= target {
+            let base: u64 = next_row * width
+            let slot: u64 = next_row % 5
+            noise_hsum_row(raw, base, width, mut ring.items.slice_mut(slot * width, slot * width + width))
+            next_row += 1
+        }
+        noise_fill_row(raw, ring.view_of(), width, y, height, mut dst, y)
+    }
+}
+
+/// Writes convolution row `y` into `dst[out_row*width .. (out_row+1)*width]`.
+@overflow(wrap)
+@inline(always)
+priv fn noise_fill_row(raw: [u16], ring: [i32], width: u64, y: u64, height: u64, mut dst: [f32], out_row: u64) {
     let c_sum: f32 = 0.16 / 65536.0
     let c_center: f32 = -4.0 / 65536.0
-    for y in 0..height {
-        for x in 0..width {
-            let sum: u64 = 0
-            for dy in 0..5 {
-                let yy: u64 = mirror_index(y.to_i64() + dy.to_i64() - 2, height)
-                for dx in 0..5 {
-                    let xx: u64 = mirror_index(x.to_i64() + dx.to_i64() - 2, width)
-                    sum += raw[yy * width + xx].to_u64()
-                }
-            }
-            let center: u64 = raw[y * width + x].to_u64()
-            out[y * width + x] = sum.to_f32().fma(c_sum, center.to_f32() * c_center)
-        }
+    let yy0: u64 = mirror_index(y.to_i64() - 2, height) % 5
+    let yy1: u64 = mirror_index(y.to_i64() - 1, height) % 5
+    let yy2: u64 = mirror_index(y.to_i64(), height) % 5
+    let yy3: u64 = mirror_index(y.to_i64() + 1, height) % 5
+    let yy4: u64 = mirror_index(y.to_i64() + 2, height) % 5
+    let row_base: u64 = y * width
+    let out_base: u64 = out_row * width
+    let r0: u64 = yy0 * width
+    let r1: u64 = yy1 * width
+    let r2: u64 = yy2 * width
+    let r3: u64 = yy3 * width
+    let r4: u64 = yy4 * width
+    for x in 0..width {
+        let sum: i32 = ring[r0 + x] + ring[r1 + x] + ring[r2 + x] + ring[r3 + x] + ring[r4 + x]
+        let center: u64 = raw[row_base + x].to_u64()
+        dst[out_base + x] = fma32(sum.to_f32(), c_sum, center.to_f32() * c_center)
     }
+}
+
+/// Convolved noise plane for one channel, parallelized across row bands when the image is
+/// large enough.
+pub fn convolve_noise_parallel(raw: [u16], width: u64, height: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out: Vec<f32> = Vec.filled(width * height, 0.0)
+    let workers: u64 = std.tasks.Tasks.width()
+    if width * height < PARALLEL_MIN_SAMPLES || workers <= 1 {
+        convolve_noise_into(raw, width, height, mut out)
+        return out
+    }
+    let band_rows: u64 = 32
+    std.tasks.par_for_chunks_mut<f32>(mut out, width * band_rows, |band: u64, mut dst: [f32]| {
+        let y0: u64 = band * band_rows
+        let rows: u64 = if dst.len() / width < height - y0 { dst.len() / width } else { height - y0 }
+        let ring: Vec<i32> = Vec.filled(5 * width, 0)
+        let next_row: u64 = if y0 > 2 { y0 - 2 } else { 0 }
+        for y in y0..y0 + rows {
+            let target: u64 = if y + 2 < height { y + 2 } else { height - 1 }
+            while next_row <= target {
+                let base: u64 = next_row * width
+                let slot: u64 = next_row % 5
+                noise_hsum_row(raw, base, width, mut ring.items.slice_mut(slot * width, slot * width + width))
+                next_row += 1
+            }
+            noise_fill_row(raw, ring.view_of(), width, y, height, mut dst, y - y0)
+        }
+    })
+    out
 }
 
 /// Allocates and returns the convolved noise plane for one channel.
@@ -156,12 +224,41 @@ pub fn noise_strength(noise: Noise, v: f32) -> f32 {
     let idx: u64 = floor_x.to_u64()
     let low: f32 = noise.lut[idx]
     let hi: f32 = noise.lut[idx + 1]
-    let value: f32 = (hi - low).fma(frac_x, low)
+    let value: f32 = fma32((hi - low), frac_x,  low)
     value.min(1.0).max(0.0)
+}
+
+/// Vector form of `noise_strength`, matching its scalar result for finite inputs.
+@inline(always)
+priv fn noise_strength_x8(noise: Noise, v: simd<f32, 8>) -> simd<f32, 8> {
+    let scaled: simd<f32, 8> = std.simd.f32x8.max(
+        v * std.simd.f32x8.splat(6.0),
+        std.simd.f32x8.splat(0.0),
+    )
+    let clamped: simd<f32, 8> = std.simd.f32x8.min(scaled, std.simd.f32x8.splat(7.0))
+    let ti: simd<i32, 8> = std.simd.f32x8.to_i32(clamped)
+    let tf: simd<f32, 8> = std.simd.i32x8.to_f32(ti)
+    let six: simd<i32, 8> = std.simd.i32x8.splat(6)
+    let idx: simd<i32, 8> = std.simd.i32x8.min(ti, six)
+    let idx_arr: [i32; 8] = std.simd.i32x8.to_array(idx)
+    let is_ge7: simd<bool, 8> = ti > six
+    let frac: simd<f32, 8> = clamped - tf
+    let frac_x: simd<f32, 8> = std.simd.f32x8.select(is_ge7, std.simd.f32x8.splat(1.0), frac)
+    let low: simd<f32, 8> = std.simd.f32x8.from_array([
+        noise.lut[idx_arr[0].to_u64()], noise.lut[idx_arr[1].to_u64()], noise.lut[idx_arr[2].to_u64()], noise.lut[idx_arr[3].to_u64()],
+        noise.lut[idx_arr[4].to_u64()], noise.lut[idx_arr[5].to_u64()], noise.lut[idx_arr[6].to_u64()], noise.lut[idx_arr[7].to_u64()],
+    ])
+    let hi: simd<f32, 8> = std.simd.f32x8.from_array([
+        noise.lut[idx_arr[0].to_u64() + 1], noise.lut[idx_arr[1].to_u64() + 1], noise.lut[idx_arr[2].to_u64() + 1], noise.lut[idx_arr[3].to_u64() + 1],
+        noise.lut[idx_arr[4].to_u64() + 1], noise.lut[idx_arr[5].to_u64() + 1], noise.lut[idx_arr[6].to_u64() + 1], noise.lut[idx_arr[7].to_u64() + 1],
+    ])
+    let value: simd<f32, 8> = std.simd.f32x8.fma(hi - low, frac_x, low)
+    std.simd.f32x8.max(std.simd.f32x8.min(value, std.simd.f32x8.splat(1.0)), std.simd.f32x8.splat(0.0))
 }
 
 /// Applies the AddNoise stage to color channels 0..3 using pre-convolved
 /// random noise planes `rnd` (3 planes, same dimensions as `color`).
+@overflow(wrap)
 pub fn add_noise_rows(mut color: Vec<ImageF32>, rnd: Vec<ImageF32>, noise: Noise, color_correlation: ColorCorrelationParams) {
     if noise_lut_is_zero(noise) { return }
     if color.len() < 3 || rnd.len() < 3 { return }
@@ -177,31 +274,67 @@ pub fn add_noise_rows(mut color: Vec<ImageF32>, rnd: Vec<ImageF32>, noise: Noise
 
     let ytox: f32 = color_correlation.y_to_x_lf()
     let ytob: f32 = color_correlation.y_to_b_lf()
+    let c022 = std.simd.f32x8.splat(0.22)
+    let c00078 = std.simd.f32x8.splat(0.0078125)
+    let c0992 = std.simd.f32x8.splat(0.9921875)
+    let half = std.simd.f32x8.splat(0.5)
+    let ytoxv = std.simd.f32x8.splat(ytox)
+    let ytobv = std.simd.f32x8.splat(ytob)
+    let p0: Vec<f32> = std.mem.replace(mut color[0].data, Vec.new())
+    let p1: Vec<f32> = std.mem.replace(mut color[1].data, Vec.new())
+    let p2: Vec<f32> = std.mem.replace(mut color[2].data, Vec.new())
+    let d0: [f32] = rnd[0].data
+    let d1: [f32] = rnd[1].data
+    let d2: [f32] = rnd[2].data
     for y in 0..height {
-        for x in 0..width {
-            let idx: u64 = y * width + x
-            let vx: f32 = color[0].data[idx]
-            let vy: f32 = color[1].data[idx]
-            let vb: f32 = color[2].data[idx]
-
+        let row_base: u64 = y * width
+        let c0: [f32] = p0.view_of_mut()
+        let c1: [f32] = p1.view_of_mut()
+        let c2: [f32] = p2.view_of_mut()
+        let x: u64 = 0
+        while x + 8 <= width {
+            let idx: u64 = row_base + x
+            let vx: simd<f32, 8> = std.simd.f32x8.load_slice(c0, idx)
+            let vy: simd<f32, 8> = std.simd.f32x8.load_slice(c1, idx)
+            let vb: simd<f32, 8> = std.simd.f32x8.load_slice(c2, idx)
+            let in_g: simd<f32, 8> = (vy - vx) * half
+            let in_r: simd<f32, 8> = (vy + vx) * half
+            let sr: simd<f32, 8> = noise_strength_x8(noise, in_r)
+            let sg: simd<f32, 8> = noise_strength_x8(noise, in_g)
+            let rnd_r: simd<f32, 8> = std.simd.f32x8.load_slice(d0, idx) * c022
+            let rnd_g: simd<f32, 8> = std.simd.f32x8.load_slice(d1, idx) * c022
+            let rnd_c: simd<f32, 8> = std.simd.f32x8.load_slice(d2, idx) * c022
+            let red: simd<f32, 8> = sr * std.simd.f32x8.fma(rnd_r, c00078, rnd_c * c0992)
+            let green: simd<f32, 8> = sg * std.simd.f32x8.fma(rnd_g, c00078, rnd_c * c0992)
+            let rg: simd<f32, 8> = red + green
+            std.simd.f32x8.store_slice(vx + std.simd.f32x8.fma(rg, ytoxv, red - green), mut c0, idx)
+            std.simd.f32x8.store_slice(vy + rg, mut c1, idx)
+            std.simd.f32x8.store_slice(vb + rg * ytobv, mut c2, idx)
+            x += 8
+        }
+        for xx in x..width {
+            let idx: u64 = row_base + xx
+            let vx: f32 = c0[idx]
+            let vy: f32 = c1[idx]
+            let vb: f32 = c2[idx]
             let in_g: f32 = (vy - vx) * 0.5
             let in_r: f32 = (vy + vx) * 0.5
             let sr: f32 = noise_strength(noise, in_r)
             let sg: f32 = noise_strength(noise, in_g)
-
-            let rnd_r: f32 = rnd[0].data[idx] * 0.22
-            let rnd_g: f32 = rnd[1].data[idx] * 0.22
-            let rnd_c: f32 = rnd[2].data[idx] * 0.22
-
-            let red: f32 = sr * rnd_r.fma(0.0078125, rnd_c * 0.9921875)
-            let green: f32 = sg * rnd_g.fma(0.0078125, rnd_c * 0.9921875)
+            let rnd_r: f32 = d0[idx] * 0.22
+            let rnd_g: f32 = d1[idx] * 0.22
+            let rnd_c: f32 = d2[idx] * 0.22
+            let red: f32 = sr * fma32(rnd_r, 0.0078125, rnd_c * 0.9921875)
+            let green: f32 = sg * fma32(rnd_g, 0.0078125, rnd_c * 0.9921875)
             let rg: f32 = red + green
-
-            color[0].data[idx] = vx + rg.fma(ytox, red - green)
-            color[1].data[idx] = vy + rg
-            color[2].data[idx] = vb + rg * ytob
+            c0[idx] = vx + fma32(rg, ytox, red - green)
+            c1[idx] = vy + rg
+            c2[idx] = vb + rg * ytob
         }
     }
+    color[0].data = p0
+    color[1].data = p1
+    color[2].data = p2
 }
 
 /// Adds convolved noise to channels 0..3 for every group of the frame
@@ -218,7 +351,7 @@ pub fn add_noise_frame(
     frame_counters_1: u32,
     noise: Noise,
     color_correlation: ColorCorrelationParams,
-) -> () fails { Error } {
+) -> () needs { std.tasks.Tasks } fails { Error } {
     if noise_lut_is_zero(noise) { return }
     if channels.len() < 3 { fail Error.InvalidChannelCount }
     if upsampled_width == 0 || upsampled_height == 0 { return }
@@ -283,12 +416,64 @@ pub fn add_noise_frame(
     }
 
     let raw_view: [u16] = raw_all.view_of()
-    let rnd: Vec<ImageF32> = Vec.with_capacity(3)
-    for c in 0..3u64 {
+    let channel_ids: Vec<u64> = [0u64, 1u64, 2u64]
+    let rnd: Vec<ImageF32> = std.tasks.par_map_dynamic<u64, ImageF32>(channel_ids.view_of(), 1u64, |c: u64| -> ImageF32 {
         let raw_c: [u16] = raw_view[c * frame_size..(c + 1) * frame_size]
-        let out: Vec<f32> = convolve_noise(raw_c, upsampled_width, upsampled_height)
-        rnd.push(ImageF32 { width: upsampled_width, height: upsampled_height, data: out })
-    }
+        let out: Vec<f32> = convolve_noise_parallel(raw_c, upsampled_width, upsampled_height)
+        ImageF32 { width: upsampled_width, height: upsampled_height, data: out }
+    })
 
     add_noise_rows(mut channels, rnd, noise, color_correlation)
+}
+
+test "convolve noise matches naive 5x5" {
+    verify.property(name: "convolve_noise_matches_naive", seed: 0x4e4f_4953u64, trials: 16u64) { mut t =>
+        let width: u64 = t.uint_span(1u64, 40u64)
+        let height: u64 = t.uint_span(1u64, 12u64)
+        let raw: Vec<u16> = Vec.with_capacity(width * height)
+        for _ in 0..width * height {
+            raw.push((t.draw<u32>() % 65536).to_u16())
+        }
+        let out: Vec<f32> = convolve_noise(raw.view_of(), width, height)
+        let c_sum: f32 = 0.16 / 65536.0
+        let c_center: f32 = -4.0 / 65536.0
+        for y in 0..height {
+            for x in 0..width {
+                let sum: u64 = 0
+                for dy in 0..5u64 {
+                    let yy: u64 = mirror_index(y.to_i64() + dy.to_i64() - 2, height)
+                    for dx in 0..5u64 {
+                        let xx: u64 = mirror_index(x.to_i64() + dx.to_i64() - 2, width)
+                        sum += raw[yy * width + xx].to_u64()
+                    }
+                }
+                let center: u64 = raw[y * width + x].to_u64()
+                let want: f32 = fma32(sum.to_f32(), c_sum,  center.to_f32() * c_center)
+                if out[y * width + x].to_bits() != want.to_bits() { return false }
+            }
+        }
+        true
+    }
+}
+
+test "noise strength vector matches scalar" {
+    verify.property(name: "noise_strength_x8_matches_scalar", seed: 0x4e4f_4954u64, trials: 32u64) { mut t =>
+        let lut: [f32; 8] = [0.0; 8]
+        for i in 0..8 {
+            lut[i] = (t.draw<u32>() % 1025).to_f32() / 1024.0
+        }
+        let noise: Noise = Noise { lut: lut }
+        let vals: [f32; 8] = [0.0; 8]
+        for i in 0..8 {
+            let r: i32 = (t.draw<u32>() % 4001).to_i32() - 1000
+            vals[i] = r.to_f32() / 500.0
+        }
+        let vec_out: simd<f32, 8> = noise_strength_x8(noise, std.simd.f32x8.from_array(vals))
+        let arr: [f32; 8] = std.simd.f32x8.to_array(vec_out)
+        for i in 0..8 {
+            let want: f32 = noise_strength(noise, vals[i])
+            if arr[i].to_bits() != want.to_bits() { return false }
+        }
+        true
+    }
 }

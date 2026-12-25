@@ -46,7 +46,7 @@ priv fn be64(data: [u8], at: u64) -> u64 {
 pub fn parse_jxl_file(data: [u8]) -> File fails { Error } {
     if is_bare_codestream(data) {
         let cs: Vec<u8> = Vec.with_capacity(data.len())
-        for b in data { cs.push(b) }
+        cs.push_bytes(data)
         return File { is_container: false, codestream: cs, jbrd: Vec.new(), exif: Vec.new(), xmp: Vec.new(), jumbf: Vec.new(), level: 0 }
     }
     if !is_container(data) { fail Error.InvalidSignature }
@@ -80,24 +80,24 @@ pub fn parse_jxl_file(data: [u8]) -> File fails { Error } {
         if payload_start + payload_len > data.len() { fail Error.InvalidBox }
 
         if box_type_is(ty, "jxlc") {
-            for i in payload_start..(payload_start + payload_len) { codestream.push(data[i]) }
+            codestream.push_bytes(data[payload_start..payload_start + payload_len])
             saw_codestream = true
         } else if box_type_is(ty, "jxlp") {
             if payload_len < 4 { fail Error.InvalidBox }
             let idx_raw: u32 = be32(data, payload_start)
             let idx: u32 = idx_raw & 0x7fff_ffff
             let payload: Vec<u8> = Vec.with_capacity(payload_len - 4)
-            for i in (payload_start + 4)..(payload_start + payload_len) { payload.push(data[i]) }
+            payload.push_bytes(data[payload_start + 4..payload_start + payload_len])
             jxlp_boxes.push((idx, move payload))
             if (idx_raw & 0x8000_0000) != 0 { saw_codestream = true }
         } else if box_type_is(ty, "jbrd") {
-            for i in payload_start..(payload_start + payload_len) { jbrd.push(data[i]) }
+            jbrd.push_bytes(data[payload_start..payload_start + payload_len])
         } else if box_type_is(ty, "Exif") {
-            for i in payload_start..(payload_start + payload_len) { exif.push(data[i]) }
+            exif.push_bytes(data[payload_start..payload_start + payload_len])
         } else if box_type_is(ty, "xml ") {
-            for i in payload_start..(payload_start + payload_len) { xmp.push(data[i]) }
+            xmp.push_bytes(data[payload_start..payload_start + payload_len])
         } else if box_type_is(ty, "jumb") {
-            for i in payload_start..(payload_start + payload_len) { jumbf.push(data[i]) }
+            jumbf.push_bytes(data[payload_start..payload_start + payload_len])
         } else if box_type_is(ty, "jxll") {
             if payload_len == 1 { level = data[payload_start].to_u32() }
         }
@@ -106,7 +106,7 @@ pub fn parse_jxl_file(data: [u8]) -> File fails { Error } {
     // jxlp boxes may arrive out of order; concatenate them by index.
     jxlp_boxes.sort_by { a, b => a.0.cmp(b.0) }
     for (_, payload) in jxlp_boxes {
-        for b in payload { codestream.push(b) }
+        codestream.push_bytes(payload.view_of())
     }
     if !saw_codestream && codestream.len() == 0 { fail Error.InvalidBox }
     File { is_container: true, codestream, jbrd, exif, xmp, jumbf, level }
