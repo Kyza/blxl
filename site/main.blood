@@ -2,17 +2,13 @@ namespace site
 
 // Showcase site generator for blxl.
 //
-// `blood run site.main [-- --out DIR] [--wasm FILE] [--codec FILE]` writes the static site:
-//   index.html, site.js, codec-worker.js, abi.js, trap.js, host.js, window.js, render.js,
-//   editor.js, ui.wgsl, surface.wasm, codec.wasm, .nojekyll, samples/*
+// `blood run site.main [-- --out DIR] [--codec FILE]` writes the static site:
+//   index.html, style.css, site.js, codec-worker.js,
+//   vendor/van-1.5.2.js, vendor/LICENSE, codec.wasm, .nojekyll, samples/*
 //
-// The page itself is a Blood native UI (`site/ui/app.blood`, package `site.ui`) compiled to
-// wasm32 with the `ui.web` browser host. The JPEG XL codec runs in a Web Worker
-// (`codec-worker.js`) over a separate `codec.wasm` built from `jxl_wasm`. The generator finds
-// the fetched `ui.web` and `ui` packages in `.blood/pkgs`, copies their browser host files and
-// shaders, and applies small patches so `site.js` can reach the wasm instance opened by the host.
-
-const UI_WEB_FILES: [str; 6] = ["abi.js", "trap.js", "host.js", "window.js", "render.js", "editor.js"]
+// The page is plain HTML/CSS/JS driven by the vendored VanJS 1.5.2 library. The JPEG XL
+// codec runs in a Web Worker (`codec-worker.js`) over a separate `codec.wasm` built from
+// `jxl_wasm`.
 
 const SAMPLE_NAMES: [str; 4] = [
     "gradient_lossless.jxl",
@@ -27,121 +23,7 @@ const SAMPLE_SOURCES: [str; 4] = [
     "testdata/jxl-rs/has_permutation.jxl",
 ]
 
-const WINDOW_FROM: str = r##"  return {
-    get dead() { return dead },"##
-const WINDOW_TO: str = r##"  return {
-    handle,
-    exports: e,
-    get dead() { return dead },"##
-
-const HOST_OPEN_FROM: str = r##"    ui = await openWindow(bytes, posFinite(surface.clientWidth), height, matchMedia('(prefers-reduced-motion: reduce)').matches)"##
-const HOST_OPEN_TO: str = r##"    ui = await openWindow(bytes, posFinite(surface.clientWidth), height, matchMedia('(prefers-reduced-motion: reduce)').matches)
-    // no-arg send() requests a fresh repaint at the current size after an external model change.
-    globalThis.__bloodHost = {
-      ui,
-      send: (...args) => args.length > 0 ? send(...args) : send(ev.resize, 0, Math.round(width * 16), Math.round(height * 16)),
-    }"##
-
-const HOST_FRAME_FROM: str = r##"      paint(frame)
-      sync(frame, type === ev.down)"##
-const HOST_FRAME_TO: str = r##"      paint(frame)
-      sync(frame, type === ev.down)
-      globalThis.__bloodOnFrame?.(frame)"##
-
-// render.js patches: prefer the integrated GPU (which Chromium's compositor usually shares,
-// avoiding Dawn's multi-GPU OPAQUE_FD import size mismatch), and fall back to the existing
-// Canvas 2D renderer when a WebGPU canvas fails after init (device.lost / uncapturederror /
-// a throwing frame).
-const RENDER_ADAPTER_FROM: str = r##"      const adapter = await navigator.gpu.requestAdapter()"##
-const RENDER_ADAPTER_TO: str = r##"      // Prefer the integrated GPU: Chromium's compositor usually shares it, avoiding Dawn's
-      // multi-GPU OPAQUE_FD import size mismatch on hybrid systems.
-      const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'low-power' }) ?? await navigator.gpu.requestAdapter()"##
-
-const RENDER_FALLBACK_FROM: str = r##"      device.lost?.then?.(() => {
-        if (!destroyed) fail(Error('Graphics device lost. Reload to reconnect.'))
-      })
-      let overlayDirty = false
-      const draw = (frame, w, h, scale, targets = null) => {
-        if (destroyed) return false"##
-const RENDER_FALLBACK_TO: str = r##"      let fallback = null
-      const switchTo2d = (err) => {
-        if (fallback) return fallback
-        if (destroyed) return null
-        destroyed = true
-        try { overlayGpu?.unconfigure?.() } catch {}
-        try { gpu.unconfigure?.() } catch {}
-        try { passApi.destroy?.() } catch {}
-        try { device?.destroy?.() } catch {}
-        device = null
-        console.warn('Using Canvas 2D:', err?.message ?? String(err))
-        fallback = renderer2d(back, overlay)
-        return fallback
-      }
-      device.addEventListener?.('uncapturederror', (event) => {
-        switchTo2d(event.error ?? Error('WebGPU error'))
-      })
-      device.lost?.then?.((info) => {
-        if (!destroyed) switchTo2d(Error(info?.message || 'Graphics device lost. Reload to reconnect.'))
-      })
-      let overlayDirty = false
-      const drawGpu = (frame, w, h, scale, targets = null) => {
-        if (destroyed) return false"##
-
-const RENDER_RETURN_FROM: str = r##"      const destroy = () => {
-        if (destroyed) return
-        destroyed = true
-        try { overlayGpu?.unconfigure?.() } catch {}
-        try { gpu.unconfigure?.() } catch {}
-        try { passApi.destroy?.() } catch {}
-        try { device?.destroy?.() } catch {}
-        device = null
-      }
-      return ['WebGPU', draw, destroy]
-    } catch (err) {
-      destroyed = true
-      try { device?.destroy?.() } catch {}
-      console.warn('Using Canvas 2D:', err.message)
-    }
-  }
-  const canvas = back.cloneNode()"##
-const RENDER_RETURN_TO: str = r##"      const destroy = () => {
-        if (fallback) {
-          try { fallback[2]?.() } catch {}
-          return
-        }
-        if (destroyed) return
-        destroyed = true
-        try { overlayGpu?.unconfigure?.() } catch {}
-        try { gpu.unconfigure?.() } catch {}
-        try { passApi.destroy?.() } catch {}
-        try { device?.destroy?.() } catch {}
-        device = null
-      }
-      const draw = (frame, w, h, scale, targets = null) => {
-        if (fallback) return fallback[1](frame, w, h, scale, targets)
-        if (destroyed) return false
-        try {
-          return drawGpu(frame, w, h, scale, targets)
-        } catch (err) {
-          const next = switchTo2d(err)
-          return next ? next[1](frame, w, h, scale, targets) : false
-        }
-      }
-      return ['WebGPU', draw, destroy]
-    } catch (err) {
-      destroyed = true
-      try { device?.destroy?.() } catch {}
-      console.warn('Using Canvas 2D:', err.message)
-    }
-  }
-  return renderer2d(back, overlay)
-}
-
-function renderer2d(back, overlay) {
-  const canvas = back.cloneNode()"##
-
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
-    let wasm_path: str = "bin/surface.wasm"
     let codec_path: str = "bin/codec.wasm"
     let out_dir: str = "site/dist"
     let args: Vec<str> = std.os.args()
@@ -149,9 +31,6 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     while i < args.len() {
         if args[i] == "--out" && i + 1 < args.len() {
             out_dir = args[i + 1]
-            i += 2
-        } else if args[i] == "--wasm" && i + 1 < args.len() {
-            wasm_path = args[i + 1]
             i += 2
         } else if args[i] == "--codec" && i + 1 < args.len() {
             codec_path = args[i + 1]
@@ -161,22 +40,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
     }
 
-    let ui_web_dir: str = match find_pkg_dir("ui.web") {
-        .Some(dir) => dir
-        .None => {
-            std.sys.Stdio.eprintln("error: cannot find the fetched ui.web package under .blood/pkgs (run `blood pkg lock` first)")
-            return 1
-        }
-    }
-    let ui_dir: str = match find_pkg_dir("ui") {
-        .Some(dir) => dir
-        .None => {
-            std.sys.Stdio.eprintln("error: cannot find the fetched ui package under .blood/pkgs (run `blood pkg lock` first)")
-            return 1
-        }
-    }
-
     let index_html: str = match read_text("site/index.html") {
+        .Some(text) => text
+        .None => { return 1 }
+    }
+    let style_css: str = match read_text("site/style.css") {
         .Some(text) => text
         .None => { return 1 }
     }
@@ -188,173 +56,97 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         .Some(text) => text
         .None => { return 1 }
     }
-    let host_js: str = match read_text(std.path.join(ui_web_dir, "js/host.js")) {
+    let van_js: str = match read_text("site/vendor/van-1.5.2.js") {
         .Some(text) => text
         .None => { return 1 }
     }
-    let window_js: str = match read_text(std.path.join(ui_web_dir, "js/window.js")) {
-        .Some(text) => text
-        .None => { return 1 }
-    }
-    let render_js: str = match read_text(std.path.join(ui_web_dir, "js/render.js")) {
-        .Some(text) => text
-        .None => { return 1 }
-    }
-    let shader: str = match read_text(std.path.join(ui_dir, "linux/shaders.wgsl.inc")) {
+    let van_license: str = match read_text("site/vendor/LICENSE") {
         .Some(text) => text
         .None => { return 1 }
     }
 
-    let patched_window: str = match patch_once(window_js, WINDOW_FROM, WINDOW_TO) {
-        .Some(text) => text
-        .None => {
-            std.sys.Stdio.eprintln("error: window.js does not contain the expected openWindow return block")
+    let out_exists: bool = try { std.sys.Fs.exists(out_dir)? } catch { std.sys.IoError { .. } => {
+        eprint_line("error: cannot inspect ${out_dir}")
+        return 1
+    } }
+    if out_exists {
+        try { std.sys.Fs.remove_tree(out_dir)? } catch { std.sys.IoError { kind, .. } => {
+            eprint_line("error: cannot clear ${out_dir}: ${std.sys.IoKind.message(kind)}")
             return 1
-        }
+        } }
     }
-    let patched_host: str = match patch_once(host_js, HOST_OPEN_FROM, HOST_OPEN_TO) {
-        .Some(text) => text
-        .None => {
-            std.sys.Stdio.eprintln("error: host.js does not contain the expected openWindow call")
-            return 1
-        }
-    }
-    let patched_host: str = match patch_once(patched_host, HOST_FRAME_FROM, HOST_FRAME_TO) {
-        .Some(text) => text
-        .None => {
-            std.sys.Stdio.eprintln("error: host.js does not contain the expected paint(frame) call")
-            return 1
-        }
-    }
-    let patched_render: str = match patch_once(render_js, RENDER_ADAPTER_FROM, RENDER_ADAPTER_TO) {
-        .Some(text) => text
-        .None => {
-            std.sys.Stdio.eprintln("error: render.js does not contain the expected requestAdapter call")
-            return 1
-        }
-    }
-    let patched_render: str = match patch_once(patched_render, RENDER_FALLBACK_FROM, RENDER_FALLBACK_TO) {
-        .Some(text) => text
-        .None => {
-            std.sys.Stdio.eprintln("error: render.js does not contain the expected device.lost handler")
-            return 1
-        }
-    }
-    let patched_render: str = match patch_once(patched_render, RENDER_RETURN_FROM, RENDER_RETURN_TO) {
-        .Some(text) => text
-        .None => {
-            std.sys.Stdio.eprintln("error: render.js does not contain the expected WebGPU return block")
-            return 1
-        }
-    }
-
-    try { std.sys.Fs.make_dir_all(out_dir)? } catch { e => {
-        std.sys.Stdio.eprintln("error: cannot create ${out_dir}")
+    try { std.sys.Fs.make_dir_all(out_dir)? } catch { std.sys.IoError { kind, .. } => {
+        eprint_line("error: cannot create ${out_dir}: ${std.sys.IoKind.message(kind)}")
+        return 1
+    } }
+    let vendor_dir: str = std.path.join(out_dir, "vendor")
+    try { std.sys.Fs.make_dir_all(vendor_dir)? } catch { std.sys.IoError { kind, .. } => {
+        eprint_line("error: cannot create ${vendor_dir}: ${std.sys.IoKind.message(kind)}")
         return 1
     } }
 
     if !write_text(out_dir, "index.html", index_html) { return 1 }
+    if !write_text(out_dir, "style.css", style_css) { return 1 }
     if !write_text(out_dir, "site.js", site_js) { return 1 }
     if !write_text(out_dir, "codec-worker.js", worker_js) { return 1 }
-    if !write_text(out_dir, "ui.wgsl", shader) { return 1 }
+    if !write_text(vendor_dir, "van-1.5.2.js", van_js) { return 1 }
+    if !write_text(vendor_dir, "LICENSE", van_license) { return 1 }
     // .nojekyll so GitHub Pages serves the files as-is.
     if !write_text(out_dir, ".nojekyll", "") { return 1 }
 
-    for name in UI_WEB_FILES {
-        if name == "host.js" {
-            if !write_text(out_dir, "host.js", patched_host) { return 1 }
-        } else if name == "window.js" {
-            if !write_text(out_dir, "window.js", patched_window) { return 1 }
-        } else if name == "render.js" {
-            if !write_text(out_dir, "render.js", patched_render) { return 1 }
-        } else {
-            let text: str = match read_text(std.path.join(std.path.join(ui_web_dir, "js"), name)) {
-                .Some(text) => text
-                .None => { return 1 }
-            }
-            if !write_text(out_dir, name, text) { return 1 }
-        }
-    }
-
     let samples_dir: str = std.path.join(out_dir, "samples")
-    try { std.sys.Fs.make_dir_all(samples_dir)? } catch { e => {
-        std.sys.Stdio.eprintln("error: cannot create ${samples_dir}")
+    try { std.sys.Fs.make_dir_all(samples_dir)? } catch { std.sys.IoError { kind, .. } => {
+        eprint_line("error: cannot create ${samples_dir}: ${std.sys.IoKind.message(kind)}")
         return 1
     } }
     for i in 0..SAMPLE_NAMES.len() {
         let src: str = SAMPLE_SOURCES[i]
         let dst: str = std.path.join(samples_dir, SAMPLE_NAMES[i])
-        let data: Vec<u8> = try { std.sys.Fs.read(src)? } catch { e => {
-            std.sys.Stdio.eprintln("error: cannot read sample ${src}")
+        let data: Vec<u8> = try { std.sys.Fs.read(src)? } catch { std.sys.IoError { kind, .. } => {
+            eprint_line("error: cannot read sample ${src}: ${std.sys.IoKind.message(kind)}")
             return 1
         } }
-        try { std.sys.Fs.write(dst, data)? } catch { e => {
-            std.sys.Stdio.eprintln("error: cannot write ${dst}")
+        try { std.sys.Fs.write(dst, data)? } catch { std.sys.IoError { kind, .. } => {
+            eprint_line("error: cannot write ${dst}: ${std.sys.IoKind.message(kind)}")
             return 1
         } }
     }
 
-    let wasm: Vec<u8> = try { std.sys.Fs.read(wasm_path)? } catch { e => {
-        std.sys.Stdio.eprintln("error: cannot read ${wasm_path} (build it first: blood build site.ui --target wasm32-unknown-unknown --emit cdylib -o ${wasm_path})")
-        return 1
-    } }
-    let wasm_out: str = std.path.join(out_dir, "surface.wasm")
-    try { std.sys.Fs.write(wasm_out, wasm)? } catch { e => {
-        std.sys.Stdio.eprintln("error: cannot write ${wasm_out}")
-        return 1
-    } }
-    let codec: Vec<u8> = try { std.sys.Fs.read(codec_path)? } catch { e => {
-        std.sys.Stdio.eprintln("error: cannot read ${codec_path} (build it first: blood build jxl_wasm.root --target wasm32-unknown-unknown --emit cdylib -o ${codec_path})")
+    let codec: Vec<u8> = try { std.sys.Fs.read(codec_path)? } catch { std.sys.IoError { kind, .. } => {
+        eprint_line("error: cannot read ${codec_path}: ${std.sys.IoKind.message(kind)} (build it first: blood build jxl_wasm.root --target wasm32-unknown-unknown --emit cdylib -o ${codec_path})")
         return 1
     } }
     let codec_out: str = std.path.join(out_dir, "codec.wasm")
-    try { std.sys.Fs.write(codec_out, codec)? } catch { e => {
-        std.sys.Stdio.eprintln("error: cannot write ${codec_out}")
+    try { std.sys.Fs.write(codec_out, codec)? } catch { std.sys.IoError { kind, .. } => {
+        eprint_line("error: cannot write ${codec_out}: ${std.sys.IoKind.message(kind)}")
         return 1
     } }
-    std.sys.Stdio.eprintln("wrote site to ${out_dir} (wasm ${wasm_out}, codec ${codec_out})")
+    eprint_line("wrote site to ${out_dir} (codec ${codec_out})")
     0
 }
 
 priv fn read_text(path: str) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
-    try { .Some(std.sys.Fs.read_text(path)?) } catch { e => {
-        std.sys.Stdio.eprintln("error: cannot read ${path}")
-        .None
-    } }
-}
-
-priv fn find_pkg_dir(want: str) -> Option<str> needs { std.sys.Fs } {
-    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(".blood/pkgs")? } catch { std.sys.IoError { .. } => {
-        return .None
-    } }
-    let target: str = "name: \"${want}\""
-    for entry in entries {
-        let dir: str = std.path.join(".blood/pkgs", entry.name)
-        let manifest: str = std.path.join(dir, "package.blood")
-        let text: str = try { std.sys.Fs.read_text(manifest)? } catch {
-            std.sys.IoError { .. } => { continue }
-            std.Malformed { .. } => { continue }
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind, .. } => {
+            eprint_line("error: cannot read ${path}: ${std.sys.IoKind.message(kind)}")
+            .None
         }
-        for line in text.lines() {
-            let trimmed: str = line.trim()
-            if trimmed.starts_with("name:") {
-                if trimmed == target { return .Some(dir) }
-                break
-            }
+        std.Malformed { .. } => {
+            eprint_line("error: cannot read ${path}: invalid UTF-8")
+            .None
         }
     }
-    .None
 }
 
-priv fn patch_once(text: str, from: str, to: str) -> Option<str> {
-    if std.text.count(text, from) != 1u64 { return .None }
-    .Some(std.text.replace(text, from, to))
+priv fn eprint_line(msg: str) needs { std.sys.Stdio } {
+    // A failed error message must not change the generator's exit code.
+    std.sys.Stdio.write_err_bytes_no_sigpipe(std.bytes.of_str("${msg}\n")) ?? ()
 }
 
 priv fn write_text(dir: str, name: str, text: str) -> bool needs { std.sys.Stdio, std.sys.Fs } {
     let path: str = std.path.join(dir, name)
-    try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch { e => {
-        std.sys.Stdio.eprintln("error: cannot write ${path}")
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch { std.sys.IoError { kind, .. } => {
+        eprint_line("error: cannot write ${path}: ${std.sys.IoKind.message(kind)}")
         return false
     } }
     true
