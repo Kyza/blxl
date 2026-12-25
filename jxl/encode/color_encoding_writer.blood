@@ -1,0 +1,279 @@
+namespace jxl
+
+// Serializes a ColorEncoding into the bitstream (ISO/IEC 18181-1 E.2), the exact inverse of
+// `read_color_encoding` in jxl/headers/color_encoding.blood (jxl-rs
+// jxl/src/headers/color_encoding.rs, BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+/// Default sRGB (or gray) color encoding with an explicit rendering intent.
+pub fn srgb_color_encoding_with_intent(is_gray: bool, ri: RenderingIntent) -> ColorEncoding {
+    ColorEncoding {
+        want_icc: false,
+        color_space: if is_gray { ColorSpace.Gray } else { ColorSpace.RGB },
+        white_point: WhitePoint.D65,
+        white: CustomXY.default(),
+        primaries: Primaries.SRGB,
+        custom_primaries: [CustomXY.default(), CustomXY.default(), CustomXY.default()],
+        tf: CustomTransferFunction { have_gamma: false, gamma: 3333333, transfer_function: TransferFunction.SRGB },
+        rendering_intent: ri,
+    }
+}
+
+/// Default sRGB (or gray) color encoding: D65 white, sRGB primaries and transfer function,
+/// relative rendering intent (libjxl `ColorEncoding::SRGB(is_gray)`).
+pub fn srgb_color_encoding(is_gray: bool) -> ColorEncoding {
+    srgb_color_encoding_with_intent(is_gray, RenderingIntent.Relative)
+}
+
+priv fn color_space_value(cs: ColorSpace) -> u32 {
+    match cs {
+        .RGB => 0,
+        .Gray => 1,
+        .XYB => 2,
+        .Unknown => 3,
+    }
+}
+
+priv fn white_point_value(wp: WhitePoint) -> u32 {
+    match wp {
+        .D65 => 1,
+        .Custom => 2,
+        .E => 10,
+        .DCI => 11,
+    }
+}
+
+priv fn primaries_value(p: Primaries) -> u32 {
+    match p {
+        .SRGB => 1,
+        .Custom => 2,
+        .BT2100 => 9,
+        .P3 => 11,
+    }
+}
+
+priv fn transfer_function_value(tf: TransferFunction) -> u32 {
+    match tf {
+        .BT709 => 1,
+        .Unknown => 2,
+        .Linear => 8,
+        .SRGB => 13,
+        .PQ => 16,
+        .DCI => 17,
+        .HLG => 18,
+    }
+}
+
+priv fn rendering_intent_value(ri: RenderingIntent) -> u32 {
+    match ri {
+        .Perceptual => 0,
+        .Relative => 1,
+        .Saturation => 2,
+        .Absolute => 3,
+    }
+}
+
+/// Writes an enum-coded u32: `U32(0, 1, Bits(4) + 2, Bits(6) + 18)`
+/// (`read_enum_value` in jxl/headers/fields.blood).
+pub fn write_enum_value(mut w: BitWriter, value: u32) {
+    if value == 0 {
+        w.write(0, 2)
+    } else if value == 1 {
+        w.write(1, 2)
+    } else if value < 18 {
+        w.write(2, 2)
+        w.write((value - 2).to_u64(), 4)
+    } else {
+        w.write(3, 2)
+        w.write((value - 18).to_u64(), 6)
+    }
+}
+
+priv fn pack_signed_custom(value: i32) -> u32 {
+    if value >= 0 {
+        (value.to_i64() * 2).to_u32()
+    } else {
+        (-value.to_i64() * 2 - 1).to_u32()
+    }
+}
+
+/// Writes a `CustomXY`: `U32(Bits(19), BitsOffset(19, 524288), BitsOffset(20, 1048576),
+/// BitsOffset(21, 2097152))` of the zig-zag packed coordinate.
+priv fn write_custom_xy(mut w: BitWriter, c: CustomXY) {
+    let values: [u32; 2] = [pack_signed_custom(c.x), pack_signed_custom(c.y)]
+    for value in values {
+        if value < 524288 {
+            w.write(0, 2)
+            w.write(value.to_u64(), 19)
+        } else if value < 1048576 {
+            w.write(1, 2)
+            w.write((value - 524288).to_u64(), 19)
+        } else if value < 2097152 {
+            w.write(2, 2)
+            w.write((value - 1048576).to_u64(), 20)
+        } else {
+            w.write(3, 2)
+            w.write((value - 2097152).to_u64(), 21)
+        }
+    }
+}
+
+/// Writes a ColorEncoding (inverse of `read_color_encoding`).
+pub fn write_color_encoding(mut w: BitWriter, enc: ColorEncoding) {
+    w.write(0, 1) // all_default = 0
+    w.write(if enc.want_icc { 1 } else { 0 }, 1)
+    write_enum_value(mut w, color_space_value(enc.color_space))
+    if !enc.want_icc && !(enc.color_space is .XYB) {
+        write_enum_value(mut w, white_point_value(enc.white_point))
+        if enc.white_point is .Custom {
+            write_custom_xy(mut w, enc.white)
+        }
+    }
+    if !enc.want_icc && !(enc.color_space is .XYB) && !(enc.color_space is .Gray) {
+        write_enum_value(mut w, primaries_value(enc.primaries))
+        if enc.primaries is .Custom {
+            write_custom_xy(mut w, enc.custom_primaries[0])
+            write_custom_xy(mut w, enc.custom_primaries[1])
+            write_custom_xy(mut w, enc.custom_primaries[2])
+        }
+    }
+    if !enc.want_icc {
+        if enc.tf.have_gamma {
+            w.write(1, 1)
+            w.write(enc.tf.gamma.to_u64(), 24)
+        } else {
+            w.write(0, 1)
+            write_enum_value(mut w, transfer_function_value(enc.tf.transfer_function))
+        }
+        write_enum_value(mut w, rendering_intent_value(enc.rendering_intent))
+    }
+}
+
+priv fn parse_double_token(s: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn parse_custom_xy_token(s: str) -> Option<CustomXY> {
+    let parts: Vec<str> = s.split(";")
+    if parts.len() != 2 { return .None }
+    let x: f64 = match parse_double_token(parts[0]) { .Some(v) => v, .None => return .None }
+    let y: f64 = match parse_double_token(parts[1]) { .Some(v) => v, .None => return .None }
+    .Some(CustomXY { x: (x * 1000000.0).round().to_i32(), y: (y * 1000000.0).round().to_i32() })
+}
+
+priv fn parse_primaries_token(s: str) -> Option<[CustomXY; 3]> {
+    let parts: Vec<str> = s.split(";")
+    if parts.len() != 6 { return .None }
+    let out: [CustomXY; 3] = [CustomXY.default(), CustomXY.default(), CustomXY.default()]
+    for i in 0..3 {
+        let x: f64 = match parse_double_token(parts[i * 2]) { .Some(v) => v, .None => return .None }
+        let y: f64 = match parse_double_token(parts[i * 2 + 1]) { .Some(v) => v, .None => return .None }
+        out[i] = CustomXY { x: (x * 1000000.0).round().to_i32(), y: (y * 1000000.0).round().to_i32() }
+    }
+    .Some(out)
+}
+
+/// Parses a libjxl color description (`lib/extras/dec/color_description.cc` `ParseDescription`):
+/// shorthands `sRGB`, `DisplayP3`, `Adobe98`, `ProPhoto`, `Rec2100PQ`, `Rec2100HLG`, or
+/// `COLORSPACE_WHITEPOINT_PRIMARIES_RENDERINGINTENT_TRANSFERFUNCTION`.
+pub fn parse_color_space_description(description: str) -> Option<ColorEncoding> {
+    let desc: str = description
+    if desc == "sRGB" { desc = "RGB_D65_SRG_Rel_SRG" }
+    else if desc == "DisplayP3" { desc = "RGB_D65_DCI_Rel_SRG" }
+    else if desc == "Adobe98" { desc = "RGB_D65_Ado_Rel_Ado" }
+    else if desc == "ProPhoto" { desc = "RGB_D50_Pro_Rel_Pro" }
+    else if desc == "Rec2100PQ" { desc = "RGB_D65_202_Rel_PeQ" }
+    else if desc == "Rec2100HLG" { desc = "RGB_D65_202_Rel_HLG" }
+    let parts: Vec<str> = desc.split("_")
+    if parts.len() != 5 { return .None }
+    let enc: ColorEncoding = ColorEncoding.default()
+    enc.want_icc = false
+    if parts[0] == "RGB" { enc.color_space = ColorSpace.RGB }
+    else if parts[0] == "Gra" { enc.color_space = ColorSpace.Gray }
+    else if parts[0] == "XYB" { enc.color_space = ColorSpace.XYB }
+    else if parts[0] == "CS?" { enc.color_space = ColorSpace.Unknown }
+    else { return .None }
+    // White point.
+    if enc.color_space is .XYB {
+        enc.white_point = WhitePoint.D65
+    } else if parts[1] == "D65" {
+        enc.white_point = WhitePoint.D65
+    } else if parts[1] == "EER" {
+        enc.white_point = WhitePoint.E
+    } else if parts[1] == "DCI" {
+        enc.white_point = WhitePoint.DCI
+    } else if parts[1] == "Cst" {
+        enc.white_point = WhitePoint.Custom
+        enc.white = CustomXY.default()
+    } else if parts[1] == "D50" {
+        enc.white_point = WhitePoint.Custom
+        enc.white = CustomXY { x: 345669, y: 358496 }
+    } else {
+        match parse_custom_xy_token(parts[1]) {
+            .Some(c) => { enc.white_point = WhitePoint.Custom; enc.white = c },
+            .None => return .None,
+        }
+    }
+    // Primaries (absent for gray and XYB).
+    if enc.color_space is .Gray || enc.color_space is .XYB {
+        enc.primaries = Primaries.SRGB
+    } else if parts[2] == "SRG" {
+        enc.primaries = Primaries.SRGB
+    } else if parts[2] == "202" {
+        enc.primaries = Primaries.BT2100
+    } else if parts[2] == "DCI" {
+        enc.primaries = Primaries.P3
+    } else if parts[2] == "Ado" {
+        enc.primaries = Primaries.Custom
+        let xy: [CustomXY; 3] = [
+            CustomXY { x: 640000, y: 330000 },
+            CustomXY { x: 210000, y: 710000 },
+            CustomXY { x: 150000, y: 60000 },
+        ]
+        enc.custom_primaries = xy
+    } else if parts[2] == "Pro" {
+        enc.primaries = Primaries.Custom
+        let xy: [CustomXY; 3] = [
+            CustomXY { x: 734699, y: 265301 },
+            CustomXY { x: 159597, y: 840403 },
+            CustomXY { x: 36598, y: 105 },
+        ]
+        enc.custom_primaries = xy
+    } else if parts[2] == "Cst" {
+        enc.primaries = Primaries.Custom
+    } else {
+        match parse_primaries_token(parts[2]) {
+            .Some(xy) => { enc.primaries = Primaries.Custom; enc.custom_primaries = xy },
+            .None => return .None,
+        }
+    }
+    // Rendering intent.
+    if parts[3] == "Per" { enc.rendering_intent = RenderingIntent.Perceptual }
+    else if parts[3] == "Rel" { enc.rendering_intent = RenderingIntent.Relative }
+    else if parts[3] == "Sat" { enc.rendering_intent = RenderingIntent.Saturation }
+    else if parts[3] == "Abs" { enc.rendering_intent = RenderingIntent.Absolute }
+    else { return .None }
+    // Transfer function.
+    if enc.color_space is .XYB {
+        enc.tf = CustomTransferFunction { have_gamma: true, gamma: 3333333, transfer_function: TransferFunction.SRGB }
+    } else {
+        let tft: str = parts[4]
+        if tft == "709" { enc.tf.have_gamma = false; enc.tf.transfer_function = TransferFunction.BT709 }
+        else if tft == "TF?" { enc.tf.have_gamma = false; enc.tf.transfer_function = TransferFunction.Unknown }
+        else if tft == "Lin" { enc.tf.have_gamma = false; enc.tf.transfer_function = TransferFunction.Linear }
+        else if tft == "SRG" { enc.tf.have_gamma = false; enc.tf.transfer_function = TransferFunction.SRGB }
+        else if tft == "PeQ" { enc.tf.have_gamma = false; enc.tf.transfer_function = TransferFunction.PQ }
+        else if tft == "DCI" { enc.tf.have_gamma = false; enc.tf.transfer_function = TransferFunction.DCI }
+        else if tft == "HLG" { enc.tf.have_gamma = false; enc.tf.transfer_function = TransferFunction.HLG }
+        else if tft == "Ado" { enc.tf.have_gamma = true; enc.tf.gamma = (256.0f64 / 563.0f64 * 10000000.0).round().to_u32() }
+        else if tft == "Pro" { enc.tf.have_gamma = true; enc.tf.gamma = (1.0f64 / 1.8f64 * 10000000.0).round().to_u32() }
+        else if tft.len() > 1 && tft.byte(0) == 'g' {
+            let g: f64 = match parse_double_token(tft[1..tft.len()]) { .Some(v) => v, .None => return .None }
+            if !(g > 0.0) { return .None }
+            enc.tf.have_gamma = true
+            enc.tf.gamma = (g * 10000000.0).round().to_u32()
+        } else {
+            return .None
+        }
+    }
+    .Some(enc)
+}

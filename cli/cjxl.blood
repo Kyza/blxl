@@ -1,8 +1,18 @@
 namespace blxl_cli
 
 // `cjxl` option parsing: option list, defaults and error messages follow libjxl
-// tools/cjxl_main.cc + tools/cmdline.cc (BSD-3-Clause, Copyright (c) the JPEG XL Project
-// Authors). Pure (no `std.sys` capabilities): callers print the returned error message.
+// tools/cjxl_main.cc + tools/cmdline.cc + tools/args.h (BSD-3-Clause, Copyright (c) the JPEG
+// XL Project Authors). Pure (no `std.sys` capabilities): callers print the returned error
+// message.
+
+/// One `-x key=value` hint as typed on the command line. `flag` is the argument spelling
+/// that produced it (`-x`, `--dec-hints` or `--dec-hints=...`) for libjxl's
+/// `Error parsing flag <flag>` line.
+pub struct DecHint {
+    pub key: str,
+    pub value: str,
+    pub flag: str,
+}
 
 pub struct CjxlOptions {
     pub file_in: str = ""
@@ -28,6 +38,52 @@ pub struct CjxlOptions {
     pub disable_output: bool = false
     pub already_downsampled: bool = false
     pub allow_expert_options: bool = false
+    pub strip_alpha: i64 = -1
+    pub group_order: i64 = -1
+    pub progressive: bool = false
+    pub progressive_ac: bool = false
+    pub qprogressive_ac: bool = false
+    pub compress_boxes: i64 = -1
+    pub brotli_effort: u64 = 9
+    pub photon_noise_iso: f64 = 0.0
+    pub intensity_target: f64 = 0.0
+    pub allow_jpeg_reconstruction: i64 = 1
+    pub codestream_level: i64 = -1
+    pub buffering: i64 = -1
+    pub faster_decoding: u64 = 0
+    pub premultiply: i64 = -1
+    pub keep_invisible: i64 = -1
+    pub center_x: i64 = -1
+    pub center_y: i64 = -1
+    pub progressive_dc: i64 = -1
+    pub resampling: i64 = -1
+    pub ec_resampling: i64 = -1
+    pub upsampling_mode: i64 = -1
+    pub epf: i64 = -1
+    pub gaborish: i64 = -1
+    pub override_bitdepth: u64 = 0
+    pub noise: i64 = -1
+    pub jpeg_reconstruction_cfl: i64 = -1
+    pub jpeg_reconstruction_lfs: i64 = -1
+    pub streaming_input: bool = false
+    pub streaming_output: bool = false
+    pub output_mode: i64 = -1
+    pub dots: i64 = -1
+    pub patches: i64 = -1
+    pub frame_indexing: str = ""
+    pub disable_perceptual_optimizations: bool = false
+    pub iterations: f64 = -1.0
+    pub modular_colorspace: i64 = -1
+    pub modular_group_size: i64 = -1
+    pub modular_predictor: i64 = -1
+    pub modular_nb_prev_channels: i64 = -1
+    pub modular_palette_colors: i64 = -1
+    pub modular_lossy_palette: bool = false
+    pub pre_compact: f64 = -1.0
+    pub post_compact: f64 = -1.0
+    pub responsive: i64 = -1
+    pub responsive_matched: bool = false
+    pub dec_hints: Vec<DecHint> = Vec.new()
 }
 
 pub fn CjxlOptions.default() -> CjxlOptions {
@@ -42,22 +98,102 @@ pub fn distance_from_quality(quality: f64) -> f64 {
     53.0 / 3000.0 * quality * quality - 23.0 / 20.0 * quality + 25.0
 }
 
-priv fn cjxl_flag_is_value(name: str) -> bool {
+priv fn cjxl_flag_error(message: str, arg: str) -> str {
+    "${message}\nError parsing flag ${arg}"
+}
+
+priv fn cjxl_float(arg: str, value: str) -> Result<f64, str> {
+    match parse_f64_opt(value) {
+        .Some(v) => .Ok(v),
+        .None => .Err(cjxl_flag_error("Unable to interpret as float: ${value}.", arg)),
+    }
+}
+
+priv fn cjxl_signed(arg: str, value: str) -> Result<i64, str> {
+    match parse_i64_opt(value) {
+        .Some(v) => .Ok(v),
+        .None => .Err(cjxl_flag_error("Unable to interpret as signed integer: ${value}.", arg)),
+    }
+}
+
+priv fn cjxl_unsigned(arg: str, value: str) -> Result<u64, str> {
+    match parse_u64_opt(value) {
+        .Some(v) => .Ok(v),
+        .None => .Err(cjxl_flag_error("Unable to interpret as unsigned integer: ${value}.", arg)),
+    }
+}
+
+/// libjxl `ParseOverride`: only the exact strings "0" and "1".
+priv fn cjxl_override(arg: str, value: str) -> Result<i64, str> {
+    if value == "1" { return .Ok(1) }
+    if value == "0" { return .Ok(0) }
+    .Err(cjxl_flag_error("Invalid flag, ${value} must be 0 or 1", arg))
+}
+
+/// Maps a libjxl short option name to its long name, or "" when unknown.
+priv fn cjxl_canonical_short(name: str) -> str {
+    if name == "d" { return "distance" }
+    if name == "q" { return "quality" }
+    if name == "e" { return "effort" }
+    if name == "a" { return "alpha_distance" }
+    if name == "p" { return "progressive" }
+    if name == "m" { return "modular" }
+    if name == "j" { return "lossless_jpeg" }
+    if name == "x" { return "dec-hints" }
+    if name == "V" { return "version" }
+    if name == "I" { return "iterations" }
+    if name == "C" { return "modular_colorspace" }
+    if name == "g" { return "modular_group_size" }
+    if name == "P" { return "modular_predictor" }
+    if name == "E" { return "modular_nb_prev_channels" }
+    if name == "X" { return "pre-compact" }
+    if name == "Y" { return "post-compact" }
+    if name == "R" { return "responsive" }
+    ""
+}
+
+/// True for options that take no value (flags).
+priv fn cjxl_is_bool_flag(name: str) -> bool {
+    name == "version" || name == "quiet" || name == "progressive" || name == "progressive_ac"
+        || name == "qprogressive_ac" || name == "streaming_input" || name == "streaming_output"
+        || name == "disable_output" || name == "allow_expert_options"
+        || name == "already_downsampled" || name == "modular_lossy_palette"
+        || name == "disable_perceptual_optimizations"
+}
+
+/// True for every option that takes a value (all long options not in `cjxl_is_bool_flag`).
+priv fn cjxl_takes_value(name: str) -> bool {
     name == "distance" || name == "quality" || name == "effort" || name == "alpha_distance"
         || name == "strip_alpha" || name == "group_order" || name == "container"
         || name == "compress_boxes" || name == "brotli_effort" || name == "modular"
         || name == "lossless_jpeg" || name == "num_threads" || name == "photon_noise_iso"
-        || name == "intensity_target" || name == "dec-hints" || name == "allow_jpeg_reconstruction"
-        || name == "codestream_level" || name == "buffering" || name == "faster_decoding"
-        || name == "premultiply" || name == "keep_invisible" || name == "center_x"
-        || name == "center_y" || name == "progressive_dc" || name == "resampling"
-        || name == "ec_resampling" || name == "upsampling_mode" || name == "epf"
-        || name == "gaborish" || name == "override_bitdepth" || name == "jpeg_reconstruction_lfs"
-        || name == "noise" || name == "jpeg_reconstruction_cfl" || name == "num_reps"
-        || name == "output_mode" || name == "dots" || name == "patches" || name == "frame_indexing"
+        || name == "intensity_target" || name == "dec-hints"
+        || name == "allow_jpeg_reconstruction" || name == "codestream_level"
+        || name == "buffering" || name == "faster_decoding" || name == "premultiply"
+        || name == "keep_invisible" || name == "center_x" || name == "center_y"
+        || name == "progressive_dc" || name == "resampling" || name == "ec_resampling"
+        || name == "upsampling_mode" || name == "epf" || name == "gaborish"
+        || name == "override_bitdepth" || name == "noise" || name == "jpeg_reconstruction_cfl"
+        || name == "jpeg_reconstruction_lfs" || name == "num_reps" || name == "output_mode"
+        || name == "dots" || name == "patches" || name == "frame_indexing"
+        || name == "iterations" || name == "modular_colorspace" || name == "modular_group_size"
+        || name == "modular_predictor" || name == "modular_nb_prev_channels"
+        || name == "modular_palette_colors" || name == "pre-compact" || name == "post-compact"
+        || name == "responsive"
 }
 
-/// Parses cjxl CLI arguments into `options`. Returns the error line the CLI prints on failure.
+/// Splits a `-x`/`--dec-hints` value at the first '='; `None` when it has no '='.
+pub fn parse_dec_hint_value(value: str) -> Option<(str, str)> {
+    for k in 0..value.len() {
+        if value.byte(k) == '=' {
+            return .Some((value[0..k].clone(), value[k + 1..value.len()].clone()))
+        }
+    }
+    .None
+}
+
+/// Parses cjxl CLI arguments into `options`. Returns the error lines the CLI prints on failure
+/// (before its `Use '<argv0>' -h for more information` line).
 // bandage-ignore-next-line high-complexity -- option parser mirrors libjxl cjxl_main.cc option list
 pub fn parse_cjxl_args(args: [str], mut options: CjxlOptions) -> Option<str> {
     let parse_options: bool = true
@@ -83,7 +219,7 @@ pub fn parse_cjxl_args(args: [str], mut options: CjxlOptions) -> Option<str> {
         let parse_this: bool = arg != "-"
         if parse_options && parse_this && arg.len() > 0 && arg.byte(0) == '-' {
             let is_long: bool = arg.len() >= 2 && arg.byte(1) == '-'
-            let name: str = ""
+            let raw_name: str = ""
             let value: str = ""
             let has_inline_value: bool = false
             if is_long {
@@ -92,89 +228,146 @@ pub fn parse_cjxl_args(args: [str], mut options: CjxlOptions) -> Option<str> {
                     if arg.byte(k) == '=' && eq < 0 { eq = k.to_i64() }
                 }
                 if eq >= 0 {
-                    name = arg[2..eq.to_u64()]
+                    raw_name = arg[2..eq.to_u64()]
                     value = arg[eq.to_u64() + 1..arg.len()]
                     has_inline_value = true
                 } else {
-                    name = arg[2..arg.len()]
+                    raw_name = arg[2..arg.len()]
                 }
             } else {
-                name = arg[1..arg.len()]
+                raw_name = arg[1..arg.len()]
             }
-            if name == "version" || name == "V" {
-                options.version = true
+            let name: str = if is_long { raw_name.clone() } else { cjxl_canonical_short(raw_name) }
+            if name == "" {
+                return .Some("Unknown argument: ${arg}")
+            }
+            if cjxl_is_bool_flag(name) {
+                if is_long && has_inline_value {
+                    return .Some(cjxl_flag_error("--${name} didn't expect any argument passed to it.", arg))
+                }
+                if name == "version" { options.version = true }
+                else if name == "quiet" { options.quiet = true }
+                else if name == "progressive" { options.progressive = true }
+                else if name == "progressive_ac" { options.progressive_ac = true }
+                else if name == "qprogressive_ac" { options.qprogressive_ac = true }
+                else if name == "streaming_input" { options.streaming_input = true }
+                else if name == "streaming_output" { options.streaming_output = true }
+                else if name == "disable_output" { options.disable_output = true }
+                else if name == "allow_expert_options" { options.allow_expert_options = true }
+                else if name == "already_downsampled" { options.already_downsampled = true }
+                else if name == "modular_lossy_palette" { options.modular_lossy_palette = true }
+                else if name == "disable_perceptual_optimizations" { options.disable_perceptual_optimizations = true }
                 i += 1
                 continue
             }
-            if name == "quiet" {
-                options.quiet = true
-                i += 1
-                continue
-            }
-            if name == "progressive" || name == "p" {
-                i += 1
-                continue
-            }
-            if name == "progressive_ac" || name == "qprogressive_ac" || name == "streaming_input" || name == "streaming_output" || name == "disable_output" || name == "allow_expert_options" {
-                if name == "disable_output" { options.disable_output = true }
-                if name == "allow_expert_options" { options.allow_expert_options = true }
-                i += 1
-                continue
-            }
-            if name == "already_downsampled" {
-                options.already_downsampled = true
-                i += 1
-                continue
+            if !cjxl_takes_value(name) {
+                return .Some("Unknown argument: ${arg}")
             }
             if !has_inline_value {
                 if i + 1 >= args.len() {
-                    return .Some("${arg} expected an argument but none passed.")
+                    return .Some(cjxl_flag_error("${arg} expected an argument but none passed.", arg))
                 }
                 value = args[i + 1]
                 i += 1
             }
             i += 1
-            if name == "distance" || name == "d" {
-                let p: Option<f64> = parse_f64_opt(value)
-                if p.is_none() { return .Some("Error parsing flag ${arg}") }
-                options.distance = p ?? 0.0
-                options.distance_matched = true
-            } else if name == "quality" || name == "q" {
-                let p: Option<f64> = parse_f64_opt(value)
-                if p.is_none() { return .Some("Error parsing flag ${arg}") }
-                options.quality = p ?? 0.0
-                options.quality_matched = true
-            } else if name == "effort" || name == "e" {
-                let p: Option<u64> = parse_u64_opt(value)
-                if p.is_none() { return .Some("Error parsing flag ${arg}") }
-                options.effort = p ?? 7
-            } else if name == "alpha_distance" || name == "a" {
-                let p: Option<f64> = parse_f64_opt(value)
-                if p.is_none() { return .Some("Error parsing flag ${arg}") }
-                options.alpha_distance = p ?? 0.0
-            } else if name == "modular" || name == "m" {
-                let p: Option<i64> = parse_i64_opt(value)
-                if p.is_none() { return .Some("Error parsing flag ${arg}") }
-                options.modular = p ?? -1
-            } else if name == "lossless_jpeg" || name == "j" {
-                let p: Option<i64> = parse_i64_opt(value)
-                if p.is_none() { return .Some("Error parsing flag ${arg}") }
-                options.lossless_jpeg = p ?? 1
-                options.lossless_jpeg_matched = true
+            if name == "distance" {
+                match cjxl_float(arg, value) { .Ok(v) => { options.distance = v; options.distance_matched = true }, .Err(e) => return .Some(e) }
+            } else if name == "quality" {
+                match cjxl_float(arg, value) { .Ok(v) => { options.quality = v; options.quality_matched = true }, .Err(e) => return .Some(e) }
+            } else if name == "effort" {
+                match cjxl_unsigned(arg, value) { .Ok(v) => { options.effort = v }, .Err(e) => return .Some(e) }
+            } else if name == "alpha_distance" {
+                match cjxl_float(arg, value) { .Ok(v) => { options.alpha_distance = v }, .Err(e) => return .Some(e) }
+            } else if name == "strip_alpha" {
+                match cjxl_signed(arg, value) { .Ok(v) => { options.strip_alpha = v }, .Err(e) => return .Some(e) }
+            } else if name == "group_order" {
+                match cjxl_override(arg, value) { .Ok(v) => { options.group_order = v }, .Err(e) => return .Some(e) }
             } else if name == "container" {
-                let p: Option<i64> = parse_i64_opt(value)
-                if p.is_none() { return .Some("Error parsing flag ${arg}") }
-                options.container = p ?? -1
+                match cjxl_override(arg, value) { .Ok(v) => { options.container = v }, .Err(e) => return .Some(e) }
+            } else if name == "compress_boxes" {
+                match cjxl_override(arg, value) { .Ok(v) => { options.compress_boxes = v }, .Err(e) => return .Some(e) }
+            } else if name == "brotli_effort" {
+                match cjxl_unsigned(arg, value) { .Ok(v) => { options.brotli_effort = v }, .Err(e) => return .Some(e) }
+            } else if name == "modular" {
+                match cjxl_override(arg, value) { .Ok(v) => { options.modular = v }, .Err(e) => return .Some(e) }
+            } else if name == "lossless_jpeg" {
+                match cjxl_signed(arg, value) { .Ok(v) => { options.lossless_jpeg = v; options.lossless_jpeg_matched = true }, .Err(e) => return .Some(e) }
             } else if name == "num_threads" {
-                let p: Option<i64> = parse_i64_opt(value)
-                if p.is_none() { return .Some("Error parsing flag ${arg}") }
-                options.num_threads = p ?? -1
+                match cjxl_signed(arg, value) { .Ok(v) => { options.num_threads = v }, .Err(e) => return .Some(e) }
+            } else if name == "photon_noise_iso" {
+                match cjxl_float(arg, value) { .Ok(v) => { if v < 0.0 { return .Some("Error parsing flag ${arg}") }; options.photon_noise_iso = v }, .Err(e) => return .Some(e) }
+            } else if name == "intensity_target" {
+                match cjxl_float(arg, value) { .Ok(v) => { if !(v > 0.0) { return .Some("Error parsing flag ${arg}") }; options.intensity_target = v }, .Err(e) => return .Some(e) }
+            } else if name == "dec-hints" {
+                match parse_dec_hint_value(value) {
+                    .Some(kv) => options.dec_hints.push(DecHint { key: kv.0, value: kv.1, flag: arg.clone() }),
+                    .None => return .Some(cjxl_flag_error("Expected argument as 'key=value' but received '${value}'", arg)),
+                }
+            } else if name == "allow_jpeg_reconstruction" {
+                match cjxl_signed(arg, value) { .Ok(v) => { options.allow_jpeg_reconstruction = v }, .Err(e) => return .Some(e) }
+            } else if name == "codestream_level" {
+                match cjxl_signed(arg, value) { .Ok(v) => { options.codestream_level = v }, .Err(e) => return .Some(e) }
+            } else if name == "buffering" {
+                match cjxl_signed(arg, value) { .Ok(v) => { options.buffering = v }, .Err(e) => return .Some(e) }
+            } else if name == "faster_decoding" {
+                match cjxl_unsigned(arg, value) { .Ok(v) => { options.faster_decoding = v }, .Err(e) => return .Some(e) }
+            } else if name == "premultiply" {
+                match cjxl_signed(arg, value) { .Ok(v) => { options.premultiply = v }, .Err(e) => return .Some(e) }
+            } else if name == "keep_invisible" {
+                match cjxl_override(arg, value) { .Ok(v) => { options.keep_invisible = v }, .Err(e) => return .Some(e) }
+            } else if name == "center_x" {
+                match cjxl_signed(arg, value) { .Ok(v) => { options.center_x = v }, .Err(e) => return .Some(e) }
+            } else if name == "center_y" {
+                match cjxl_signed(arg, value) { .Ok(v) => { options.center_y = v }, .Err(e) => return .Some(e) }
+            } else if name == "progressive_dc" {
+                match cjxl_signed(arg, value) { .Ok(v) => { options.progressive_dc = v }, .Err(e) => return .Some(e) }
+            } else if name == "resampling" {
+                match cjxl_signed(arg, value) { .Ok(v) => { options.resampling = v }, .Err(e) => return .Some(e) }
+            } else if name == "ec_resampling" {
+                match cjxl_signed(arg, value) { .Ok(v) => { options.ec_resampling = v }, .Err(e) => return .Some(e) }
+            } else if name == "upsampling_mode" {
+                match cjxl_signed(arg, value) { .Ok(v) => { options.upsampling_mode = v }, .Err(e) => return .Some(e) }
+            } else if name == "epf" {
+                match cjxl_signed(arg, value) { .Ok(v) => { options.epf = v }, .Err(e) => return .Some(e) }
+            } else if name == "gaborish" {
+                match cjxl_override(arg, value) { .Ok(v) => { options.gaborish = v }, .Err(e) => return .Some(e) }
+            } else if name == "override_bitdepth" {
+                match cjxl_unsigned(arg, value) { .Ok(v) => { options.override_bitdepth = v }, .Err(e) => return .Some(e) }
+            } else if name == "noise" {
+                match cjxl_override(arg, value) { .Ok(v) => { options.noise = v }, .Err(e) => return .Some(e) }
+            } else if name == "jpeg_reconstruction_cfl" {
+                match cjxl_override(arg, value) { .Ok(v) => { options.jpeg_reconstruction_cfl = v }, .Err(e) => return .Some(e) }
+            } else if name == "jpeg_reconstruction_lfs" {
+                match cjxl_signed(arg, value) { .Ok(v) => { options.jpeg_reconstruction_lfs = v }, .Err(e) => return .Some(e) }
             } else if name == "num_reps" {
-                let p: Option<u64> = parse_u64_opt(value)
-                if p.is_none() { return .Some("Error parsing flag ${arg}") }
-                options.num_reps = p ?? 1
-            } else if cjxl_flag_is_value(name) {
-                // Accepted, ignored (not relevant for the modular lossless encoder).
+                match cjxl_unsigned(arg, value) { .Ok(v) => { options.num_reps = v }, .Err(e) => return .Some(e) }
+            } else if name == "output_mode" {
+                match cjxl_signed(arg, value) { .Ok(v) => { options.output_mode = v }, .Err(e) => return .Some(e) }
+            } else if name == "dots" {
+                match cjxl_override(arg, value) { .Ok(v) => { options.dots = v }, .Err(e) => return .Some(e) }
+            } else if name == "patches" {
+                match cjxl_override(arg, value) { .Ok(v) => { options.patches = v }, .Err(e) => return .Some(e) }
+            } else if name == "frame_indexing" {
+                options.frame_indexing = value.clone()
+            } else if name == "iterations" {
+                match cjxl_float(arg, value) { .Ok(v) => { options.iterations = v }, .Err(e) => return .Some(e) }
+            } else if name == "modular_colorspace" {
+                match cjxl_signed(arg, value) { .Ok(v) => { options.modular_colorspace = v }, .Err(e) => return .Some(e) }
+            } else if name == "modular_group_size" {
+                match cjxl_signed(arg, value) { .Ok(v) => { options.modular_group_size = v }, .Err(e) => return .Some(e) }
+            } else if name == "modular_predictor" {
+                match cjxl_signed(arg, value) { .Ok(v) => { options.modular_predictor = v }, .Err(e) => return .Some(e) }
+            } else if name == "modular_nb_prev_channels" {
+                match cjxl_signed(arg, value) { .Ok(v) => { options.modular_nb_prev_channels = v }, .Err(e) => return .Some(e) }
+            } else if name == "modular_palette_colors" {
+                match cjxl_signed(arg, value) { .Ok(v) => { options.modular_palette_colors = v }, .Err(e) => return .Some(e) }
+            } else if name == "pre-compact" {
+                match cjxl_float(arg, value) { .Ok(v) => { options.pre_compact = v }, .Err(e) => return .Some(e) }
+            } else if name == "post-compact" {
+                match cjxl_float(arg, value) { .Ok(v) => { options.post_compact = v }, .Err(e) => return .Some(e) }
+            } else if name == "responsive" {
+                match cjxl_signed(arg, value) { .Ok(v) => { options.responsive = v; options.responsive_matched = true }, .Err(e) => return .Some(e) }
             } else {
                 return .Some("Unknown argument: ${arg}")
             }
@@ -200,6 +393,112 @@ pub fn validate_cjxl_effort(effort: u64, allow_expert_options: bool) -> Option<s
     let max_effort: u64 = if allow_expert_options { 11 } else { 10 }
     if effort < 1 || effort > max_effort {
         return .Some("Invalid flag value for --effort: Valid range is {1, 2, ..., ${max_effort}}.")
+    }
+    .None
+}
+
+/// Validations libjxl runs in `ProcessFlags` before the encoder rejects an option value
+/// (tools/cjxl_main.cc): up through `--modular_nb_prev_channels`. Returns the first error line.
+pub fn validate_cjxl_options_early(options: CjxlOptions) -> Option<str> {
+    if options.strip_alpha < -1 || options.strip_alpha > 2 {
+        return .Some("Invalid --strip_alpha. Must be -1, 0, 1, or 2.")
+    }
+    if options.frame_indexing.len() > 0 {
+        let must_be_all_zeros: bool = options.frame_indexing.byte(0) != '1'
+        for k in 0..options.frame_indexing.len() {
+            let c: u8 = options.frame_indexing.byte(k)
+            if c == '1' {
+                if must_be_all_zeros {
+                    return .Some("Invalid --frame_indexing. If the first character is '0', all must be '0'.")
+                }
+            } else if c != '0' {
+                return .Some("Invalid --frame_indexing. Must match the pattern '^(0*|1[01]*)$'.")
+            }
+        }
+    }
+    if validate_cjxl_effort(options.effort, options.allow_expert_options) is .Some(message) {
+        return .Some(message)
+    }
+    if options.brotli_effort.to_i64() < -1 || options.brotli_effort > 11 {
+        return .Some("Invalid flag value for --brotli_effort: Valid range is {-1, 0, 1, ..., 11}.")
+    }
+    if options.buffering < -1 || options.buffering > 3 {
+        return .Some("Invalid flag value for --buffering: Valid values are -1, 0, 1, 2, 3.")
+    }
+    if options.epf < -1 || options.epf > 3 {
+        return .Some("Invalid flag value for --epf: Valid range is {-1, 0, 1, 2, 3}.")
+    }
+    if options.faster_decoding > 4 {
+        return .Some("Invalid flag value for --faster_decoding: Valid range is {0, 1, 2, 3, 4}.")
+    }
+    if !cjxl_resampling_valid(options.resampling) {
+        return .Some("Invalid flag value for --resampling: Valid values are {-1, 1, 2, 4, 8}.")
+    }
+    if !cjxl_resampling_valid(options.ec_resampling) {
+        return .Some("Invalid flag value for --ec_resampling: Valid values are {-1, 1, 2, 4, 8}.")
+    }
+    if options.group_order != 1 && (options.center_x != -1 || options.center_y != -1) {
+        return .Some("Invalid flag combination. Setting --center_x or --center_y requires setting --group_order=1.")
+    }
+    if options.center_x < -1 {
+        return .Some("Invalid flag value for --center_x: Valid values are: -1 or [0 .. xsize).")
+    }
+    if options.center_y < -1 {
+        return .Some("Invalid flag value for --center_y: Valid values are: -1 or [0 .. ysize).")
+    }
+    if options.progressive_dc < -1 || options.progressive_dc > 2 {
+        return .Some("Invalid flag value for --progressive_dc: Valid range is {-1, 0, 1, 2}.")
+    }
+    if options.modular_group_size < -1 || options.modular_group_size > 3 {
+        return .Some("Invalid flag value for --modular_group_size: Valid range is {-1, 0, 1, 2, 3}.")
+    }
+    if options.modular_predictor < -1 || options.modular_predictor > 15 {
+        return .Some("Invalid flag value for --modular_predictor: Valid range is {-1, 0, 1, ..., 15}.")
+    }
+    if options.modular_colorspace < -1 || options.modular_colorspace > 41 {
+        return .Some("Invalid flag value for --modular_colorspace: Valid range is {-1, 0, 1, ..., 41}.")
+    }
+    if options.iterations < -1.0 || options.iterations > 100.0 {
+        return .Some("Invalid flag value for --modular_ma_tree_learning_percent: Valid range is [-1, 100].")
+    }
+    if options.modular_nb_prev_channels < -1 || options.modular_nb_prev_channels > 11 {
+        return .Some("Invalid flag value for --modular_nb_prev_channels: Valid range is {-1, 0, 1, ..., 11}.")
+    }
+    .None
+}
+
+priv fn cjxl_resampling_valid(v: i64) -> bool {
+    v == -1 || v == 1 || v == 2 || v == 4 || v == 8
+}
+
+/// True when libjxl prints `WARNING: --modular_lossy_palette is ignored in progressive mode.`
+pub fn cjxl_lossy_palette_warning(options: CjxlOptions) -> bool {
+    options.modular_lossy_palette && (options.progressive || options.qprogressive_ac)
+}
+
+/// Validations libjxl runs in `ProcessFlags` after the modular-lossy-palette warning:
+/// palette colors, channel color percentages and `--num_threads`.
+pub fn validate_cjxl_options_late(options: CjxlOptions) -> Option<str> {
+    if options.modular_palette_colors < -1 {
+        return .Some("Invalid flag value for --modular_palette_colors: Valid values are: -1 or non-negative.")
+    }
+    if options.pre_compact < -1.0 || options.pre_compact > 100.0 {
+        return .Some("Invalid flag value for --modular_channel_colors_global_percent: Valid range is [-1, 100].")
+    }
+    if options.post_compact < -1.0 || options.post_compact > 100.0 {
+        return .Some("Invalid flag value for --modular_channel_colors_group_percent: Valid range is [-1, 100].")
+    }
+    if options.num_threads < -1 {
+        return .Some("Invalid flag value for --num_threads: must be -1, 0 or positive.")
+    }
+    .None
+}
+
+/// Resolves and validates the frame distance (libjxl `JxlEncoderSetFrameDistance` accepts
+/// 0..25). Returns the libjxl error line when out of range.
+pub fn validate_cjxl_distance(distance: f64) -> Option<str> {
+    if distance < 0.0 || distance > 25.0 {
+        return .Some("Setting frame distance failed.")
     }
     .None
 }

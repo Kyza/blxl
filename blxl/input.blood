@@ -1,6 +1,8 @@
 namespace blxl
 
-// Image input readers (PNM and PNG) for the `cjxl` drop-in and `blxl decode`.
+// Image input readers for the `cjxl` drop-in and `blxl decode`: PNG (interlaced, tRNS,
+// palette, 1/2/4/16-bit depth, iCCP/sRGB/gAMA/cHRM/eXIf/tEXt metadata), PNM, PAM, PGX,
+// PFM, JPEG, GIF and JXL.
 
 pub struct InputImage {
     pub width: u64,
@@ -13,6 +15,22 @@ pub struct InputImage {
     pub samples16: Vec<u32>,
     /// Bit depth of the source file.
     pub bits: u32,
+    /// Embedded ICC profile, if the input carried one.
+    pub icc: Vec<u8> = Vec.new(),
+    /// Exif payload, if the input carried one.
+    pub exif: Vec<u8> = Vec.new(),
+    /// XMP payload, if the input carried one.
+    pub xmp: Vec<u8> = Vec.new(),
+    /// JUMBF payload, if the input carried one.
+    pub jumbf: Vec<u8> = Vec.new(),
+    /// Colour encoding of the input (sRGB/gray by default; set by PNG chunks or hints).
+    pub color_encoding: jxl.ColorEncoding = jxl.ColorEncoding.default(),
+    /// True when the input carried colour information of its own (PNG iCCP/sRGB/gAMA/cHRM,
+    /// JPEG/JXL colour): `-x color_space`/`-x icc_pathname` hints are then ignored.
+    pub color_from_file: bool = false,
+    /// True for float PFM / float JXL input; pixel values are in `data_f32`.
+    pub floating_point: bool = false,
+    pub data_f32: Vec<f32> = Vec.new(),
 }
 
 pub fn is_png(data: [u8]) -> bool {
@@ -25,9 +43,45 @@ pub fn is_pnm(data: [u8]) -> bool {
     data.len() >= 2 && data[0] == 'P' && (data[1] == '5' || data[1] == '6')
 }
 
-pub fn read_input_image(data: [u8]) -> InputImage fails { jxl.Error } {
+pub fn is_pam(data: [u8]) -> bool {
+    data.len() >= 2 && data[0] == 'P' && data[1] == '7'
+}
+
+pub fn is_pfm(data: [u8]) -> bool {
+    data.len() >= 2 && data[0] == 'P' && (data[1] == 'F' || data[1] == 'f')
+}
+
+/// PGX signature: `PG ML +`, `PG ML -`, `PG LM +` or `PG LM -`.
+pub fn is_pgx(data: [u8]) -> bool {
+    if data.len() < 7 { return false }
+    data[0] == 'P' && data[1] == 'G' && data[2] == ' '
+        && ((data[3] == 'M' && data[4] == 'L') || (data[3] == 'L' && data[4] == 'M'))
+        && data[5] == ' ' && (data[6] == '+' || data[6] == '-')
+}
+
+pub fn is_jpeg(data: [u8]) -> bool {
+    data.len() >= 2 && data[0] == 0xff && data[1] == 0xd8
+}
+
+pub fn is_gif(data: [u8]) -> bool {
+    if data.len() < 6 { return false }
+    data[0] == 'G' && data[1] == 'I' && data[2] == 'F' && data[3] == '8'
+        && (data[4] == '7' || data[4] == '9') && data[5] == 'a'
+}
+
+pub fn is_jxl_input(data: [u8]) -> bool {
+    jxl.is_container(data) || jxl.is_bare_codestream(data)
+}
+
+pub fn read_input_image(data: [u8]) -> InputImage needs { std.sys.Stdio, std.tasks.Tasks } fails { jxl.Error } {
     if is_png(data) { return read_png(data)? }
+    if is_pgx(data) { return read_pgx(data)? }
+    if is_pam(data) { return read_pam(data)? }
     if is_pnm(data) { return read_pnm(data)? }
+    if is_pfm(data) { return read_pfm_input(data)? }
+    if is_gif(data) { return read_gif(data)? }
+    if is_jpeg(data) { return read_jpeg(data)? }
+    if is_jxl_input(data) { return read_jxl_input(data)? }
     fail jxl.Error.InvalidSignature
 }
 
@@ -38,6 +92,12 @@ priv fn pnm_space(b: u8) -> bool {
 }
 
 priv fn pnm_token(data: [u8], mut pos: u64) -> Option<str> {
+    let (tok, _) = pnm_next_token(data, mut pos)
+    tok
+}
+
+/// Reads the next whitespace-separated token and returns it together with the new position.
+priv fn pnm_next_token(data: [u8], mut pos: u64) -> (Option<str>, u64) {
     while pos < data.len() {
         if pnm_space(data[pos]) {
             pos += 1
@@ -47,10 +107,11 @@ priv fn pnm_token(data: [u8], mut pos: u64) -> Option<str> {
             break
         }
     }
-    if pos >= data.len() { return .None }
+    if pos >= data.len() { return (.None, pos) }
     let start: u64 = pos
     while pos < data.len() && !pnm_space(data[pos]) { pos += 1 }
-    try { .Some(std.bytes.to_str(data[start..pos])?) } catch { std.Malformed { .. } => .None }
+    let tok: Option<str> = try { .Some(std.bytes.to_str(data[start..pos])?) } catch { std.Malformed { .. } => .None }
+    (tok, pos)
 }
 
 /// Reads a binary PPM (P6) or PGM (P5) image. 8-bit samples go to `samples`; images with
@@ -66,6 +127,7 @@ pub fn read_pnm(data: [u8]) -> InputImage fails { jxl.Error } {
     let maxval: u64 = std.num.parse_u64(ms) catch { _ => fail jxl.Error.InvalidSignature }
     if maxval == 0 || maxval > 65535 { fail jxl.Error.InvalidSignature }
     let channels: u64 = if magic == "P5" { 1 } else { 3 }
+    let ce: jxl.ColorEncoding = jxl.srgb_color_encoding_with_intent(channels == 1, jxl.rendering_intent_from_u32(0)?)
     let data_start: u64 = pos + 1
     let n: u64 = width * height * channels
     if maxval <= 255 {
@@ -80,7 +142,7 @@ pub fn read_pnm(data: [u8]) -> InputImage fails { jxl.Error } {
                 samples.push(((v * 255 + mv / 2) / mv).to_u8())
             }
         }
-        return InputImage { width, height, channels, samples, samples16: Vec.new(), bits: 8 }
+        return InputImage { width, height, channels, samples, samples16: Vec.new(), bits: 8, color_encoding: ce }
     }
     // 16-bit PNM: two bytes per sample, big-endian, scaled from maxval to 65535.
     if data_start + n * 2 > data.len() { fail jxl.Error.SectionTooShort }
@@ -94,7 +156,304 @@ pub fn read_pnm(data: [u8]) -> InputImage fails { jxl.Error } {
             samples16.push(((v * 65535 + maxval / 2) / maxval).to_u32())
         }
     }
-    InputImage { width, height, channels, samples: Vec.new(), samples16, bits: 16 }
+    InputImage { width, height, channels, samples: Vec.new(), samples16, bits: 16, color_encoding: ce }
+}
+
+// ── PAM ───────────────────────────────────────────────────────────────────────────────────────
+
+/// Reads a Netpbm PAM (P7) image: 8/16-bit, gray/gray+alpha/RGB/RGBA (libjxl
+/// `lib/extras/dec/pnm.cc` `ParseHeaderPAM`).
+pub fn read_pam(data: [u8]) -> InputImage fails { jxl.Error } {
+    if !is_pam(data) { fail jxl.Error.InvalidSignature }
+    let pos: u64 = 2
+    let width: u64 = 0
+    let height: u64 = 0
+    let depth: u64 = 3
+    let maxval: u64 = 255
+    let is_gray: bool = false
+    let has_alpha: bool = false
+    let extra_ecs: u64 = 0
+    let done: bool = false
+    while !done {
+        let (tok_opt, next) = pnm_next_token(data, mut pos)
+        pos = next
+        let tok: str = match tok_opt { .Some(t) => t, .None => fail jxl.Error.InvalidSignature }
+        if tok == "ENDHDR" {
+            done = true
+        } else if tok == "WIDTH" || tok == "HEIGHT" || tok == "DEPTH" || tok == "MAXVAL" {
+            let (num_opt, next2) = pnm_next_token(data, mut pos)
+            pos = next2
+            let num_str: str = match num_opt { .Some(t) => t, .None => fail jxl.Error.InvalidSignature }
+            let num: u64 = std.num.parse_u64(num_str) catch { _ => fail jxl.Error.InvalidSignature }
+            if tok == "WIDTH" { width = num }
+            else if tok == "HEIGHT" { height = num }
+            else if tok == "DEPTH" { depth = num }
+            else { maxval = num }
+        } else if tok == "TUPLTYPE" {
+            let (tt_opt, next2) = pnm_next_token(data, mut pos)
+            pos = next2
+            let tt: str = match tt_opt { .Some(t) => t, .None => fail jxl.Error.InvalidSignature }
+            if tt == "RGB_ALPHA" { has_alpha = true }
+            else if tt == "RGB" { }
+            else if tt == "GRAYSCALE_ALPHA" { has_alpha = true; is_gray = true }
+            else if tt == "GRAYSCALE" { is_gray = true }
+            else if tt == "BLACKANDWHITE_ALPHA" { has_alpha = true; is_gray = true; maxval = 1 }
+            else if tt == "BLACKANDWHITE" { is_gray = true; maxval = 1 }
+            else if tt == "Alpha" || tt == "Depth" || tt == "SpotColor" || tt == "SelectionMask"
+                || tt == "Black" || tt == "CFA" || tt == "Thermal" || tt == "Unknown" || tt == "Optional" {
+                extra_ecs += 1
+            } else {
+                fail jxl.Error.Unsupported
+            }
+        } else {
+            fail jxl.Error.InvalidSignature
+        }
+    }
+    let channels: u64 = (if is_gray { 1 } else { 3 }) + (if has_alpha { 1 } else { 0 })
+    if channels + extra_ecs != depth { fail jxl.Error.InvalidSignature }
+    if maxval == 0 || maxval >= 65536 { fail jxl.Error.InvalidSignature }
+    let bits: u32 = jxl.floor_log2_u64(maxval).to_u32() + 1
+    if ((1u64 << bits) - 1) != maxval { fail jxl.Error.Unsupported }
+    // PAM data starts after ENDHDR and one whitespace byte.
+    if pos >= data.len() || !pnm_space(data[pos]) { fail jxl.Error.InvalidSignature }
+    pos += 1
+    let ce: jxl.ColorEncoding = jxl.srgb_color_encoding_with_intent(is_gray, jxl.rendering_intent_from_u32(0)?)
+    let n: u64 = width * height * channels
+    if bits <= 8 {
+        if pos + n > data.len() { fail jxl.Error.SectionTooShort }
+        let samples: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n { samples.push(data[pos + i]) }
+        return InputImage { width, height, channels, samples, samples16: Vec.new(), bits, color_encoding: ce }
+    }
+    if pos + n * 2 > data.len() { fail jxl.Error.SectionTooShort }
+    let samples16: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let at: u64 = pos + i * 2
+        samples16.push(data[at].to_u32() * 256 + data[at + 1].to_u32())
+    }
+    InputImage { width, height, channels, samples: Vec.new(), samples16, bits, color_encoding: ce }
+}
+
+// ── PGX ───────────────────────────────────────────────────────────────────────────────────────
+
+/// Reads an unsigned decimal integer from `data` at `pos`, returning (value, new position).
+priv fn pgx_number(data: [u8], mut pos: u64) -> (u64, u64) fails { jxl.Error } {
+    if pos >= data.len() || data[pos] < '0' || data[pos] > '9' { fail jxl.Error.InvalidSignature }
+    let value: u64 = 0
+    while pos < data.len() && data[pos] >= '0' && data[pos] <= '9' {
+        if value > 1000000000000u64 { fail jxl.Error.ImageDimensionTooLarge }
+        value = value * 10 + (data[pos].to_u64() - 48)
+        pos += 1
+    }
+    (value, pos)
+}
+
+/// Reads a PGX image (libjxl `lib/extras/dec/pgx.cc`): always grayscale, unsigned, <=16 bits,
+/// big-endian (`ML`) or little-endian (`LM`).
+pub fn read_pgx(data: [u8]) -> InputImage fails { jxl.Error } {
+    if !is_pgx(data) { fail jxl.Error.InvalidSignature }
+    // Signature: "PG" " " "ML"|"LM" " " "+"|"-"
+    let big_endian: bool = data[3] == 'M'
+    if data[6] != '+' { fail jxl.Error.Unsupported } // signed PGX is not supported
+    let pos: u64 = 7
+    if pos < data.len() && data[pos] == ' ' { pos += 1 }
+    let (bits64, p1) = pgx_number(data, mut pos)?
+    pos = p1
+    if pos >= data.len() || !pnm_space(data[pos]) { fail jxl.Error.InvalidSignature }
+    pos += 1
+    let (width, p2) = pgx_number(data, mut pos)?
+    pos = p2
+    if pos >= data.len() || !pnm_space(data[pos]) { fail jxl.Error.InvalidSignature }
+    pos += 1
+    let (height, p3) = pgx_number(data, mut pos)?
+    pos = p3
+    // Line break: "\n" or "\r\n".
+    if pos < data.len() && data[pos] == '\r' { pos += 1 }
+    if pos >= data.len() || data[pos] != '\n' { fail jxl.Error.InvalidSignature }
+    pos += 1
+    if bits64 == 0 || bits64 > 16 { fail jxl.Error.Unsupported }
+    if width == 0 || height == 0 { fail jxl.Error.InvalidImageSize }
+    let bits: u32 = bits64.to_u32()
+    let ce: jxl.ColorEncoding = jxl.srgb_color_encoding_with_intent(true, jxl.rendering_intent_from_u32(0)?)
+    let n: u64 = width * height
+    if bits <= 8 {
+        if pos + n > data.len() { fail jxl.Error.SectionTooShort }
+        let samples: Vec<u8> = Vec.with_capacity(n)
+        for i in 0..n { samples.push(data[pos + i]) }
+        return InputImage { width, height, channels: 1, samples, samples16: Vec.new(), bits, color_encoding: ce }
+    }
+    if pos + n * 2 > data.len() { fail jxl.Error.SectionTooShort }
+    let samples16: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let at: u64 = pos + i * 2
+        let v: u32 = if big_endian {
+            data[at].to_u32() * 256 + data[at + 1].to_u32()
+        } else {
+            data[at + 1].to_u32() * 256 + data[at].to_u32()
+        }
+        samples16.push(v)
+    }
+    InputImage { width, height, channels: 1, samples: Vec.new(), samples16, bits, color_encoding: ce }
+}
+
+// ── PFM ───────────────────────────────────────────────────────────────────────────────────────
+
+/// Reads a PFM (Portable FloatMap) image through `jxl.parse_pfm` (jxl/encode/pfm.blood).
+/// Samples are kept as f32 bit patterns; the caller encodes them with the float32 modular path.
+pub fn read_pfm_input(data: [u8]) -> InputImage needs { std.sys.Stdio } fails { jxl.Error } {
+    let pfm: jxl.PfmImage = jxl.parse_pfm(data)?
+    let is_gray: bool = pfm.channels == 1
+    let ce: jxl.ColorEncoding = jxl.srgb_color_encoding_with_intent(is_gray, jxl.rendering_intent_from_u32(0)?)
+    InputImage {
+        width: pfm.width,
+        height: pfm.height,
+        channels: pfm.channels,
+        samples: Vec.new(),
+        samples16: Vec.new(),
+        bits: 32,
+        color_encoding: ce,
+        floating_point: true,
+        data_f32: pfm.data,
+    }
+}
+
+// ── JPEG / GIF via the Blood `image` package ──────────────────────────────────────────────────
+
+/// Decodes RGBA8 pixels from the Blood `image` package and converts them to an InputImage.
+/// `check_gray` collapses gray-looking JPEG pixels to one color channel; `relative_intent`
+/// selects libjxl's JPEG (relative) vs GIF (perceptual) default rendering intent.
+priv fn read_via_image_package(data: [u8], check_gray: bool, relative_intent: bool) -> InputImage fails { jxl.Error } {
+    let img: image.Image = try { image.decode(data, image.Caps.default())? } catch {
+        image.Error.Malformed => fail jxl.Error.InvalidBox,
+        image.Error.Unsupported => fail jxl.Error.Unsupported,
+        image.Error.PixelLimit { .. } => fail jxl.Error.ImageDimensionTooLarge,
+    }
+    let width: u64 = img.w.to_u64()
+    let height: u64 = img.h.to_u64()
+    if width == 0 || height == 0 { fail jxl.Error.InvalidImageSize }
+    let px: [u8] = img.pixels.view_of()
+    let npix: u64 = width * height
+    if px.len() < npix * 4 { fail jxl.Error.SectionTooShort }
+    let has_alpha: bool = for i in 0..npix {
+        if px[i * 4 + 3] != 255 { break true }
+    } else { false }
+    let is_gray: bool = check_gray
+    if check_gray {
+        for i in 0..npix {
+            if px[i * 4] != px[i * 4 + 1] || px[i * 4 + 1] != px[i * 4 + 2] {
+                is_gray = false
+                break
+            }
+        }
+    }
+    let channels: u64 = (if is_gray { 1 } else { 3 }) + (if has_alpha { 1 } else { 0 })
+    let samples: Vec<u8> = Vec.with_capacity(npix * channels)
+    for i in 0..npix {
+        let at: u64 = i * 4
+        if is_gray {
+            samples.push(px[at])
+            if has_alpha { samples.push(px[at + 3]) }
+        } else {
+            samples.push(px[at])
+            samples.push(px[at + 1])
+            samples.push(px[at + 2])
+            if has_alpha { samples.push(px[at + 3]) }
+        }
+    }
+    let intent: jxl.RenderingIntent = jxl.rendering_intent_from_u32(if relative_intent { 1 } else { 0 })?
+    let ce: jxl.ColorEncoding = jxl.srgb_color_encoding_with_intent(is_gray, intent)
+    InputImage { width, height, channels, samples, samples16: Vec.new(), bits: 8, color_encoding: ce }
+}
+
+/// Reads a JPEG image (pixel decode through Blood `pkg/image`; lossless JPEG transcode is not
+/// implemented). Grayscale JPEGs stay grayscale.
+pub fn read_jpeg(data: [u8]) -> InputImage fails { jxl.Error } {
+    read_via_image_package(data, true, true)?
+}
+
+/// Reads a GIF image (first frame, via Blood `pkg/image`; always RGB, alpha when transparent).
+pub fn read_gif(data: [u8]) -> InputImage fails { jxl.Error } {
+    read_via_image_package(data, false, false)?
+}
+
+// ── JXL input ─────────────────────────────────────────────────────────────────────────────────
+
+/// Reads an existing JXL file (bare codestream or container) as input: decodes the first
+/// visible frame to samples and carries over ICC and metadata boxes.
+pub fn read_jxl_input(data: [u8]) -> InputImage needs { std.tasks.Tasks } fails { jxl.Error } {
+    let jf: jxl.File = jxl.parse_jxl_file(data)?
+    let br: jxl.BitReader = jxl.BitReader.new(jf.codestream.view_of())
+    let fh: jxl.FileHeader = jxl.read_file_header(mut br)?
+    let decoded: jxl.DecodedImageF32 = jxl.decode_codestream_f32(jf.codestream.view_of())?
+    let width: u64 = decoded.width
+    let height: u64 = decoded.height
+    let channels: u64 = decoded.channels
+    if width == 0 || height == 0 { fail jxl.Error.InvalidImageSize }
+    if channels < 1 || channels > 4 { fail jxl.Error.InvalidChannelCount }
+    let bits: u32 = decoded.bit_depth
+    let ce: jxl.ColorEncoding = fh.image_metadata.color_encoding
+    if bits == 32 {
+        return InputImage {
+            width,
+            height,
+            channels,
+            samples: Vec.new(),
+            samples16: Vec.new(),
+            bits: 32,
+            icc: decoded.icc,
+            exif: jf.exif,
+            xmp: jf.xmp,
+            jumbf: jf.jumbf,
+            color_encoding: ce,
+            color_from_file: true,
+            floating_point: true,
+            data_f32: decoded.data,
+        }
+    }
+    if bits == 0 || bits > 16 { fail jxl.Error.InvalidBitsPerSample { value: bits } }
+    let maxv: f64 = ((1u32 << bits) - 1).to_f64()
+    if bits <= 8 {
+        let samples: Vec<u8> = Vec.with_capacity(decoded.data.len())
+        for v in decoded.data {
+            let scaled: f64 = (v.to_f64() * maxv).round()
+            let clamped: f64 = if scaled < 0.0 { 0.0 } else if scaled > maxv { maxv } else { scaled }
+            samples.push(clamped.to_u32().to_u8())
+        }
+        return InputImage {
+            width,
+            height,
+            channels,
+            samples,
+            samples16: Vec.new(),
+            bits,
+            icc: decoded.icc,
+            exif: jf.exif,
+            xmp: jf.xmp,
+            jumbf: jf.jumbf,
+            color_encoding: ce,
+            color_from_file: true,
+        }
+    }
+    let samples16: Vec<u32> = Vec.with_capacity(decoded.data.len())
+    for v in decoded.data {
+        let scaled: f64 = (v.to_f64() * maxv).round()
+        let clamped: f64 = if scaled < 0.0 { 0.0 } else if scaled > maxv { maxv } else { scaled }
+        samples16.push(clamped.to_u32())
+    }
+    InputImage {
+        width,
+        height,
+        channels,
+        samples: Vec.new(),
+        samples16,
+        bits,
+        icc: decoded.icc,
+        exif: jf.exif,
+        xmp: jf.xmp,
+        jumbf: jf.jumbf,
+        color_encoding: ce,
+        color_from_file: true,
+    }
 }
 
 // ── PNG ───────────────────────────────────────────────────────────────────────────────────────
@@ -124,80 +483,24 @@ priv fn png_packed_sample(out: [u8], stride: u64, width: u64, index: u64, bit_de
     (byte.to_u64() >> shift) & ((1u64 << bit_depth) - 1)
 }
 
-/// Reads a non-interlaced PNG: 8-bit color types 0, 2, 3, 4, 6; 16-bit color types
-/// 0, 2, 4, 6; 1/2/4-bit color types 0 (grayscale, expanded to 8 bits) and 3 (palette).
-pub fn read_png(data: [u8]) -> InputImage fails { jxl.Error } {
-    if !is_png(data) { fail jxl.Error.InvalidSignature }
-    let width: u64 = 0
-    let height: u64 = 0
-    let bit_depth: u64 = 0
-    let color_type: u64 = 0
-    let interlace: u64 = 0
-    let idat: Vec<u8> = Vec.new()
-    let palette: Vec<u8> = Vec.new()
-    let pos: u64 = 8
-    while pos + 8 <= data.len() {
-        let chunk_len: u64 = be32(data, pos).to_u64()
-        let chunk_start: u64 = pos + 8
-        if chunk_start + chunk_len + 4 > data.len() { fail jxl.Error.InvalidBox }
-        let t0: u8 = data[pos + 4]
-        let t1: u8 = data[pos + 5]
-        let t2: u8 = data[pos + 6]
-        let t3: u8 = data[pos + 7]
-        if t0 == 'I' && t1 == 'H' && t2 == 'D' && t3 == 'R' {
-            if chunk_len < 13 { fail jxl.Error.InvalidBox }
-            width = be32(data, chunk_start).to_u64()
-            height = be32(data, chunk_start + 4).to_u64()
-            bit_depth = data[chunk_start + 8].to_u64()
-            color_type = data[chunk_start + 9].to_u64()
-            interlace = data[chunk_start + 12].to_u64()
-        } else if t0 == 'I' && t1 == 'D' && t2 == 'A' && t3 == 'T' {
-            for i in chunk_start..(chunk_start + chunk_len) { idat.push(data[i]) }
-        } else if t0 == 'P' && t1 == 'L' && t2 == 'T' && t3 == 'E' {
-            for i in chunk_start..(chunk_start + chunk_len) { palette.push(data[i]) }
-        } else if t0 == 'I' && t1 == 'E' && t2 == 'N' && t3 == 'D' {
-            break
-        }
-        pos = chunk_start + chunk_len + 4
-    }
-    if width == 0 || height == 0 { fail jxl.Error.InvalidBox }
-    if bit_depth != 1 && bit_depth != 2 && bit_depth != 4 && bit_depth != 8 && bit_depth != 16 { fail jxl.Error.Unsupported }
-    if interlace != 0 { fail jxl.Error.Unsupported }
-    if bit_depth == 16 && color_type == 3 { fail jxl.Error.Unsupported }
-    if bit_depth < 8 && color_type != 0 && color_type != 3 { fail jxl.Error.Unsupported }
-    let channels: u64 = if color_type == 0 {
-        1
-    } else if color_type == 2 {
-        3
-    } else if color_type == 3 {
-        1
-    } else if color_type == 4 {
-        2
-    } else if color_type == 6 {
-        4
-    } else {
-        fail jxl.Error.Unsupported
-    }
-
-    let raw: Vec<u8> = std.compress.deflate.inflate_zlib(idat.view_of(), std.compress.deflate.Options.default()) catch { _ => fail jxl.Error.InvalidBox }
-    let bytes_per_sample: u64 = if bit_depth == 16 { 2 } else { 1 }
-    let bpp: u64 = channels * bytes_per_sample
-    // Sub-byte samples are packed across the row; PNG filters operate on bytes with a
-    // 1-byte pixel stride.
-    let stride: u64 = if bit_depth < 8 { (width * bit_depth + 7) / 8 } else { width * bpp }
-    if raw.len() < (stride + 1) * height { fail jxl.Error.SectionTooShort }
-
-    // Unfilter into `out`.
+/// Unfilters `height` rows of `stride` bytes starting at `start` in `raw` (PNG filter types
+/// 0..4), returning the unfiltered rows and the position after them.
+priv fn png_unfilter_rows(raw: [u8], start: u64, stride: u64, height: u64, bpp: u64) -> (Vec<u8>, u64) fails { jxl.Error } {
     let out: Vec<u8> = Vec.with_capacity(stride * height)
     for _ in 0..(stride * height) { out.push(0) }
+    let pos: u64 = start
     for y in 0..height {
-        let ft: u8 = raw[y * (stride + 1)]
-        let row_start: u64 = y * (stride + 1) + 1
+        if pos >= raw.len() { fail jxl.Error.SectionTooShort }
+        let ft: u8 = raw[pos]
+        pos += 1
+        if pos + stride > raw.len() { fail jxl.Error.SectionTooShort }
+        let row_base: u64 = y * stride
+        let prev_base: u64 = if y > 0 { (y - 1) * stride } else { 0 }
         for x in 0..stride {
-            let raw_val: i32 = raw[row_start + x].to_i32()
-            let a: i32 = if x >= bpp { out[y * stride + x - bpp].to_i32() } else { 0 }
-            let b: i32 = if y > 0 { out[(y - 1) * stride + x].to_i32() } else { 0 }
-            let c: i32 = if y > 0 && x >= bpp { out[(y - 1) * stride + x - bpp].to_i32() } else { 0 }
+            let raw_val: i32 = raw[pos + x].to_i32()
+            let a: i32 = if x >= bpp { out[row_base + x - bpp].to_i32() } else { 0 }
+            let b: i32 = if y > 0 { out[prev_base + x].to_i32() } else { 0 }
+            let c: i32 = if y > 0 && x >= bpp { out[prev_base + x - bpp].to_i32() } else { 0 }
             let recon: i32 = if ft == 0 {
                 raw_val
             } else if ft == 1 {
@@ -211,47 +514,517 @@ pub fn read_png(data: [u8]) -> InputImage fails { jxl.Error } {
             } else {
                 fail jxl.Error.InvalidBox
             }
-            out[y * stride + x] = (recon & 255).to_u8()
+            out[row_base + x] = (recon & 255).to_u8()
         }
+        pos += stride
     }
+    (out, pos)
+}
 
-    if color_type == 3 {
-        // Palette index to RGB (indices may be packed at 1/2/4 bits).
-        let pal_channels: u64 = palette.len() / 3
-        let samples: Vec<u8> = Vec.with_capacity(width * height * 3)
-        for i in 0..(width * height) {
-            let idx: u64 = if bit_depth == 8 {
-                out[i].to_u64()
-            } else {
-                png_packed_sample(out.view_of(), stride, width, i, bit_depth)
-            }
-            if idx >= pal_channels { fail jxl.Error.InvalidBox }
-            samples.push(palette[idx * 3])
-            samples.push(palette[idx * 3 + 1])
-            samples.push(palette[idx * 3 + 2])
-        }
-        return InputImage { width, height, channels: 3, samples, samples16: Vec.new(), bits: 8 }
-    }
+/// Adam7 pass origins and steps (x0, y0, dx, dy).
+priv const PNG_ADAM7_X0: [u64; 7] = [0, 4, 0, 2, 0, 1, 0]
+priv const PNG_ADAM7_Y0: [u64; 7] = [0, 0, 4, 0, 2, 0, 1]
+priv const PNG_ADAM7_DX: [u64; 7] = [8, 8, 4, 4, 2, 2, 1]
+priv const PNG_ADAM7_DY: [u64; 7] = [8, 8, 8, 4, 4, 2, 2]
+
+/// Scatters one unfiltered Adam7 pass (`rows`) into the full-size raw sample buffer `out`.
+priv fn png_scatter_pass(rows: [u8], pw: u64, ph: u64, x0: u64, y0: u64, dx: u64, dy: u64, channels: u64, bit_depth: u64, mut out: Vec<u8>, full_stride: u64) {
+    let pass_stride: u64 = rows.len() / ph
     if bit_depth < 8 {
-        // 1/2/4-bit grayscale expanded to 8 bits (0 -> 0, max -> 255).
-        let maxv: u64 = (1u64 << bit_depth) - 1
-        let samples: Vec<u8> = Vec.with_capacity(width * height)
-        for i in 0..(width * height) {
-            let v: u64 = png_packed_sample(out.view_of(), stride, width, i, bit_depth)
-            samples.push(((v * 255 + maxv / 2) / maxv).to_u8())
+        let per_byte: u64 = 8 / bit_depth
+        let maxbits: u64 = (1u64 << bit_depth) - 1
+        for yl in 0..ph {
+            let yd: u64 = y0 + yl * dy
+            for xl in 0..pw {
+                let xd: u64 = x0 + xl * dx
+                let v: u64 = png_packed_sample(rows, pass_stride, pw, yl * pw + xl, bit_depth)
+                let byte_idx: u64 = yd * full_stride + xd / per_byte
+                let shift: u32 = (8 - bit_depth * (xd % per_byte + 1)).to_u32()
+                let mask: u64 = maxbits << shift
+                let old: u64 = out[byte_idx].to_u64()
+                out[byte_idx] = ((old & (255 - mask)) | (v << shift)).to_u8()
+            }
         }
-        return InputImage { width, height, channels: 1, samples, samples16: Vec.new(), bits: 8 }
+        return
+    }
+    let bytes_per_sample: u64 = if bit_depth == 16 { 2 } else { 1 }
+    let pixel_bytes: u64 = channels * bytes_per_sample
+    for yl in 0..ph {
+        let yd: u64 = y0 + yl * dy
+        for xl in 0..pw {
+            let xd: u64 = x0 + xl * dx
+            let src: u64 = yl * pass_stride + xl * pixel_bytes
+            let dst: u64 = yd * full_stride + xd * pixel_bytes
+            for k in 0..pixel_bytes { out[dst + k] = rows[src + k] }
+        }
+    }
+}
+
+priv fn png_key_bytes(data: [u8], at: u64, len: u64) -> str {
+    std.text.from_utf8_lossy(data[at..at + len])
+}
+
+priv fn png_text_chunk(key: str, text: [u8], mut xmp: Vec<u8>) {
+    if key == "XML:com.adobe.xmp" {
+        xmp.clear()
+        xmp.push_bytes(text)
+    }
+}
+
+/// Reads a PNG (or APNG, first frame): color types 0/2/3/4/6 at 1/2/4/8/16 bits (sub-byte
+/// grayscale keeps its bit depth), interlaced (Adam7) and non-interlaced, tRNS transparency,
+/// and iCCP/sRGB/gAMA/cHRM/eXIf/tEXt metadata.
+/// Parsed PNG chunks needed for sample decoding and colour/metadata passthrough.
+priv struct PngChunks {
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub bit_depth: u64 = 0,
+    pub color_type: u64 = 0,
+    pub interlace: u64 = 0,
+    pub idat: Vec<u8> = Vec.new(),
+    pub palette: Vec<u8> = Vec.new(),
+    pub trns: Vec<u8> = Vec.new(),
+    pub icc: Vec<u8> = Vec.new(),
+    pub exif: Vec<u8> = Vec.new(),
+    pub xmp: Vec<u8> = Vec.new(),
+    // Color info precedence (libjxl ColorInfoType): 0 none, 1 gAMA, 2 cHRM, 3 both, 4 sRGB, 5 iCCP.
+    pub color_info: u64 = 0,
+    pub gama_value: u32 = 0,
+    pub srgb_intent: u32 = 0,
+    pub chrm_white: jxl.CustomXY = jxl.CustomXY.default(),
+    pub chrm_primaries: [jxl.CustomXY; 3] = [jxl.CustomXY.default(), jxl.CustomXY.default(), jxl.CustomXY.default()],
+}
+
+priv fn png_read_icc_chunk(data: [u8], chunk_start: u64, chunk_len: u64) -> Vec<u8> fails { jxl.Error } {
+    let nul: u64 = chunk_start
+    while nul < chunk_start + chunk_len && data[nul] != 0 { nul += 1 }
+    if nul + 2 > chunk_start + chunk_len { fail jxl.Error.InvalidBox }
+    if data[nul + 1] != 0 { fail jxl.Error.InvalidBox }
+    std.compress.deflate.inflate_zlib(data[nul + 2..chunk_start + chunk_len], std.compress.deflate.Options.default()) catch { _ => fail jxl.Error.InvalidBox }
+}
+
+/// Reads a PNG text chunk: kind 0 = tEXt, 1 = zTXt (zlib), 2 = iTXt (raw or zlib).
+priv fn png_handle_text_chunk(data: [u8], chunk_start: u64, chunk_len: u64, kind: u64, mut xmp: Vec<u8>) -> () fails { jxl.Error } {
+    let end: u64 = chunk_start + chunk_len
+    let nul1: u64 = chunk_start
+    while nul1 < end && data[nul1] != 0 { nul1 += 1 }
+    if nul1 >= end { return }
+    let key: str = png_key_bytes(data, chunk_start, nul1 - chunk_start)
+    if kind == 0 {
+        png_text_chunk(key, data[nul1 + 1..end], mut xmp)
+        return
+    }
+    if kind == 1 {
+        if nul1 + 2 > end { return }
+        if data[nul1 + 1] != 0 { fail jxl.Error.InvalidBox }
+        let inflated: Vec<u8> = std.compress.deflate.inflate_zlib(data[nul1 + 2..end], std.compress.deflate.Options.default()) catch { _ => fail jxl.Error.InvalidBox }
+        png_text_chunk(key, inflated.view_of(), mut xmp)
+        return
+    }
+    // iTXt: keyword\0 compression_flag compression_method language\0 translated\0 text
+    if nul1 + 3 > end { return }
+    let comp_flag: u8 = data[nul1 + 1]
+    let lang_end: u64 = nul1 + 3
+    while lang_end < end && data[lang_end] != 0 { lang_end += 1 }
+    let trans_end: u64 = lang_end + 1
+    while trans_end < end && data[trans_end] != 0 { trans_end += 1 }
+    if trans_end >= end { return }
+    let text_start: u64 = trans_end + 1
+    if comp_flag == 1 {
+        let inflated: Vec<u8> = std.compress.deflate.inflate_zlib(data[text_start..end], std.compress.deflate.Options.default()) catch { _ => fail jxl.Error.InvalidBox }
+        png_text_chunk(key, inflated.view_of(), mut xmp)
+    } else {
+        png_text_chunk(key, data[text_start..end], mut xmp)
+    }
+}
+
+/// Applies one PNG chunk (other than IEND) to `c`.
+priv fn png_apply_chunk(mut c: PngChunks, data: [u8], pos: u64) -> () fails { jxl.Error } {
+    let chunk_len: u64 = be32(data, pos).to_u64()
+    let chunk_start: u64 = pos + 8
+    let t0: u8 = data[pos + 4]
+    let t1: u8 = data[pos + 5]
+    let t2: u8 = data[pos + 6]
+    let t3: u8 = data[pos + 7]
+    if t0 == 'I' && t1 == 'H' && t2 == 'D' && t3 == 'R' {
+        if chunk_len < 13 { fail jxl.Error.InvalidBox }
+        c.width = be32(data, chunk_start).to_u64()
+        c.height = be32(data, chunk_start + 4).to_u64()
+        c.bit_depth = data[chunk_start + 8].to_u64()
+        c.color_type = data[chunk_start + 9].to_u64()
+        c.interlace = data[chunk_start + 12].to_u64()
+    } else if t0 == 'I' && t1 == 'D' && t2 == 'A' && t3 == 'T' {
+        for i in chunk_start..(chunk_start + chunk_len) { c.idat.push(data[i]) }
+    } else if t0 == 'P' && t1 == 'L' && t2 == 'T' && t3 == 'E' {
+        for i in chunk_start..(chunk_start + chunk_len) { c.palette.push(data[i]) }
+    } else if t0 == 't' && t1 == 'R' && t2 == 'N' && t3 == 'S' {
+        c.trns.clear()
+        for i in chunk_start..(chunk_start + chunk_len) { c.trns.push(data[i]) }
+    } else if t0 == 'i' && t1 == 'C' && t2 == 'C' && t3 == 'P' {
+        if c.color_info == 5 { fail jxl.Error.InvalidBox }
+        if c.color_info <= 5 {
+            c.icc = png_read_icc_chunk(data, chunk_start, chunk_len)?
+            c.color_info = 5
+        }
+    } else if t0 == 's' && t1 == 'R' && t2 == 'G' && t3 == 'B' {
+        if c.color_info == 4 { fail jxl.Error.InvalidBox }
+        if c.color_info <= 4 {
+            if chunk_len != 1 || data[chunk_start] >= 4 { fail jxl.Error.InvalidBox }
+            c.srgb_intent = data[chunk_start].to_u32()
+            c.color_info = 4
+        }
+    } else if t0 == 'g' && t1 == 'A' && t2 == 'M' && t3 == 'A' {
+        if c.color_info == 1 || c.color_info == 3 { fail jxl.Error.InvalidBox }
+        if c.color_info <= 3 {
+            if chunk_len != 4 { fail jxl.Error.InvalidBox }
+            c.gama_value = be32(data, chunk_start)
+            c.color_info = if c.color_info == 2 { 3 } else { 1 }
+        }
+    } else if t0 == 'c' && t1 == 'H' && t2 == 'R' && t3 == 'M' {
+        if c.color_info == 2 || c.color_info == 3 { fail jxl.Error.InvalidBox }
+        if c.color_info <= 3 {
+            if chunk_len != 32 { fail jxl.Error.InvalidBox }
+            c.chrm_white = jxl.CustomXY { x: (be32(data, chunk_start).to_i64() * 10).to_i32(), y: (be32(data, chunk_start + 4).to_i64() * 10).to_i32() }
+            c.chrm_primaries[0] = jxl.CustomXY { x: (be32(data, chunk_start + 8).to_i64() * 10).to_i32(), y: (be32(data, chunk_start + 12).to_i64() * 10).to_i32() }
+            c.chrm_primaries[1] = jxl.CustomXY { x: (be32(data, chunk_start + 16).to_i64() * 10).to_i32(), y: (be32(data, chunk_start + 20).to_i64() * 10).to_i32() }
+            c.chrm_primaries[2] = jxl.CustomXY { x: (be32(data, chunk_start + 24).to_i64() * 10).to_i32(), y: (be32(data, chunk_start + 28).to_i64() * 10).to_i32() }
+            c.color_info = if c.color_info == 1 { 3 } else { 2 }
+        }
+    } else if t0 == 'e' && t1 == 'X' && t2 == 'I' && t3 == 'f' {
+        c.exif.clear()
+        for i in chunk_start..(chunk_start + chunk_len) { c.exif.push(data[i]) }
+    } else if t0 == 't' && t1 == 'E' && t2 == 'X' && t3 == 't' {
+        png_handle_text_chunk(data, chunk_start, chunk_len, 0, mut c.xmp)?
+    } else if t0 == 'z' && t1 == 'T' && t2 == 'X' && t3 == 't' {
+        png_handle_text_chunk(data, chunk_start, chunk_len, 1, mut c.xmp)?
+    } else if t0 == 'i' && t1 == 'T' && t2 == 'X' && t3 == 't' {
+        png_handle_text_chunk(data, chunk_start, chunk_len, 2, mut c.xmp)?
+    }
+}
+
+priv fn png_read_chunks(data: [u8]) -> PngChunks fails { jxl.Error } {
+    let chunks: PngChunks = PngChunks {}
+    let pos: u64 = 8
+    while pos + 8 <= data.len() {
+        let chunk_len: u64 = be32(data, pos).to_u64()
+        let chunk_start: u64 = pos + 8
+        if chunk_start + chunk_len + 4 > data.len() { fail jxl.Error.InvalidBox }
+        if data[pos + 4] == 'I' && data[pos + 5] == 'E' && data[pos + 6] == 'N' && data[pos + 7] == 'D' { break }
+        png_apply_chunk(mut chunks, data, pos)?
+        pos = chunk_start + chunk_len + 4
+    }
+    chunks
+}
+
+/// Reads a PNG (or APNG, first frame): color types 0/2/3/4/6 at 1/2/4/8/16 bits (sub-byte
+/// grayscale keeps its bit depth), interlaced (Adam7) and non-interlaced, tRNS transparency,
+/// and iCCP/sRGB/gAMA/cHRM/eXIf/tEXt metadata.
+/// Inflates and unfilters the PNG IDAT stream into the full-size raw sample buffer.
+priv fn png_decode_raw(chunks: PngChunks, raw_channels: u64, full_stride: u64) -> Vec<u8> fails { jxl.Error } {
+    let width: u64 = chunks.width
+    let height: u64 = chunks.height
+    let bit_depth: u64 = chunks.bit_depth
+    let raw: Vec<u8> = std.compress.deflate.inflate_zlib(chunks.idat.view_of(), std.compress.deflate.Options.default()) catch { _ => fail jxl.Error.InvalidBox }
+    let bytes_per_sample: u64 = if bit_depth == 16 { 2 } else { 1 }
+    let bpp: u64 = if bit_depth < 8 { 1 } else { raw_channels * bytes_per_sample }
+    let out: Vec<u8> = Vec.with_capacity(full_stride * height)
+    for _ in 0..(full_stride * height) { out.push(0) }
+    if chunks.interlace == 0 {
+        let (rows, _) = png_unfilter_rows(raw.view_of(), 0, full_stride, height, bpp)?
+        return rows
+    }
+    let raw_pos: u64 = 0
+    for pass in 0..7u64 {
+        let x0: u64 = PNG_ADAM7_X0[pass]
+        let y0: u64 = PNG_ADAM7_Y0[pass]
+        let dx: u64 = PNG_ADAM7_DX[pass]
+        let dy: u64 = PNG_ADAM7_DY[pass]
+        let pw: u64 = if width <= x0 { 0 } else { (width - x0 + dx - 1) / dx }
+        let ph: u64 = if height <= y0 { 0 } else { (height - y0 + dy - 1) / dy }
+        if pw == 0 || ph == 0 { continue }
+        let pass_stride: u64 = if bit_depth < 8 {
+            (pw * bit_depth + 7) / 8
+        } else {
+            pw * raw_channels * bytes_per_sample
+        }
+        let (rows, next_pos) = png_unfilter_rows(raw.view_of(), raw_pos, pass_stride, ph, bpp)?
+        raw_pos = next_pos
+        png_scatter_pass(rows.view_of(), pw, ph, x0, y0, dx, dy, raw_channels, bit_depth, mut out, full_stride)
+    }
+    out
+}
+
+/// Builds the colour encoding described by the PNG chunks (iCCP/sRGB/gAMA/cHRM, else sRGB
+/// with relative intent and the white point/primaries matching the color type).
+priv fn png_color_encoding(chunks: PngChunks, is_gray_out: bool) -> jxl.ColorEncoding fails { jxl.Error } {
+    let color_info: u64 = chunks.color_info
+    let intent_value: u32 = if color_info == 4 { chunks.srgb_intent } else { 1u32 }
+    let ce: jxl.ColorEncoding = jxl.srgb_color_encoding_with_intent(is_gray_out, jxl.rendering_intent_from_u32(intent_value)?)
+    if color_info == 1 || color_info == 3 {
+        ce.tf.have_gamma = true
+        ce.tf.gamma = chunks.gama_value * 100u32
+    }
+    if color_info == 2 || color_info == 3 {
+        ce.white_point = jxl.WhitePoint.Custom
+        ce.white = chunks.chrm_white
+        if !is_gray_out {
+            ce.primaries = jxl.Primaries.Custom
+            ce.custom_primaries = chunks.chrm_primaries
+        }
+    }
+    if color_info == 5 {
+        ce.want_icc = chunks.icc.len() > 0
+    }
+    ce
+}
+
+/// Assembles an InputImage from a PNG's chunks and decoded samples.
+priv fn png_make_input(chunks: PngChunks, channels: u64, move samples: Vec<u8>, move samples16: Vec<u32>, bits: u32, ce: jxl.ColorEncoding, color_from_file: bool) -> InputImage {
+    InputImage {
+        width: chunks.width,
+        height: chunks.height,
+        channels,
+        samples,
+        samples16,
+        bits,
+        icc: chunks.icc.clone(),
+        exif: chunks.exif.clone(),
+        xmp: chunks.xmp.clone(),
+        color_encoding: ce,
+        color_from_file,
+    }
+}
+
+/// Palette PNG: expands indices to 8-bit RGB (or RGBA with tRNS alpha).
+priv fn png_build_palette_input(chunks: PngChunks, out: [u8], full_stride: u64, has_trns: bool, ce: jxl.ColorEncoding, color_from_file: bool) -> InputImage fails { jxl.Error } {
+    let width: u64 = chunks.width
+    let height: u64 = chunks.height
+    let bit_depth: u64 = chunks.bit_depth
+    let palette: Vec<u8> = chunks.palette
+    let trns: Vec<u8> = chunks.trns
+    let pal_channels: u64 = palette.len() / 3
+    let out_channels: u64 = if has_trns { 4 } else { 3 }
+    let samples: Vec<u8> = Vec.with_capacity(width * height * out_channels)
+    for i in 0..(width * height) {
+        let idx: u64 = if bit_depth == 8 {
+            out[i].to_u64()
+        } else {
+            png_packed_sample(out, full_stride, width, i, bit_depth)
+        }
+        if idx >= pal_channels { fail jxl.Error.InvalidBox }
+        samples.push(palette[idx * 3])
+        samples.push(palette[idx * 3 + 1])
+        samples.push(palette[idx * 3 + 2])
+        if has_trns {
+            samples.push(if idx < trns.len() { trns[idx] } else { 255u8 })
+        }
+    }
+    png_make_input(chunks, out_channels, move samples, Vec.new(), 8, ce, color_from_file)
+}
+
+/// 1/2/4-bit grayscale PNG: keeps its bit depth; tRNS adds a same-depth alpha channel.
+priv fn png_build_subbyte_input(chunks: PngChunks, out: [u8], full_stride: u64, out_channels: u64, has_trns: bool, ce: jxl.ColorEncoding, color_from_file: bool) -> InputImage {
+    let width: u64 = chunks.width
+    let height: u64 = chunks.height
+    let bit_depth: u64 = chunks.bit_depth
+    let trns: Vec<u8> = chunks.trns
+    let maxv: u64 = (1u64 << bit_depth) - 1
+    let key: u64 = if trns.len() >= 2 { trns[0].to_u64() * 256 + trns[1].to_u64() } else { 0 }
+    let samples: Vec<u8> = Vec.with_capacity(width * height * out_channels)
+    for i in 0..(width * height) {
+        let v: u64 = png_packed_sample(out, full_stride, width, i, bit_depth)
+        samples.push(v.to_u8())
+        if has_trns {
+            samples.push(if v == key { 0u8 } else { maxv.to_u8() })
+        }
+    }
+    png_make_input(chunks, out_channels, move samples, Vec.new(), bit_depth.to_u32(), ce, color_from_file)
+}
+
+/// 16-bit PNG (gray, gray+alpha, RGB or RGBA), with tRNS alpha for gray/RGB.
+priv fn png_build_16_input(chunks: PngChunks, out: [u8], raw_channels: u64, out_channels: u64, has_trns: bool, ce: jxl.ColorEncoding, color_from_file: bool) -> InputImage {
+    let width: u64 = chunks.width
+    let height: u64 = chunks.height
+    let trns: Vec<u8> = chunks.trns
+    let samples16: Vec<u32> = Vec.with_capacity(width * height * out_channels)
+    let kr: u32 = if trns.len() >= 2 { trns[0].to_u32() * 256 + trns[1].to_u32() } else { 0 }
+    let kg: u32 = if trns.len() >= 6 { trns[2].to_u32() * 256 + trns[3].to_u32() } else { 0 }
+    let kb: u32 = if trns.len() >= 6 { trns[4].to_u32() * 256 + trns[5].to_u32() } else { 0 }
+    for i in 0..(width * height) {
+        let base: u64 = i * raw_channels * 2
+        if raw_channels == 1 {
+            let v: u32 = out[base].to_u32() * 256 + out[base + 1].to_u32()
+            samples16.push(v)
+            if has_trns { samples16.push(if v == kr { 0u32 } else { 65535u32 }) }
+        } else if raw_channels == 3 {
+            let r: u32 = out[base].to_u32() * 256 + out[base + 1].to_u32()
+            let g: u32 = out[base + 2].to_u32() * 256 + out[base + 3].to_u32()
+            let b: u32 = out[base + 4].to_u32() * 256 + out[base + 5].to_u32()
+            samples16.push(r)
+            samples16.push(g)
+            samples16.push(b)
+            if has_trns {
+                samples16.push(if r == kr && g == kg && b == kb { 0u32 } else { 65535u32 })
+            }
+        } else {
+            for c in 0..raw_channels {
+                let at: u64 = base + c * 2
+                samples16.push(out[at].to_u32() * 256 + out[at + 1].to_u32())
+            }
+        }
+    }
+    png_make_input(chunks, out_channels, Vec.new(), move samples16, 16, ce, color_from_file)
+}
+
+/// 8-bit PNG: returns the raw samples directly when there is no tRNS; otherwise inserts the
+/// tRNS alpha channel.
+priv fn png_build_8_input(chunks: PngChunks, out: [u8], raw_channels: u64, out_channels: u64, has_trns: bool, ce: jxl.ColorEncoding, color_from_file: bool) -> InputImage {
+    let width: u64 = chunks.width
+    let height: u64 = chunks.height
+    if !has_trns {
+        let samples: Vec<u8> = Vec.with_capacity(out.len())
+        for b in out { samples.push(b) }
+        return png_make_input(chunks, out_channels, move samples, Vec.new(), 8, ce, color_from_file)
+    }
+    let trns: Vec<u8> = chunks.trns
+    let samples: Vec<u8> = Vec.with_capacity(width * height * out_channels)
+    let kr: u32 = if trns.len() >= 2 { trns[0].to_u32() * 256 + trns[1].to_u32() } else { 0 }
+    let kg: u32 = if trns.len() >= 6 { trns[2].to_u32() * 256 + trns[3].to_u32() } else { 0 }
+    let kb: u32 = if trns.len() >= 6 { trns[4].to_u32() * 256 + trns[5].to_u32() } else { 0 }
+    for i in 0..(width * height) {
+        let base: u64 = i * raw_channels
+        if raw_channels == 1 {
+            let v: u8 = out[base]
+            samples.push(v)
+            samples.push(if v.to_u32() == kr { 0u8 } else { 255u8 })
+        } else if raw_channels == 3 {
+            let r: u8 = out[base]
+            let g: u8 = out[base + 1]
+            let b: u8 = out[base + 2]
+            samples.push(r)
+            samples.push(g)
+            samples.push(b)
+            samples.push(if r.to_u32() == kr && g.to_u32() == kg && b.to_u32() == kb { 0u8 } else { 255u8 })
+        } else {
+            for c in 0..raw_channels { samples.push(out[base + c]) }
+        }
+    }
+    png_make_input(chunks, out_channels, move samples, Vec.new(), 8, ce, color_from_file)
+}
+
+/// Reads a PNG (or APNG, first frame): color types 0/2/3/4/6 at 1/2/4/8/16 bits (sub-byte
+/// grayscale keeps its bit depth), interlaced (Adam7) and non-interlaced, tRNS transparency,
+/// and iCCP/sRGB/gAMA/cHRM/eXIf/tEXt metadata.
+pub fn read_png(data: [u8]) -> InputImage fails { jxl.Error } {
+    if !is_png(data) { fail jxl.Error.InvalidSignature }
+    let chunks: PngChunks = png_read_chunks(data)?
+    if chunks.width == 0 || chunks.height == 0 { fail jxl.Error.InvalidBox }
+    let bit_depth: u64 = chunks.bit_depth
+    let color_type: u64 = chunks.color_type
+    if bit_depth != 1 && bit_depth != 2 && bit_depth != 4 && bit_depth != 8 && bit_depth != 16 { fail jxl.Error.Unsupported }
+    if chunks.interlace != 0 && chunks.interlace != 1 { fail jxl.Error.Unsupported }
+    if bit_depth == 16 && color_type == 3 { fail jxl.Error.Unsupported }
+    if bit_depth < 8 && color_type != 0 && color_type != 3 { fail jxl.Error.Unsupported }
+    let raw_channels: u64 = if color_type == 0 || color_type == 3 {
+        1
+    } else if color_type == 2 {
+        3
+    } else if color_type == 4 {
+        2
+    } else if color_type == 6 {
+        4
+    } else {
+        fail jxl.Error.Unsupported
+    }
+    let is_gray_out: bool = color_type == 0 || color_type == 4
+    let has_trns: bool = chunks.trns.len() > 0 && (color_type == 0 || color_type == 2 || color_type == 3)
+    let bytes_per_sample: u64 = if bit_depth == 16 { 2 } else { 1 }
+    let full_stride: u64 = if bit_depth < 8 {
+        (chunks.width * bit_depth + 7) / 8
+    } else {
+        chunks.width * raw_channels * bytes_per_sample
+    }
+    let out: Vec<u8> = png_decode_raw(chunks, raw_channels, full_stride)?
+    let ce: jxl.ColorEncoding = png_color_encoding(chunks, is_gray_out)?
+    let color_from_file: bool = chunks.color_info != 0
+    if color_type == 3 {
+        return png_build_palette_input(chunks, out.view_of(), full_stride, has_trns, ce, color_from_file)?
+    }
+    let out_channels: u64 = raw_channels + (if has_trns { 1 } else { 0 })
+    if bit_depth < 8 {
+        return png_build_subbyte_input(chunks, out.view_of(), full_stride, out_channels, has_trns, ce, color_from_file)
     }
     if bit_depth == 16 {
-        // Big-endian 16-bit samples.
-        let samples16: Vec<u32> = Vec.with_capacity(width * height * channels)
-        for i in 0..(width * height * channels) {
-            let at: u64 = i * 2
-            samples16.push(out[at].to_u32() * 256 + out[at + 1].to_u32())
-        }
-        return InputImage { width, height, channels, samples: Vec.new(), samples16, bits: 16 }
+        return png_build_16_input(chunks, out.view_of(), raw_channels, out_channels, has_trns, ce, color_from_file)
     }
-    InputImage { width, height, channels, samples: out, samples16: Vec.new(), bits: 8 }
+    png_build_8_input(chunks, out.view_of(), raw_channels, out_channels, has_trns, ce, color_from_file)
+}
+
+// ── Dec hint resolution and application ─────────────────────────────────────────────────────
+
+/// One resolved `-x` hint. `key` is the color-hint key (`color_space`, `icc`, `exif`, `xmp`,
+/// `jumbf`); `data` holds the file contents for file-valued hints (empty clears the field).
+pub struct ResolvedHint {
+    pub key: str,
+    pub value: str,
+    pub data: Vec<u8> = Vec.new(),
+}
+
+/// Turns parsed `-x` hints into resolved hints, reading `icc_pathname`/`exif`/`xmp`/`jumbf`
+/// files. Returns the offending flag spelling on a read failure (libjxl `Error parsing flag`).
+pub fn resolve_dec_hints(options: blxl_cli.CjxlOptions) -> Result<Vec<ResolvedHint>, str> needs { std.sys.Fs } {
+    let out: Vec<ResolvedHint> = Vec.with_capacity(options.dec_hints.len())
+    for hint in options.dec_hints {
+        if hint.key == "icc_pathname" {
+            let bytes: Vec<u8> = try { std.sys.Fs.read(hint.value)? } catch { std.sys.IoError { .. } => return .Err(hint.flag.clone()) }
+            out.push(ResolvedHint { key: "icc", value: "", data: bytes })
+        } else if hint.key == "exif" || hint.key == "xmp" || hint.key == "jumbf" {
+            let bytes: Vec<u8> = try { std.sys.Fs.read(hint.value)? } catch { std.sys.IoError { .. } => return .Err(hint.flag.clone()) }
+            out.push(ResolvedHint { key: hint.key.clone(), value: "", data: bytes })
+        } else if hint.key == "strip" {
+            out.push(ResolvedHint { key: hint.value.clone(), value: "", data: Vec.new() })
+        } else if hint.key == "color_space" {
+            out.push(ResolvedHint { key: "color_space", value: hint.value.clone(), data: Vec.new() })
+        } else if hint.key == "icc" {
+            let bytes: Vec<u8> = Vec.with_capacity(hint.value.len())
+            for i in 0..hint.value.len() { bytes.push(hint.value.byte(i)) }
+            out.push(ResolvedHint { key: "icc", value: "", data: bytes })
+        }
+    }
+    .Ok(out)
+}
+
+/// Applies resolved `-x` hints to a decoded image. Color hints are ignored when the input
+/// format already carried colour information (`color_from_file`), matching libjxl's
+/// `ApplyColorHints`; metadata hints apply regardless.
+pub fn apply_dec_hints(move img: InputImage, hints: [ResolvedHint]) -> InputImage fails { jxl.Error } {
+    let out: InputImage = img
+    for h in hints {
+        if h.key == "color_space" {
+            if !out.color_from_file {
+                let parsed: jxl.ColorEncoding = match jxl.parse_color_space_description(h.value) {
+                    .Some(c) => c,
+                    .None => fail jxl.Error.InvalidColorEncoding,
+                }
+                let is_gray_input: bool = out.channels == 1 || out.channels == 2
+                let hint_gray: bool = parsed.color_space is .Gray
+                if is_gray_input != hint_gray { fail jxl.Error.InvalidColorEncoding }
+                out.color_encoding = parsed
+            }
+        } else if h.key == "icc" {
+            if !out.color_from_file {
+                out.icc = h.data.clone()
+                out.color_encoding.want_icc = true
+            }
+        } else if h.key == "exif" {
+            out.exif = h.data.clone()
+        } else if h.key == "xmp" {
+            out.xmp = h.data.clone()
+        } else if h.key == "jumbf" {
+            out.jumbf = h.data.clone()
+        }
+    }
+    out
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────────────────────────
@@ -484,31 +1257,32 @@ test "read png 4-bit palette" {
     }
 }
 
-test "read png 1-bit gray expands to 8 bits" {
+test "read png 1-bit gray preserves bit depth" {
     // 9x2, row0 bits 101010101 -> 0xAA 0x80; row1 all zero -> 0x00 0x00.
     let rows: [u8] = [0xAA, 0x80, 0x00, 0x00]
     let png: Vec<u8> = png_packed_bytes(9, 2, 1, 0, [], rows)
     let img: InputImage = read_png(png.view_of())?
     assert img.width == 9 && img.height == 2 && img.channels == 1
-    assert img.bits == 8
+    assert img.bits == 1
     assert img.samples.len() == 18
     for x in 0..9u64 {
-        assert img.samples[x] == if x % 2 == 0 { 255u8 } else { 0u8 }
+        assert img.samples[x] == if x % 2 == 0 { 1u8 } else { 0u8 }
         assert img.samples[9 + x] == 0
     }
 }
 
-test "read png 2-bit gray expands to 8 bits" {
+test "read png 2-bit gray preserves bit depth" {
     // 5x1, values 0,1,2,3,0 -> 0b00_01_10_11, 0b00_000000 -> 0x1B, 0x00.
     let rows: [u8] = [0x1B, 0x00]
     let png: Vec<u8> = png_packed_bytes(5, 1, 2, 0, [], rows)
     let img: InputImage = read_png(png.view_of())?
     assert img.channels == 1
+    assert img.bits == 2
     assert img.samples.len() == 5
     assert img.samples[0] == 0
-    assert img.samples[1] == 85
-    assert img.samples[2] == 170
-    assert img.samples[3] == 255
+    assert img.samples[1] == 1
+    assert img.samples[2] == 2
+    assert img.samples[3] == 3
     assert img.samples[4] == 0
 }
 
@@ -561,5 +1335,306 @@ test "4-bit palette png encodes and decodes losslessly" {
     for i in 0..expected.len() {
         assert decoded.data[i] == expected[i]
     }
+    }
+}
+
+// ── Interlaced PNG, tRNS and metadata chunks ──────────────────────────────────────────────────
+
+/// Byte buffer for building PNG chunks in tests.
+// bandage-ignore-next-line test-only-definition -- fixture builder used by the PNG tests
+priv fn png_fixture_start(mut out: std.bytes.Bytes) {
+    out.push_bytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+}
+
+test "read png interlaced gray 8-bit" {
+    // 3x3 grayscale whose pixel value is y*3+x+1 (row0 1,2,3; row1 4,5,6; row2 7,8,9).
+    // Adam7 passes: pass1 (0,0); pass4 (2,0); pass5 (0,2),(2,2); pass6 (1,0),(1,2);
+    // pass7 (0,1),(1,1),(2,1).
+    let scanlines: [u8] = [
+        0, 1,
+        0, 3,
+        0, 7, 9,
+        0, 2,
+        0, 8,
+        0, 4, 5, 6,
+    ]
+    let compressed: Vec<u8> = std.compress.deflate.deflate_zlib(scanlines)
+    let ihdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(13)
+    push_u32_be(mut ihdr, 3)
+    push_u32_be(mut ihdr, 3)
+    ihdr.push_byte(8)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(1) // Adam7
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(compressed.len() + 96)
+    png_fixture_start(mut out)
+    png_chunk(mut out, "IHDR", ihdr.view_of())
+    png_chunk(mut out, "IDAT", compressed.view_of())
+    png_chunk(mut out, "IEND", [])
+    let png: Vec<u8> = out.into_vec()
+    let img: InputImage = read_png(png.view_of())?
+    assert img.width == 3 && img.height == 3 && img.channels == 1 && img.bits == 8
+    for i in 0..9u64 {
+        assert img.samples[i] == (i + 1).to_u8()
+    }
+}
+
+test "read png palette tRNS adds alpha" {
+    // 2x1 palette, indices 0,1; palette red/green; tRNS [0] -> index 0 transparent.
+    let palette: [u8] = [255, 0, 0, 0, 255, 0]
+    let raw: [u8] = [0, 0, 1]
+    let compressed: Vec<u8> = std.compress.deflate.deflate_zlib_level(raw, 6)
+    let ihdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(13)
+    push_u32_be(mut ihdr, 2)
+    push_u32_be(mut ihdr, 1)
+    ihdr.push_byte(8)
+    ihdr.push_byte(3)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(compressed.len() + 128)
+    png_fixture_start(mut out)
+    png_chunk(mut out, "IHDR", ihdr.view_of())
+    png_chunk(mut out, "PLTE", palette)
+    let trns: [u8] = [0]
+    png_chunk(mut out, "tRNS", trns)
+    png_chunk(mut out, "IDAT", compressed.view_of())
+    png_chunk(mut out, "IEND", [])
+    let png2: Vec<u8> = out.into_vec()
+    let img: InputImage = read_png(png2.view_of())?
+    assert img.width == 2 && img.height == 1 && img.channels == 4
+    assert img.samples[0] == 255 && img.samples[1] == 0 && img.samples[2] == 0 && img.samples[3] == 0
+    assert img.samples[4] == 0 && img.samples[5] == 255 && img.samples[6] == 0 && img.samples[7] == 255
+}
+
+test "read png gray tRNS adds alpha" {
+    // 2x1 gray 8-bit, values 0,255, tRNS key 0 -> alpha 0,255.
+    let raw: [u8] = [0, 0, 255]
+    let compressed: Vec<u8> = std.compress.deflate.deflate_zlib_level(raw, 6)
+    let ihdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(13)
+    push_u32_be(mut ihdr, 2)
+    push_u32_be(mut ihdr, 1)
+    ihdr.push_byte(8)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(compressed.len() + 128)
+    png_fixture_start(mut out)
+    png_chunk(mut out, "IHDR", ihdr.view_of())
+    let trns: [u8] = [0, 0]
+    png_chunk(mut out, "tRNS", trns)
+    png_chunk(mut out, "IDAT", compressed.view_of())
+    png_chunk(mut out, "IEND", [])
+    let png: Vec<u8> = out.into_vec()
+    let img: InputImage = read_png(png.view_of())?
+    assert img.channels == 2 && img.bits == 8
+    assert img.samples[0] == 0 && img.samples[1] == 0
+    assert img.samples[2] == 255 && img.samples[3] == 255
+}
+
+test "read png iCCP and tEXt XMP chunks" {
+    let prof: [u8] = [1, 2, 3, 4, 5, 6]
+    let comp: Vec<u8> = std.compress.deflate.deflate_zlib_level(prof, 6)
+    let iccp: Vec<u8> = Vec.with_capacity(comp.len() + 2)
+    iccp.push('p')
+    iccp.push(0)
+    iccp.push(0)
+    iccp.push_bytes(comp.view_of())
+    let raw: [u8] = [0, 42]
+    let compressed: Vec<u8> = std.compress.deflate.deflate_zlib_level(raw, 6)
+    let ihdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(13)
+    push_u32_be(mut ihdr, 1)
+    push_u32_be(mut ihdr, 1)
+    ihdr.push_byte(8)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    let xmp_text: [u8] = ['<', 'x', 'm', 'p', '/', '>']
+    let text: Vec<u8> = Vec.with_capacity(20)
+    let key: str = "XML:com.adobe.xmp"
+    for i in 0..key.len() { text.push(key.byte(i)) }
+    text.push(0)
+    text.push_bytes(xmp_text)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(compressed.len() + 200)
+    png_fixture_start(mut out)
+    png_chunk(mut out, "IHDR", ihdr.view_of())
+    png_chunk(mut out, "iCCP", iccp.view_of())
+    png_chunk(mut out, "tEXt", text.view_of())
+    png_chunk(mut out, "IDAT", compressed.view_of())
+    png_chunk(mut out, "IEND", [])
+    let png: Vec<u8> = out.into_vec()
+    let img: InputImage = read_png(png.view_of())?
+    assert img.icc.len() == 6 && img.icc[0] == 1 && img.icc[5] == 6
+    assert img.color_encoding.want_icc
+    assert img.color_from_file
+    assert img.xmp.len() == 6
+    assert img.xmp[0] == '<' && img.xmp[5] == '>'
+}
+
+/// Builds a 1x1 8-bit RGB PNG carrying `extra` chunks between IHDR and IDAT.
+// bandage-ignore-next-line test-only-definition -- fixture builder used by the PNG color-chunk test
+priv fn png_one_pixel_with_chunks(extra: [u8]) -> Vec<u8> {
+    let ihdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(13)
+    push_u32_be(mut ihdr, 1)
+    push_u32_be(mut ihdr, 1)
+    ihdr.push_byte(8)
+    ihdr.push_byte(2)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    let raw: [u8] = [0, 10, 20, 30]
+    let compressed: Vec<u8> = std.compress.deflate.deflate_zlib_level(raw, 6)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(compressed.len() + extra.len() + 128)
+    png_fixture_start(mut out)
+    png_chunk(mut out, "IHDR", ihdr.view_of())
+    if extra.len() > 0 { out.push_bytes(extra) }
+    png_chunk(mut out, "IDAT", compressed.view_of())
+    png_chunk(mut out, "IEND", [])
+    out.into_vec()
+}
+
+test "read png sRGB, gAMA and cHRM color chunks" {
+    // sRGB chunk with intent 2 (saturation).
+    let srgb_chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    let srgb_payload: [u8] = [2]
+    png_chunk(mut srgb_chunk, "sRGB", srgb_payload)
+    let img_srgb: InputImage = read_png(png_one_pixel_with_chunks(srgb_chunk.view_of()).view_of())?
+    assert img_srgb.color_from_file
+    assert img_srgb.color_encoding.rendering_intent is .Saturation
+    assert img_srgb.color_encoding.tf.transfer_function is .SRGB
+    assert img_srgb.color_encoding.white_point is .D65
+    assert img_srgb.color_encoding.primaries is .SRGB
+
+    // gAMA 45455 -> gamma 4545500.
+    let gama_chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    let gama_payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_u32_be(mut gama_payload, 45455)
+    png_chunk(mut gama_chunk, "gAMA", gama_payload.view_of())
+    let img_gama: InputImage = read_png(png_one_pixel_with_chunks(gama_chunk.view_of()).view_of())?
+    assert img_gama.color_from_file
+    assert img_gama.color_encoding.tf.have_gamma
+    assert img_gama.color_encoding.tf.gamma == 4545500
+    assert img_gama.color_encoding.rendering_intent is .Relative
+
+    // cHRM: white + sRGB chromaticities in 1e-5 units.
+    let chrm_payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_u32_be(mut chrm_payload, 31270)
+    push_u32_be(mut chrm_payload, 32900)
+    push_u32_be(mut chrm_payload, 64000)
+    push_u32_be(mut chrm_payload, 33000)
+    push_u32_be(mut chrm_payload, 30000)
+    push_u32_be(mut chrm_payload, 60000)
+    push_u32_be(mut chrm_payload, 15000)
+    push_u32_be(mut chrm_payload, 6000)
+    let chrm_chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    png_chunk(mut chrm_chunk, "cHRM", chrm_payload.view_of())
+    let img_chrm: InputImage = read_png(png_one_pixel_with_chunks(chrm_chunk.view_of()).view_of())?
+    assert img_chrm.color_from_file
+    assert img_chrm.color_encoding.white_point is .Custom
+    assert img_chrm.color_encoding.white.x == 312700 && img_chrm.color_encoding.white.y == 329000
+    assert img_chrm.color_encoding.primaries is .Custom
+    assert img_chrm.color_encoding.custom_primaries[0].x == 640000
+    assert img_chrm.color_encoding.custom_primaries[2].y == 60000
+
+    // iTXt XMP (uncompressed).
+    let itxt: std.bytes.Bytes = std.bytes.Bytes.new()
+    let xmp_key: str = "XML:com.adobe.xmp"
+    for i in 0..xmp_key.len() { itxt.push_byte(xmp_key.byte(i)) }
+    itxt.push_byte(0)
+    itxt.push_byte(0) // compression flag = 0
+    itxt.push_byte(0) // compression method
+    itxt.push_byte(0) // empty language tag
+    itxt.push_byte(0) // empty translated keyword
+    let itxt_text: str = "<x/>"
+    for i in 0..itxt_text.len() { itxt.push_byte(itxt_text.byte(i)) }
+    let itxt_chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    png_chunk(mut itxt_chunk, "iTXt", itxt.view_of())
+    let img_itxt: InputImage = read_png(png_one_pixel_with_chunks(itxt_chunk.view_of()).view_of())?
+    assert img_itxt.xmp.len() == 4 && img_itxt.xmp[0] == '<' && img_itxt.xmp[3] == '>'
+}
+
+// ── PAM / PGX / PFM ────────────────────────────────────────────────────────────────────────────
+
+test "read pam rgb and gray alpha" {
+    let hdr: [u8] = [
+        'P','7','\n','W','I','D','T','H',' ','2','\n','H','E','I','G','H','T',' ','1','\n',
+        'D','E','P','T','H',' ','3','\n','M','A','X','V','A','L',' ','2','5','5','\n',
+        'T','U','P','L','T','Y','P','E',' ','R','G','B','\n','E','N','D','H','D','R','\n',
+        1, 2, 3, 4, 5, 6,
+    ]
+    let img: InputImage = read_pam(hdr)?
+    assert img.width == 2 && img.height == 1 && img.channels == 3 && img.bits == 8
+    assert img.samples[0] == 1 && img.samples[5] == 6
+    let hdr2: [u8] = [
+        'P','7','\n','W','I','D','T','H',' ','1','\n','H','E','I','G','H','T',' ','1','\n',
+        'D','E','P','T','H',' ','2','\n','M','A','X','V','A','L',' ','2','5','5','\n',
+        'T','U','P','L','T','Y','P','E',' ','G','R','A','Y','S','C','A','L','E','_','A','L','P','H','A','\n',
+        'E','N','D','H','D','R','\n', 7, 9,
+    ]
+    let img2: InputImage = read_pam(hdr2)?
+    assert img2.channels == 2 && img2.samples[0] == 7 && img2.samples[1] == 9
+}
+
+test "read pam 16-bit" {
+    let hdr: [u8] = [
+        'P','7','\n','W','I','D','T','H',' ','1','\n','H','E','I','G','H','T',' ','1','\n',
+        'D','E','P','T','H',' ','1','\n','M','A','X','V','A','L',' ','6','5','5','3','5','\n',
+        'T','U','P','L','T','Y','P','E',' ','G','R','A','Y','S','C','A','L','E','\n',
+        'E','N','D','H','D','R','\n', 0x12, 0x34,
+    ]
+    let img: InputImage = read_pam(hdr)?
+    assert img.channels == 1 && img.bits == 16
+    assert img.samples16[0] == 0x1234
+}
+
+test "read pgx big and little endian" {
+    let hdr: [u8] = [
+        'P','G',' ','M','L',' ','+','8',' ','2',' ','1','\n', 10, 20,
+    ]
+    let img: InputImage = read_pgx(hdr)?
+    assert img.width == 2 && img.height == 1 && img.channels == 1 && img.bits == 8
+    assert img.samples[0] == 10 && img.samples[1] == 20
+    let hdr2: [u8] = [
+        'P','G',' ','L','M',' ','+','1','6',' ','1',' ','1','\n', 0x34, 0x12,
+    ]
+    let img2: InputImage = read_pgx(hdr2)?
+    assert img2.bits == 16 && img2.samples16[0] == 0x1234
+    let hdr3: [u8] = [
+        'P','G',' ','M','L',' ','+','1','6',' ','1',' ','1','\n', 0x12, 0x34,
+    ]
+    let img3: InputImage = read_pgx(hdr3)?
+    assert img3.samples16[0] == 0x1234
+}
+
+test "read pfm rgb and gray" {
+    let rgb_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    rgb_bytes.push_bytes([80, 70, 10, 49, 32, 49, 10, 45, 49, 46, 48, 10])
+    let f0: u32 = std.f32.to_bits(0.25)
+    let f1: u32 = std.f32.to_bits(0.5)
+    let f2: u32 = std.f32.to_bits(0.75)
+    rgb_bytes.push_u32_le(f0)
+    rgb_bytes.push_u32_le(f1)
+    rgb_bytes.push_u32_le(f2)
+    let data: Vec<u8> = rgb_bytes.into_vec()
+    let img: InputImage = provide { std.sys.Stdio.Capture } { read_pfm_input(data.view_of())? }
+    assert img.width == 1 && img.height == 1 && img.channels == 3
+    assert img.floating_point && img.bits == 32
+    assert img.data_f32[0] == 0.25 && img.data_f32[2] == 0.75
+}
+
+test "read jxl input preserves pixels and metadata" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let samples: Vec<u32> = [1u32, 2, 3, 4, 5, 6]
+        let boxes: Vec<jxl.MetadataBox> = Vec.with_capacity(1)
+        let exif: Vec<u8> = [10u8, 20, 30]
+        boxes.push(jxl.MetadataBox { box_type: "Exif", data: exif })
+        let encoded: Vec<u8> = jxl.encode_modular_lossless_with_boxes(2, 1, 3, samples.view_of(), 8, boxes)?
+        let img: InputImage = read_jxl_input(encoded.view_of())?
+        assert img.width == 2 && img.height == 1 && img.channels == 3 && img.bits == 8
+        assert img.samples[0] == 1 && img.samples[5] == 6
+        assert img.exif.len() == 3 && img.exif[0] == 10
     }
 }

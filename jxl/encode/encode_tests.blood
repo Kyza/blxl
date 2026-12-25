@@ -1048,3 +1048,154 @@ test "vardct encoder rejects invalid inputs and clamps small distances" {
         for i in 0..a.len() { assert a[i] == b[i] }
     }
 }
+
+// ── Color encoding, ICC, metadata and float32 encoding ───────────────────────────────────────
+
+test "encode writes an explicit color encoding into the image header" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let enc: ColorEncoding = parse_color_space_description("DisplayP3") ?? ColorEncoding.default()
+        assert enc.color_space is .RGB
+        assert enc.white_point is .D65
+        assert enc.primaries is .P3
+        assert enc.tf.transfer_function is .SRGB && !enc.tf.have_gamma
+        assert enc.rendering_intent is .Relative
+        let samples: Vec<u32> = [1u32, 2, 3, 4, 5, 6]
+        let options: EncodeOptions = EncodeOptions {
+            container: false,
+            squeeze: false,
+            color_encoding: enc,
+            use_color_encoding: true,
+        }
+        let encoded: Vec<u8> = encode_modular_lossless_with_metadata(2, 1, 3, samples.view_of(), 8, options, [], Vec.new())?
+        let br: BitReader = BitReader.new(encoded.view_of())
+        let fh: FileHeader = read_file_header(mut br)?
+        let ce: ColorEncoding = fh.image_metadata.color_encoding
+        assert ce.want_icc == false
+        assert ce.color_space is .RGB
+        assert ce.white_point is .D65
+        assert ce.primaries is .P3
+        assert ce.tf.transfer_function is .SRGB && !ce.tf.have_gamma
+        assert ce.rendering_intent is .Relative
+        let img: DecodedImageF32 = decode_codestream_f32(encoded.view_of())?
+        assert img.width == 2 && img.height == 1 && img.channels == 3 && img.icc.len() == 0
+    }
+}
+
+test "parse_color_space_description handles shorthands, custom primaries and gamma" {
+    let p3: ColorEncoding = parse_color_space_description("DisplayP3") ?? ColorEncoding.default()
+    assert p3.primaries is .P3 && p3.white_point is .D65
+    let adobe: ColorEncoding = parse_color_space_description("Adobe98") ?? ColorEncoding.default()
+    assert adobe.primaries is .Custom && adobe.tf.have_gamma
+    assert adobe.tf.gamma == (256.0f64 / 563.0f64 * 10000000.0).round().to_u32()
+    let pro: ColorEncoding = parse_color_space_description("ProPhoto") ?? ColorEncoding.default()
+    assert pro.white_point is .Custom && pro.white.x == 345669 && pro.white.y == 358496
+    assert pro.primaries is .Custom && pro.tf.have_gamma
+    let custom: ColorEncoding = parse_color_space_description("RGB_D65_SRG_Rel_g1.5") ?? ColorEncoding.default()
+    assert custom.tf.have_gamma && custom.tf.gamma == 15000000
+    assert parse_color_space_description("RGB_D65_SRG_Rel_bogus").is_none()
+    assert parse_color_space_description("bogus").is_none()
+}
+
+test "encode writes an ICC profile and round-trips it" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let icc: Vec<u8> = Vec.with_capacity(140)
+        for i in 0..140u64 { icc.push((i * 7 % 256).to_u8()) }
+        icc[0] = 0
+        icc[1] = 0
+        icc[2] = 0
+        icc[3] = 140
+        icc[128] = 0
+        icc[129] = 0
+        icc[130] = 0
+        icc[131] = 0
+        let ce: ColorEncoding = srgb_color_encoding(true)
+        ce.want_icc = true
+        let samples: Vec<u32> = [1u32, 2, 3, 4]
+        let options: EncodeOptions = EncodeOptions {
+            container: false,
+            squeeze: false,
+            color_encoding: ce,
+            use_color_encoding: true,
+        }
+        let encoded: Vec<u8> = encode_modular_lossless_with_metadata(2, 1, 2, samples.view_of(), 8, options, icc.view_of(), Vec.new())?
+        let br: BitReader = BitReader.new(encoded.view_of())
+        let fh: FileHeader = read_file_header(mut br)?
+        assert fh.image_metadata.color_encoding.want_icc
+        assert fh.image_metadata.color_encoding.color_space is .Gray
+        let img: DecodedImageF32 = decode_codestream_f32(encoded.view_of())?
+        assert img.icc.len() == icc.len()
+        for i in 0..icc.len() { assert img.icc[i] == icc[i] }
+        assert img.width == 2 && img.height == 1 && img.channels == 2
+    }
+}
+
+test "encode writes color encoding and metadata boxes together" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let ce: ColorEncoding = parse_color_space_description("RGB_D65_202_Rel_PeQ") ?? ColorEncoding.default()
+        let samples: Vec<u32> = [0u32, 128, 255]
+        let boxes: Vec<MetadataBox> = Vec.with_capacity(1)
+        let xmp: Vec<u8> = std.bytes.of_str("<x:xmpmeta/>")
+        boxes.push(MetadataBox { box_type: "xml ", data: xmp })
+        let options: EncodeOptions = EncodeOptions {
+            container: false,
+            squeeze: false,
+            color_encoding: ce,
+            use_color_encoding: true,
+        }
+        let encoded: Vec<u8> = encode_modular_lossless_with_metadata(1, 1, 3, samples.view_of(), 8, options, [], boxes)?
+        assert is_container(encoded.view_of())
+        let file: File = parse_jxl_file(encoded.view_of())?
+        assert file.xmp.len() == 12
+        let br: BitReader = BitReader.new(file.codestream.view_of())
+        let fh: FileHeader = read_file_header(mut br)?
+        assert fh.image_metadata.color_encoding.tf.transfer_function is .PQ
+        assert fh.image_metadata.color_encoding.primaries is .BT2100
+    }
+}
+
+test "VarDCT writes an explicit color encoding and ICC" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let samples: Vec<u8> = rgb_gradient(8, 8)
+        let wide: Vec<u32> = Vec.with_capacity(samples.len())
+        for s in samples { wide.push(s.to_u32()) }
+        let ce: ColorEncoding = parse_color_space_description("DisplayP3") ?? ColorEncoding.default()
+        let encoded: Vec<u8> = encode_vardct_srgb(8, 8, wide.view_of(), 8, 1.0, VardctOptions {
+            effort: 7,
+            container: false,
+            bits_per_sample: 8,
+            srgb: true,
+            color_encoding: ce,
+            use_color_encoding: true,
+            icc: Vec.new(),
+        })?
+        let br: BitReader = BitReader.new(encoded.view_of())
+        let fh: FileHeader = read_file_header(mut br)?
+        assert fh.image_metadata.xyb_encoded
+        assert fh.image_metadata.color_encoding.primaries is .P3
+        assert fh.image_metadata.color_encoding.white_point is .D65
+        assert fh.image_metadata.color_encoding.tf.transfer_function is .SRGB
+        let img: DecodedImageF32 = decode_codestream_f32(encoded.view_of())?
+        assert img.width == 8 && img.height == 8 && img.channels == 3
+    }
+}
+
+test "float32 modular encoding rejects invalid inputs" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let data: [f32] = [0.0f32, 0.5, 1.0]
+        let zero_width: bool = try {
+            let _ = encode_modular_lossless_float32(0, 1, 3, data, EncodeOptions { container: false, squeeze: false }, Vec.new())?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert zero_width
+        let short: bool = try {
+            let _ = encode_modular_lossless_float32(2, 1, 3, data, EncodeOptions { container: false, squeeze: false }, Vec.new())?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert short
+        let bad_channels: bool = try {
+            let _ = encode_modular_lossless_float32(1, 1, 5, data, EncodeOptions { container: false, squeeze: false }, Vec.new())?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert bad_channels
+    }
+}

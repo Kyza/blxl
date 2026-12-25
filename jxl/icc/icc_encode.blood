@@ -1,0 +1,114 @@
+namespace jxl
+
+// Compressed ICC profile encoding (ISO/IEC 18181-2 Annex C): the inverse of
+// jxl/icc/icc.blood `decode_icc_profile` / `icc_read_icc_inner`
+// (jxl-rs `jxl/src/icc/{mod.rs,header.rs,tag.rs}`, BSD-3-Clause, Copyright (c) the JPEG XL
+// Project Authors).
+
+/// Writes an unsigned integer in the ICC stream's base-128 varint form (7 bits per byte,
+/// LSB first, 0x80 continuation bit) — inverse of `IccStream.read_varint`.
+pub fn icc_push_varint(mut v: Vec<u8>, value: u64) {
+    let x: u64 = value
+    loop {
+        if x >= 128 {
+            v.push((x & 0x7f).to_u8() | 0x80)
+            x = x >> 7
+        } else {
+            v.push(x.to_u8())
+            return
+        }
+    }
+}
+
+priv fn icc_be32(data: [u8], at: u64) -> u32 {
+    (data[at].to_u32() << 24) | (data[at + 1].to_u32() << 16) | (data[at + 2].to_u32() << 8) | data[at + 3].to_u32()
+}
+
+/// Builds the Annex C command+data stream for `icc`: header residual bytes, one explicit
+/// tag-list command per tag (custom start and size), a tag-list terminator and one raw-insert
+/// command for the remaining tag data.
+pub fn build_icc_stream(icc: [u8]) -> Vec<u8> {
+    let output_size: u64 = icc.len()
+    let header_len: u64 = if output_size < 128 { output_size } else { 128 }
+    let num_tags: u64 = if output_size >= 132 {
+        let declared: u64 = icc_be32(icc, 128).to_u64()
+        let max_tags: u64 = (output_size - 132) / 12
+        if declared > max_tags { max_tags } else { declared }
+    } else {
+        0
+    }
+    let table_end: u64 = 132 + num_tags * 12
+    let tail_len: u64 = if table_end <= output_size { output_size - table_end } else { 0 }
+
+    // Commands stream: tag list then tag data command. Profiles shorter than the 128-byte
+    // header are encoded with an empty command stream (libjxl reads no commands then).
+    let commands: Vec<u8> = Vec.with_capacity(16 + num_tags * 16)
+    if output_size > 128 {
+        icc_push_varint(mut commands, num_tags + 1)
+        for t in 0..num_tags {
+            let at: u64 = 132 + t * 12
+            commands.push(193u8) // tagcode 1 (explicit tag) | custom tagstart (64) | custom tagsize (128)
+            icc_push_varint(mut commands, icc_be32(icc, at + 4).to_u64())
+            icc_push_varint(mut commands, icc_be32(icc, at + 8).to_u64())
+        }
+        commands.push(0u8) // end of tag list
+        if tail_len > 0 {
+            commands.push(1u8) // raw insert
+            icc_push_varint(mut commands, tail_len)
+        }
+    }
+
+    // Annex C stream: output_size, commands_size, commands, then data (header residual, explicit
+    // tag signatures read from the data stream, then trailing tag data).
+    let out: Vec<u8> = Vec.with_capacity(output_size + commands.len() + 32)
+    icc_push_varint(mut out, output_size)
+    icc_push_varint(mut out, commands.len())
+    out.push_bytes(commands.view_of())
+    for idx in 0..header_len {
+        let p: u8 = icc_predict_header(idx, output_size.to_u32(), icc)
+        out.push(((icc[idx].to_u32() + 256 - p.to_u32()) & 0xff).to_u8())
+    }
+    for t in 0..num_tags {
+        let at: u64 = 132 + t * 12
+        for k in 0..4u64 { out.push(icc[at + k]) }
+    }
+    if tail_len > 0 {
+        out.push_bytes(icc[table_end..output_size])
+    }
+    out
+}
+
+/// Writes the entropy-coded compressed ICC profile after the image header: the encoded length
+/// varint, one ANS histogram (41 contexts mapped to it) and the symbol stream.
+pub fn write_icc_profile(mut w: BitWriter, icc: [u8]) {
+    let stream: Vec<u8> = build_icc_stream(icc)
+    let counts: Vec<u32> = Vec.with_capacity(256)
+    for _ in 0..256 { counts.push(0) }
+    for b in stream {
+        let token: u64 = ans_token(b.to_u32()).to_u64()
+        counts[token] += 1
+    }
+    let dist: AnsDistribution = normalize_ans_frequencies(counts.view_of())
+    let codec: AnsCodec = ans_codec(dist)
+    let uu: Vec<u32> = Vec.with_capacity(stream.len())
+    let leaves: Vec<u8> = Vec.with_capacity(stream.len())
+    for b in stream {
+        uu.push(b.to_u32())
+        leaves.push(0)
+    }
+    let codes: Vec<AnsCodec> = Vec.with_capacity(1)
+    codes.push(codec)
+    let plan: AnsStreamPlan = plan_ans_stream(codes.view_of(), AnsTokenStream { uu: uu.clone(), leaves: leaves.clone() })
+
+    write_jxt_varint(mut w, stream.len())
+    w.write(0, 1) // lz77 disabled
+    // Context map for the 41 ICC contexts: every context maps to histogram 0 (simple form).
+    let context_map: Vec<u8> = Vec.with_capacity(41)
+    for _ in 0..41 { context_map.push(0) }
+    write_context_map(mut w, context_map.view_of())
+    w.write(0, 1) // use_prefix_code = 0 -> ANS
+    w.write(3, 2) // log_alpha_size = 5 + 3 = 8
+    write_hybrid_uint(mut w, 8, 4, 2, 0)
+    write_ans_histogram(mut w, dist)
+    write_ans_symbols(mut w, plan, AnsTokenStream { uu, leaves })
+}

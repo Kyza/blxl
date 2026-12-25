@@ -171,10 +171,20 @@ test "cjxl parser reads files and every main option family" {
         "photo.png", "photo.jxl", "-d", "0", "--container=1", "--effort", "9",
         "--quality=90", "--alpha_distance=2.5", "-m", "1", "-j", "0",
         "--num_threads=4", "--num_reps=3", "--allow_expert_options", "--disable_output",
-        "--already_downsampled", "-v", "-v", "--quiet", "--progressive", "--p",
-        "--progressive_ac", "--qprogressive_ac", "--streaming_input", "--streaming_output",
+        "--already_downsampled", "-v", "-v", "--quiet", "--progressive", "--progressive_ac",
+        "--qprogressive_ac", "--streaming_input", "--streaming_output",
         "--photon_noise_iso=3200", "--resampling=2", "--epf=2", "--gaborish=1",
-        "--dots", "--patches=1", "--frame_indexing=2", "--faster_decoding=1",
+        "--dots=1", "--patches=1", "--frame_indexing=101", "--faster_decoding=1",
+        "--strip_alpha=2", "--group_order=1", "--compress_boxes=0", "--brotli_effort=5",
+        "--intensity_target=250", "--allow_jpeg_reconstruction=0", "--codestream_level=5",
+        "--buffering=2", "--premultiply=1", "--keep_invisible=1", "--center_x=3", "--center_y=4",
+        "--progressive_dc=1", "--ec_resampling=4", "--upsampling_mode=0", "--override_bitdepth=2",
+        "--noise=1", "--jpeg_reconstruction_cfl=1", "--jpeg_reconstruction_lfs=1",
+        "--output_mode=1", "--dec-hints=strip=exif",
+        "-x", "color_space=DisplayP3",
+        "--iterations", "50", "-C", "35", "-g", "2", "-P", "5", "-E", "3",
+        "--modular_palette_colors=300", "--modular_lossy_palette",
+        "-X", "50", "-Y", "40", "-R", "1", "--disable_perceptual_optimizations",
     ]
     assert parse_cjxl_args(args, mut o) is .None
     assert o.have_in && o.file_in == "photo.png"
@@ -193,6 +203,23 @@ test "cjxl parser reads files and every main option family" {
     assert o.already_downsampled
     assert o.verbosity == 2
     assert o.quiet
+    assert o.strip_alpha == 2 && o.group_order == 1 && o.compress_boxes == 0
+    assert o.brotli_effort == 5 && o.intensity_target == 250.0
+    assert o.allow_jpeg_reconstruction == 0 && o.codestream_level == 5 && o.buffering == 2
+    assert o.premultiply == 1 && o.keep_invisible == 1
+    assert o.center_x == 3 && o.center_y == 4 && o.progressive_dc == 1
+    assert o.ec_resampling == 4 && o.upsampling_mode == 0 && o.override_bitdepth == 2
+    assert o.noise == 1 && o.jpeg_reconstruction_cfl == 1 && o.jpeg_reconstruction_lfs == 1
+    assert o.output_mode == 1 && o.frame_indexing == "101"
+    assert o.iterations == 50.0 && o.modular_colorspace == 35 && o.modular_group_size == 2
+    assert o.modular_predictor == 5 && o.modular_nb_prev_channels == 3
+    assert o.modular_palette_colors == 300 && o.modular_lossy_palette
+    assert o.pre_compact == 50.0 && o.post_compact == 40.0
+    assert o.responsive == 1 && o.responsive_matched
+    assert o.disable_perceptual_optimizations
+    assert o.dec_hints.len() == 2
+    assert o.dec_hints[0].key == "strip" && o.dec_hints[0].value == "exif"
+    assert o.dec_hints[1].key == "color_space" && o.dec_hints[1].value == "DisplayP3"
 }
 
 test "cjxl parser accepts aliases, help/version, -- and rejects a third positional" {
@@ -209,17 +236,37 @@ test "cjxl parser accepts aliases, help/version, -- and rejects a third position
     assert cjxl_error(["a.png", "b.jxl", "c.jxl"]) == "Unknown argument: c.jxl"
 }
 
+test "cjxl parser accepts every level-4 short alias" {
+    let o: CjxlOptions = CjxlOptions.default()
+    let args: [str] = [
+        "in.png", "out.jxl", "-x", "color_space=sRGB", "-I", "25", "-C", "0", "-g", "1",
+        "-P", "2", "-E", "1", "-X", "10", "-Y", "20", "-R", "0",
+    ]
+    assert parse_cjxl_args(args, mut o) is .None
+    assert o.dec_hints.len() == 1 && o.dec_hints[0].key == "color_space"
+    assert o.iterations == 25.0 && o.modular_colorspace == 0 && o.modular_group_size == 1
+    assert o.modular_predictor == 2 && o.modular_nb_prev_channels == 1
+    assert o.pre_compact == 10.0 && o.post_compact == 20.0
+    assert o.responsive == 0 && o.responsive_matched
+}
+
 test "cjxl parser reports the exact CLI error lines" {
-    assert cjxl_error(["--distance"]) == "--distance expected an argument but none passed."
-    assert cjxl_error(["-d"]) == "-d expected an argument but none passed."
-    assert cjxl_error(["--distance=abc"]) == "Error parsing flag --distance=abc"
-    assert cjxl_error(["--quality=abc"]) == "Error parsing flag --quality=abc"
-    assert cjxl_error(["--effort=high"]) == "Error parsing flag --effort=high"
-    assert cjxl_error(["--num_threads=abc"]) == "Error parsing flag --num_threads=abc"
-    assert cjxl_error(["--container=abc"]) == "Error parsing flag --container=abc"
+    assert cjxl_error(["--distance"]) == "--distance expected an argument but none passed.\nError parsing flag --distance"
+    assert cjxl_error(["-d"]) == "-d expected an argument but none passed.\nError parsing flag -d"
+    assert cjxl_error(["--distance=abc"]) == "Unable to interpret as float: abc.\nError parsing flag --distance=abc"
+    assert cjxl_error(["--quality=abc"]) == "Unable to interpret as float: abc.\nError parsing flag --quality=abc"
+    assert cjxl_error(["--effort=high"]) == "Unable to interpret as unsigned integer: high.\nError parsing flag --effort=high"
+    assert cjxl_error(["--num_threads=abc"]) == "Unable to interpret as signed integer: abc.\nError parsing flag --num_threads=abc"
+    assert cjxl_error(["--container=abc"]) == "Invalid flag, abc must be 0 or 1\nError parsing flag --container=abc"
+    assert cjxl_error(["--container=-1"]) == "Invalid flag, -1 must be 0 or 1\nError parsing flag --container=-1"
     assert cjxl_error(["--bogus=1"]) == "Unknown argument: --bogus=1"
-    assert cjxl_error(["--bogus"]) == "--bogus expected an argument but none passed."
-    assert cjxl_error(["-x", "1"]) == "Unknown argument: -x"
+    assert cjxl_error(["--bogus"]) == "Unknown argument: --bogus"
+    assert cjxl_error(["--progressive=1"]) == "--progressive didn't expect any argument passed to it.\nError parsing flag --progressive=1"
+    assert cjxl_error(["-p=1"]) == "Unknown argument: -p=1"
+    assert cjxl_error(["-x", "1"]) == "Expected argument as 'key=value' but received '1'\nError parsing flag -x"
+    assert cjxl_error(["--dec-hints=1"]) == "Expected argument as 'key=value' but received '1'\nError parsing flag --dec-hints=1"
+    assert cjxl_error(["--dec-hints"]) == "--dec-hints expected an argument but none passed.\nError parsing flag --dec-hints"
+    assert cjxl_error(["--pre-compact=abc"]) == "Unable to interpret as float: abc.\nError parsing flag --pre-compact=abc"
 }
 
 test "cjxl validation helpers match the CLI messages" {
@@ -248,6 +295,44 @@ test "cjxl validation helpers match the CLI messages" {
     let default_lossy: CjxlOptions = CjxlOptions.default()
     assert (resolve_cjxl_distance(mut default_lossy, false) is .None)
     assert default_lossy.distance == 1.0
+}
+
+test "cjxl option validation functions match libjxl messages" {
+    let o: CjxlOptions = CjxlOptions.default()
+    assert (validate_cjxl_options_early(o) is .None)
+    assert (validate_cjxl_options_late(o) is .None)
+    assert !cjxl_lossy_palette_warning(o)
+    o.strip_alpha = 3
+    assert (validate_cjxl_options_early(o) ?? "") == "Invalid --strip_alpha. Must be -1, 0, 1, or 2."
+    let f: CjxlOptions = CjxlOptions.default()
+    f.frame_indexing = "01"
+    assert (validate_cjxl_options_early(f) ?? "") == "Invalid --frame_indexing. If the first character is '0', all must be '0'."
+    let f2: CjxlOptions = CjxlOptions.default()
+    f2.frame_indexing = "102"
+    assert (validate_cjxl_options_early(f2) ?? "") == "Invalid --frame_indexing. Must match the pattern '^(0*|1[01]*)$'."
+    let b: CjxlOptions = CjxlOptions.default()
+    b.buffering = 5
+    assert (validate_cjxl_options_early(b) ?? "") == "Invalid flag value for --buffering: Valid values are -1, 0, 1, 2, 3."
+    let g: CjxlOptions = CjxlOptions.default()
+    g.group_order = 0
+    g.center_x = 1
+    assert (validate_cjxl_options_early(g) ?? "") == "Invalid flag combination. Setting --center_x or --center_y requires setting --group_order=1."
+    let c: CjxlOptions = CjxlOptions.default()
+    c.progressive_dc = 3
+    assert (validate_cjxl_options_early(c) ?? "") == "Invalid flag value for --progressive_dc: Valid range is {-1, 0, 1, 2}."
+    let it: CjxlOptions = CjxlOptions.default()
+    it.iterations = 101.0
+    assert (validate_cjxl_options_early(it) ?? "") == "Invalid flag value for --modular_ma_tree_learning_percent: Valid range is [-1, 100]."
+    let pal: CjxlOptions = CjxlOptions.default()
+    pal.modular_palette_colors = -2
+    assert (validate_cjxl_options_late(pal) ?? "") == "Invalid flag value for --modular_palette_colors: Valid values are: -1 or non-negative."
+    let warn: CjxlOptions = CjxlOptions.default()
+    warn.modular_lossy_palette = true
+    warn.progressive = true
+    assert cjxl_lossy_palette_warning(warn)
+    assert (validate_cjxl_distance(25.0) is .None)
+    assert (validate_cjxl_distance(30.0) ?? "") == "Setting frame distance failed."
+    assert (validate_cjxl_distance(-0.1) ?? "") == "Setting frame distance failed."
 }
 
 test "cjxl command line string parses program tokens, positionals and flags" {
@@ -282,7 +367,7 @@ priv fn cjxl_property_holds(container: i64, distance: u64, effort: u64, num_thre
 
 test "cjxl parser reads random option combinations" {
     verify.property(name: "cjxl_options_property", seed: 0x4358_4c5au64, trials: 48u64) { mut t =>
-        let container: i64 = t.uint_span(0u64, 3u64).to_i64() - 1
+        let container: i64 = t.uint_span(0u64, 1u64).to_i64()
         let distance: u64 = t.uint_span(0u64, 10u64)
         let expert: bool = t.bool()
         let max_effort: u64 = if expert { 11 } else { 10 }
