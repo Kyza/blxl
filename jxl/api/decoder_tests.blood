@@ -2,16 +2,30 @@ namespace jxl
 
 // Decoder tests against real codestreams.
 
+priv fn decoder_testdata_path(rel: str) -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = Vec.new()
+    candidates.push("testdata")
+    candidates.push("../testdata")
+    candidates.push("../../testdata")
+    for i in 0..candidates.len() {
+        let candidate: str = candidates[i].clone()
+        let path: str = std.path.join(candidate, rel)
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if exists { return path }
+    }
+    rel.clone()
+}
+
 test "decode exposes frame name and duration metadata" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let named: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/jxl-rs/named_frame_test.jxl")?
+        let named: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("jxl-rs/named_frame_test.jxl"))?
         let named_file: File = parse_jxl_file(named.view_of())?
         let img: DecodedImageF32 = decode_codestream_f32(named_file.codestream.view_of())?
         assert img.frames.len() == 1
         assert img.frames[0].name.len() == 13
         assert std.text.from_utf8_slice(img.frames[0].name.view_of())? == "TestFrameName"
         assert img.frames[0].duration == 0
-        let anim: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/corpus/jxl/features/animation_distance_0_0.jxl")?
+        let anim: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("corpus/jxl/features/animation_distance_0_0.jxl"))?
         let anim_file: File = parse_jxl_file(anim.view_of())?
         let anim_img: DecodedImageF32 = decode_codestream_f32(anim_file.codestream.view_of())?
         assert anim_img.num_frames == 4
@@ -26,7 +40,7 @@ test "decode exposes frame name and duration metadata" {
 
 test "decode exposes premultiplied alpha and matches djxl samples" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/corpus/jxl/conformance/alpha_premultiplied.jxl")?
+        let data: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("corpus/jxl/conformance/alpha_premultiplied.jxl"))?
         let file: File = parse_jxl_file(data.view_of())?
         let img: DecodedImageF32 = decode_codestream_f32(file.codestream.view_of())?
         assert img.alpha_premultiplied
@@ -43,7 +57,7 @@ test "decode exposes premultiplied alpha and matches djxl samples" {
         assert u8img.data[p] == 127 && u8img.data[p + 1] == 64 && u8img.data[p + 2] == 63 && u8img.data[p + 3] == 128
         let q: u64 = (100 * 1024 + 200) * 4
         assert u8img.data[q] == 9 && u8img.data[q + 1] == 5 && u8img.data[q + 2] == 5 && u8img.data[q + 3] == 24
-        let plain: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/corpus/jxl/conformance/alpha_nonpremultiplied.jxl")?
+        let plain: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("corpus/jxl/conformance/alpha_nonpremultiplied.jxl"))?
         let plain_file: File = parse_jxl_file(plain.view_of())?
         let plain_img: DecodedImageF32 = decode_codestream_f32(plain_file.codestream.view_of())?
         assert !plain_img.alpha_premultiplied
@@ -52,7 +66,7 @@ test "decode exposes premultiplied alpha and matches djxl samples" {
 
 test "decode can unpremultiply associated alpha on request" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/corpus/jxl/conformance/alpha_premultiplied.jxl")?
+        let data: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("corpus/jxl/conformance/alpha_premultiplied.jxl"))?
         let file: File = parse_jxl_file(data.view_of())?
         let premul: DecodedImageF32 = decode_codestream_f32_with_options(file.codestream.view_of(), DecodeOptions.default())?
         assert premul.alpha_premultiplied
@@ -70,7 +84,7 @@ test "decode can unpremultiply associated alpha on request" {
 
 test "decode 3x3 lossless RGB matches expected pixels" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/jxl-rs/3x3_srgb_lossless.jxl")?
+        let data: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("jxl-rs/3x3_srgb_lossless.jxl"))?
         let img: DecodedImage = decode_codestream(data.view_of())?
         assert img.width == 3 && img.height == 3 && img.channels == 3
         let expected: [u8; 27] = [
@@ -85,7 +99,7 @@ test "decode 3x3 lossless RGB matches expected pixels" {
 
 test "decode 3x3 lossless RGBA keeps alpha" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/jxl-rs/3x3a_srgb_lossless.jxl")?
+        let data: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("jxl-rs/3x3a_srgb_lossless.jxl"))?
         let img: DecodedImage = decode_codestream(data.view_of())?
         assert img.width == 3 && img.height == 3 && img.channels == 4
         assert img.data.len() == 36
@@ -94,7 +108,7 @@ test "decode 3x3 lossless RGBA keeps alpha" {
 
 test "decode gradient lossless pixels" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/gradient_lossless.jxl")?
+        let data: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("gradient_lossless.jxl"))?
         let img: DecodedImage = decode_codestream(data.view_of())?
         assert img.width == 64 && img.height == 48 && img.channels == 3
         for y in 0..48u64 {
@@ -227,7 +241,7 @@ test "decode pixels match across num_threads limits on a VarDCT file" {
 
 test "downsampling shift renders reduced dimensions matching jxl_cli" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/gradient_lossy.jxl")?
+        let data: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("gradient_lossy.jxl"))?
         let jf: File = parse_jxl_file(data.view_of())?
         let full: DecodedImageF32 = decode_codestream_f32(jf.codestream.view_of())?
         assert full.width == 64 && full.height == 48 && full.channels == 3
@@ -270,7 +284,7 @@ test "downsampling shift renders reduced dimensions matching jxl_cli" {
 
 test "downsampling box-averages lossless samples with edge clipping" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/jxl-rs/3x3_srgb_lossless.jxl")?
+        let data: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("jxl-rs/3x3_srgb_lossless.jxl"))?
         let jf: File = parse_jxl_file(data.view_of())?
         let s1: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions { downsampling_shift: 1 })?
         assert s1.width == 2 && s1.height == 2 && s1.channels == 3
@@ -285,7 +299,7 @@ test "downsampling box-averages lossless samples with edge clipping" {
             for c in 0..3u64 { assert (img.data[c] - 99.0 / 255.0).abs() < 1e-7 }
         }
 
-        let gdata: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/gradient_lossless.jxl")?
+        let gdata: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("gradient_lossless.jxl"))?
         let gjf: File = parse_jxl_file(gdata.view_of())?
         let gw: [u64; 4] = [64, 32, 16, 8]
         let gh: [u64; 4] = [48, 24, 12, 6]
@@ -304,7 +318,7 @@ test "downsampling box-averages lossless samples with edge clipping" {
 
 test "downsampling shift above 3 is rejected" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/gradient_lossy.jxl")?
+        let data: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("gradient_lossy.jxl"))?
         let jf: File = parse_jxl_file(data.view_of())?
         let too_high: bool = try {
             let _ = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions { downsampling_shift: 4 })?
@@ -322,7 +336,7 @@ test "downsampling shift above 3 is rejected" {
 
 test "downsampling shift combines with num_threads and u8 output" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/blxl/testdata/gradient_lossy.jxl")?
+        let data: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("gradient_lossy.jxl"))?
         let jf: File = parse_jxl_file(data.view_of())?
         let base: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions { downsampling_shift: 2 })?
         let one: DecodedImageF32 = decode_codestream_f32_with_options(jf.codestream.view_of(), DecodeOptions { downsampling_shift: 2, num_threads: 1 })?
