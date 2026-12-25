@@ -1909,11 +1909,21 @@ priv fn encode_codestream(width: u64, height: u64, channels: u64, samples: [u32]
     w.bytes()
 }
 
-/// Wraps a bare codestream in the minimal ISOBMFF JPEG XL container: the 12-byte
-/// `JXL ` signature box, the 20-byte `ftyp` box (`jxl ` brand) and one `jxlc` box
-/// holding the codestream.
-pub fn wrap_jxl_container(codestream: [u8]) -> Vec<u8> {
-    let out: Vec<u8> = Vec.with_capacity(40 + codestream.len())
+/// A JPEG XL container metadata box: a 4-character box type (e.g. `"Exif"`, `"xml "`)
+/// and its payload.
+pub struct MetadataBox {
+    pub box_type: str,
+    pub data: Vec<u8>,
+}
+
+/// Wraps a bare codestream in an ISOBMFF JPEG XL container: the 12-byte `JXL ` signature
+/// box, the 20-byte `ftyp` box (`jxl ` brand), any metadata `boxes` in order, and one
+/// `jxlc` box holding the codestream. libjxl writes metadata boxes between `ftyp` and
+/// `jxlc` (lib/jxl/encode.cc: boxes are queued before the frame in lib/extras/enc/jxl.cc).
+pub fn wrap_jxl_container_with_boxes(codestream: [u8], boxes: Vec<MetadataBox>) -> Vec<u8> {
+    let extra: u64 = 0
+    for box in boxes { extra += 8 + box.data.len() }
+    let out: Vec<u8> = Vec.with_capacity(40 + codestream.len() + extra)
     for b in CONTAINER_SIGNATURE {
         out.push(b)
     }
@@ -1921,6 +1931,19 @@ pub fn wrap_jxl_container(codestream: [u8]) -> Vec<u8> {
     let ftyp: [u8; 20] = [0, 0, 0, 0x14, 0x66, 0x74, 0x79, 0x70, 0x6a, 0x78, 0x6c, 0x20, 0, 0, 0, 0, 0x6a, 0x78, 0x6c, 0x20]
     for b in ftyp {
         out.push(b)
+    }
+    for box in boxes {
+        let box_size: u64 = 8 + box.data.len()
+        out.push(((box_size >> 24) & 0xff).to_u8())
+        out.push(((box_size >> 16) & 0xff).to_u8())
+        out.push(((box_size >> 8) & 0xff).to_u8())
+        out.push((box_size & 0xff).to_u8())
+        for i in 0..4 {
+            out.push(if i < box.box_type.len() { box.box_type.byte(i) } else { ' ' })
+        }
+        for b in box.data {
+            out.push(b)
+        }
     }
     let box_size: u64 = 8 + codestream.len()
     out.push(((box_size >> 24) & 0xff).to_u8())
@@ -1935,6 +1958,18 @@ pub fn wrap_jxl_container(codestream: [u8]) -> Vec<u8> {
         out.push(b)
     }
     out
+}
+
+/// Wraps a bare codestream in the minimal ISOBMFF JPEG XL container (no metadata boxes).
+pub fn wrap_jxl_container(codestream: [u8]) -> Vec<u8> {
+    wrap_jxl_container_with_boxes(codestream, Vec.new())
+}
+
+/// Encodes interleaved integer samples as a container-wrapped modular lossless JPEG XL
+/// file carrying metadata `boxes` (e.g. `Exif`, `xml `) between `ftyp` and `jxlc`.
+pub fn encode_modular_lossless_with_boxes(width: u64, height: u64, channels: u64, samples: [u32], bits_per_sample: u32, boxes: Vec<MetadataBox>) -> Vec<u8> fails { Error } {
+    let codestream: Vec<u8> = encode_modular_lossless_samples(width, height, channels, samples, bits_per_sample)?
+    wrap_jxl_container_with_boxes(codestream.view_of(), boxes)
 }
 
 /// Encodes interleaved 8-bit samples (channels 1 = gray, 3 = RGB, 4 = RGBA) as a

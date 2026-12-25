@@ -67,6 +67,19 @@ priv fn rgb_gradient(width: u64, height: u64) -> Vec<u8> {
     out
 }
 
+/// Index of the first occurrence of `needle` in `hay`, or -1.
+priv fn index_of_bytes(hay: [u8], needle: [u8]) -> i64 {
+    if needle.len() == 0 || hay.len() < needle.len() { return -1 }
+    for i in 0..(hay.len() - needle.len() + 1) {
+        let ok: bool = true
+        for k in 0..needle.len() {
+            if hay[i + k] != needle[k] { ok = false }
+        }
+        if ok { return i.to_i64() }
+    }
+    -1
+}
+
 /// Deterministic pseudo-random pattern in `[0, 2^bits - 1]` for `width` x `height`.
 priv fn pattern_samples(width: u64, height: u64, channels: u64, bits: u32, seed: u32) -> Vec<u32> {
     let maxv: u64 = (1u64 << bits) - 1
@@ -390,6 +403,38 @@ test "encode container wraps codestream" {
     assert file.is_container
     assert file.codestream.len() == bare.len()
     for i in 0..bare.len() { assert file.codestream[i] == bare[i] }
+    let img: DecodedImageF32 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_codestream_f32(file.codestream.view_of())? }
+    assert samples_match_data(img.data.view_of(), wide.view_of(), 8)
+}
+
+test "encode container writes metadata boxes" {
+    let width: u64 = 8
+    let height: u64 = 8
+    let samples: Vec<u8> = rgb_gradient(width, height)
+    let wide: Vec<u32> = Vec.with_capacity(samples.len())
+    for s in samples { wide.push(s.to_u32()) }
+    let exif: Vec<u8> = Vec.with_capacity(18)
+    for b in [0u8, 0, 0, 0, 0x4d, 0x4d, 0, 42, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0] { exif.push(b) }
+    let xmp: Vec<u8> = std.bytes.of_str("<x:xmpmeta xmlns:x='adobe:ns:meta/'/>")
+    let boxes: Vec<MetadataBox> = Vec.with_capacity(2)
+    boxes.push(MetadataBox { box_type: "Exif", data: exif.clone() })
+    boxes.push(MetadataBox { box_type: "xml ", data: xmp.clone() })
+    let wrapped: Vec<u8> = encode_modular_lossless_with_boxes(width, height, 3, wide.view_of(), 8, boxes)?
+    assert is_container(wrapped.view_of())
+    let file: File = parse_jxl_file(wrapped.view_of())?
+    assert file.is_container
+    assert file.exif.len() == exif.len()
+    for i in 0..exif.len() { assert file.exif[i] == exif[i] }
+    assert file.xmp.len() == xmp.len()
+    for i in 0..xmp.len() { assert file.xmp[i] == xmp[i] }
+    assert file.jbrd.len() == 0 && file.jumbf.len() == 0
+    // Metadata boxes come before the codestream box, like libjxl.
+    let exif_pos: i64 = index_of_bytes(wrapped.view_of(), std.bytes.of_str("Exif").view_of())
+    let xmp_pos: i64 = index_of_bytes(wrapped.view_of(), std.bytes.of_str("xml ").view_of())
+    let jxlc_pos: i64 = index_of_bytes(wrapped.view_of(), std.bytes.of_str("jxlc").view_of())
+    assert exif_pos > 0 && exif_pos < jxlc_pos
+    assert xmp_pos > exif_pos && xmp_pos < jxlc_pos
+    // The codestream still decodes identically.
     let img: DecodedImageF32 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_codestream_f32(file.codestream.view_of())? }
     assert samples_match_data(img.data.view_of(), wide.view_of(), 8)
 }

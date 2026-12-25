@@ -1,0 +1,208 @@
+namespace blxl
+
+// Fault-injection tests (crip) for the blxl command implementations.
+// All file I/O runs against std.sys.MemFs; the rivals inject Fs, Env and Stdio faults.
+
+priv const CPRIP_TESTDATA: str = "/home/kyza/Projects/blxl/testdata"
+
+@derive(Copy, crip.FsRival, crip.EnvRival, crip.StdioRival)
+priv struct Foe {}
+
+priv fn crip_read_test(rel: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read(std.path.join(CPRIP_TESTDATA, rel))?
+}
+
+priv fn check_crip_npy_output(path: str, expected_len: u64) -> Option<str> needs { std.sys.Fs } {
+    let exists: bool = std.sys.Fs.exists(path) ?? false
+    if !exists { return .Some("success without output file") }
+    let out: Vec<u8> = std.sys.Fs.read(path) ?? Vec.new()
+    if out.len() != expected_len { return .Some("wrong output size ${out.len()}") }
+    if out[0] != 0x93 || out[1] != 'N' { return .Some("output is not npy") }
+    .None
+}
+
+test "djxl_run never reports success without the right output file" {
+    let input: Vec<u8> = provide { std.sys.SystemFs } { crip_read_test("jxl-rs/named_frame_test.jxl")? }
+    provide { crip.Plot.Live } {
+        crip.assault("djxl_run decode", .{ max_runs: 4000, max_calls: 200 }) {
+            provide { std.sys.MemFs } {
+                std.sys.Fs.write("/in.jxl", input) ?? ()
+                provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+                    provide { Foe.Fs, Foe.Env, Foe.Stdio } {
+                        let rc: u8 = djxl_run(["--quiet", "/in.jxl", "/out.npy"])
+                        crip.Plot.truce()
+                        if rc != 0 && rc != 1 {
+                            .Some("unexpected exit code $rc")
+                        } else if rc == 0 {
+                            check_crip_npy_output("/out.npy", 1100)
+                        } else {
+                            .None
+                        }
+                    }
+                }
+            }
+        }.assert_survived()
+    }
+}
+
+test "djxl_run reports a missing input and leaves no output" {
+    provide { crip.Plot.Live } {
+        crip.assault("djxl_run missing input", .{ max_runs: 4000, max_calls: 200 }) {
+            provide { std.sys.MemFs } {
+                provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+                    provide { Foe.Fs, Foe.Env, Foe.Stdio } {
+                        let rc: u8 = djxl_run(["--quiet", "/missing.jxl", "/out.npy"])
+                        crip.Plot.truce()
+                        if rc != 1 {
+                            .Some("missing input exited $rc")
+                        } else if (std.sys.Fs.exists("/out.npy") ?? false) {
+                            .Some("missing input created output")
+                        } else {
+                            .None
+                        }
+                    }
+                }
+            }
+        }.assert_survived()
+    }
+}
+
+test "djxl_run metadata_out survives Fs, Env and Stdio faults" {
+    let input: Vec<u8> = provide { std.sys.SystemFs } { crip_read_test("jxl-rs/named_frame_test.jxl")? }
+    provide { crip.Plot.Live } {
+        crip.assault("djxl_run metadata", .{ max_runs: 5000, max_calls: 300 }) {
+            provide { std.sys.MemFs } {
+                std.sys.Fs.write("/in.jxl", input) ?? ()
+                provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+                    provide { Foe.Fs, Foe.Env, Foe.Stdio } {
+                        let rc: u8 = djxl_run(["--quiet", "--metadata_out=/meta.json", "/in.jxl", "/out.npy"])
+                        crip.Plot.truce()
+                        if rc != 0 && rc != 1 {
+                            .Some("unexpected exit code $rc")
+                        } else if rc == 0 {
+                            let broken: Option<str> = check_crip_npy_output("/out.npy", 1100)
+                            if broken is .Some(v) {
+                                .Some(v)
+                            } else {
+                                let meta: str = std.sys.Fs.read_text("/meta.json") ?? ""
+                                if !meta.contains("\"name\": \"TestFrameName\"") {
+                                    .Some("metadata missing the frame name")
+                                } else {
+                                    .None
+                                }
+                            }
+                        } else {
+                            .None
+                        }
+                    }
+                }
+            }
+        }.assert_survived()
+    }
+}
+
+test "blxl decode_command never reports success without the right output" {
+    let input: Vec<u8> = provide { std.sys.SystemFs } { crip_read_test("jxl-rs/named_frame_test.jxl")? }
+    provide { crip.Plot.Live } {
+        crip.assault("decode_command", .{ max_runs: 4000, max_calls: 200 }) {
+            provide { std.sys.MemFs } {
+                std.sys.Fs.write("/in.jxl", input) ?? ()
+                provide { std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+                    provide { Foe.Fs, Foe.Stdio } {
+                        let rc: u8 = decode_command("/in.jxl", "/out.npy")
+                        crip.Plot.truce()
+                        if rc != 0 && rc != 1 {
+                            .Some("unexpected exit code $rc")
+                        } else if rc == 0 {
+                            check_crip_npy_output("/out.npy", 1100)
+                        } else {
+                            .None
+                        }
+                    }
+                }
+            }
+        }.assert_survived()
+    }
+}
+
+test "cjxl_run never reports success without a codestream" {
+    let ppm: Vec<u8> = std.bytes.of_str("P6\n2 2\n255\n")
+    let input: Vec<u8> = Vec.with_capacity(ppm.len() + 12)
+    input.push_bytes(ppm.view_of())
+    for _ in 0..12 { input.push(128) }
+    provide { crip.Plot.Live } {
+        crip.assault("cjxl_run encode", .{ max_runs: 5000, max_calls: 300 }) {
+            provide { std.sys.MemFs } {
+                std.sys.Fs.write("/in.ppm", input) ?? ()
+                provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+                    provide { Foe.Fs, Foe.Env, Foe.Stdio } {
+                        let rc: u8 = cjxl_run(["/in.ppm", "/out.jxl"])
+                        crip.Plot.truce()
+                        if rc != 0 && rc != 1 {
+                            .Some("unexpected exit code $rc")
+                        } else if rc == 0 {
+                            let exists: bool = std.sys.Fs.exists("/out.jxl") ?? false
+                            if !exists {
+                                .Some("success without output file")
+                            } else {
+                                let out: Vec<u8> = std.sys.Fs.read("/out.jxl") ?? Vec.new()
+                                if out.len() < 2 || out[0] != 0xff || out[1] != 0x0a {
+                                    .Some("output is not a codestream")
+                                } else {
+                                    .None
+                                }
+                            }
+                        } else {
+                            .None
+                        }
+                    }
+                }
+            }
+        }.assert_survived()
+    }
+}
+
+test "djxl_run and decode_command fail cleanly on a truncated input" {
+    let input: Vec<u8> = provide { std.sys.SystemFs } { crip_read_test("jxl-rs/named_frame_test.jxl")? }
+    let truncated: Vec<u8> = input.slice(0, 40)
+    provide { crip.Plot.Live } {
+        crip.assault("djxl_run truncated input", .{ max_runs: 4000, max_calls: 200 }) {
+            provide { std.sys.MemFs } {
+                std.sys.Fs.write("/in.jxl", truncated) ?? ()
+                provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+                    provide { Foe.Fs, Foe.Env, Foe.Stdio } {
+                        let rc: u8 = djxl_run(["--quiet", "/in.jxl", "/out.npy"])
+                        crip.Plot.truce()
+                        if rc != 1 {
+                            .Some("truncated input exited $rc")
+                        } else if (std.sys.Fs.exists("/out.npy") ?? false) {
+                            .Some("truncated input created output")
+                        } else {
+                            .None
+                        }
+                    }
+                }
+            }
+        }.assert_survived()
+    }
+    provide { crip.Plot.Live } {
+        crip.assault("decode_command truncated input", .{ max_runs: 4000, max_calls: 200 }) {
+            provide { std.sys.MemFs } {
+                std.sys.Fs.write("/in.jxl", truncated) ?? ()
+                provide { std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+                    provide { Foe.Fs, Foe.Stdio } {
+                        let rc: u8 = decode_command("/in.jxl", "/out.npy")
+                        crip.Plot.truce()
+                        if rc != 1 {
+                            .Some("truncated decode exited $rc")
+                        } else if (std.sys.Fs.exists("/out.npy") ?? false) {
+                            .Some("truncated decode created output")
+                        } else {
+                            .None
+                        }
+                    }
+                }
+            }
+        }.assert_survived()
+    }
+}
