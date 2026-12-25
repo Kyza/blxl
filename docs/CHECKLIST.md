@@ -182,7 +182,15 @@ than `jxl_cli`'s.
       entropy coding, distance→quality mapping, effort levels) — `cjxl -d > 0` currently warns and
       writes lossless modular
 - [ ] `cjxl` option semantics (`-e`, `--progressive_*`, `--resampling`, `--lossless_jpeg`,
-      `--modular`, `--effort`, …) — currently parsed and ignored
+      `--modular`, `--effort`, …) — parsed and ignored, except `--num_threads` which is honored
+      (merged at `ad65865`, commit `76e454e`): status line prints `jxl.reported_threads` and the
+      encode runs inside scoped `jxl.LimitedTasks` when `num_threads >= 0` (`-1` default, `0` = 1
+      worker, `N` = min(N, pool)). Parent verification on `ad65865`: `flowers-lossless.png`
+      prints `24 threads.` default, `1 threads.` for 1, `0 threads.` for 0, `4 threads.` for 4
+      with identical output sha256 `e5293f74648b2db2…`; `BLOOD_THREADS=1 --num_threads=4`
+      prints `4 threads.` while running capped; `--num_threads=-2` prints the exact
+      `Invalid flag value for --num_threads: must be -1, 0 or positive.` error and exits 1.
+      Site cjxl option record updated to `supported`.
 - [x] libjxl-tiny equivalent VarDCT tiny encoder (`jxl/encode/tiny.blood`; Blood implementation
       based on libjxl-tiny and ISO/IEC 18181; PFM linear-sRGB input, no alpha) producing valid
       VarDCT codestreams that decode with `djxl`, `jxl_cli` and `blxl`, faster and with less
