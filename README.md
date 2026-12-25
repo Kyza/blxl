@@ -67,7 +67,7 @@ The drop-in binaries take the same arguments as their libjxl 0.13.0 counterparts
 | Tool | What it does |
 |---|---|
 | `blxl` | Combined CLI: `info`, `decode`, `debug`, `version`, `help`, and the `djxl`, `cjxl`, `jxltran`, `cjxl_tiny` subcommands |
-| `djxl` | Drop-in libjxl 0.13.0 decoder: PNG, PPM, PGM, PNM, PAM, PFM and npy output, metadata extraction, preview and ICC output |
+| `djxl` | Drop-in libjxl 0.13.0 decoder: PNG, PPM, PGM, PNM, PAM, PFM, PGX and npy output, metadata extraction, preview and ICC output |
 | `cjxl` | Drop-in libjxl 0.13.0 encoder: lossless modular (`-d 0`) and VarDCT lossy (`-d > 0`, libjxl-tiny-derived encoder with `--effort` and container support) |
 | `jxltran` | Drop-in transcoder and rewriter: container and box remux, `jxlp` sort and merge, metadata extract/set/strip, orientation and crop, frame selection and order, blends, durations, names and regions, Gaborish/EPF, splines, photon noise, opsin and LF-global adjustments, `--check_reversible`, full bit-level `-v` trace |
 | `cjxl_tiny` | Drop-in libjxl-tiny VarDCT tiny encoder, linear sRGB PFM input |
@@ -141,7 +141,7 @@ flowchart LR
     end
 ```
 
-`blxl decode` writes PNG, PPM, PGM or npy by output extension. The drop-in `djxl` adds PNM, PAM, PFM, EXIF/XMP/JUMBF extraction, preview and ICC output, and the rest of the parsed `djxl` flags.
+`blxl decode` writes PNG, PPM, PGM or npy by output extension. The drop-in `djxl` adds PNM, PAM, PFM, PGX, EXIF/XMP/JUMBF extraction, preview and ICC output, and the rest of the parsed `djxl` flags.
 
 ## Benchmarks
 

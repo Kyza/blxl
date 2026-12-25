@@ -24,10 +24,10 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-screenshot compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-25, trunk `c6211c8`; VarDCT lossy cjxl encoder merged):
+Last measured state (2026-12-25, trunk `27d9172`; VarDCT lossy cjxl encoder + low-hanging parity batch merged):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=526 executed=526 passed=526 failed=0 skipped=0 refused=0`
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=542 executed=542 passed=542 failed=0 skipped=0 refused=0`
 - `bandage` → `no findings in 158 files` (`0.9% duplicated, 25 suppressed`); `bandage complexity` → `no findings in 158 files` (`7 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
@@ -557,10 +557,29 @@ than `jxl_cli`'s.
         blxl 886,098 B / 384.458 ms / 8.415 MP/s; roundtrip max diff 0; decode 146.705 ms
         (22.052 MP/s); wasm encode 1,674.296 ms, wasm decode 337.829 ms; all decoders identical
         except dj40.
-- [ ] Fix `blxl debug` modular-header parse on multi-group streams: prints
-      `modular header error: unsupported feature` on 34/59 of our outputs (every `num_groups > 1`
-      file, exit 0). Confirmed it also prints this on libjxl `cjxl` output (`base_cjxl.jxl`), so it
-      is a debug-tool parser limitation, not stream corruption.
+- [x] Fix `blxl debug` modular-header parse on multi-group streams — merged in `27d9172`
+      (branch `376ec27`): multi-group debug now prints `modular group header: ...` and no
+      `modular header error`; verified on `site/dist/samples/has_permutation.jxl` and libjxl
+      `cjxl` output `base_cjxl.jxl` (exit 0 both).
+- [x] Low-hanging parity batch (merged at `27d9172`, branch `376ec27`; G5 G7 G8 G22 G23 G24
+      G25 G26 G28 G29 G30):
+      - G5 `--norender_spotcolors` / `DecodeOptions.render_spotcolors`: decoded `spot/input.jxl`
+        `600 x 400` `(1, 400, 600, 6)` vs `/usr/sbin/djxl --norender_spotcolors` →
+        `maxdiff 5.960464477539063e-08`.
+      - G7 `brob` metadata: `djxl --output_format=exif meta_brob.jxl` → `EXIFDATA1234` (same as ref).
+      - G8 Exif offset: `meta_exifoff.jxl` → 16 B, `cmp` identical to ref.
+      - G22 PFM: header `PF\n64 48\n1.0\n`, byte-identical to ref start.
+      - G23 `--num_reps=2`: prints `64 x 48, second: 7.325 MP/s [5.944, 7.325], 2 reps, 24 threads.`
+        (same format as ref).
+      - G24 alpha_blend clamp: regression test in `blxl/cli_tests.blood`.
+      - G25 verbose: `Decoded to pixels.` → `Encoding decoded image` → `Wrote output to ...`
+        matches ref.
+      - G26 PGX: `grayscale.jxl` → 40,018 B byte-identical to ref (`cmp=0`); EXR message matches
+        `can't decode to the file extension '.exr'.`.
+      - G28 jxltran no-op `--group_order=1`: input/ours/ref all sha256
+        `ca7173c3ed6d31d04e4350175c9627d764cf9fc3e6fe259f8383287f174a13d3`.
+      - G29 malformed PFM diagnostics: both print `PNM: expected signed number.` /
+        `PNM: reached end before signed.` followed by `Error reading PFM input file.`, exit 1.
 - [ ] Investigate cross-decoder compatibility of our encoder output: jxl-oxide fails 13/59, jxlatte
       mismatches 2/59, jxl_cli mismatches 1/59; all 16 files decode correctly from libjxl `cjxl -d 0`
       output. Determine whether our modular ANS/multi-group output is valid-but-unusual or has a
