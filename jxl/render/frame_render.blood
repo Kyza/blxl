@@ -28,27 +28,15 @@ pub fn run_frame_pipeline(mut color: Vec<ImageF32>, mut extra: Vec<ImageF32>, fi
     apply_color_transform(mut color, file, fh, info, CmsTransform.default())?
 }
 
-/// Applies gaborish and EPF (3-channel) to `color`.
-priv fn run_color_filters(mut color: Vec<ImageF32>, rf: RestorationFilter, fh: FrameHeader, sigma: SigmaSource) -> () needs { QuantBias, std.tasks.Tasks } fails { Error } {
-    if rf.gab {
-        gaborish(mut color, [rf.gab_x_weight1, rf.gab_y_weight1, rf.gab_b_weight1], [rf.gab_x_weight2, rf.gab_y_weight2, rf.gab_b_weight2])?
-    }
-    if rf.epf_iters > 0 {
-        apply_epf(mut color, fh, sigma)?
-    }
-}
-
-/// Runs the per-frame filter stages up to (but excluding) the YCbCr/XYB colour transform.
+/// Prepares color planes for the filter stages: early downsample and chroma upsampling.
 @overflow(wrap)
-pub fn run_frame_pipeline_filters(mut color: Vec<ImageF32>, mut extra: Vec<ImageF32>, file: FileHeader, fh: FrameHeader, sigma: SigmaSource, noise: Noise, options: FramePipelineOptions, mut splines: Splines, color_correlation: ColorCorrelationParams, frame_counters: (u32, u32), patches: PatchesDictionary, reference_frames: Vec<ReferenceFrameInfo>) -> () needs { QuantBias, std.tasks.Tasks } fails { Error } {
-    let rf: RestorationFilter = fh.restoration_filter
+priv fn run_frame_pipeline_pre(mut color: Vec<ImageF32>, file: FileHeader, fh: FrameHeader, options: FramePipelineOptions) -> (u64, u64, bool) fails { Error } {
     let metadata: ImageMetadata = file.image_metadata
     let requested: u64 = options.downsampling_shift
     let up_shift: u64 = upsampling_shift(fh)
     let feature_shift: u64 = feature_rendering_shift(fh, metadata, requested)
     let can_render_features: bool = feature_shift == up_shift
     let intermediate: u64 = intermediate_shift_for_frame(fh, metadata, requested)
-    let can_render_noise: bool = intermediate == 0
     // jxl-rs `set_render_input`: decoded planes are box-averaged to the feature rendering
     // shift before the feature stages (so features are skipped when this shift is non-zero).
     let early_shift: u64 = feature_shift - up_shift
@@ -61,13 +49,43 @@ pub fn run_frame_pipeline_filters(mut color: Vec<ImageF32>, mut extra: Vec<Image
             if fh.hshift(c) != 0 { horizontal_chroma_upsample(mut color, c, chroma_w)? }
             if fh.vshift(c) != 0 { vertical_chroma_upsample(mut color, c, chroma_h)? }
         }
-        if can_render_features { run_color_filters(mut color, rf, fh, sigma)? }
-    } else if color.len() == 1 && can_render_features && (rf.gab || rf.epf_iters > 0) {
-        // Grayscale: the single channel feeds all three filter inputs; filtering one plane with
-        // channel 0's weights matches the replicated 3-channel result for the kept channel.
-        run_color_filters(mut color, rf, fh, sigma)?
     }
+    (feature_shift, intermediate, can_render_features)
+}
 
+/// Whether the frame's channel count and feature shift allow gaborish/EPF on `color`.
+priv fn color_filters_allowed(color_len: u64, rf: RestorationFilter, can_render_features: bool) -> bool {
+    if color_len == 3 { return can_render_features }
+    if color_len == 1 { return can_render_features && (rf.gab || rf.epf_iters > 0) }
+    false
+}
+
+/// Applies gaborish and EPF (3-channel) to `color` when the frame's filter conditions allow it.
+priv fn run_color_filters(mut color: Vec<ImageF32>, rf: RestorationFilter, fh: FrameHeader, sigma: SigmaSource, can_render_features: bool) -> () needs { QuantBias, std.tasks.Tasks } fails { Error } {
+    if !color_filters_allowed(color.len(), rf, can_render_features) { return }
+    if rf.gab {
+        gaborish(mut color, [rf.gab_x_weight1, rf.gab_y_weight1, rf.gab_b_weight1], [rf.gab_x_weight2, rf.gab_y_weight2, rf.gab_b_weight2])?
+    }
+    if rf.epf_iters > 0 {
+        apply_epf(mut color, fh, sigma)?
+    }
+}
+
+/// Applies gaborish and native EPF (3-channel) to `color` when the frame's filter conditions allow it.
+priv fn run_color_filters_native(mut color: Vec<ImageF32>, rf: RestorationFilter, fh: FrameHeader, sigma: SigmaSource, can_render_features: bool) -> () needs { std.tasks.Tasks, QuantBias } fails { Error } {
+    if !color_filters_allowed(color.len(), rf, can_render_features) { return }
+    if rf.gab {
+        gaborish(mut color, [rf.gab_x_weight1, rf.gab_y_weight1, rf.gab_b_weight1], [rf.gab_x_weight2, rf.gab_y_weight2, rf.gab_b_weight2])?
+    }
+    if rf.epf_iters > 0 {
+        apply_epf_native(mut color, fh, sigma)?
+    }
+}
+
+/// Runs the stages after color filtering: extra channels, patches, splines, upsampling and noise.
+@overflow(wrap)
+priv fn run_frame_pipeline_post(mut color: Vec<ImageF32>, mut extra: Vec<ImageF32>, file: FileHeader, fh: FrameHeader, noise: Noise, options: FramePipelineOptions, mut splines: Splines, color_correlation: ColorCorrelationParams, frame_counters: (u32, u32), patches: PatchesDictionary, reference_frames: Vec<ReferenceFrameInfo>, feature_shift: u64, intermediate: u64) -> () needs { std.tasks.Tasks } fails { Error } {
+    let can_render_noise: bool = intermediate == 0
     let (upsampled_w, upsampled_h) = fh.size_upsampled()
     let ec_target_w: u64 = shrc(upsampled_w, intermediate)
     let ec_target_h: u64 = shrc(upsampled_h, intermediate)
@@ -127,6 +145,22 @@ pub fn run_frame_pipeline_filters(mut color: Vec<ImageF32>, mut extra: Vec<Image
         // First visible frame: frame_counters = (1, 0) (jxl-rs increments before creating the frame).
         add_noise_frame(mut color, suw, suh, gsx, gsy, fh.group_dim(), fh.upsampling, frame_counters.0, frame_counters.1, noise, color_correlation)?
     }
+}
+
+/// Runs the per-frame filter stages up to (but excluding) the YCbCr/XYB colour transform.
+pub fn run_frame_pipeline_filters(mut color: Vec<ImageF32>, mut extra: Vec<ImageF32>, file: FileHeader, fh: FrameHeader, sigma: SigmaSource, noise: Noise, options: FramePipelineOptions, mut splines: Splines, color_correlation: ColorCorrelationParams, frame_counters: (u32, u32), patches: PatchesDictionary, reference_frames: Vec<ReferenceFrameInfo>) -> () needs { QuantBias, std.tasks.Tasks } fails { Error } {
+    let rf: RestorationFilter = fh.restoration_filter
+    let (feature_shift, intermediate, can_render_features) = run_frame_pipeline_pre(mut color, file, fh, options)?
+    run_color_filters(mut color, rf, fh, sigma, can_render_features)?
+    run_frame_pipeline_post(mut color, mut extra, file, fh, noise, options, mut splines, color_correlation, frame_counters, patches, reference_frames, feature_shift, intermediate)?
+}
+
+/// Native-EPF variant of [[run_frame_pipeline_filters]].
+priv fn run_frame_pipeline_filters_native(mut color: Vec<ImageF32>, mut extra: Vec<ImageF32>, file: FileHeader, fh: FrameHeader, sigma: SigmaSource, noise: Noise, options: FramePipelineOptions, mut splines: Splines, color_correlation: ColorCorrelationParams, frame_counters: (u32, u32), patches: PatchesDictionary, reference_frames: Vec<ReferenceFrameInfo>) -> () needs { std.tasks.Tasks, QuantBias } fails { Error } {
+    let rf: RestorationFilter = fh.restoration_filter
+    let (feature_shift, intermediate, can_render_features) = run_frame_pipeline_pre(mut color, file, fh, options)?
+    run_color_filters_native(mut color, rf, fh, sigma, can_render_features)?
+    run_frame_pipeline_post(mut color, mut extra, file, fh, noise, options, mut splines, color_correlation, frame_counters, patches, reference_frames, feature_shift, intermediate)?
 }
 
 /// Applies the YCbCr or XYB colour transform to the frame's colour planes.
