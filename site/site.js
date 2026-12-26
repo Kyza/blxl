@@ -1223,7 +1223,7 @@ const ROADMAP = [
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=743 executed=743 passed=743 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'blood test → picked=751 executed=751 passed=751 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
   'bandage → no findings in 185 files · 2.0% duplicated, 60 suppressed',
   'bandage complexity → no findings in 185 files · 8 suppressed',
   'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',
@@ -2697,7 +2697,7 @@ const HERO_WIN_TOOLS = [
 ]
 
 // Compiled test count recorded by the last full `blood test` run of this branch.
-const VERIFIED_TEST_COUNT = 743
+const VERIFIED_TEST_COUNT = 751
 
 function heroStats() {
   return div({ class: 'hero-stats', id: 'hero-stats', 'aria-label': 'blxl results at a glance' },

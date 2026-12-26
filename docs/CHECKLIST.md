@@ -22,14 +22,14 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-image compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-26, trunk `e1ddc9b`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish + VarDCT per-cluster HybridUint config selection and cluster cap + native cjxl Exif orientation + wasm RGBA VarDCT alpha + modular palette-order race, palette trust, inline helpers, streamed 8-bit decode, single-pass PNG filtering and SIMD npy bytes + jixel research + multi-frame modular animation with per-frame alpha and GIF/APNG input + 16-bit APNG animation input + modular local transforms in non-global GroupHeaders + streaming decoder output-buffer statuses + LUT-based ICC profiles and CMYK Black extra channel + Brotli metadata box compression for cjxl/jxltran + VarDCT AC strategy search + Blood scanner fixes (LICENSE, SECURITY.md, pinned GitHub Actions, no Libc bypass, process/native docs), all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
+Last measured state (2026-12-26, trunk `3e6de8c` (includes A5 merge `dca31fb`); G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish + VarDCT per-cluster HybridUint config selection and cluster cap + native cjxl Exif orientation + wasm RGBA VarDCT alpha + modular palette-order race, palette trust, inline helpers, streamed 8-bit decode, single-pass PNG filtering and SIMD npy bytes + jixel research + multi-frame modular animation with per-frame alpha and GIF/APNG input + 16-bit APNG animation input + modular local transforms in non-global GroupHeaders + streaming decoder output-buffer statuses + LUT-based ICC profiles and CMYK Black extra channel + Brotli metadata box compression for cjxl/jxltran + VarDCT AC strategy search + JPEG/GIF metadata passthrough + Blood scanner fixes (LICENSE, SECURITY.md, pinned GitHub Actions, no Libc bypass, process/native docs), all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=743 executed=743 passed=743 failed=0 skipped=0 refused=0`
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=751 executed=751 passed=751 failed=0 skipped=0 refused=0`
 - `bandage` → `no findings in 185 files` (`2.0% duplicated, 60 suppressed`); `bandage complexity` → `no findings in 185 files` (`8 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - `blood test site/site_tests.blood` → `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0`
-- Current A/B backlog state: A6 (VarDCT AC strategy search), A15 (streaming decoder output-buffer statuses), A16 (modular local transforms in non-global GroupHeaders), A17 (LUT-based ICC profiles and CMYK Black extra channel) and B2 (Brotli metadata box compression for cjxl/jxltran) are done; `BLOOD_NO_VERDICT_CACHE=1 blood test` is 743/743 and `bandage` covers 185 files.
+- Current A/B backlog state: A5 (JPEG/GIF metadata passthrough), A6 (VarDCT AC strategy search), A15 (streaming decoder output-buffer statuses), A16 (modular local transforms in non-global GroupHeaders), A17 (LUT-based ICC profiles and CMYK Black extra channel) and B2 (Brotli metadata box compression for cjxl/jxltran) are done; `BLOOD_NO_VERDICT_CACHE=1 blood test` is 751/751 and `bandage` covers 185 files.
 - `jxl_wasm` cached ABI (`blxl_decode_args_cached`, `blxl_encode_args_cached`,
   `blxl_release_ticket`): a status-2 probe stores the computed result in a `std.hot` box keyed
   by op + input FNV-1a hash/length + exact args, and the matching retry copies it out once
@@ -348,7 +348,7 @@ rare.
         with transparent and semi-transparent pixels) → 143 B JXL with `extra channels: 1` decoded by
         both decoders to APNG byte-identical to source. 16-bit APNG animation is tracked and done as A22 (`9a9ad16`, merged `9851f40`).
 
-- [ ] **A5. JPEG/GIF metadata passthrough (ICC / Exif / XMP).**
+- [x] **A5. JPEG/GIF metadata passthrough (ICC / Exif / XMP).**
       - Current behavior: PNG metadata is parsed (`blxl/input.blood` `png_apply_chunk` 757-796:
         iCCP, sRGB, gAMA, cHRM, eXIf, tEXt/zTXt/iTXt XMP); JXL input carries
         `icc`/`exif`/`xmp`/`jumbf` (`read_jxl_input` 486-490); JPEG input reads only the Exif
@@ -361,6 +361,18 @@ rare.
         `jpeg_exif_orientation`) for APP2 `ICC_PROFILE` and APP1 `Exif`/XMP; GIF XMP is an
         application extension. Not blocked by Blood. PNG and JXL passthrough already work.
       - Size/priority: **S–M**, **P2**.
+      - **Status: done** (commit `a757c0b`, merged `dca31fb`): the `jxl` JPEG scanner
+        `jpeg_scan_metadata` skips entropy-coded scan data (0xFF00 stuffing, RSTn, fill bytes,
+        markers before/after SOS), extracts the first APP1 `Exif\0\0` TIFF payload, APP1 XMP
+        `http://ns.adobe.com/xap/1.0/\0`, and APP2 `ICC_PROFILE\0` chunks with sequence/count
+        validation (malformed sets are ignored). `read_jpeg` sets Exif/XMP/ICC, and sets
+        `want_icc` + `color_from_file` when ICC exists. GIF extraction handles `XMP DataXMP`
+        (with/without the 257-byte Adobe magic trailer) and `ICCRGBG1012` multi-sub-block ICC
+        on both static and animated paths. Adds 7 tests in `blxl/input_tests.blood`. Parent
+        verification on merged trunk: synthetic 53,736 B JPEG (12 B Exif + 38 B XMP + 140 B
+        ICC) → `cjxl -d 0 --lossless_jpeg=0` → 202,968 B JXL; `blxl info` shows
+        `want_icc=true`; both `./bin/djxl` and `/usr/sbin/djxl` extract byte-identical Exif
+        (12 B), XMP (38 B) and ICC (140 B).
 
 - [x] **A6. VarDCT AC strategy search (DCT8 only).**
       - Feature: choose per-block AC strategies beyond DCT8 (16x16, 32x32, 16x8, 8x16, 32x8,
@@ -784,7 +796,7 @@ removed when Blood ships the replacement:
 4. **A6 + A7** — VarDCT AC strategy search and encoder entropy/compression parity. P1/P2;
    compression quality.
 5. **A12 + A17** — extra-channel encoding types and CMS CMYK/LUT profiles. P2.
-6. **A5, A8, A9, A14, A15, A16, A19** — metadata passthrough, pre/post-compact, modular lossy
+6. **A8, A9, A14, A15, A16, A19** — pre/post-compact, modular lossy
    palette, encoder library API, streaming output-buffer callbacks, modular local transforms,
    wasm option wiring. P2.
 7. **B2, A10, A11, A13, A18, B3, B4, B5** — brotli boxes, dots/patches, experimental cjxl
@@ -1675,8 +1687,9 @@ removed when Blood ships the replacement:
       - Binaries rebuilt at `12eda77`: `bin/blxl` 4,320,744 B; `bin/cjxl` 2,991,784 B;
         `bin/djxl` 1,992,232 B; `bin/codec.wasm` 1,797,389 B.
 - [ ] Follow-ups from the middle parity bundles (merged at `7499774`, `eb69ae3`, `12eda77`):
-      Blood `pkg/image` decodes pixels only, so JPEG/GIF ICC/Exif/XMP
-      metadata passthrough is not implemented (PNG metadata is parsed in `blxl/input.blood`);
+      Blood `pkg/image` decodes pixels only, but JPEG/GIF ICC/Exif/XMP metadata passthrough
+      is now implemented (A5, commit `a757c0b`, merged `dca31fb`; PNG metadata is parsed in
+      `blxl/input.blood`);
       multi-frame GIF/APNG animation input is now implemented for modular lossless (8-bit and
       16-bit APNG, A1–A4/A22; VarDCT animation remains A21);
       JPEG input is decoded and re-encoded as lossless modular pixels (libjxl JPEG transcode /
