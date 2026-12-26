@@ -218,13 +218,14 @@ encode non-null: {'blxl': 4, 'cjxl': 4}
 sizes binaries: ['blxl', 'djxl', 'cjxl', 'jxltran', 'cjxl_tiny', 'codec.wasm', 'ref djxl', 'ref cjxl', 'ref jxltran', 'ref cjxl_tiny', 'jxl_cli']
 ```
 
-Current tracked export: 117,895 B, generated `2026-12-26T02:56:54.87773283Z` by
+Current tracked export: 118,041 B, generated `2026-12-26T06:10:33.092905738Z` by
 `/home/kyza/Projects/blxl/bin/bench --site-json site/bench.json --runs 20 --warmup 3 --threads both`
-(runs 20, warmup 3, threads `1` and `max`). That tracked export predates the `host` block;
-it will gain `host` the next time it is regenerated. Decode winners across the 20 featured rows:
-`jxl_cli` 17, `blxl` 3, `djxl` 0. Corpus winners across the 184 rows: `jxl_cli` 123,
-`blxl` 61, `djxl` 0. Size totals: ours 6 binaries 15,581,697 B vs references 4 binaries
-1,866,328 B = 8.35x.
+(runs 20, warmup 3, threads `1` and `max`; `host` is
+`{"cpu_model":"Intel(R) Core(TM) Ultra 9 290HX Plus","logical_cpus":24,"os":"linux"}`).
+Decode winners across the 20 featured rows:
+`jxl_cli` 16, `blxl` 4, `djxl` 0. Corpus winners across the 184 rows: `jxl_cli` 127,
+`blxl` 57, `djxl` 0. Size totals: ours 6 binaries 15,820,396 B vs references 4 binaries
+1,866,328 B = 8.48x.
 
 
 ## One-command suite: `--all`

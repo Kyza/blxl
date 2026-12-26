@@ -228,18 +228,18 @@ provenance → limits → footer.
   tiles: three tiles computed at runtime from `./bench.json` (never hardcoded; `…` while it
   loads, `benchmark data unavailable` when the fetch fails):
   - `speed wins` — full 184-file corpus decode wins per tool from `corpus.rows[].winner`
-    (current data: `Blood blxl 61 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 123`; total mean
-    ms `blxl` 15,950.8, `djxl` 24,130.7, `jxl_cli` 14,046.2; Blood beats `djxl` on 182/184
-    and `jxl_cli` on 61/184) plus the
+    (current data: `Blood blxl 57 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 127`; total mean
+    ms `blxl` 16,107.8, `djxl` 24,345.6, `jxl_cli` 14,351.5; Blood beats `djxl` on 181/184
+    and `jxl_cli` on 57/184) plus the
     featured decode total and
-    per-tool wins across threads 1 + max (`featured 20 · Blood blxl 3 · C++ libjxl djxl 0 ·
-    Rust jxl-rs jxl_cli 17`; total mean ms `blxl` 1316.3, `djxl` 1813.5, `jxl_cli` 1067.2;
-    blxl wins `photographic/zoltan_tasi_unsplash.jxl` max, `photographic/dice.jxl` max and
-    `features/green_queen_vardct_e3.jxl` max).
+    per-tool wins across threads 1 + max (`featured 20 · Blood blxl 4 · C++ libjxl djxl 0 ·
+    Rust jxl-rs jxl_cli 16`; total mean ms `blxl` 1295.6, `djxl` 1841.7, `jxl_cli` 1091.3;
+    blxl wins `photographic/zoltan_tasi_unsplash.jxl` threads 1 and max,
+    `photographic/dice.jxl` max and `features/green_queen_vardct_e3.jxl` max).
   - `memory wins` — lowest `rss_mean_mib` per featured decode row across threads 1 + max
     (`Blood blxl 2 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 18`; Blood has lower RSS than
-    `djxl` on 19/20 rows and than `jxl_cli` on 2/20; featured RSS avg `blxl` 51.2,
-    `djxl` 74.0, `jxl_cli` 36.5 MiB), the encode low-RSS counts
+    `djxl` on 20/20 rows and than `jxl_cli` on 2/20; featured RSS avg `blxl` 49.9,
+    `djxl` 73.9, `jxl_cli` 36.4 MiB), the encode low-RSS counts
     (`Blood blxl 0 · C++ libjxl cjxl 8`
     of 8) and whether Blood is lowest on tiny/transcode RSS (`tiny/transcode: Blood lower`).
   - `binary size wins` — count of comparable our binaries (`ratio < 1`, excluding the
@@ -247,7 +247,7 @@ provenance → limits → footer.
     `0 of 4 smaller` (current comparables: djxl, cjxl, jxltran, cjxl_tiny; blxl is the
     combined CLI and no reference implements everything it does). The totals read from
     `sizes.totals` (`Blood (including combined blxl + codec.wasm) 6 binaries:
-    15,581,697 B / 15,216.50 KiB · references 4: 1,866,328 B / 1,822.59 KiB = 8.35x`), with
+    15,820,396 B / 15,449.61 KiB · references 4: 1,866,328 B / 1,822.59 KiB = 8.48x`), with
     the ratio in warning amber while it is above 1 and green when below 1.
 - Build panel `build and run` with `Copy Commands` (changes to `Copied` for 1.5 s) for the
   `blxl` binary (the main deliverable):
@@ -654,26 +654,28 @@ and does not write `<out>/bench.json`; the page then shows the graceful
 in `site.js`. If the fetch fails, every benchmark block shows the short note
 `benchmark data unavailable` instead of crashing. The document is
 `{"schema":"blxl-site-bench-v1", ...}` with `generated_utc`, `command`, `runs`, `warmup`,
-`threads`, `hyperfine`, `corpus_root`, `corpus_runs`, `corpus_warmup`, `tools`,
+`threads`, `hyperfine`, `host`, `corpus_root`, `corpus_runs`, `corpus_warmup`, `tools`,
 `decode`, `corpus`, `encode`, `tiny`, `transcode`, `sizes` and `conformance`.
-Current tracked export: 117,895 B, generated `2026-12-26T02:56:54.87773283Z`, runs 20,
-warmup 3, threads `1` and `max`, command
+Current tracked export: 118,041 B, generated `2026-12-26T06:10:33.092905738Z`, runs 20,
+warmup 3, threads `1` and `max`, `host` `Intel(R) Core(TM) Ultra 9 290HX Plus`, 24 logical
+CPUs, command
 `/home/kyza/Projects/blxl/bin/bench --site-json site/bench.json --runs 20 --warmup 3 --threads both`.
-Decode winners across the 20 featured rows: `jxl_cli` 17, `blxl` 3
-(`photographic/zoltan_tasi_unsplash.jxl` max, `photographic/dice.jxl` max,
-`features/green_queen_vardct_e3.jxl` max), `djxl` 0; total
-mean ms `blxl` 1316.3, `djxl` 1813.5, `jxl_cli` 1067.2. RSS row winners: `jxl_cli` 18,
-`blxl` 2; Blood has lower RSS than `djxl` on 19/20 rows and than `jxl_cli` on 2/20;
-featured RSS avg `blxl` 51.2, `djxl` 74.0, `jxl_cli` 36.5 MiB. Corpus winners
-across the 184 rows: `jxl_cli` 123, `blxl` 61, `djxl` 0; total mean ms `blxl` 15,950.8,
-`djxl` 24,130.7, `jxl_cli` 14,046.2; Blood beats `djxl` on 182/184 and `jxl_cli` on 61/184.
+Decode winners across the 20 featured rows: `jxl_cli` 16, `blxl` 4
+(`photographic/zoltan_tasi_unsplash.jxl` threads 1 and max,
+`photographic/dice.jxl` max, `features/green_queen_vardct_e3.jxl` max), `djxl` 0; total
+mean ms `blxl` 1295.6, `djxl` 1841.7, `jxl_cli` 1091.3. RSS row winners: `jxl_cli` 18,
+`blxl` 2 (`conformance/alpha_nonpremultiplied.jxl` threads 1 and max); Blood has lower RSS
+than `djxl` on 20/20 rows and than `jxl_cli` on 2/20;
+featured RSS avg `blxl` 49.9, `djxl` 73.9, `jxl_cli` 36.4 MiB. Corpus winners
+across the 184 rows: `jxl_cli` 127, `blxl` 57, `djxl` 0; total mean ms `blxl` 16,107.8,
+`djxl` 24,345.6, `jxl_cli` 14,351.5; Blood beats `djxl` on 181/184 and `jxl_cli` on 57/184.
 Encode (4 samples; sizes identical in both modes, so the 4-sample total is the same per
 mode): Blood total 825,429 B vs libjxl 866,269 B (0.9529x, -40,840 B). Max-thread encode
-ms Blood/libjxl: flowers 170.3/91.4, night 148.3/63.7, codec_wiki 596.9/132.3, gui
-296.9/50.9; single-thread: flowers 365.1/311.4, night 402.2/184.7, codec_wiki
-1608.4/772.7, gui 775.4/260.2. Peak RSS max MiB Blood/libjxl: flowers 83.7/43.2, night
-83.7/35.4, codec_wiki 452.9/165.1, gui 220.8/97.4. Tiny: ours 3.3649 ms / 2,852 B vs ref
-4.0434 ms / 2,458 B. Transcode: ours 0.8569 ms / 420,065 B vs ref 1.3513 ms / 420,065 B.
+ms Blood/libjxl: flowers 164.0/92.6, night 130.8/66.1, codec_wiki 494.0/132.9, gui
+238.4/57.8; single-thread: flowers 343.49/318.7, night 351.36/185.15, codec_wiki
+1465.98/787.67, gui 681.32/262.78. Peak RSS max MiB Blood/libjxl: flowers 105.6/43.1, night
+101.6/35.4, codec_wiki 389.6/165.3, gui 211.0/97.6. Tiny: ours 3.4948 ms / 2,852 B vs ref
+4.5665 ms / 2,458 B. Transcode: ours 1.0831 ms / 420,065 B vs ref 1.8342 ms / 420,065 B.
 
 - **Implementations legend** (`implLegend()`, `#impl-legend`, near the top of the band):
   four groups:
@@ -753,13 +755,13 @@ ms Blood/libjxl: flowers 170.3/91.4, night 148.3/63.7, codec_wiki 596.9/132.3, g
   reported separately. The combined `blxl` entry has no reference counterpart:
   `reference` is `""` and `ratio` is `null` in the export (the UI also treats `blxl` as
   no-reference when an older export still has a `ref djxl` link). Current measured sizes
-  (11 entries in `sizes.binaries`): Blood `blxl` 4,797,072 B, `djxl` 2,327,272 B,
-  `cjxl` 3,411,312 B, `jxltran` 1,360,656 B, `cjxl_tiny` 932,272 B, `codec.wasm`
-  2,753,113 B; C++ libjxl `ref djxl` 362,768 B, `ref cjxl` 207,104 B, `ref jxltran`
+  (11 entries in `sizes.binaries`): Blood `blxl` 4,879,008 B, `djxl` 2,322,296 B,
+  `cjxl` 3,495,296 B, `jxltran` 1,361,040 B, `cjxl_tiny` 973,232 B, `codec.wasm`
+  2,789,524 B; C++ libjxl `ref djxl` 362,768 B, `ref cjxl` 207,104 B, `ref jxltran`
   986,664 B; C++ libjxl-tiny `ref cjxl_tiny` 309,792 B; Rust jxl-rs `jxl_cli`
   80,877,936 B.
-  Totals: Blood (including combined blxl + codec.wasm) 6 binaries 15,581,697 B /
-  15,216.50 KiB vs references 4 binaries 1,866,328 B / 1,822.59 KiB = 8.35x, plus
+  Totals: Blood (including combined blxl + codec.wasm) 6 binaries 15,820,396 B /
+  15,449.61 KiB vs references 4 binaries 1,866,328 B / 1,822.59 KiB = 8.48x, plus
   `Rust · jxl-rs jxl_cli` 80,877,936 B / 78,982.36 KiB.
   - **Visible binary sizes matrix** (`benchSizesBlock()`, `#bench-sizes`, top level of the
     benchmarks band — not inside a closed `<details>`): a `.sizes-table.size-matrix` with
@@ -785,8 +787,8 @@ ms Blood/libjxl: flowers 170.3/91.4, night 148.3/63.7, codec_wiki 596.9/132.3, g
     Ratios are shown only where a counterpart exists (`.size-ratio` with `.size-ratio-bad`
     warning amber above 1 and `.size-ratio-good` green below 1); `blxl` and `codec.wasm`
     have no reference and no ratio. The `.size-totals` line is `Blood (including combined
-    blxl + codec.wasm) 6 binaries 15,581,697 B / 15,216.50 KiB vs references 4 binaries
-    1,866,328 B / 1,822.59 KiB = 8.35x · Rust · jxl-rs jxl_cli 80,877,936 B / 78,982.36
+    blxl + codec.wasm) 6 binaries 15,820,396 B / 15,449.61 KiB vs references 4 binaries
+    1,866,328 B / 1,822.59 KiB = 8.48x · Rust · jxl-rs jxl_cli 80,877,936 B / 78,982.36
     KiB · Blood binaries are currently larger than the references.` All numbers come from
     `sizes` in `bench.json`. The raw `codePanel('binary sizes', sizesLines())` copy stays at
     the end of the band; `sizesLines()` prints each paired Blood binary and its reference on
@@ -1643,10 +1645,10 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 - Initial load: `index.html` + `style.css` + `site.js` + `vendor/van-1.5.2.js`, then the
   two runtime data fetches `bench.json` and `corpus.json`. Measured: `index.html` 561 B,
   `style.css` 43,784 B, `site.js` 161,245 B, `van-1.5.2.js` 4,864 B → 209,893 B
-  (~205.0 KiB) of code; `bench.json` 117,895 B (corpus.json 268 B when `testdata/corpus`
+  (~205.0 KiB) of code; `bench.json` 118,041 B (corpus.json 268 B when `testdata/corpus`
   is absent, 31,331 B with the full corpus) fetched at mount. `codec.wasm` is fetched only
   inside the worker on first conversion.
-- `codec.wasm` is ~2.75 MB (2,753,113 B), lazy-loaded in the worker only; no codec call on
+- `codec.wasm` is ~2.79 MB (2,789,524 B), lazy-loaded in the worker only; no codec call on
   the main thread.
 - One worker and one wasm instance for the page lifetime; object URLs revoked; one
   conversion in flight at a time.
@@ -1761,18 +1763,18 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   `#bench-sizes` is top-level (not inside a `<details>`), shows the sizes matrix, the
   `blank = this implementation does not produce that binary.` / `blxl is the combined CLI; no
   reference implements everything it does.` captions, and totals `Blood (including combined
-  blxl + codec.wasm) 6 binaries 15,581,697 B / 15,216.50 KiB vs references 4 binaries
-  1,866,328 B / 1,822.59 KiB = 8.35x · Rust · jxl-rs jxl_cli 80,877,936 B / 78,982.36 KiB ·
+  blxl + codec.wasm) 6 binaries 15,820,396 B / 15,449.61 KiB vs references 4 binaries
+  1,866,328 B / 1,822.59 KiB = 8.48x · Rust · jxl-rs jxl_cli 80,877,936 B / 78,982.36 KiB ·
   Blood binaries are currently larger than the references.`
 - B17. Hero: `.hero-tools` shows all 7 chips (`blxl`, `djxl`, `cjxl`, `jxltran`,
   `cjxl_tiny`, `jxl`, `jxl_wasm`) in Blood crimson (they are Blood
   implementations; `.hero-tool.hero-blood`), all inside the
   viewport at 1280×900, 900×1200 and 420×900; `bench` is not a hero chip; `#hero-wins` shows
-  `speed wins` (`Blood blxl 61 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 123` plus featured
-  `Blood blxl 3 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 17`), `memory wins`
+  `speed wins` (`Blood blxl 57 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 127` plus featured
+  `Blood blxl 4 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 16`), `memory wins`
   (`Blood blxl 2 · C++ libjxl djxl 0 · Rust jxl-rs jxl_cli 18`,
   encode `Blood blxl 0 · C++ libjxl cjxl 8`) and
-  `binary size wins` (`0 of 4 smaller`, Blood total `15,581,697 B / 15,216.50 KiB` including
+  `binary size wins` (`0 of 4 smaller`, Blood total `15,820,396 B / 15,449.61 KiB` including
   the combined blxl + codec.wasm); the build panel shows the six `blxl` commands.
 - B18. Loading state: clicking a sample (e.g. `has_permutation.jxl`) shows
   `.preview-loading` inside `.preview-frame` while the job is in flight (label
