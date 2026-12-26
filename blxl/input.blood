@@ -341,12 +341,18 @@ pub fn read_pfm_input(data: [u8]) -> InputImage needs { std.sys.Stdio } fails { 
 
 // ── JPEG / GIF via the Blood `image` package ──────────────────────────────────────────────────
 
+/// Caps for JPEG/GIF pixel decoding: allow the package's maximum raster instead of its
+/// 32 MP default so large photos are not rejected before encoding.
+priv fn image_decode_caps() -> image.Caps {
+    image.Caps { max_pixels: image.MAX_RASTER_PIXELS }
+}
+
 /// Decodes RGBA8 pixels from the Blood `image` package and converts them to an InputImage.
 /// `check_gray` collapses gray-looking JPEG pixels to one color channel; `relative_intent`
 /// selects libjxl's JPEG (relative) vs GIF (perceptual) default rendering intent.
 @overflow(wrap)
 priv fn read_via_image_package(data: [u8], check_gray: bool, relative_intent: bool) -> InputImage fails { jxl.Error } {
-    let img: image.Image = try { image.decode(data, image.Caps.default())? } catch {
+    let img: image.Image = try { image.decode(data, image_decode_caps())? } catch {
         image.Error.Malformed => fail jxl.Error.InvalidBox,
         image.Error.Unsupported => fail jxl.Error.Unsupported,
         image.Error.PixelLimit { .. } => fail jxl.Error.ImageDimensionTooLarge,
@@ -766,7 +772,7 @@ pub fn read_gif(data: [u8]) -> InputImage fails { jxl.Error } {
 /// Pixel decode half of `read_gif` (single-frame and animated paths).
 @overflow(wrap)
 priv fn read_gif_pixels(data: [u8]) -> InputImage fails { jxl.Error } {
-    let caps: image.Caps = image.Caps.default()
+    let caps: image.Caps = image_decode_caps()
     let probe: image.GifReader = try { image.gif_open(data, caps)? } catch {
         image.Error.Malformed => fail jxl.Error.InvalidBox,
         image.Error.Unsupported => fail jxl.Error.Unsupported,
@@ -1258,7 +1264,10 @@ priv fn png_decode_raw(chunks: PngChunks, raw_channels: u64, full_stride: u64) -
     let width: u64 = chunks.width
     let height: u64 = chunks.height
     let bit_depth: u64 = chunks.bit_depth
-    let raw: Vec<u8> = std.compress.deflate.inflate_zlib(chunks.idat.view_of(), std.compress.deflate.Options.default()) catch { _ => fail jxl.Error.InvalidBox }
+    let expected: u64 = (full_stride + 1) * height
+    // Interlaced sub-byte passes round each pass row up to a byte; 8*height covers that.
+    let inflate_options: std.compress.deflate.Options = std.compress.deflate.Options { max_out: expected + height * 8 + 1024, size_hint: expected }
+    let raw: Vec<u8> = std.compress.deflate.inflate_zlib(chunks.idat.view_of(), inflate_options) catch { _ => fail jxl.Error.InvalidBox }
     let bytes_per_sample: u64 = if bit_depth == 16 { 2 } else { 1 }
     let bpp: u64 = if bit_depth < 8 { 1 } else { raw_channels * bytes_per_sample }
     let out: Vec<u8> = Vec.with_capacity(full_stride * height)
