@@ -1,0 +1,557 @@
+namespace jxl
+
+// Stateful JPEG XL encoder library API (audit item A14).
+//
+// `Encoder` wraps the existing free-function encoder (`jxl/encode/modular.blood` and
+// `jxl/encode/vardct.blood`) in libjxl's `JxlEncoder` lifecycle: configure basic info and
+// metadata boxes, add one frame, close the input, then read the final JXL bytes. Output is
+// byte-identical to the equivalent free-function call for the same settings and input.
+//
+// Frame settings default to cjxl's defaults: `distance = 1.0`, `lossless = false`,
+// `effort = 7`, `container = true`. `lossless = true` uses the modular encoder
+// (`encode_modular_lossless_with_metadata` for u8 input, `encode_modular_lossless_float32`
+// for f32 input); `lossless = false` uses VarDCT (`encode_vardct_srgb` for u8 input,
+// `encode_vardct_f32` for f32 input). Fields not supported by a path are ignored by that
+// path (distance/effort/epf/gaborish/faster_decoding/progressive_dc/alpha_distance/
+// ac_strategy on modular; squeeze/modular_* /iterations/responsive/frame_name/
+// extra_channel_name/extra_channel_black on VarDCT).
+//
+// Channels come from the basic info: 3 (RGB) plus one alpha channel when
+// `has_alpha` is true, so frames are interleaved RGB or RGBA. One frame is supported; a
+// second `add_frame_*` fails with `Error.Unsupported` (the encoder remains usable).
+// Animation frames are not supported by this wrapper: use `encode_modular_animation` or
+// `encode_vardct_animation_srgb` directly.
+//
+// Debug image callback: Blood closures are second-class and cannot be stored in a struct
+// field (see `jxl/api/decoder.blood`), so there is no stored callback setter. Instead
+// `process_output_with_callback(e, sink)` supplies the callback for that encode, matching
+// the decoder's `decode_codestream_f32_with_callback` pattern.
+
+/// Basic image information (libjxl `JxlBasicInfo` subset). `channels` of a frame is 3
+/// (RGB) or 4 (RGBA) depending on `has_alpha`.
+pub struct EncoderBasicInfo {
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub bits_per_sample: u32 = 8,
+    pub has_alpha: bool = false,
+    pub color_encoding: ColorEncoding = ColorEncoding.default(),
+    pub use_color_encoding: bool = false,
+}
+
+/// Per-frame encoder settings. Defaults match cjxl's defaults (`distance = 1.0`,
+/// `lossless = false`, `effort = 7`, `container = true`).
+pub struct EncoderFrameSettings {
+    pub distance: f32 = 1.0,
+    pub lossless: bool = false,
+    pub effort: u64 = 7,
+    pub container: bool = true,
+    pub progressive_ac: bool = false,
+    pub qprogressive_ac: bool = false,
+    pub progressive_dc: i64 = -1,
+    pub resampling: u64 = 1,
+    pub already_downsampled: bool = false,
+    pub epf: i64 = -1,
+    pub gaborish: i64 = -1,
+    pub faster_decoding: u64 = 0,
+    pub intensity_target: f32 = 0.0,
+    pub alpha_distance: f32 = 0.0,
+    pub ec_resampling: i64 = -1,
+    pub upsampling_mode: i64 = -1,
+    pub keep_invisible: i64 = -1,
+    pub photon_noise_iso: f32 = 0.0,
+    pub noise: i64 = -1,
+    pub ac_strategy: i64 = -1,
+    pub group_order: i64 = -1,
+    pub center_x: i64 = -1,
+    pub center_y: i64 = -1,
+    pub codestream_level: i64 = -1,
+    /// Marks the alpha extra channel as associated (premultiplied)
+    /// (`EncodeOptions.alpha_associated` / `VardctOptions.alpha_associated`).
+    pub premultiply: bool = false,
+    pub orientation: u32 = 1,
+    pub intrinsic_xsize: u64 = 0,
+    pub intrinsic_ysize: u64 = 0,
+    pub squeeze: bool = false,
+    pub frame_name: Vec<u8> = Vec.new(),
+    pub extra_channel_name: Vec<u8> = Vec.new(),
+    pub extra_channel_black: bool = false,
+// bandage-ignore-next-line code-duplication -- frame settings mirror the modular/VarDCT encoder option fields
+    pub modular_predictor: i64 = -1,
+    pub modular_palette_colors: i64 = -1,
+    pub modular_group_size: i64 = -1,
+    pub modular_nb_prev_channels: i64 = -1,
+    pub modular_colorspace: i64 = -1,
+    pub iterations: f64 = -1.0,
+    pub responsive: i64 = -1,
+}
+
+pub fn EncoderFrameSettings.default() -> EncoderFrameSettings {
+    EncoderFrameSettings {}
+}
+
+/// Statistics gathered when `collect_stats(true)` is enabled before encoding.
+@derive(Copy)
+pub struct EncoderStats {
+    pub frames: u64 = 0,
+    pub pixels: u64 = 0,
+    pub encoded_bytes: u64 = 0,
+    pub last_effort: u64 = 0,
+    pub last_distance: f32 = 0.0,
+    pub encode_ns: u64 = 0,
+}
+
+/// Stateful encoder (libjxl `JxlEncoder`). Holds the basic info, metadata boxes, default
+/// frame settings, the pending frame and the produced output.
+pub struct Encoder {
+    info: EncoderBasicInfo,
+    has_basic_info: bool,
+    icc: Vec<u8>,
+    boxes: Vec<MetadataBox>,
+    default_settings: EncoderFrameSettings,
+    has_frame: bool,
+    frame_is_f32: bool,
+    pending_settings: EncoderFrameSettings,
+    samples_u8: Vec<u8>,
+    samples_f32: Vec<f32>,
+    output: Vec<u8>,
+    closed_input: bool,
+    finished: bool,
+    collect_stats: bool,
+    stats: EncoderStats,
+}
+
+/// Creates an encoder with no basic info, no frame and default frame settings.
+pub fn Encoder.new() -> Encoder {
+    Encoder {
+        info: EncoderBasicInfo {},
+        has_basic_info: false,
+        icc: Vec.new(),
+        boxes: Vec.new(),
+        default_settings: EncoderFrameSettings {},
+        has_frame: false,
+        frame_is_f32: false,
+        pending_settings: EncoderFrameSettings {},
+        samples_u8: Vec.new(),
+        samples_f32: Vec.new(),
+        output: Vec.new(),
+        closed_input: false,
+        finished: false,
+        collect_stats: false,
+        stats: EncoderStats {},
+    }
+}
+
+/// Sets the basic image information (`JxlEncoderSetBasicInfo`). Dimensions and bit depth are
+/// validated when a frame is added: non-positive dimensions fail with
+/// `Error.InvalidImageSize`, `bits_per_sample` outside 1..16 (u8 frames) fails with
+/// `Error.InvalidBitsPerSample`. Set basic info before adding a frame.
+pub fn Encoder.set_basic_info(mut e: Encoder, info: EncoderBasicInfo) {
+    e.info = info.clone()
+    e.has_basic_info = true
+}
+
+/// A copy of the encoder's basic info.
+pub fn Encoder.basic_info(e: Encoder) -> EncoderBasicInfo {
+    e.info.clone()
+}
+
+/// Sets the embedded ICC profile (`JxlEncoderSetICCProfile`); copied into the encoder.
+pub fn Encoder.set_icc(mut e: Encoder, icc: [u8]) {
+    e.icc = Vec.new()
+    e.icc.push_bytes(icc)
+}
+
+/// Sets the default frame settings returned by `frame_settings`. `add_frame_*` takes its
+/// settings explicitly, so pass `encoder.frame_settings()` when the defaults are wanted.
+pub fn Encoder.set_frame_settings(mut e: Encoder, settings: EncoderFrameSettings) {
+    e.default_settings = settings.clone()
+}
+
+/// A copy of the encoder's default frame settings.
+pub fn Encoder.frame_settings(e: Encoder) -> EncoderFrameSettings {
+    e.default_settings.clone()
+}
+
+/// Queues a metadata box (e.g. `MetadataBox { box_type: "Exif", data }`) for the container.
+pub fn Encoder.add_box(mut e: Encoder, box: MetadataBox) {
+    e.boxes.push(box.clone())
+}
+
+/// Queues Exif, XMP and JUMBF metadata boxes; empty payloads are skipped.
+pub fn Encoder.add_metadata(mut e: Encoder, exif: [u8], xmp: [u8], jumbf: [u8]) {
+    if exif.len() > 0 {
+        e.boxes.push(MetadataBox { box_type: "Exif", data: copy_bytes(exif) })
+    }
+    if xmp.len() > 0 {
+        e.boxes.push(MetadataBox { box_type: "xml ", data: copy_bytes(xmp) })
+    }
+    if jumbf.len() > 0 {
+        e.boxes.push(MetadataBox { box_type: "jumb", data: copy_bytes(jumbf) })
+    }
+}
+
+/// Returns a copy of the encoder's ICC profile.
+pub fn Encoder.icc_profile(e: Encoder) -> Vec<u8> {
+    copy_bytes(e.icc.view_of())
+}
+
+/// Enables or disables statistics collection for the next encode.
+pub fn Encoder.collect_stats(mut e: Encoder, enabled: bool) {
+    e.collect_stats = enabled
+}
+
+/// A copy of the encoder's statistics (all zero unless `collect_stats(true)` was set).
+pub fn Encoder.stats(e: Encoder) -> EncoderStats {
+    e.stats
+}
+
+/// Adds an interleaved 8-bit frame (RGB, or RGBA when basic info `has_alpha` is true).
+/// The samples are copied; `settings` controls lossless modular vs lossy VarDCT. Only one
+/// frame is supported: a second call fails with `Error.Unsupported`.
+pub fn Encoder.add_frame_u8(mut e: Encoder, samples: [u8], settings: EncoderFrameSettings) -> () fails { Error } {
+    validate_frame_ready(e)?
+    let needed: u64 = frame_sample_count(e)
+    if samples.len() < needed {
+        fail Error.Unsupported
+    }
+    if e.info.bits_per_sample == 0 || e.info.bits_per_sample > MAX_BITS_PER_SAMPLE {
+        fail Error.InvalidBitsPerSample { value: e.info.bits_per_sample }
+    }
+    e.samples_u8 = Vec.with_capacity(needed)
+    e.samples_u8.push_bytes(samples[0..needed])
+    e.samples_f32 = Vec.new()
+    e.frame_is_f32 = false
+    e.has_frame = true
+    e.pending_settings = settings.clone()
+}
+
+/// Adds an interleaved f32 frame (RGB, or RGBA when basic info `has_alpha` is true).
+/// `lossless = true` encodes 32-bit float samples with the modular encoder; `lossless = false`
+/// feeds VarDCT (`bits_per_sample = 0` in basic info writes float samples, otherwise the
+/// declared integer depth with a linear transfer function; when `has_alpha` is true the alpha
+/// is scaled from `[0, 1]` to the integer bit depth).
+pub fn Encoder.add_frame_f32(mut e: Encoder, samples: [f32], settings: EncoderFrameSettings) -> () fails { Error } {
+    validate_frame_ready(e)?
+    let needed: u64 = frame_sample_count(e)
+    if samples.len() < needed {
+        fail Error.Unsupported
+    }
+    if e.info.bits_per_sample > MAX_BITS_PER_SAMPLE {
+        fail Error.InvalidBitsPerSample { value: e.info.bits_per_sample }
+    }
+    if !settings.lossless && e.info.has_alpha && e.info.bits_per_sample == 0 {
+        fail Error.Unsupported
+    }
+    let dst: Vec<f32> = Vec.with_capacity(needed)
+    for i in 0..needed {
+        dst.push(samples[i])
+    }
+    e.samples_f32 = dst
+    e.samples_u8 = Vec.new()
+    e.frame_is_f32 = true
+    e.has_frame = true
+    e.pending_settings = settings.clone()
+}
+
+/// Marks the end of input (`JxlEncoderCloseInput`). No frames can be added afterwards.
+pub fn Encoder.close_input(mut e: Encoder) {
+    e.closed_input = true
+}
+
+/// Encodes the pending frame and returns the final JXL bytes. Fails with
+/// `Error.Unsupported` when the input is not closed or no frame was added. Repeated calls
+/// return a copy of the same bytes (the encode runs once).
+pub fn Encoder.process_output(mut e: Encoder) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    if e.finished {
+        return copy_bytes(e.output.view_of())
+    }
+    if !e.closed_input {
+        fail Error.Unsupported
+    }
+    if !e.has_frame {
+        fail Error.Unsupported
+    }
+    let t0: u64 = std.perf.now_ns()
+    let encoded: Vec<u8> = encode_pending_frame(e)?
+    let elapsed: u64 = std.perf.now_ns() - t0
+    e.output = encoded
+    e.finished = true
+    if e.collect_stats {
+        let st: EncoderStats = EncoderStats {}
+        st.frames = 1
+        st.pixels = e.info.width * e.info.height
+        st.encoded_bytes = e.output.len()
+        st.last_effort = e.pending_settings.effort
+        st.last_distance = e.pending_settings.distance
+        st.encode_ns = elapsed
+        e.stats = st
+    }
+    copy_bytes(e.output.view_of())
+}
+
+/// Like `process_output`, and additionally invokes `sink(row_index, row)` for every row of
+/// the encoded frame. `row` is the frame's interleaved channel samples as f32: for
+/// `add_frame_u8` frames the values are normalized to `[0, 1]` by `2^bits_per_sample - 1`,
+/// and for `add_frame_f32` frames they are the input samples unchanged. `row_index` is the
+/// 0-based row (y) index; with one frame it equals y, matching the decoder's callback.
+///
+/// Blood closures are second-class and cannot be stored in a struct field, so the callback
+/// is supplied here instead of through a `set_debug_image_callback` setter.
+pub fn Encoder.process_output_with_callback(mut e: Encoder, sink: |u64, [f32]| -> ()) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let out: Vec<u8> = e.process_output()?
+    deliver_debug_rows(e, sink)
+    out
+}
+
+/// Clears the encoder back to its fresh `Encoder.new()` state (no basic info, no frame, no
+/// boxes, no output, zeroed stats).
+pub fn Encoder.reset(mut e: Encoder) {
+    e.info = EncoderBasicInfo {}
+    e.has_basic_info = false
+    e.icc = Vec.new()
+    e.boxes = Vec.new()
+    e.default_settings = EncoderFrameSettings {}
+    e.has_frame = false
+    e.frame_is_f32 = false
+    e.pending_settings = EncoderFrameSettings {}
+    e.samples_u8 = Vec.new()
+    e.samples_f32 = Vec.new()
+    e.output = Vec.new()
+    e.closed_input = false
+    e.finished = false
+    e.collect_stats = false
+    e.stats = EncoderStats {}
+}
+
+/// Copies a byte slice into an owned vector.
+priv fn copy_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    out.push_bytes(data)
+    out
+}
+
+/// Number of interleaved samples in one frame: 3 for RGB, 4 for RGBA.
+priv fn encoder_channels(e: Encoder) -> u64 {
+    if e.info.has_alpha { 4 } else { 3 }
+}
+
+priv fn frame_sample_count(e: Encoder) -> u64 {
+    e.info.width.saturating_mul(e.info.height).saturating_mul(encoder_channels(e))
+}
+
+/// Checks the encoder lifecycle before a frame is added.
+priv fn validate_frame_ready(e: Encoder) -> () fails { Error } {
+    if !e.has_basic_info {
+        fail Error.Unsupported
+    }
+    if e.closed_input || e.has_frame {
+        fail Error.Unsupported
+    }
+    if e.info.width == 0 || e.info.height == 0 {
+        fail Error.InvalidImageSize
+    }
+}
+
+/// Encodes the pending frame using the same free functions as the one-shot encoder API.
+priv fn encode_pending_frame(e: Encoder) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let settings: EncoderFrameSettings = e.pending_settings
+    let channels: u64 = encoder_channels(e)
+    if e.frame_is_f32 {
+        if settings.lossless {
+            let opts: EncodeOptions = encoder_modular_options(settings, e.info)
+            encode_modular_lossless_float32(e.info.width, e.info.height, channels, e.samples_f32.view_of(), opts, e.boxes)?
+        } else {
+            let (rgb, alpha) = vardct_split_f32(e.samples_f32.view_of(), channels, e.info.bits_per_sample)?
+            let opts: VardctOptions = encoder_vardct_options(settings, e.info, e.icc.view_of(), alpha)
+            let codestream: Vec<u8> = encode_vardct_f32(e.info.width, e.info.height, rgb.view_of(), settings.distance, opts)?
+            wrap_vardct_output(codestream.view_of(), e, settings)
+        }
+    } else if settings.lossless {
+        let samples32: Vec<u32> = Vec.with_capacity(e.samples_u8.len())
+        for s in e.samples_u8 {
+            samples32.push(s.to_u32())
+        }
+        let opts: EncodeOptions = encoder_modular_options(settings, e.info)
+        encode_modular_lossless_with_metadata(e.info.width, e.info.height, channels, samples32.view_of(), e.info.bits_per_sample, opts, e.icc.view_of(), e.boxes)?
+    } else {
+        let (rgb32, alpha) = vardct_split_u8(e.samples_u8.view_of(), channels)
+        let opts: VardctOptions = encoder_vardct_options(settings, e.info, e.icc.view_of(), alpha)
+        let codestream: Vec<u8> = encode_vardct_srgb(e.info.width, e.info.height, rgb32.view_of(), e.info.bits_per_sample, settings.distance, opts)?
+        wrap_vardct_output(codestream.view_of(), e, settings)
+    }
+}
+
+/// Wraps a bare VarDCT codestream in a container carrying the encoder's metadata boxes and
+/// codestream level, following `container` / boxes / level like the modular encoder does.
+priv fn wrap_vardct_output(codestream: [u8], e: Encoder, settings: EncoderFrameSettings) -> Vec<u8> {
+    if settings.container || e.boxes.len() > 0 || settings.codestream_level >= 0 {
+        wrap_jxl_container_with_boxes_and_level(codestream, e.boxes, settings.codestream_level)
+    } else {
+        copy_bytes(codestream)
+    }
+}
+
+/// Maps `EncoderFrameSettings` onto the modular encoder's `EncodeOptions`.
+priv fn encoder_modular_options(settings: EncoderFrameSettings, info: EncoderBasicInfo) -> EncodeOptions {
+    EncodeOptions {
+        container: settings.container,
+        squeeze: settings.squeeze,
+        color_encoding: info.color_encoding,
+        use_color_encoding: info.use_color_encoding,
+        frame_name: settings.frame_name.clone(),
+        extra_channel_name: settings.extra_channel_name.clone(),
+        alpha_associated: settings.premultiply,
+        extra_channel_black: settings.extra_channel_black,
+        codestream_level: settings.codestream_level,
+        intensity_target: settings.intensity_target,
+        orientation: settings.orientation,
+        intrinsic_xsize: settings.intrinsic_xsize,
+        intrinsic_ysize: settings.intrinsic_ysize,
+        resampling: settings.resampling,
+        already_downsampled: settings.already_downsampled,
+        progressive_ac: settings.progressive_ac,
+        qprogressive_ac: settings.qprogressive_ac,
+        group_order: settings.group_order,
+        center_x: settings.center_x,
+        center_y: settings.center_y,
+        modular_predictor: settings.modular_predictor,
+        modular_palette_colors: settings.modular_palette_colors,
+        modular_group_size: settings.modular_group_size,
+        modular_nb_prev_channels: settings.modular_nb_prev_channels,
+        modular_colorspace: settings.modular_colorspace,
+        iterations: settings.iterations,
+        responsive: settings.responsive,
+        upsampling_mode: settings.upsampling_mode,
+        ec_resampling: settings.ec_resampling,
+        keep_invisible: settings.keep_invisible,
+        photon_noise_iso: settings.photon_noise_iso,
+        noise: settings.noise,
+    }
+}
+
+/// Maps `EncoderFrameSettings` onto VarDCT options. Container wrapping is done by
+/// `wrap_vardct_output` so metadata boxes and the codestream level are carried.
+priv fn encoder_vardct_options(settings: EncoderFrameSettings, info: EncoderBasicInfo, icc: [u8], alpha: Vec<u32>) -> VardctOptions {
+    VardctOptions {
+        effort: settings.effort,
+        container: false,
+        bits_per_sample: info.bits_per_sample,
+        srgb: false,
+        color_encoding: info.color_encoding,
+        use_color_encoding: info.use_color_encoding,
+        icc: copy_bytes(icc),
+        codestream_level: -1,
+        epf: settings.epf,
+        gaborish: settings.gaborish,
+        faster_decoding: settings.faster_decoding,
+        resampling: settings.resampling,
+        already_downsampled: settings.already_downsampled,
+        alpha: alpha.clone(),
+        alpha_associated: settings.premultiply,
+        intensity_target: settings.intensity_target,
+        orientation: settings.orientation,
+        intrinsic_xsize: settings.intrinsic_xsize,
+        intrinsic_ysize: settings.intrinsic_ysize,
+        progressive_ac: settings.progressive_ac,
+        qprogressive_ac: settings.qprogressive_ac,
+        group_order: settings.group_order,
+        center_x: settings.center_x,
+        center_y: settings.center_y,
+        progressive_dc: settings.progressive_dc,
+        ec_resampling: settings.ec_resampling,
+        alpha_distance: settings.alpha_distance,
+        upsampling_mode: settings.upsampling_mode,
+        keep_invisible: settings.keep_invisible,
+        photon_noise_iso: settings.photon_noise_iso,
+        noise: settings.noise,
+        ac_strategy: settings.ac_strategy,
+    }
+}
+
+/// Splits interleaved u8 RGB(A) samples into VarDCT RGB and optional alpha planes.
+priv fn vardct_split_u8(samples: [u8], channels: u64) -> (Vec<u32>, Vec<u32>) {
+    let pixels: u64 = samples.len() / channels
+    let rgb: Vec<u32> = Vec.with_capacity(pixels * 3)
+    let alpha: Vec<u32> = Vec.with_capacity(if channels == 4 { pixels } else { 0 })
+    if channels == 4 {
+        for i in 0..pixels {
+            let base: u64 = i * 4
+            rgb.push(samples[base].to_u32())
+            rgb.push(samples[base + 1].to_u32())
+            rgb.push(samples[base + 2].to_u32())
+            alpha.push(samples[base + 3].to_u32())
+        }
+    } else {
+        for i in 0..pixels {
+            let base: u64 = i * 3
+            rgb.push(samples[base].to_u32())
+            rgb.push(samples[base + 1].to_u32())
+            rgb.push(samples[base + 2].to_u32())
+        }
+    }
+    (rgb, alpha)
+}
+
+/// Splits interleaved f32 RGB(A) samples into VarDCT RGB samples and optional integer alpha
+/// (scaled from `[0, 1]` to the encoder's bit depth).
+priv fn vardct_split_f32(samples: [f32], channels: u64, bits_per_sample: u32) -> (Vec<f32>, Vec<u32>) fails { Error } {
+    let pixels: u64 = samples.len() / channels
+    let rgb: Vec<f32> = Vec.with_capacity(pixels * 3)
+    let alpha: Vec<u32> = Vec.with_capacity(if channels == 4 { pixels } else { 0 })
+    if channels == 4 {
+        if bits_per_sample == 0 {
+            fail Error.Unsupported
+        }
+        let maxval: u64 = (1u64 << bits_per_sample) - 1
+        for i in 0..pixels {
+            let base: u64 = i * 4
+            rgb.push(samples[base])
+            rgb.push(samples[base + 1])
+            rgb.push(samples[base + 2])
+            alpha.push(quantize_alpha(samples[base + 3], maxval))
+        }
+    } else {
+        for i in 0..pixels {
+            let base: u64 = i * 3
+            rgb.push(samples[base])
+            rgb.push(samples[base + 1])
+            rgb.push(samples[base + 2])
+        }
+    }
+    (rgb, alpha)
+}
+
+/// Clamps an f32 alpha sample to `[0, 1]` and scales it to `0..=maxval`, rounding to nearest.
+priv fn quantize_alpha(v: f32, maxval: u64) -> u32 {
+    let clamped: f32 = if v < 0.0 {
+        0.0
+    } else if v > 1.0 {
+        1.0
+    } else {
+        v
+    }
+    (clamped * maxval.to_f32()).round().to_u32()
+}
+
+/// Delivers the pending frame's rows to the debug image callback.
+priv fn deliver_debug_rows(e: Encoder, sink: |u64, [f32]| -> ()) {
+    let channels: u64 = encoder_channels(e)
+    let row_len: u64 = e.info.width * channels
+    if e.frame_is_f32 {
+        for y in 0..e.info.height {
+            let off: u64 = y * row_len
+            sink(y, e.samples_f32[off..off + row_len])
+        }
+    } else {
+        let maxval: f32 = ((1u64 << e.info.bits_per_sample) - 1).to_f32()
+        let row: Vec<f32> = Vec.with_capacity(row_len)
+        for y in 0..e.info.height {
+            row.clear()
+            let off: u64 = y * row_len
+            for i in 0..row_len {
+                row.push(e.samples_u8[off + i].to_f32() / maxval)
+            }
+            sink(y, row.view_of())
+        }
+    }
+}
