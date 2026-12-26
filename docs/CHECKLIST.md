@@ -23,11 +23,11 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-image compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-26, trunk `f41bec6` + site converter single-pass wasm probe cache; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish, all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
+Last measured state (2026-12-26, trunk `1721cca`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish + VarDCT per-cluster HybridUint config selection and cluster cap + native cjxl Exif orientation + wasm RGBA VarDCT alpha + modular palette-order race, palette trust, inline helpers, streamed 8-bit decode, single-pass PNG filtering and SIMD npy bytes + jixel research, all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=695 executed=695 passed=695 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 180 files` (`2.1% duplicated, 61 suppressed`); `bandage complexity` → `no findings in 180 files` (`8 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=707 executed=707 passed=707 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 181 files` (`2.1% duplicated, 61 suppressed`); `bandage complexity` → `no findings in 181 files` (`8 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - `blood test site/site_tests.blood` → `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0`
 - `jxl_wasm` cached ABI (`blxl_decode_args_cached`, `blxl_encode_args_cached`,
@@ -101,10 +101,33 @@ The seven "Next moves, in order" from the private phone-images report. Status no
 - [ ] 2. Modular encoder hot path for screenshots (palette/MA-tree learning, repeated-colour
       sampling) and decoder 8-bit/npy output path: lossless screenshots ~1% smaller but ~1.7x
       slower; lossy already wins on both.
-      - **Status: not started.**
-- [ ] 3. Wasm RGBA VarDCT: split RGBA into RGB + modular alpha extra channel as native cjxl
+      - **Status: done** (Track C, commits `f61732d` and `46131e0`, merged `4284aa7`).
+        Modular palette construction now races first-seen, frequency-descending and
+        luma-ascending entry orders and keeps the cheapest (test "palette ordering race picks
+        the cheapest order and round-trips"); `PALETTE_TRUST_DIVISOR` is 1.25, trusting the
+        palette when its estimate is at most 4/5 of the plain RCT layout, with zero size
+        regressions across the 27-image public sweep; modular token helpers (`ans_token`,
+        `residual_u`) are `@inline(always)`; streamed 8-bit decode handles non-XYB modular
+        frames as well as XYB (test "decode 8-bit streamed modular matches float path"); PNG
+        filtering scores all five filters in one pass (test "adaptive PNG filtering scores all
+        filters in one pass"); `f32_to_le_bytes_into` writes npy payload bytes with 8-wide
+        `std.simd.f32x8` stores.
+      - Measured: screenshot_ui 6980 → 6464 B (-7.4%), 1287.5 → 555.0 ms t1 (2.32x), 291.5 →
+        215.9 ms t24; screenshot_text 175338 → 145533 B (-17.0%), 1206.0 → 403.2 ms; decode RSS
+        75.3 → 53.1 MiB, 160.3 → 111.3 ms; 27 public + 6 synthetic parity exact.
+- [x] 3. Wasm RGBA VarDCT: split RGBA into RGB + modular alpha extra channel as native cjxl
       does, closing the 96/822 status-3 rejections.
-      - **Status: not started.**
+      - **Status: done** (Track B, commit `ed4dada`, merged `4950821`). `jxl_wasm/main.blood`
+        `encode_samples` splits 4-channel input into RGB (encoded with `jxl.encode_vardct_srgb`)
+        plus an alpha vector passed as `VardctOptions.alpha`, i.e. a lossless modular extra
+        channel matching native cjxl's default `--alpha_distance=0`. Evidence:
+        `jxl_wasm/main_tests.blood` "blxl_encode_args encodes RGBA VarDCT with a modular alpha
+        channel and keeps modular lossless" (Alpha ec_type, non-premultiplied, byte-exact
+        alpha, RGB matches the RGB-only encode, `-d 0` stays modular lossless). Node check on
+        the built wasm with a synthetic 32x32 RGBA image: `-d 1` rc=519 status=0 bytes=503, 0
+        alpha mismatches and 0 RGB mismatches vs the RGB-only encode; `-d 0` exact; invalid
+        2-channel input status 1; `--bogus=1` status 3. `site/site.js`, `docs/SITE_SPEC.md`
+        and `README.md` were updated. There is no alpha rejection.
 - [ ] 4. Multi-frame GIF/APNG: document first-frame-only, or implement animation / consistent
       alpha shape; 3 GIFs + 2 WebP are multi-frame; 6 WebP inputs fail in both native encoders.
       - **Status: not started.** Current behavior is documented first-frame-only for GIF/APNG
@@ -131,20 +154,37 @@ The seven "Next moves, in order" from the private phone-images report. Status no
         `ImageMetadata.orientation` as `/usr/sbin/cjxl`, and our decoder, `/usr/sbin/djxl` and
         Rust `jxl_cli` all produce pixels identical to PIL `ImageOps.exif_transpose` (browser
         `createImageBitmap`/native JXL render applies the same orientation field).
-- [ ] 6. Parity hardening: keep cross-decoding the downloaded artifact (not only the in-process
+- [x] 6. Parity hardening: keep cross-decoding the downloaded artifact (not only the in-process
       wasm round trip), and consider a dimension cross-check against the original image as extra
       hardening.
-      - **Status: partially implemented already** in `site/site.js`: the destruction checker
-        (`compareDestruction` / `compareLossyDestruction`) compares the wasm output against the
-        browser-decoded original including a shape/dimension cross-check and alpha check, and
-        `checkNativePreview` / `nativeRenderCompare` / `nativeRenderRgba` cross-decode the
-        actual encoded/decoded artifact with the browser's native JXL renderer (`NATIVE_RENDER_TOLERANCE = 8`,
-        destruction native tolerance 2). Remaining: review whether any artifact cross-decode path
-        is still in-process-only.
+      - **Status: done** in `site/site.js`. The downloaded encode artifact becomes
+        `ui.previewNativeUrl.val` (`outUrl` = the wasm-encoded `.jxl` blob), and
+        `checkNativePreview` cross-decodes it with the browser's native JXL renderer via
+        `nativeRenderCompare`, comparing against the wasm RGBA with
+        `const NATIVE_RENDER_TOLERANCE = 8`. For decode, `previewNativeUrl.val` is the input
+        `.jxl`; `updateDecodeGauge` cross-decodes it with the same `nativeRenderCompare` and
+        with `nativeRenderRgba`, and passes the native render to `compareDestruction` with
+        `const DESTRUCTION_NATIVE_TOLERANCE = 2`. Dimension cross-checks exist in both
+        `compareDestruction` and `compareLossyDestruction`:
+        `if (reference.width !== output.width || reference.height !== output.height)` marks
+        `shape mismatch · output … vs original …`; the encode reference is the
+        browser-decoded original (`decodeImageToRgba(original.blob)`), and the decode reference
+        is the bundled libjxl reference PNG or `nativeRenderRgba`. `site/site_tests.blood`
+        asserts these functions, constants and call sites.
 - [ ] 7. Wasm threads: the single-pass cache is done; threading remains the next wasm speed
       lever.
-      - **Status: not started; depends on wasm threads / `SharedArrayBuffer` support** in the
-        build target and browser (cross-origin isolation).
+      - **Status: blocked.** Blood 0.0.23 wasm is single-threaded: `blood show
+        std.tasks.PoolTasks` states that on `wasm32-unknown-unknown` it runs inline with
+        `width() == 1` and no OS threads (`jxl_wasm/main.blood` passes `std.tasks.Tasks.width()`
+        into `jxl.effective_worker_limit`), and `PoolTasks` is the inline scheduler. There is
+        no `--shared-memory` build flag (`blood build --help` lists `--dev --release --emit
+        --opt --lto --pgo --asan --tsan --ubsan --symbols --emit-header --rt-prefix --state-type
+        -o --target`), and the built `bin/codec.wasm` memory section is `01 00 13` (one memory,
+        flags 0 = not shared; in Node `instance.exports.memory.buffer.constructor.name ===
+        'ArrayBuffer'` and `instance.exports.memory.buffer instanceof SharedArrayBuffer ===
+        false`). GitHub Pages sends no COOP/COEP headers and does not support custom response
+        headers (`.github/workflows/site.yml` deploys with `actions/deploy-pages` and sets no
+        headers), so cross-origin isolation / `SharedArrayBuffer` is unavailable.
 
 ## Decoder (jxl-rs port, ISO/IEC 18181-1)
 
@@ -334,8 +374,9 @@ The seven "Next moves, in order" from the private phone-images report. Status no
       `testdata/gradient.ppm`), `--effort` (e=1 1449 B vs e=7 1388 B), and `--container=1`
       (1428 B); `/usr/sbin/djxl` decodes the output and our decode matches its pixels
       (`maxdiff 0.0`); `-d 0` stays Modular and `cjxl_tiny` output is unchanged. VarDCT alpha
-      is rejected with a clear error (`VarDCT encoding does not support alpha channels; use
-      --modular=1 or -d 0 to encode with modular lossless instead.`).
+      is supported: native cjxl and the wasm converter encode RGBA VarDCT with a lossless
+      modular alpha extra channel (native default `--alpha_distance=0`), with no alpha
+      rejection.
 - [ ] `cjxl` option semantics (`-e`, `--progressive_*`, `--group_order`, `--lossless_jpeg`,
       `--modular`, `--effort`, …) — implemented: `-d`/`--quality`, `--modular`, `--effort`
       (quant field, CfL at >=5, AQ at >=7, gaborish/EPF defaults), `--strip_alpha`,
@@ -595,8 +636,7 @@ The seven "Next moves, in order" from the private phone-images report. Status no
       `b6129a8`, generated `2026-12-26T08:23:34.378852374Z` (164,875 B), with host metadata
       (`host: { cpu_model: "Intel(R) Core(TM) Ultra 9 290HX Plus", logical_cpus: 24, os:
       "linux" }`);
-      current gates on trunk `f41bec6` plus the site converter single-pass wasm probe cache are
-      695 tests, `bandage` no findings in 180 files
+      current gates on trunk `1721cca` are 707 tests, `bandage` no findings in 181 files
       (`2.1% duplicated, 61 suppressed`), `bandage complexity` 8 suppressed and 0 lint
       findings (host metadata `host: { cpu_model, logical_cpus, os }` was added in `64788a7`,
       merged `5fb793a`); decode winners `jxl_cli` 15 / `blxl` 5 / `djxl` 0, corpus winners
@@ -743,7 +783,7 @@ The seven "Next moves, in order" from the private phone-images report. Status no
       command and `Apply & Convert`; default encode command is `./cjxl photo.png photo.jxl
       -d 0`; parity FAIL shows `Report Issue on GitHub` linking to
       `https://github.com/Kyza/blxl/issues/new` with prefilled title/body. Docs:
-      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (26 site tests among 695 total).
+      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (26 site tests among 707 total).
 
 - [x] Blood static site generator (`site/main.blood` → `site/dist/`)
 - [x] Showcase page rebuilt as plain HTML/CSS/JS driven by vendored VanJS 1.5.2
@@ -985,14 +1025,15 @@ The seven "Next moves, in order" from the private phone-images report. Status no
 - [x] `jxl_wasm` encoder/decoder parity — merged at `a3c5add` (branch `b660460` /
       `sa-0-8b8a2bb9`): `blxl_encode_args` routes `-d > 0` and `modular != 1` to
       `jxl.encode_vardct_srgb` (same as native `blxl/cjxl.blood`), expands grayscale to RGB,
-      rejects RGBA VarDCT with status 3 and the native error message, applies `--effort`,
+      applies `--effort`,
       `--container=1`, `--modular=1` and `--num_threads`, and `blxl_decode_args` passes
       `render_spotcolors`. Parent verified on `bin/codec.wasm` (1,892,365 B): Node check
       `lossless encode status 0 len 293`, `lossless roundtrip exact: OK`, `lossy encode
       status 0 len 1007`, `lossy differs from source pixels: 2106 (expected > 0)`,
-      `default encode matches -d 1: true`, RGBA `-d 1` → status 3 with exact error, RGBA
-      `-d 0` → 126 B, spot default/norender both `600 400 6`, `spot pixel buffers differ
-      count: 609653`.
+      `default encode matches -d 1: true`, RGBA `-d 1` → status 3 with exact error at that
+      commit (superseded by Track B `ed4dada`: wasm VarDCT now encodes RGBA with a lossless
+      modular alpha extra channel), RGBA `-d 0` → 126 B, spot default/norender both
+      `600 400 6`, `spot pixel buffers differ count: 609653`.
 - [x] Follow-ups from the VarDCT encoder — merged at `dd88045` (commit `4624330` /
       `sa-1-6deb7bfe`): VarDCT accepts alpha as a modular extra channel (with
       `--premultiply`), Gray and Gray+alpha input stay Gray colour space, `--resampling`/
@@ -1003,8 +1044,9 @@ The seven "Next moves, in order" from the private phone-images report. Status no
       `blxl/cli_tests.blood` ("cjxl_run encodes alpha on the VarDCT path and honors
       --strip_alpha", "cjxl_run honors VarDCT loop filter, resampling, effort and
       intensity_target"), `jxl/encode/encode_tests.blood` and `cli/parser_tests.blood`.
-      Remaining: AC strategy search is still DCT8-only; the wasm showcase converter still
-      rejects RGBA VarDCT and ignores native-only cjxl options.
+      Remaining: AC strategy search is still DCT8-only; the wasm showcase converter encodes
+      RGBA VarDCT alpha as a lossless modular extra channel (matching native cjxl's default
+      `--alpha_distance=0`) and ignores native-only cjxl options.
 - [x] Middle parity bundles merged at `7499774` (djxl output/decoder metadata, branch
       `71193c3` / `sa-0-33cdd69d`) and `eb69ae3` (cjxl options/inputs/metadata, branch
       `f387dcd` / `sa-1-8f73a64b`); post-merge test/bandage cleanup merged at `12eda77`
