@@ -891,11 +891,11 @@ priv struct FrameEncodingMeta {
 }
 
 /// Writes the ImageMetadata: samples of `bits_per_sample` bits (32 = float32), the given
-/// color encoding, optional alpha (channels 2 = gray+alpha, 4 = RGBA) with its name and
-/// `alpha_associated` flag. A non-default `intensity_target` (not 255.0), a non-Identity
-/// `orientation` or animation sets the extra-fields bit; the tone mapping block is written
-/// when needed.
-priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u32, color_encoding: ColorEncoding, extra_channel_name: [u8], alpha_associated: bool, intensity_target: f32, orientation: u32, modular_16bit_sufficient: bool, have_animation: bool, num_loops: u32) {
+/// color encoding, optional extra channel (channels 2 = gray+extra, 4 = RGB+extra; `extra_channel_black`
+/// writes ExtraChannel::Black for CMYK instead of Alpha) with its name and `alpha_associated` flag.
+/// A non-default `intensity_target` (not 255.0), a non-Identity `orientation` or animation sets the
+/// extra-fields bit; the tone mapping block is written when needed.
+priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u32, color_encoding: ColorEncoding, extra_channel_name: [u8], alpha_associated: bool, extra_channel_black: bool, intensity_target: f32, orientation: u32, modular_16bit_sufficient: bool, have_animation: bool, num_loops: u32) {
     let has_tone_mapping: bool = intensity_target > 0.0 && intensity_target != 255.0
     let extra_fields: bool = has_tone_mapping || orientation != 1 || have_animation
     w.write(0, 1) // all_default = 0
@@ -910,12 +910,16 @@ priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u
     // num_colors - 1 > 32767 which overflow i16 decoders (e.g. jxl-rs uses I16 buffers when
     // this bit is set).
     w.write(if modular_16bit_sufficient { 1 } else { 0 }, 1)
-    let has_alpha: bool = channels == 2 || channels == 4
-    if has_alpha {
+    let has_extra: bool = channels == 2 || channels == 4
+    if has_extra {
         w.write(1, 2) // extra channel count selector 1 -> 1
-        // ExtraChannelInfo: alpha, same bit depth, dim_shift 0, optional name and associated flag
+        // ExtraChannelInfo: custom type, same bit depth, dim_shift 0, optional name and associated flag
         w.write(0, 1) // all_default = 0
-        w.write(0, 2) // ec_type selector 0 -> Alpha (0)
+        if extra_channel_black {
+            write_enum_value(mut w, 4) // ExtraChannel::Black
+        } else {
+            w.write(0, 2) // ec_type selector 0 -> Alpha (0)
+        }
         if bits_per_sample == 32 {
             write_bit_depth_float32(mut w)
         } else {
@@ -923,7 +927,9 @@ priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u
         }
         w.write(0, 2) // dim_shift selector 0 -> 0
         write_bytes(mut w, extra_channel_name)
-        w.write(if alpha_associated { 1 } else { 0 }, 1)
+        if !extra_channel_black {
+            w.write(if alpha_associated { 1 } else { 0 }, 1)
+        }
     } else {
         w.write(0, 2) // extra channel count selector 0 -> 0
     }
@@ -4096,7 +4102,7 @@ priv const PALETTE_TRUST_DIVISOR: f64 = 1.25
 /// available, encodes both the palette layout and the best non-palette layout and keeps
 /// the smaller actual output (estimated layout costs are not accurate enough).
 @overflow(wrap)
-priv fn encode_codestream(width: u64, height: u64, channels: u64, samples: [u32], bits_per_sample: u32, use_squeeze: bool, color_encoding: ColorEncoding, icc: [u8], frame_name: [u8], extra_channel_name: [u8], alpha_associated: bool, intensity_target: f32, orientation: u32, display_w: u64, display_h: u64, upsampling: u64, spec: ProgressiveSpec, group_order: i64, center_x: i64, center_y: i64, tuning: ModularTuning, meta: FrameEncodingMeta) -> Vec<u8> needs { std.tasks.Tasks } {
+priv fn encode_codestream(width: u64, height: u64, channels: u64, samples: [u32], bits_per_sample: u32, use_squeeze: bool, color_encoding: ColorEncoding, icc: [u8], frame_name: [u8], extra_channel_name: [u8], alpha_associated: bool, extra_channel_black: bool, intensity_target: f32, orientation: u32, display_w: u64, display_h: u64, upsampling: u64, spec: ProgressiveSpec, group_order: i64, center_x: i64, center_y: i64, tuning: ModularTuning, meta: FrameEncodingMeta) -> Vec<u8> needs { std.tasks.Tasks } {
     let parallel: bool = width * height >= ENCODE_PARALLEL_MIN_SAMPLES && std.tasks.Tasks.width() > 1
     let num_passes = spec.passes.len()
     let effective_squeeze: bool = use_squeeze || num_passes > 1
@@ -4106,21 +4112,21 @@ priv fn encode_codestream(width: u64, height: u64, channels: u64, samples: [u32]
     let params_plain: LayoutParams = LayoutParams { palette_policy: 2, palette_max_colors: palette_max, colorspace: effective_cs, split_alpha: tuning.split_alpha, alpha_w: tuning.alpha_w, alpha_h: tuning.alpha_h, alpha_shift: tuning.alpha_shift }
     if bits_per_sample == 32 {
         let layout: Layout = build_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, parallel, params_plain)
-        return encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, layout, 0, tuning, meta)
+        return encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, extra_channel_black, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, layout, 0, tuning, meta)
     }
     if num_passes > 1 || channels == 2 {
         let layout: Layout = build_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, parallel, params_plain)
-        return encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, layout, 0, tuning, meta)
+        return encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, extra_channel_black, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, layout, 0, tuning, meta)
     }
     let first_layout: Layout = build_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, parallel, params_force)
     if !first_layout.palette {
-        return encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, first_layout, 0, tuning, meta)
+        return encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, extra_channel_black, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, first_layout, 0, tuning, meta)
     }
     let plain: Layout = build_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, parallel, params_plain)
     // A palette that estimates at least 20% cheaper than the best RCT layout is encoded
     // alone: the exact trial encode of the plain layout would only be discarded.
     if plain.rct_cost > 0.0 && first_layout.pal_cost * PALETTE_TRUST_DIVISOR <= plain.rct_cost {
-        return encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, first_layout, 0, tuning, meta)
+        return encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, extra_channel_black, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, first_layout, 0, tuning, meta)
     }
     let plain_bytes: Vec<u8> = Vec.new()
     let pal_bytes: Vec<u8> = Vec.new()
@@ -4128,14 +4134,14 @@ priv fn encode_codestream(width: u64, height: u64, channels: u64, samples: [u32]
         // The two trial encodes are independent; run them concurrently so each can use
         // its own share of the pool (most work inside one encode is class/section bound).
         scope {
-            let plain_task = fork { encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, plain, 0, tuning, meta) }
-            let pal_task = fork { encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, first_layout, 0, tuning, meta) }
+            let plain_task = fork { encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, extra_channel_black, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, plain, 0, tuning, meta) }
+            let pal_task = fork { encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, extra_channel_black, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, first_layout, 0, tuning, meta) }
             plain_bytes = plain_task.join_ok()
             pal_bytes = pal_task.join_ok()
         }
     } else {
-        plain_bytes = encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, plain, 0, tuning, meta)
-        pal_bytes = encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, first_layout, 0, tuning, meta)
+        plain_bytes = encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, extra_channel_black, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, plain, 0, tuning, meta)
+        pal_bytes = encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, extra_channel_black, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, first_layout, 0, tuning, meta)
     }
     if pal_bytes.len() < plain_bytes.len() {
         return pal_bytes
@@ -4145,7 +4151,7 @@ priv fn encode_codestream(width: u64, height: u64, channels: u64, samples: [u32]
 
 /// Encodes a codestream for a chosen transform layout.
 @overflow(wrap)
-priv fn encode_codestream_with_layout(width: u64, height: u64, channels: u64, samples: [u32], bits_per_sample: u32, use_squeeze: bool, color_encoding: ColorEncoding, icc: [u8], frame_name: [u8], extra_channel_name: [u8], alpha_associated: bool, intensity_target: f32, orientation: u32, display_w: u64, display_h: u64, upsampling: u64, spec: ProgressiveSpec, group_order: i64, center_x: i64, center_y: i64, layout: Layout, lf_level: u32, tuning: ModularTuning, meta: FrameEncodingMeta) -> Vec<u8> needs { std.tasks.Tasks } {
+priv fn encode_codestream_with_layout(width: u64, height: u64, channels: u64, samples: [u32], bits_per_sample: u32, use_squeeze: bool, color_encoding: ColorEncoding, icc: [u8], frame_name: [u8], extra_channel_name: [u8], alpha_associated: bool, extra_channel_black: bool, intensity_target: f32, orientation: u32, display_w: u64, display_h: u64, upsampling: u64, spec: ProgressiveSpec, group_order: i64, center_x: i64, center_y: i64, layout: Layout, lf_level: u32, tuning: ModularTuning, meta: FrameEncodingMeta) -> Vec<u8> needs { std.tasks.Tasks } {
     let parallel: bool = width * height >= ENCODE_PARALLEL_MIN_SAMPLES && std.tasks.Tasks.width() > 1
     let shift: u32 = if tuning.group_size >= 0 { tuning.group_size.to_u32() } else { group_size_shift_for(width, height) }
     let group_dim: u64 = MIN_GROUP_DIM << shift
@@ -4281,7 +4287,7 @@ priv fn encode_codestream_with_layout(width: u64, height: u64, channels: u64, sa
         w.write(0x0a, 8)
         write_size_header(mut w, display_w, display_h)
         let modular_16bit_sufficient: bool = bits_per_sample <= 8 && !(layout.palette && layout.num_colors > 32768)
-        write_image_metadata(mut w, channels, bits_per_sample, color_encoding, extra_channel_name, alpha_associated, intensity_target, orientation, modular_16bit_sufficient, meta.have_animation, meta.num_loops)
+        write_image_metadata(mut w, channels, bits_per_sample, color_encoding, extra_channel_name, alpha_associated, extra_channel_black, intensity_target, orientation, modular_16bit_sufficient, meta.have_animation, meta.num_loops)
         write_custom_transform_data(mut w, false, tuning.upsampling_factor, tuning.upsampling_mode)
         if color_encoding.want_icc {
             write_icc_profile(mut w, icc)
@@ -4329,7 +4335,7 @@ pub fn encode_modular_xyb_lf_frame(width: u64, height: u64, ch0: [i32], ch1: [i3
         squeeze_ops: Vec.new(),
         planes,
     }
-    encode_codestream_with_layout(width, height, 3 + num_extra_channels, [], 8, false, ColorEncoding.default(), [], [], [], false, 0.0, 1, width, height, 1, ProgressiveSpec.default(), -1, -1, -1, layout, lf_level, ModularTuning.default(), FrameEncodingMeta {})
+    encode_codestream_with_layout(width, height, 3 + num_extra_channels, [], 8, false, ColorEncoding.default(), [], [], [], false, false, 0.0, 1, width, height, 1, ProgressiveSpec.default(), -1, -1, -1, layout, lf_level, ModularTuning.default(), FrameEncodingMeta {})
 }
 
 /// A JPEG XL container metadata box: a 4-character box type (e.g. `"Exif"`, `"xml "`)
@@ -4505,6 +4511,9 @@ pub struct EncodeOptions {
     pub extra_channel_name: Vec<u8> = Vec.new(),
     /// Marks the alpha extra channel as associated (premultiplied) in image metadata.
     pub alpha_associated: bool = false,
+    /// Writes the extra channel (channels 2/4) as `ExtraChannel.Black` instead of Alpha, so
+    /// 4-channel input is CMYK (C,M,Y in the colour planes, K in the extra channel).
+    pub extra_channel_black: bool = false,
     /// Codestream level: -1 = no `jxll` box, 5 or 10 = write a `jxll` box (and force the
     /// container, like libjxl does for level 10 even with `--container=0`).
     pub codestream_level: i64 = -1,
@@ -4839,7 +4848,7 @@ pub fn encode_modular_lossless_with_metadata(
     let (coded_w, coded_h, display_w, display_h, rs) = modular_resampling_dims(width, height, options)
     let tuning: ModularTuning = modular_tuning_from_options(options, rs, display_w, display_h, channels)
     let has_alpha: bool = channels == 2 || channels == 4
-    let zeroed: Vec<u32> = if has_alpha && options.keep_invisible == 0 { zero_invisible_modular(samples, channels) } else { Vec.new() }
+    let zeroed: Vec<u32> = if has_alpha && !options.extra_channel_black && options.keep_invisible == 0 { zero_invisible_modular(samples, channels) } else { Vec.new() }
     let src: [u32] = if zeroed.len() > 0 { zeroed.view_of() } else { samples }
     let split_or_downsample: bool = tuning.split_alpha || !(rs <= 1 || options.already_downsampled)
     let coded_samples: Vec<u32> = if tuning.split_alpha {
@@ -4852,7 +4861,7 @@ pub fn encode_modular_lossless_with_metadata(
     }
     let coded_view: [u32] = if split_or_downsample { coded_samples.view_of() } else { src }
     let spec: ProgressiveSpec = progressive_spec(options.progressive_ac, options.qprogressive_ac)
-    let codestream: Vec<u8> = encode_codestream(coded_w, coded_h, channels, coded_view, bits_per_sample, options.squeeze, color, icc, options.frame_name.view_of(), options.extra_channel_name.view_of(), options.alpha_associated, options.intensity_target, options.orientation, display_w, display_h, rs, spec, options.group_order, options.center_x, options.center_y, tuning, FrameEncodingMeta {})
+    let codestream: Vec<u8> = encode_codestream(coded_w, coded_h, channels, coded_view, bits_per_sample, options.squeeze, color, icc, options.frame_name.view_of(), options.extra_channel_name.view_of(), options.alpha_associated, options.extra_channel_black, options.intensity_target, options.orientation, display_w, display_h, rs, spec, options.group_order, options.center_x, options.center_y, tuning, FrameEncodingMeta {})
     if options.container || boxes.len() > 0 || options.codestream_level >= 0 {
         wrap_jxl_container_with_boxes_and_level(codestream.view_of(), boxes, options.codestream_level)
     } else {
@@ -4916,7 +4925,7 @@ pub fn encode_modular_animation(
             save_as_reference: 0,
             write_header: fi == 0,
         }
-        let frame_bytes: Vec<u8> = encode_codestream(width, height, channels, src, bits_per_sample, options.squeeze, color, icc, frames[fi].name.view_of(), options.extra_channel_name.view_of(), options.alpha_associated, options.intensity_target, options.orientation, width, height, rs, spec, options.group_order, options.center_x, options.center_y, tuning, meta)
+        let frame_bytes: Vec<u8> = encode_codestream(width, height, channels, src, bits_per_sample, options.squeeze, color, icc, frames[fi].name.view_of(), options.extra_channel_name.view_of(), options.alpha_associated, options.extra_channel_black, options.intensity_target, options.orientation, width, height, rs, spec, options.group_order, options.center_x, options.center_y, tuning, meta)
         for b in frame_bytes { out.push(b) }
     }
     if options.container || boxes.len() > 0 || options.codestream_level >= 0 {
@@ -4958,7 +4967,7 @@ pub fn encode_modular_lossless_float32(
         downsample_modular_float32(data, width, height, channels, rs)
     }
     let spec: ProgressiveSpec = progressive_spec(options.progressive_ac, options.qprogressive_ac)
-    let codestream: Vec<u8> = encode_codestream(coded_w, coded_h, channels, samples.view_of(), 32, false, color, [], options.frame_name.view_of(), options.extra_channel_name.view_of(), options.alpha_associated, options.intensity_target, options.orientation, display_w, display_h, rs, spec, options.group_order, options.center_x, options.center_y, tuning, FrameEncodingMeta {})
+    let codestream: Vec<u8> = encode_codestream(coded_w, coded_h, channels, samples.view_of(), 32, false, color, [], options.frame_name.view_of(), options.extra_channel_name.view_of(), options.alpha_associated, options.extra_channel_black, options.intensity_target, options.orientation, display_w, display_h, rs, spec, options.group_order, options.center_x, options.center_y, tuning, FrameEncodingMeta {})
     if options.container || boxes.len() > 0 || options.codestream_level >= 0 {
         wrap_jxl_container_with_boxes_and_level(codestream.view_of(), boxes, options.codestream_level)
     } else {

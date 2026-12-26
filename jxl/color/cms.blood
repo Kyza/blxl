@@ -112,6 +112,12 @@ pub fn skcms_powf(x: f32, y: f32) -> f32 {
 /// Evaluates a TRC the way skcms' transform pipeline does.
 pub fn Trc.eval_skcms(t: Trc, x: f32) -> f32 {
     if t.is_table { return t.eval(x) }
+    // skcms `select_curve_op`: a pure gamma curve with g == 1 is a no-op (the identity is skipped
+    // rather than evaluated through approximate pow).
+    if t.g == 1.0f32 && t.a == 1.0f32 && t.b == 0.0f32 && t.c == 0.0f32
+        && t.d == 0.0f32 && t.e == 0.0f32 && t.f == 0.0f32 {
+        return x
+    }
     let sign: f32 = if x < 0.0f32 { -1.0f32 } else { 1.0f32 }
     let v: f32 = x.abs()
     let y: f32 = if v < t.d {
@@ -255,40 +261,465 @@ priv fn icc_parse_trc(data: [u8], tag: str) -> Option<Trc> {
     .None
 }
 
-// ── Parsed ICC profile (matrix/TRC) ───────────────────────────────────────────────────────────
+// ── ICC LUT tags ───────────────────────────────────────────────────────────────────────────────
+// Port of skcms `read_tag_mft1`, `read_tag_mft2`, `read_tag_mab`, `read_tag_mba` and the
+// `table`/`clut`/`lab_to_xyz` stages (modules/skcms/src/icc.cc, Transform_inl.h; BSD-style,
+// Copyright 2018 Google Inc.).
 
-/// Matrix/TRC ICC profile: RGB colorants (D50-adapted) + per-channel TRCs, or gray kTRC.
+/// One parsed ICC LUT tag, normalized to 0..1 floats.
+/// `kind`: 0 = mft1 (lut8Type), 1 = mft2 (lut16Type), 2 = mAB (lutAToBType),
+/// 3 = mBA (lutBToAType). Evaluation is:
+/// - kind 0/1/2: `in_curves -> CLUT -> mid_curves -> matrix -> out_curves`
+/// - kind 3:     `in_curves -> matrix -> mid_curves -> CLUT -> out_curves`
+/// Empty curve lists and an empty CLUT skip those stages. For mAB, in_curves are the A curves
+/// and out_curves the B curves; for mBA, in_curves are the B curves and out_curves the A curves.
+pub struct IccLut {
+    pub present: bool = false,
+    pub kind: u32 = 0,
+    pub in_channels: u64 = 0,
+    pub out_channels: u64 = 0,
+    pub grid: [u64; 4] = [0u64, 0u64, 0u64, 0u64],
+    pub in_curves: Vec<Trc> = Vec.new(),
+    pub mid_curves: Vec<Trc> = Vec.new(),
+    pub out_curves: Vec<Trc> = Vec.new(),
+    pub clut: Vec<f32> = Vec.new(),
+    /// Row-major 3x3 matrix followed by 3 offsets.
+    pub matrix: [f32; 12] = [
+        1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32,
+        0.0f32, 0.0f32, 0.0f32,
+    ],
+    pub has_matrix: bool = false,
+}
+
+pub fn IccLut.default() -> IccLut {
+    IccLut {}
+}
+
+@overflow(wrap)
+priv fn icc_trc_from_u8_table(data: [u8], off: u64, count: u64) -> Trc {
+    let table: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count { table.push(data[off + i].to_u16() * 257u16) }
+    Trc { is_table: true, g: 1.0f32, a: 1.0f32, b: 0.0f32, c: 0.0f32, d: 0.0f32, e: 0.0f32, f: 0.0f32, table }
+}
+
+@overflow(wrap)
+priv fn icc_trc_from_u16_table(data: [u8], off: u64, count: u64) -> Trc {
+    let table: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count { table.push(icc_read_u16(data, off + 2 * i)) }
+    Trc { is_table: true, g: 1.0f32, a: 1.0f32, b: 0.0f32, c: 0.0f32, d: 0.0f32, e: 0.0f32, f: 0.0f32, table }
+}
+
+/// Parses one embedded curveType/parametricCurveType at `off`, returning the curve and its
+/// 4-byte-padded length.
+@overflow(wrap)
+priv fn icc_parse_curve_at(data: [u8], off: u64, limit: u64) -> Option<(Trc, u64)> {
+    if limit < 12 { return .None }
+    if cms_icc_tag_is(data, off, "para") {
+        let ftype: u64 = icc_read_u16(data, off + 8).to_u64()
+        if ftype > 4 { return .None }
+        let size: u64 = if ftype == 0 {
+            16u64
+        } else if ftype == 1 {
+            24u64
+        } else if ftype == 2 {
+            28u64
+        } else if ftype == 3 {
+            32u64
+        } else {
+            40u64
+        }
+        if limit < size { return .None }
+        let padded: u64 = ((size + 3u64) / 4u64) * 4u64
+        return .Some((icc_parse_para(data, off, size), padded))
+    }
+    if cms_icc_tag_is(data, off, "curv") {
+        let count: u64 = icc_read_u32(data, off + 8).to_u64()
+        let raw: u64 = if count == 0 {
+            12u64
+        } else if count == 1 {
+            14u64
+        } else {
+            12u64 + 2u64 * count
+        }
+        if raw > limit { return .None }
+        let padded: u64 = ((raw + 3u64) / 4u64) * 4u64
+        return .Some((icc_parse_curv(data, off, raw), padded))
+    }
+    .None
+}
+
+/// Parses `count` curves stored back-to-back from `start`, each padded to 4 bytes.
+@overflow(wrap)
+priv fn icc_parse_curve_seq(data: [u8], start: u64, limit: u64, count: u64) -> Option<Vec<Trc>> {
+    let out: Vec<Trc> = Vec.with_capacity(count)
+    let pos: u64 = start
+    for _ in 0..count {
+        if pos >= limit { return .None }
+        let parsed: Option<(Trc, u64)> = icc_parse_curve_at(data, pos, limit - pos)
+        if parsed is .None { return .None }
+        let (curve, used) = parsed ?? (Trc.default(), 0u64)
+        if used == 0 { return .None }
+        out.push(curve)
+        pos += used
+    }
+    .Some(out)
+}
+
+@overflow(wrap)
+priv fn icc_grid_product(grid: [u64; 4], channels: u64) -> u64 {
+    let total: u64 = 1
+    for i in 0..channels { total *= grid[i] }
+    total
+}
+
+@overflow(wrap)
+priv fn icc_read_clut_u8(data: [u8], off: u64, entries: u64, out_channels: u64) -> Vec<f32> {
+    let n: u64 = entries * out_channels
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { out.push(data[off + i].to_f32() / 255.0f32) }
+    out
+}
+
+@overflow(wrap)
+priv fn icc_read_clut_u16(data: [u8], off: u64, entries: u64, out_channels: u64) -> Vec<f32> {
+    let n: u64 = entries * out_channels
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n { out.push(icc_read_u16(data, off + 2 * i).to_f32() / 65535.0f32) }
+    out
+}
+
+/// Parses lut8Type (`mft1`) or lut16Type (`mft2`).
+@overflow(wrap)
+priv fn icc_parse_lut_mft(data: [u8], off: u64, size: u64, is_16bit: bool, is_b_to_a: bool) -> IccLut {
+    let out: IccLut = IccLut.default()
+    if size < 48 { return out }
+    if is_16bit && size < 52 { return out }
+    let in_ch: u64 = data[off + 8].to_u64()
+    let out_ch: u64 = data[off + 9].to_u64()
+    let grid_val: u64 = data[off + 10].to_u64()
+    if is_b_to_a {
+        if in_ch != 3 || out_ch < 3 || out_ch > 4 { return out }
+    } else {
+        if out_ch != 3 || in_ch < 1 || in_ch > 4 { return out }
+    }
+    if grid_val < 2 { return out }
+    out.in_channels = in_ch
+    out.out_channels = out_ch
+    out.kind = if is_16bit { 1u32 } else { 0u32 }
+    for i in 0..in_ch { out.grid[i] = grid_val }
+    let grid_points: u64 = icc_grid_product(out.grid, in_ch)
+    let entry_bytes: u64 = if is_16bit { 2u64 } else { 1u64 }
+    let in_entries: u64 = if is_16bit {
+        let v: u64 = icc_read_u16(data, off + 48).to_u64()
+        if v < 2 || v > 4096 { return IccLut.default() }
+        v
+    } else {
+        256u64
+    }
+    let out_entries: u64 = if is_16bit {
+        let v: u64 = icc_read_u16(data, off + 50).to_u64()
+        if v < 2 || v > 4096 { return IccLut.default() }
+        v
+    } else {
+        256u64
+    }
+    let in_bytes: u64 = in_ch * in_entries * entry_bytes
+    let clut_bytes: u64 = grid_points * out_ch * entry_bytes
+    let out_bytes: u64 = out_ch * out_entries * entry_bytes
+    let tables_off: u64 = if is_16bit { 52u64 } else { 48u64 }
+    if tables_off + in_bytes + clut_bytes + out_bytes > size { return IccLut.default() }
+    let pos: u64 = tables_off
+    for _ in 0..in_ch {
+        if is_16bit {
+            out.in_curves.push(icc_trc_from_u16_table(data, off + pos, in_entries))
+        } else {
+            out.in_curves.push(icc_trc_from_u8_table(data, off + pos, in_entries))
+        }
+        pos += in_entries * entry_bytes
+    }
+    if is_16bit {
+        out.clut = icc_read_clut_u16(data, off + pos, grid_points, out_ch)
+    } else {
+        out.clut = icc_read_clut_u8(data, off + pos, grid_points, out_ch)
+    }
+    pos += clut_bytes
+    for _ in 0..out_ch {
+        if is_16bit {
+            out.out_curves.push(icc_trc_from_u16_table(data, off + pos, out_entries))
+        } else {
+            out.out_curves.push(icc_trc_from_u8_table(data, off + pos, out_entries))
+        }
+        pos += out_entries * entry_bytes
+    }
+    out.present = true
+    out
+}
+
+/// Parses lutAToBType (`mAB `) or lutBToAType (`mBA `).
+@overflow(wrap)
+priv fn icc_parse_lut_mab(data: [u8], off: u64, size: u64, is_b_to_a: bool, pcs_is_xyz: bool) -> IccLut {
+    let out: IccLut = IccLut.default()
+    if size < 32 { return out }
+    let in_ch: u64 = data[off + 8].to_u64()
+    let out_ch: u64 = data[off + 9].to_u64()
+    if is_b_to_a {
+        if in_ch != 3 || out_ch < 3 || out_ch > 4 { return out }
+    } else {
+        if out_ch != 3 || in_ch < 1 || in_ch > 4 { return out }
+    }
+    let b_off: u64 = icc_read_u32(data, off + 12).to_u64()
+    let matrix_off: u64 = icc_read_u32(data, off + 16).to_u64()
+    let m_off: u64 = icc_read_u32(data, off + 20).to_u64()
+    let clut_off: u64 = icc_read_u32(data, off + 24).to_u64()
+    let a_off: u64 = icc_read_u32(data, off + 28).to_u64()
+    if b_off == 0 || b_off >= size { return out }
+    let b_count: u64 = if is_b_to_a { in_ch } else { out_ch }
+    let b_opt: Option<Vec<Trc>> = icc_parse_curve_seq(data, off + b_off, off + size, b_count)
+    if b_opt is .None { return out }
+    let b_curves: Vec<Trc> = b_opt ?? Vec.new()
+
+    let mid_curves: Vec<Trc> = Vec.new()
+    if m_off != 0 {
+        if matrix_off == 0 || matrix_off >= size { return out }
+        let m_opt: Option<Vec<Trc>> = icc_parse_curve_seq(data, off + m_off, off + size, 3)
+        if m_opt is .None { return out }
+        mid_curves = m_opt ?? Vec.new()
+        if matrix_off + 48 > size { return out }
+        let factor: f32 = if pcs_is_xyz {
+            if is_b_to_a { 32768.0f32 / 65535.0f32 } else { 65535.0f32 / 32768.0f32 }
+        } else {
+            1.0f32
+        }
+        for i in 0..12 {
+            out.matrix[i] = icc_read_s15f16(data, off + matrix_off + 4 * i) * factor
+        }
+        out.has_matrix = true
+    } else if matrix_off != 0 {
+        return out
+    }
+
+    let a_curves: Vec<Trc> = Vec.new()
+    if a_off != 0 {
+        if clut_off == 0 || clut_off + 20 > size { return out }
+        let a_count: u64 = if is_b_to_a { out_ch } else { in_ch }
+        let a_opt: Option<Vec<Trc>> = icc_parse_curve_seq(data, off + a_off, off + size, a_count)
+        if a_opt is .None { return out }
+        a_curves = a_opt ?? Vec.new()
+        for i in 0..in_ch {
+            let g: u64 = data[off + clut_off + i].to_u64()
+            if g < 2 { return out }
+            out.grid[i] = g
+        }
+        let precision: u64 = data[off + clut_off + 16].to_u64()
+        if precision != 1 && precision != 2 { return out }
+        let grid_points: u64 = icc_grid_product(out.grid, in_ch)
+        let clut_bytes: u64 = grid_points * out_ch * precision
+        if clut_off + 20 + clut_bytes > size { return out }
+        if precision == 1 {
+            out.clut = icc_read_clut_u8(data, off + clut_off + 20, grid_points, out_ch)
+        } else {
+            out.clut = icc_read_clut_u16(data, off + clut_off + 20, grid_points, out_ch)
+        }
+    } else {
+        if clut_off != 0 { return out }
+        if in_ch != out_ch { return out }
+    }
+
+    out.kind = if is_b_to_a { 3u32 } else { 2u32 }
+    out.in_channels = in_ch
+    out.out_channels = out_ch
+    if is_b_to_a {
+        out.in_curves = b_curves
+        out.mid_curves = mid_curves
+        out.out_curves = a_curves
+    } else {
+        out.in_curves = a_curves
+        out.mid_curves = mid_curves
+        out.out_curves = b_curves
+    }
+    out.present = true
+    out
+}
+
+/// Parses an ICC LUT tag. `is_b_to_a` selects lutBToA direction for `mBa`/`mft*` tags;
+/// `pcs_is_xyz` selects skcms' mAB/mBA matrix encoding factor.
+priv fn parse_icc_lut(data: [u8], off: u64, size: u64, is_b_to_a: bool, pcs_is_xyz: bool) -> IccLut {
+    if size < 12 { return IccLut.default() }
+    if cms_icc_tag_is(data, off, "mft1") { return icc_parse_lut_mft(data, off, size, false, is_b_to_a) }
+    if cms_icc_tag_is(data, off, "mft2") { return icc_parse_lut_mft(data, off, size, true, is_b_to_a) }
+    if cms_icc_tag_is(data, off, "mAB ") || cms_icc_tag_is(data, off, "mft3") {
+        if is_b_to_a { return IccLut.default() }
+        return icc_parse_lut_mab(data, off, size, false, pcs_is_xyz)
+    }
+    if cms_icc_tag_is(data, off, "mBA ") {
+        if !is_b_to_a { return IccLut.default() }
+        return icc_parse_lut_mab(data, off, size, true, pcs_is_xyz)
+    }
+    IccLut.default()
+}
+
+priv fn icc_lut_apply_matrix(mut v: [f32; 4], m: [f32; 12]) {
+    let x: f32 = v[0]
+    let y: f32 = v[1]
+    let z: f32 = v[2]
+    v[0] = m[0] * x + m[1] * y + m[2] * z + m[9]
+    v[1] = m[3] * x + m[4] * y + m[5] * z + m[10]
+    v[2] = m[6] * x + m[7] * y + m[8] * z + m[11]
+}
+
+/// N-dimensional linear CLUT interpolation (first input channel varies slowest).
+@overflow(wrap)
+priv fn icc_lut_eval_clut(t: IccLut, input: [f32; 4]) -> [f32; 4] {
+    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    if t.clut.len() == 0 { return input }
+    let dim: u64 = t.in_channels
+    let outc: u64 = t.out_channels
+    let lo: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let hi: [u64; 4] = [0u64, 0u64, 0u64, 0u64]
+    let frac: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    for i in 0..dim {
+        let x: f32 = input[i].clamp(0.0f32, 1.0f32) * (t.grid[i] - 1).to_f32()
+        let l: u64 = x.floor().to_u64()
+        let h: u64 = if l + 1 >= t.grid[i] { t.grid[i] - 1 } else { l + 1 }
+        lo[i] = l
+        hi[i] = h
+        frac[i] = x - l.to_f32()
+    }
+    let combos: u64 = 1u64 << dim.to_u32()
+    for combo in 0..combos {
+        let w: f32 = 1.0f32
+        let idx: u64 = 0
+        for i in 0..dim {
+            let bit: u64 = (combo >> i.to_u32()) & 1u64
+            let p: u64 = if bit != 0 { hi[i] } else { lo[i] }
+            let wi: f32 = if bit != 0 { frac[i] } else { 1.0f32 - frac[i] }
+            w *= wi
+            idx = idx * t.grid[i] + p
+        }
+        let base: u64 = idx * outc
+        for c in 0..outc {
+            let weight: f32 = w
+            out[c] += weight * t.clut[base + c]
+        }
+    }
+    out
+}
+
+/// Evaluates the LUT pipeline on ICC device values in 0..1 (first `in_channels` entries used).
+/// Returns PCS values normalized to 0..1 for the first `out_channels` entries.
+@overflow(wrap)
+pub fn IccLut.eval(t: IccLut, input: [f32; 4]) -> [f32; 4] {
+    let v: [f32; 4] = [input[0], input[1], input[2], input[3]]
+    for i in 0..t.in_curves.len() {
+        v[i] = t.in_curves[i].eval_skcms(v[i])
+    }
+    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    if t.kind == 3u32 {
+        if t.has_matrix { icc_lut_apply_matrix(mut v, t.matrix) }
+        for i in 0..t.mid_curves.len() {
+            v[i] = t.mid_curves[i].eval_skcms(v[i])
+        }
+        out = icc_lut_eval_clut(t, v)
+    } else {
+        out = icc_lut_eval_clut(t, v)
+        for i in 0..t.mid_curves.len() {
+            out[i] = t.mid_curves[i].eval_skcms(out[i])
+        }
+        if t.has_matrix { icc_lut_apply_matrix(mut out, t.matrix) }
+    }
+    for i in 0..t.out_curves.len() {
+        out[i] = t.out_curves[i].eval_skcms(out[i])
+    }
+    out
+}
+
+/// ICC PCS Lab (normalized 0..1) to XYZ D50 (skcms `lab_to_xyz` stage).
+priv fn icc_lab_to_xyz(l: f32, a: f32, b: f32) -> [f32; 3] {
+    let big_l: f32 = l * 100.0f32
+    let big_a: f32 = a * 255.0f32 - 128.0f32
+    let big_b: f32 = b * 255.0f32 - 128.0f32
+    let fy: f32 = (big_l + 16.0f32) * (1.0f32 / 116.0f32)
+    let fx: f32 = fy + big_a * (1.0f32 / 500.0f32)
+    let fz: f32 = fy - big_b * (1.0f32 / 200.0f32)
+    let x3: f32 = fx * fx * fx
+    let y3: f32 = fy * fy * fy
+    let z3: f32 = fz * fz * fz
+    let x: f32 = if x3 > 0.008856f32 { x3 } else { (fx - (16.0f32 / 116.0f32)) * (1.0f32 / 7.787f32) }
+    let y: f32 = if y3 > 0.008856f32 { y3 } else { (fy - (16.0f32 / 116.0f32)) * (1.0f32 / 7.787f32) }
+    let z: f32 = if z3 > 0.008856f32 { z3 } else { (fz - (16.0f32 / 116.0f32)) * (1.0f32 / 7.787f32) }
+    [x * 0.9642f32, y, z * 0.8249f32]
+}
+
+// ── Parsed ICC profile (matrix/TRC or LUT) ────────────────────────────────────────────────────
+
+/// Parsed ICC profile: matrix/TRC (RGB colorants D50-adapted + per-channel TRCs, or gray
+/// kTRC) or a LUT-based profile (A2B0/B2A0 with PCS XYZ or Lab).
 pub struct IccProfile {
     pub valid: bool = false,
     pub is_gray: bool = false,
+    pub is_cmyk: bool = false,
+    pub is_lut: bool = false,
+    pub pcs_lab: bool = false,
     pub r_trc: Trc = Trc.default(),
     pub g_trc: Trc = Trc.default(),
     pub b_trc: Trc = Trc.default(),
     pub to_xyz_d50: Matrix3x3 = Matrix3x3.new(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
     pub white_xyz: [f32; 3] = [0.96420288, 1.0, 0.8249054],
+    pub lut_a2b: IccLut = IccLut.default(),
+    pub lut_b2a: IccLut = IccLut.default(),
 }
 
 pub fn IccProfile.default() -> IccProfile {
     IccProfile {}
 }
 
-/// Parses a matrix/TRC ICC profile (`RGB ` or `GRAY`, PCS `XYZ `, `curv`/`para` TRCs,
-/// `rXYZ`/`gXYZ`/`bXYZ`/`kTRC`/`wtpt`). Returns `valid = false` for anything else.
+/// Parses an ICC profile. LUT-based profiles (`mft1`/`mft2`/`mft3`/`mAB `/`mBA ` in `A2B0`/
+/// `B2A0`, PCS `XYZ `/`Lab `) are supported for data colour spaces `RGB `, `GRAY` and `CMYK`; when
+/// no `A2B0` tag exists, matrix/TRC profiles (`RGB ` or `GRAY`, PCS `XYZ `, `curv`/`para` TRCs,
+/// `rXYZ`/`gXYZ`/`bXYZ`/`kTRC`/`wtpt`) are parsed. Returns `valid = false` for anything else.
 pub fn parse_icc_profile(data: [u8]) -> IccProfile {
     let out: IccProfile = IccProfile.default()
     if data.len() < 132 { return out }
     if !cms_icc_tag_is(data, 36, "acsp") { return out }
-    if !cms_icc_tag_is(data, 20, "XYZ ") { return out }
     let is_rgb: bool = cms_icc_tag_is(data, 16, "RGB ")
     let is_gray: bool = cms_icc_tag_is(data, 16, "GRAY")
-    if !is_rgb && !is_gray { return out }
+    let is_cmyk: bool = cms_icc_tag_is(data, 16, "CMYK")
+    if !is_rgb && !is_gray && !is_cmyk { return out }
+    let is_xyz: bool = cms_icc_tag_is(data, 20, "XYZ ")
+    let is_lab: bool = cms_icc_tag_is(data, 20, "Lab ")
+    if !is_xyz && !is_lab { return out }
+    out.is_gray = is_gray
+    out.is_cmyk = is_cmyk
+    out.pcs_lab = is_lab
     if icc_find_tag(data, "wtpt") is .Some(loc) {
         let xyz: Option<[f32; 3]> = icc_parse_xyz(data, loc.0, loc.1)
         if xyz is .Some(v) { out.white_xyz = v }
     }
+
+    // LUT tags take precedence over matrix/TRC (libjxl/skcms prefer A2B0).
+    if icc_find_tag(data, "A2B0") is .Some(loc) {
+        let lut: IccLut = parse_icc_lut(data, loc.0, loc.1, false, is_xyz)
+        if !lut.present { return IccProfile.default() }
+        let expected_in: u64 = if is_gray { 1u64 } else if is_cmyk { 4u64 } else { 3u64 }
+        if lut.in_channels != expected_in { return IccProfile.default() }
+        out.lut_a2b = lut
+        out.is_lut = true
+    }
+    if icc_find_tag(data, "B2A0") is .Some(loc) {
+        let lut: IccLut = parse_icc_lut(data, loc.0, loc.1, true, is_xyz)
+        if lut.present { out.lut_b2a = lut }
+    }
+
+    if out.is_lut {
+        out.valid = true
+        return out
+    }
+    // Without an A2B0 tag, matrix/TRC profiles (RGB/GRAY, PCS XYZ) are the fallback.
+    if !is_xyz { return out }
     if is_gray {
         if icc_parse_trc(data, "kTRC") is .Some(trc) {
-            out.is_gray = true
             let second: Trc = trc.clone()
             out.r_trc = trc
             out.g_trc = second.clone()
@@ -302,6 +733,7 @@ pub fn parse_icc_profile(data: [u8]) -> IccProfile {
         }
         return out
     }
+    if is_cmyk { return out }
     let r_loc: Option<(u64, u64)> = icc_find_tag(data, "rXYZ")
     let g_loc: Option<(u64, u64)> = icc_find_tag(data, "gXYZ")
     let b_loc: Option<(u64, u64)> = icc_find_tag(data, "bXYZ")
@@ -751,13 +1183,17 @@ priv fn cms_quantize_colorants(m: Matrix3x3) -> Matrix3x3 {
     out
 }
 
-/// A reusable colour transform: optional source TRC(s), linear-RGB matrix, tone mapping and
-/// destination transfer function.
+/// A reusable colour transform: optional source TRC(s) or LUT, linear-RGB matrix, tone mapping
+/// and destination transfer function.
 pub struct CmsTransform {
     pub enabled: bool = false,
     pub src_channels: u64 = 3,
     pub dst_channels: u64 = 3,
     pub src_is_curve: bool = false,
+    pub src_is_lut: bool = false,
+    pub src_is_cmyk: bool = false,
+    pub src_lut_pcs_lab: bool = false,
+    pub src_lut: IccLut = IccLut.default(),
     pub src_tf: Tf = Tf.Gamma { g: 1.0 },
     pub src_r: Trc = Trc.default(),
     pub src_g: Trc = Trc.default(),
@@ -778,9 +1214,32 @@ pub fn CmsTransform.default() -> CmsTransform {
 
 /// Transforms one RGB (or gray, via r) pixel from the source to the destination encoding.
 pub fn CmsTransform.transform_rgb(t: CmsTransform, r: f32, g: f32, b: f32) -> [f32; 3] {
+    t.transform_rgb_with_black(r, g, b, 0.0f32)
+}
+
+/// Like [[CmsTransform.transform_rgb]], taking the Black extra-channel value for CMYK source
+/// profiles (JXL CMYK: 0 = max ink, 1 = white; inverted before the ICC LUT like skcms/lcms).
+pub fn CmsTransform.transform_rgb_with_black(t: CmsTransform, r: f32, g: f32, b: f32, black: f32) -> [f32; 3] {
     if !t.enabled { return [r, g, b] }
     let linear: [f32; 3] = [0.0, 0.0, 0.0]
-    if t.src_is_curve {
+    if t.src_is_lut {
+        let input: [f32; 4] = if t.src_is_cmyk {
+            [1.0f32 - r, 1.0f32 - g, 1.0f32 - b, 1.0f32 - black]
+        } else {
+            [r, g, b, black]
+        }
+        let pcs: [f32; 4] = t.src_lut.eval(input)
+        if t.src_lut_pcs_lab {
+            let xyz: [f32; 3] = icc_lab_to_xyz(pcs[0], pcs[1], pcs[2])
+            linear[0] = xyz[0]
+            linear[1] = xyz[1]
+            linear[2] = xyz[2]
+        } else {
+            linear[0] = pcs[0]
+            linear[1] = pcs[1]
+            linear[2] = pcs[2]
+        }
+    } else if t.src_is_curve {
         if t.src_channels == 1 {
             linear[0] = t.src_r.eval_skcms(r)
             linear[1] = linear[0]
@@ -895,7 +1354,7 @@ pub fn build_cms_transform(src: ColorEncoding, src_icc: [u8], dst: ColorEncoding
     let src_is_icc: bool = src_icc.len() > 0
     let profile: IccProfile = if src_is_icc { parse_icc_profile(src_icc) } else { IccProfile.default() }
     let src_is_gray: bool = if src_is_icc {
-        if !profile.valid { return out }
+        if !profile.valid { fail Error.Unsupported }
         profile.is_gray
     } else {
         src.color_space is .Gray
@@ -909,10 +1368,17 @@ pub fn build_cms_transform(src: ColorEncoding, src_icc: [u8], dst: ColorEncoding
     let tone_enabled: bool = out.tone.enabled
     let src_pre: bool = cms_src_preprocessed(src, dst)
     if src_is_icc {
-        out.src_is_curve = true
-        out.src_r = profile.r_trc
-        out.src_g = profile.g_trc
-        out.src_b = profile.b_trc
+        if profile.is_lut {
+            out.src_is_lut = true
+            out.src_is_cmyk = profile.is_cmyk
+            out.src_lut_pcs_lab = profile.pcs_lab
+            out.src_lut = profile.lut_a2b
+        } else {
+            out.src_is_curve = true
+            out.src_r = profile.r_trc
+            out.src_g = profile.g_trc
+            out.src_b = profile.b_trc
+        }
         if src_is_gray || dst_is_gray {
             out.matrix = cms_identity()
         } else {
@@ -980,6 +1446,28 @@ pub fn CmsTransform.apply_planes(t: CmsTransform, mut color: Vec<ImageF32>) -> (
     if color.len() < 3 { return }
     for i in 0..n {
         let o: [f32; 3] = t.transform_rgb(color[0].data[i], color[1].data[i], color[2].data[i])
+        color[0].data[i] = o[0]
+        color[1].data[i] = o[1]
+        color[2].data[i] = o[2]
+    }
+}
+
+/// Applies a CMYK-profile transform to colour planes using the Black extra channel plane.
+/// Falls back to [[CmsTransform.apply_planes]] for non-CMYK transforms.
+@overflow(wrap)
+pub fn CmsTransform.apply_planes_with_black(t: CmsTransform, mut color: Vec<ImageF32>, black: ImageF32) -> () fails { Error } {
+    if !t.src_is_cmyk {
+        t.apply_planes(mut color)
+        return
+    }
+    if color.len() < 3 { fail Error.InvalidChannelCount }
+    if black.width != color[0].width || black.height != color[0].height { fail Error.ChannelSizeMismatch }
+    if !t.enabled { return }
+    let n: u64 = color[0].width * color[0].height
+    for i in 0..n {
+        let o: [f32; 3] = t.transform_rgb_with_black(
+            color[0].data[i], color[1].data[i], color[2].data[i], black.data[i],
+        )
         color[0].data[i] = o[0]
         color[1].data[i] = o[1]
         color[2].data[i] = o[2]
