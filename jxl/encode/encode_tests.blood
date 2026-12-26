@@ -1858,3 +1858,133 @@ test "encoder options wire modular tuning, vardct alpha options and jxlp output"
         assert all_frame_headers(vm0.view_of())?[0].upsampling == 4
     }
 }
+
+// ── Photon noise / adaptive noise ────────────────────────────────────────────────────────────
+
+/// First 80 bits of the first frame's LfGlobal section (the noise LUT when FLAG_ENABLE_NOISE
+/// is set and there are no patches/splines).
+priv fn first_section0_prefix80(codestream: [u8]) -> [u8; 10] fails { Error } {
+    let br: BitReader = BitReader.new(codestream)
+    let file: FileHeader = read_file_header(mut br)?
+    if file.image_metadata.color_encoding.want_icc {
+        let _icc: Vec<u8> = decode_icc_profile(mut br, true)?
+        br.jump_to_byte_boundary()?
+    }
+    let ctx: FrameHeaderContext = frame_header_context(file, false)
+    let fh: FrameHeader = read_frame_header(mut br, ctx)?
+    let spans: Vec<SectionSpan> = read_frame_sections(codestream, mut br, fh)?
+    let raw: [u8; 10] = [0; 10]
+    if spans.len() == 0 || !spans[0].present || spans[0].len < 10 {
+        return raw
+    }
+    let sbr: BitReader = BitReader.new(codestream[spans[0].start..spans[0].start + spans[0].len])
+    for i in 0..80u64 {
+        if sbr.read(1)? != 0 {
+            raw[i / 8] = raw[i / 8] | (1u32 << (i % 8).to_u32()).to_u8()
+        }
+    }
+    raw
+}
+
+test "photon noise simulation and LUT bit encoding match libjxl" {
+    let lut: [f32; 8] = simulate_photon_noise(64, 48, 100.0)
+    assert noise_lut_has_any(lut)
+    let bits: [u8; 10] = encode_noise_lut_bits(lut)
+    let expected: [u8; 10] = [0x00, 0x08, 0x30, 0x00, 0x01, 0x05, 0x18, 0x70, 0x40, 0x02]
+    for i in 0..10u64 {
+        assert bits[i] == expected[i]
+    }
+    // jxltran's encoder helper produces the same bit block for the same LUT.
+    let jxt_bits: [u8; 10] = jxt_encode_noise_lut_bits(lut)
+    for i in 0..10u64 {
+        assert jxt_bits[i] == bits[i]
+    }
+    // Different full-frame dimensions change the simulated LUT.
+    let small: [f32; 8] = simulate_photon_noise(640, 480, 3200.0)
+    let small_bits: [u8; 10] = encode_noise_lut_bits(small)
+    let differs: bool = false
+    for i in 0..10u64 {
+        if small_bits[i] != bits[i] { differs = true }
+    }
+    assert differs
+    // write_noise_lut writes exactly 80 bits that read_noise decodes back.
+    let w: BitWriter = BitWriter.new()
+    write_noise_lut(mut w, lut)
+    assert w.len_bits() == 80
+    let br: BitReader = BitReader.new(w.bytes().view_of())
+    let decoded: Noise = read_noise(mut br)?
+    for i in 0..8u64 {
+        assert (decoded.lut[i] - lut[i]).abs() <= 0.001
+    }
+}
+
+test "encoded frames carry the photon noise flag and LUT" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width: u64 = 64
+        let height: u64 = 48
+        let samples: Vec<u32> = vardct_smooth_srgb(width, height, 8)
+        let expected_lut: [u8; 10] = [0x00, 0x08, 0x30, 0x00, 0x01, 0x05, 0x18, 0x70, 0x40, 0x02]
+        let base: Vec<u8> = encode_vardct_srgb(width, height, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true,
+        })?
+        let base_img: DecodedImageF32 = decode_codestream_f32(base.view_of())?
+        // Default, explicit 0 and --noise=0 are all byte-identical and unflagged.
+        let zero: Vec<u8> = encode_vardct_srgb(width, height, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true, photon_noise_iso: 0.0,
+        })?
+        assert !option_bytes_differ(base, zero)
+        let noise0: Vec<u8> = encode_vardct_srgb(width, height, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true, noise: 0,
+        })?
+        assert !option_bytes_differ(base, noise0)
+        assert !vardct_frame_header(base.view_of())?.has_noise()
+        // Photon noise sets the frame flag and writes the reference LUT first in LfGlobal.
+        let noisy: Vec<u8> = encode_vardct_srgb(width, height, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true, photon_noise_iso: 100.0,
+        })?
+        assert option_bytes_differ(base, noisy)
+        let fh: FrameHeader = vardct_frame_header(noisy.view_of())?
+        assert fh.has_noise()
+        let prefix: [u8; 10] = first_section0_prefix80(noisy.view_of())?
+        for i in 0..10u64 {
+            assert prefix[i] == expected_lut[i]
+        }
+        let noisy_img: DecodedImageF32 = decode_codestream_f32(noisy.view_of())?
+        assert !same_decoded_pixels(base_img, noisy_img)
+        // Progressive DC: LF frames have no noise, the main VarDCT frame does.
+        let prog: Vec<u8> = encode_vardct_srgb(width, height, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true, progressive_dc: 1, photon_noise_iso: 100.0,
+        })?
+        let pfhs: Vec<FrameHeader> = all_frame_headers(prog.view_of())?
+        assert pfhs.len() == 2
+        assert !pfhs[0].has_noise()
+        assert pfhs[1].has_noise()
+        let _prog_img: DecodedImageF32 = decode_codestream_f32(prog.view_of())?
+        // Modular lossless carries the same photon noise LUT and decodes.
+        let mbase: Vec<u8> = encode_modular_lossless_samples(width, height, 3, samples.view_of(), 8)?
+        let mbase_img: DecodedImageF32 = decode_codestream_f32(mbase.view_of())?
+        let mnoisy: Vec<u8> = encode_modular_lossless_options(width, height, 3, samples.view_of(), 8, EncodeOptions {
+            container: false, squeeze: false, photon_noise_iso: 100.0,
+        })?
+        assert option_bytes_differ(mbase, mnoisy)
+        let mfh: FrameHeader = vardct_frame_header(mnoisy.view_of())?
+        assert mfh.has_noise()
+        let mprefix: [u8; 10] = first_section0_prefix80(mnoisy.view_of())?
+        for i in 0..10u64 {
+            assert mprefix[i] == expected_lut[i]
+        }
+        assert !same_decoded_pixels(mbase_img, decode_codestream_f32(mnoisy.view_of())?)
+        // --noise=1 models a noise LUT for VarDCT; --noise=0 disables it.
+        let auto: Vec<u8> = encode_vardct_srgb(width, height, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true, noise: 1,
+        })?
+        assert vardct_frame_header(auto.view_of())?.has_noise()
+        let auto_prefix: [u8; 10] = first_section0_prefix80(auto.view_of())?
+        let auto_nonzero: bool = false
+        for i in 0..10u64 {
+            if auto_prefix[i] != 0 { auto_nonzero = true }
+        }
+        assert auto_nonzero
+        let _auto_img: DecodedImageF32 = decode_codestream_f32(auto.view_of())?
+    }
+}

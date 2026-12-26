@@ -309,17 +309,24 @@ than `jxl_cli`'s.
       `JPEGXL_TOOLS_CHECK: stats.Print(num_worker_threads)` and exits 1, quiet writes 0 bytes
       and exits 0), and `--frame_indexing` (appends the single-frame `jxli` box with
       OFFi = codestream header length, TNUM=1, TDEN=1000, Ti=0, Fi=1).
+      Noise options are implemented: `--photon_noise_iso=ISO` computes the 8-entry LUT with
+      libjxl `SimulatePhotonNoise` (`jxl.simulate_photon_noise`) using the full frame
+      dimensions, writes the 80 LUT bits at the start of LfGlobal (`jxl.write_noise_lut`,
+      10-bit values at precision 1024) and sets `FLAG_ENABLE_NOISE`; VarDCT and modular
+      regular frames carry it while progressive DC/LF frames stay unflagged; `--noise=1` runs
+      the ported libjxl adaptive noise model (`jxl/encode/noise_model.blood`, VarDCT only;
+      modular clears non-photon noise like libjxl), `--noise=0` disables and the default stays
+      byte-identical.
       Blocked / accepted-without-effect (exact reasons):
       `--pre-compact`/`--post-compact` (channel-wise palette and per-group local modular
       transforms are not implemented; flags are parsed/validated only);
-      `--photon_noise_iso`/`--noise` (no noise synthesis/encoding path);
       `--dots` (dot generation not ported); `--patches` (patch dictionary/frame patches not
       ported); `--modular_lossy_palette` (no lossy modular palette quantization; accepted and
       the progressive warning is preserved); `--lossless_jpeg=1`,
       `--allow_jpeg_reconstruction`, `--jpeg_reconstruction_*` (Blood pkg/image decodes pixels
       only and has no JPEG DCT coefficients/metadata for encoder-side transcode);
       `--compress_boxes`/`--brotli_effort` (Blood pkg/brotli has no encoder).
-      Verified with `blood check`, `BLOOD_NO_VERDICT_CACHE=1 blood test` (664 passed) and the
+      Verified with `blood check`, `BLOOD_NO_VERDICT_CACHE=1 blood test` (683 passed) and the
       35-PNG corpus total 9,358,455 B vs libjxl 9,459,644 B.
       `--num_threads` is honored (merged at `ad65865`, commit `76e454e`): status line prints `jxl.reported_threads` and the
       encode runs inside scoped `jxl.LimitedTasks` when `num_threads >= 0` (`-1` default, `0` = 1

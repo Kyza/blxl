@@ -74,6 +74,9 @@ pub struct ModularTuning {
     pub ec_resampling: i64 = -1,
     /// `--keep_invisible`: 0 = zero RGB of fully transparent pixels, 1/-1 = preserve.
     pub keep_invisible: i64 = -1,
+    /// `--photon_noise_iso`: photon noise ISO (0 = disabled); written in the frame header
+    /// and LfGlobal for regular frames.
+    pub photon_noise_iso: f32 = 0.0,
     /// Effective extra-channel upsampling written in the frame header (derived).
     pub ec_upsampling: u64 = 1,
     /// Derived: the extra channel is coded at its own resolution.
@@ -906,13 +909,18 @@ priv fn upsampling_selector(v: u64) -> u64 {
 /// Writes the FrameHeader for a full-frame modular frame (`lf_level == 0` = regular frame,
 /// `lf_level == 1..4` = LF frame with frame_type = LFFrame).
 @overflow(wrap)
-priv fn write_frame_header(mut w: BitWriter, channels: u64, frame_name: [u8], upsampling: u64, ec_upsampling: u64, group_size_shift: u32, spec: ProgressiveSpec, lf_level: u32) {
+priv fn write_frame_header(mut w: BitWriter, channels: u64, frame_name: [u8], upsampling: u64, ec_upsampling: u64, group_size_shift: u32, spec: ProgressiveSpec, lf_level: u32, has_noise: bool) {
     let is_lf: bool = lf_level > 0
     w.zero_pad_to_byte()
     w.write(0, 1) // all_default = 0
     w.write(if is_lf { 1 } else { 0 }, 2) // frame_type: RegularFrame (0) or LFFrame (1)
     w.write(1, 1) // encoding = Modular (1)
-    w.write(0, 2) // flags varint = 0
+    if !is_lf && has_noise {
+        w.write(1, 2) // flags varint selector 1: 1 + read(4)
+        w.write(0, 4) // flags = FLAG_ENABLE_NOISE (1)
+    } else {
+        w.write(0, 2) // flags varint = 0
+    }
     if !is_lf {
         w.write(0, 1) // do_ycbcr = 0 (not present for LF frames: file metadata is xyb_encoded)
     }
@@ -3979,6 +3987,8 @@ priv fn encode_codestream_with_layout(width: u64, height: u64, channels: u64, sa
     let parallel: bool = width * height >= ENCODE_PARALLEL_MIN_SAMPLES && std.tasks.Tasks.width() > 1
     let shift: u32 = if tuning.group_size >= 0 { tuning.group_size.to_u32() } else { group_size_shift_for(width, height) }
     let group_dim: u64 = MIN_GROUP_DIM << shift
+    let has_noise: bool = lf_level == 0 && tuning.photon_noise_iso > 0.0
+    let noise_lut: [f32; 8] = if has_noise { simulate_photon_noise(display_w, display_h, tuning.photon_noise_iso) } else { [0.0f32; 8] }
     let groups_x: u64 = (width + group_dim - 1) / group_dim
     let groups_y: u64 = (height + group_dim - 1) / group_dim
     let num_groups: u64 = groups_x * groups_y
@@ -4050,17 +4060,12 @@ priv fn encode_codestream_with_layout(width: u64, height: u64, channels: u64, sa
     }
 
     let section_bytes: Vec<Vec<u8>> = Vec.new()
-    if !multi_section {
-        let w: BitWriter = BitWriter.new()
-        write_section_prologue(mut w, channels, layout, plan, predictors.view_of(), cluster_map.view_of(), configs.view_of(), dists.view_of())
-        write_section_symbols(mut w, configs.view_of(), codecs.view_of(), built[0])
-        section_bytes.push(w.bytes())
-    } else {
-        // LfGlobal (section 0): global tree + transforms + section-0 channels.
-        let w: BitWriter = BitWriter.new()
-        write_section_prologue(mut w, channels, layout, plan, predictors.view_of(), cluster_map.view_of(), configs.view_of(), dists.view_of())
-        write_section_symbols(mut w, configs.view_of(), codecs.view_of(), built[0])
-        section_bytes.push(w.bytes())
+    let w0: BitWriter = BitWriter.new()
+    if has_noise { write_noise_lut(mut w0, noise_lut) }
+    write_section_prologue(mut w0, channels, layout, plan, predictors.view_of(), cluster_map.view_of(), configs.view_of(), dists.view_of())
+    write_section_symbols(mut w0, configs.view_of(), codecs.view_of(), built[0])
+    section_bytes.push(w0.bytes())
+    if multi_section {
         // Group sections: LF groups followed by HF groups, pass-major. Built in parallel when
         // the frame is large.
         let body_ids: Vec<u64> = Vec.with_capacity(built.len() - 1)
@@ -4119,7 +4124,7 @@ priv fn encode_codestream_with_layout(width: u64, height: u64, channels: u64, sa
             write_icc_profile(mut w, icc)
         }
     }
-    write_frame_header(mut w, channels, frame_name, upsampling, tuning.ec_upsampling, shift, spec, lf_level)
+    write_frame_header(mut w, channels, frame_name, upsampling, tuning.ec_upsampling, shift, spec, lf_level, has_noise)
     write_toc(mut w, section_lens.view_of(), permutation.view_of())
     for sec in stream_sections {
         for byte in sec {
@@ -4380,6 +4385,11 @@ pub struct EncodeOptions {
     pub ec_resampling: i64 = -1,
     /// `--keep_invisible`: 0 zeroes RGB where alpha is 0, 1/-1 preserves it.
     pub keep_invisible: i64 = -1,
+    /// `--photon_noise_iso`: photon noise ISO (0 = disabled).
+    pub photon_noise_iso: f32 = 0.0,
+    /// `--noise`: -1 default, 0 = disable, 1 = enable adaptive noise generation
+    /// (only implemented for VarDCT; modular rejects non-photon noise like libjxl).
+    pub noise: i64 = -1,
 }
 
 /// Like `encode_modular_lossless_samples`, optionally wrapping the codestream in an
@@ -4434,6 +4444,12 @@ priv fn validate_encode_options(options: EncodeOptions) -> () fails { Error } {
         fail Error.Unsupported
     }
     if options.modular_predictor < -1 || options.modular_predictor > 15 {
+        fail Error.Unsupported
+    }
+    if options.photon_noise_iso < 0.0 {
+        fail Error.Unsupported
+    }
+    if options.noise < -1 || options.noise > 1 {
         fail Error.Unsupported
     }
     if options.modular_palette_colors < -1 || options.modular_palette_colors > 70913 {
@@ -4606,6 +4622,7 @@ priv fn modular_tuning_from_options(options: EncodeOptions, rs: u64, display_w: 
     t.upsampling_mode = options.upsampling_mode
     t.ec_resampling = options.ec_resampling
     t.keep_invisible = options.keep_invisible
+    t.photon_noise_iso = options.photon_noise_iso
     t.upsampling_factor = if options.already_downsampled { rs } else { 1 }
     let has_alpha: bool = channels == 2 || channels == 4
     let ec_rs: u64 = effective_ec_resampling(options.ec_resampling, rs)

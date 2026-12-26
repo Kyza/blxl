@@ -1,0 +1,354 @@
+namespace jxl
+
+// Adaptive noise modeling: port of libjxl lib/jxl/enc_noise.cc
+// (GetScoreSumsOfAbsoluteDifferences, GetSADScoresForPatches, GetSADThreshold,
+// GetNoiseLevel, LossFunction, OptimizeNoiseParameters, GetNoiseParameter) and
+// lib/jxl/enc_optimize.h (OptimizeWithScaledConjugateGradientMethod).
+// BSD-3-Clause, Copyright (c) the JPEG XL Project Authors.
+
+@derive(Copy)
+priv struct NoiseLevelSample {
+    pub noise_level: f32,
+    pub intensity: f32,
+}
+
+priv struct NoiseLoss {
+    pub loss: f64,
+    pub df: [f64; 8],
+}
+
+priv struct NoiseSadResult {
+    pub scores: Vec<f32>,
+    pub threshold: f32,
+}
+
+@overflow(wrap)
+priv fn noise_dot8(a: [f64; 8], b: [f64; 8]) -> f64 {
+    let s: f64 = 0.0
+    for i in 0..8u64 {
+        s += a[i] * b[i]
+    }
+    s
+}
+
+/// libjxl `GetScoreSumsOfAbsoluteDifferences`: mean of the smallest half of the 20
+/// patch SADs inside an 8x8 block of 0.5 * (X + Y).
+@overflow(wrap)
+priv fn noise_sad_at(x_plane: ImageF32, y_plane: ImageF32, x: u64, y: u64) -> f32 {
+    let small_x: u64 = 3
+    let small_y: u64 = 4
+    let num_sad: u64 = (8 - small_x) * (8 - small_y)
+    let sad: Vec<f32> = Vec.with_capacity(num_sad)
+    let offset: u64 = 2
+    for y_bl in 0..(8 - small_y) {
+        for x_bl in 0..(8 - small_x) {
+            let sad_sum: f32 = 0.0f32
+            for cy in 0..small_y {
+                for cx in 0..small_x {
+                    let wi: u64 = (y + y_bl + cy) * x_plane.width + (x + x_bl + cx)
+                    let ci: u64 = (y + offset + cy) * x_plane.width + (x + offset + cx)
+                    let wnd: f32 = 0.5f32 * (y_plane.data[wi] + x_plane.data[wi])
+                    let center: f32 = 0.5f32 * (y_plane.data[ci] + x_plane.data[ci])
+                    sad_sum += (center - wnd).abs()
+                }
+            }
+            sad.push(sad_sum)
+        }
+    }
+    sad.sort()
+    let k_samples: u64 = num_sad / 2
+    let total: f32 = 0.0f32
+    for i in 0..k_samples {
+        total += sad[i]
+    }
+    total / k_samples.to_f32()
+}
+
+/// libjxl `GetSADScoresForPatches` + `GetSADThreshold`: block SAD scores and the mode-bin
+/// threshold.
+@overflow(wrap)
+priv fn noise_sad_scores(x_plane: ImageF32, y_plane: ImageF32) -> NoiseSadResult {
+    let bw: u64 = x_plane.width / 8
+    let bh: u64 = y_plane.height / 8
+    let scores: Vec<f32> = Vec.with_capacity(bw * bh)
+    let bins: [u32; 256] = [0; 256]
+    for by in 0..bh {
+        for bx in 0..bw {
+            let sc: f32 = noise_sad_at(x_plane, y_plane, bx * 8, by * 8)
+            scores.push(sc)
+            let val: f32 = sc * 256.0f32
+            let idx: u64 = if val <= 0.0f32 {
+                0
+            } else if val >= 255.0f32 {
+                255
+            } else {
+                val.to_u64()
+            }
+            bins[idx] = bins[idx] + 1
+        }
+    }
+    let max_idx: u64 = 0
+    for i in 0..256u64 {
+        if bins[i] > bins[max_idx] {
+            max_idx = i
+        }
+    }
+    NoiseSadResult { scores: scores, threshold: max_idx.to_f32() / 256.0f32 }
+}
+
+/// libjxl `GetNoiseLevel`: per flat 8x8 block, mean intensity and mean absolute Laplacian.
+@overflow(wrap)
+priv fn noise_levels(x_plane: ImageF32, y_plane: ImageF32, scores: [f32], threshold: f32) -> Vec<NoiseLevelSample> {
+    let levels: Vec<NoiseLevelSample> = Vec.new()
+    let bw: u64 = x_plane.width / 8
+    let bh: u64 = y_plane.height / 8
+    let lapl: [f32; 9] = [-0.25f32, -1.0f32, -0.25f32, -1.0f32, 5.0f32, -1.0f32, -0.25f32, -1.0f32, -0.25f32]
+    let patch_index: u64 = 0
+    for by in 0..bh {
+        for bx in 0..bw {
+            if scores[patch_index] <= threshold {
+                let px: u64 = bx * 8
+                let py: u64 = by * 8
+                let mean_int: f32 = 0.0f32
+                for yb in 0..8u64 {
+                    for xb in 0..8u64 {
+                        let idx: u64 = (py + yb) * x_plane.width + (px + xb)
+                        mean_int += 0.5f32 * (y_plane.data[idx] + x_plane.data[idx])
+                    }
+                }
+                mean_int /= 64.0f32
+                let noise_level: f32 = 0.0f32
+                let count: u64 = 0
+                for yb in 0..8u64 {
+                    for xb in 0..8u64 {
+                        let filtered: f32 = 0.0f32
+                        for yf_i in 0..3u64 {
+                            let yf: i64 = yf_i.to_i64() - 1i64
+                            for xf_i in 0..3u64 {
+                                let xf: i64 = xf_i.to_i64() - 1i64
+                                let in_y: bool = yb.to_i64() + yf >= 0 && yb.to_i64() + yf < 8
+                                let in_x: bool = xb.to_i64() + xf >= 0 && xb.to_i64() + xf < 8
+                                let yy: i64 = if in_y { py.to_i64() + yb.to_i64() + yf } else { py.to_i64() + yb.to_i64() - yf }
+                                let xx: i64 = if in_x { px.to_i64() + xb.to_i64() + xf } else { px.to_i64() + xb.to_i64() - xf }
+                                let idx2: u64 = yy.to_u64() * x_plane.width + xx.to_u64()
+                                filtered += 0.5f32 * (y_plane.data[idx2] + x_plane.data[idx2]) * lapl[yf_i * 3 + xf_i]
+                            }
+                        }
+                        noise_level += filtered.abs()
+                        count += 1
+                    }
+                }
+                noise_level /= count.to_f32()
+                levels.push(NoiseLevelSample { noise_level: noise_level, intensity: mean_int })
+            }
+            patch_index += 1
+        }
+    }
+    levels
+}
+
+/// libjxl `IndexAndFrac` from lib/jxl/noise.h.
+priv fn noise_index_and_frac(x: f32) -> (u64, f64) {
+    let scaled_x: f32 = x * 6.0f32
+    let sx: f32 = if scaled_x > 0.0f32 { scaled_x } else { 0.0f32 }
+    if sx >= 7.0f32 {
+        return (6u64, 1.0f64)
+    }
+    let floor_x: f32 = sx.floor()
+    (floor_x.to_u64(), (sx - floor_x).to_f64())
+}
+
+/// libjxl `LossFunction::Compute`.
+@overflow(wrap)
+priv fn noise_loss_compute(w: [f64; 8], levels: [NoiseLevelSample], skip_regularization: bool) -> NoiseLoss {
+    let df: [f64; 8] = [0.0; 8]
+    let loss: f64 = 0.0
+    let k_reg: f64 = 0.005
+    let k_asym: f64 = 1.1
+    for ind in levels {
+        let (pos, frac) = noise_index_and_frac(ind.intensity)
+        let low: f64 = w[pos]
+        let hi: f64 = w[pos + 1]
+        let val: f64 = low * (1.0 - frac) + hi * frac
+        let dist: f64 = val - ind.noise_level.to_f64()
+        if dist > 0.0 {
+            loss += k_asym * dist * dist
+            df[pos] -= k_asym * (1.0 - frac) * dist
+            df[pos + 1] -= k_asym * frac * dist
+        } else {
+            loss += dist * dist
+            df[pos] -= (1.0 - frac) * dist
+            df[pos + 1] -= frac * dist
+        }
+    }
+    if skip_regularization {
+        return NoiseLoss { loss: loss, df: df }
+    }
+    let n: f64 = levels.len().to_f64()
+    for i in 0..7u64 {
+        let diff: f64 = w[i] - w[i + 1]
+        loss += k_reg * n * diff * diff
+        df[i] -= k_reg * diff * n
+        df[i + 1] += k_reg * diff * n
+    }
+    NoiseLoss { loss: loss, df: df }
+}
+
+/// libjxl `OptimizeWithScaledConjugateGradientMethod` (lib/jxl/enc_optimize.h) with T=double.
+@overflow(wrap)
+priv fn noise_optimize_scg(levels: [NoiseLevelSample], w0: [f64; 8]) -> [f64; 8] {
+    let grad_norm_threshold: f64 = 1e-8
+    let rsq_threshold: f64 = grad_norm_threshold * grad_norm_threshold
+    let sigma0: f64 = 0.0001
+    let l_min: f64 = 1.0e-15
+    let l_max: f64 = 1.0e15
+    let max_iters: u64 = 40
+    let n: u64 = 8
+    let w: [f64; 8] = w0
+    let wp: [f64; 8] = [0.0; 8]
+    let r: [f64; 8] = [0.0; 8]
+    let rt: [f64; 8] = [0.0; 8]
+    let e: [f64; 8] = [0.0; 8]
+    let p: [f64; 8] = [0.0; 8]
+    let eval0: NoiseLoss = noise_loss_compute(w, levels, false)
+    let fw: f64 = eval0.loss
+    r = eval0.df
+    let rsq: f64 = noise_dot8(r, r)
+    e = r
+    p = r
+    let l: f64 = 1.0
+    let success: bool = true
+    let n_success: u64 = 0
+    let k: u64 = 0
+    let psq: f64 = 0.0
+    let fp: f64 = 0.0
+    let D: f64 = 0.0
+    let m: f64 = 0.0
+    let t: f64 = 0.0
+    let a: f64 = 0.0
+    let b: f64 = 0.0
+    let s: f64 = 0.0
+    let d: f64 = 0.0
+    while k < max_iters {
+        k += 1
+        if success {
+            m = -noise_dot8(p, r)
+            if m >= 0.0 {
+                p = r
+                m = -noise_dot8(p, r)
+            }
+            psq = noise_dot8(p, p)
+            s = sigma0 / psq.sqrt()
+            let w_s: [f64; 8] = [0.0; 8]
+            for i in 0..8u64 {
+                w_s[i] = w[i] + s * p[i]
+            }
+            let eval_s: NoiseLoss = noise_loss_compute(w_s, levels, false)
+            rt = eval_s.df
+            let r_minus_rt: [f64; 8] = [0.0; 8]
+            for i in 0..8u64 {
+                r_minus_rt[i] = r[i] - rt[i]
+            }
+            t = noise_dot8(p, r_minus_rt) / s
+        }
+        d = t + l * psq
+        if d <= 0.0 {
+            d = l * psq
+            l = l - t / psq
+        }
+        a = -m / d
+        for i in 0..8u64 {
+            wp[i] = w[i] + a * p[i]
+        }
+        let eval_p: NoiseLoss = noise_loss_compute(wp, levels, false)
+        rt = eval_p.df
+        fp = eval_p.loss
+        D = 2.0 * (fp - fw) / (a * m)
+        if D >= 0.0 {
+            success = true
+            n_success += 1
+            w = wp
+        } else {
+            success = false
+        }
+        if success {
+            e = r
+            r = rt
+            rsq = noise_dot8(r, r)
+            fw = fp
+            if rsq <= rsq_threshold {
+                break
+            }
+        }
+        if D < 0.25 {
+            l = if 4.0 * l < l_max { 4.0 * l } else { l_max }
+        } else if D > 0.75 {
+            l = if 0.25 * l > l_min { 0.25 * l } else { l_min }
+        }
+        if (n_success % n) == 0 {
+            p = r
+            l = 1.0
+        } else if success {
+            let e_minus_r: [f64; 8] = [0.0; 8]
+            for i in 0..8u64 {
+                e_minus_r[i] = e[i] - r[i]
+            }
+            b = noise_dot8(e_minus_r, r) / m
+            for i in 0..8u64 {
+                p[i] = b * p[i] + r[i]
+            }
+        }
+    }
+    w
+}
+
+/// libjxl `OptimizeNoiseParameters`: optimize the 8 LUT entries, scale by `mul`, clamp to
+/// the codestream range and drop the result if the approximation error exceeds 1e-3.
+@overflow(wrap)
+priv fn noise_optimize_params(levels: [NoiseLevelSample], mul: f32) -> [f32; 8] {
+    let out: [f32; 8] = [0.0f32; 8]
+    if levels.len() == 0 {
+        return out
+    }
+    let avg: f64 = 0.0
+    for ind in levels {
+        avg += ind.noise_level.to_f64()
+    }
+    avg /= levels.len().to_f64()
+    let w0: [f64; 8] = [avg, avg, avg, avg, avg, avg, avg, avg]
+    let w: [f64; 8] = noise_optimize_scg(levels, w0)
+    let max_f: f64 = NOISE_LUT_MAX.to_f64()
+    let mul64: f64 = mul.to_f64()
+    let w_clamped: [f64; 8] = [0.0; 8]
+    for i in 0..8u64 {
+        let v: f64 = w[i] * mul64
+        w_clamped[i] = if v < 0.0 {
+            0.0
+        } else if v > max_f {
+            max_f
+        } else {
+            v
+        }
+    }
+    let final_eval: NoiseLoss = noise_loss_compute(w_clamped, levels, true)
+    let loss: f64 = final_eval.loss / levels.len().to_f64()
+    if loss > 1e-3 {
+        return out
+    }
+    for i in 0..8u64 {
+        out[i] = w_clamped[i].to_f32()
+    }
+    out
+}
+
+/// libjxl `GetNoiseParameter`: models a noise LUT from the X and Y opsin planes at
+/// `quality_coef`. Returns an all-zero LUT when the image has too strong a pattern or the
+/// model fit is poor.
+pub fn model_noise_lut(x_plane: ImageF32, y_plane: ImageF32, quality_coef: f32) -> [f32; 8] {
+    let res: NoiseSadResult = noise_sad_scores(x_plane, y_plane)
+    if res.threshold > 0.15f32 || res.threshold <= 0.0f32 {
+        return [0.0f32; 8]
+    }
+    let levels: Vec<NoiseLevelSample> = noise_levels(x_plane, y_plane, res.scores.view_of(), res.threshold)
+    noise_optimize_params(levels.view_of(), quality_coef * 1.4f32)
+}

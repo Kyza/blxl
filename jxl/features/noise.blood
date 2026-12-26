@@ -4,6 +4,91 @@ namespace jxl
 // Port of jxl-rs `jxl/src/features/noise.rs` (Noise, Noise::read).
 // BSD-3-Clause, Copyright (c) the JPEG XL Project Authors.
 
+pub const NOISE_LUT_POINTS: u64 = 8
+pub const NOISE_PRECISION: f32 = 1024.0f32
+pub const NOISE_LUT_MAX: f32 = 1023.4999f32 / 1024.0f32
+
+const NOISE_OPSIN_ABSORBANCE_BIAS1: f32 = 0.0037930732552754493f32
+const NOISE_PHOTONS_PER_LX_S_PER_UM2: f32 = 11260.0f32
+const NOISE_EFFECTIVE_QUANTUM_EFFICIENCY: f32 = 0.20f32
+const NOISE_PHOTO_RESPONSE_NON_UNIFORMITY: f32 = 0.005f32
+const NOISE_INPUT_REFERRED_READ_NOISE: f32 = 3.0f32
+const NOISE_SENSOR_AREA_UM2: f32 = 36000.0f32 * 24000.0f32
+
+/// libjxl `SimulatePhotonNoise` (lib/jxl/enc_photon_noise.cc): the 8 noise LUT values for
+/// photographic film/sensor noise at `iso` for a full-frame image of `xsize` x `ysize`.
+@overflow(wrap)
+pub fn simulate_photon_noise(xsize: u64, ysize: u64, iso: f32) -> [f32; 8] {
+    let lut: [f32; 8] = [0.0f32; 8]
+    let opsin_cbrt: f32 = NOISE_OPSIN_ABSORBANCE_BIAS1.cbrt()
+    let h_18: f32 = 10.0f32 / iso
+    let pixel_area_um2: f32 = NOISE_SENSOR_AREA_UM2 / (xsize * ysize).to_f32()
+    let electrons_per_pixel_18: f32 = NOISE_EFFECTIVE_QUANTUM_EFFICIENCY * NOISE_PHOTONS_PER_LX_S_PER_UM2 * h_18 * pixel_area_um2
+    let read_noise_sq: f32 = NOISE_INPUT_REFERRED_READ_NOISE * NOISE_INPUT_REFERRED_READ_NOISE
+    let r: f32 = 1.0f32 / 128.0f32
+    let c: f32 = 2.0f32 * 127.0f32 / 128.0f32
+    let norm_const: f32 = 0.22f32 * (r * r + r * r + c * c).sqrt() * 1.13f32
+    for i in 0..8u64 {
+        let scaled_index: f32 = i.to_f32() / 6.0f32
+        let y: f32 = 2.0f32 * scaled_index
+        let yp: f32 = y + opsin_cbrt
+        let cube_minus: f32 = yp * yp * yp - NOISE_OPSIN_ABSORBANCE_BIAS1
+        let linear: f32 = if cube_minus > 0.0f32 { cube_minus } else { 0.0f32 }
+        let electrons_per_pixel: f32 = electrons_per_pixel_18 * (linear / 0.18f32)
+        let prnu: f32 = NOISE_PHOTO_RESPONSE_NON_UNIFORMITY * electrons_per_pixel
+        let noise: f32 = (read_noise_sq + electrons_per_pixel + prnu * prnu).sqrt()
+        let linear_noise: f32 = noise * (0.18f32 / electrons_per_pixel_18)
+        let cbrt_lin: f32 = (linear + NOISE_OPSIN_ABSORBANCE_BIAS1).cbrt()
+        let opsin_derivative: f32 = (1.0f32 / 3.0f32) / (cbrt_lin * cbrt_lin)
+        let opsin_noise: f32 = linear_noise * opsin_derivative
+        let v: f32 = opsin_noise / norm_const
+        if v < 0.0f32 {
+            lut[i] = 0.0f32
+        } else if v > NOISE_LUT_MAX {
+            lut[i] = NOISE_LUT_MAX
+        } else {
+            lut[i] = v
+        }
+    }
+    lut
+}
+
+/// True when any LUT entry exceeds libjxl's `NoiseParams::HasAny` threshold (1e-3).
+@overflow(wrap)
+pub fn noise_lut_has_any(lut: [f32; 8]) -> bool {
+    for v in lut {
+        if v.abs() > 1e-3f32 { return true }
+    }
+    false
+}
+
+/// Encodes the 8x10-bit noise LUT to its 10-byte block (LSB-first, matches `read_noise`).
+@overflow(wrap)
+pub fn encode_noise_lut_bits(lut: [f32; 8]) -> [u8; 10] {
+    let out: [u8; 10] = [0; 10]
+    let bit_pos: u64 = 0
+    for value in lut {
+        let q: i64 = (value * NOISE_PRECISION).round().to_i64()
+        for b in 0..10u64 {
+            let bit: i64 = (q >> b.to_i64()) & 1
+            if bit != 0 {
+                out[bit_pos / 8] = out[bit_pos / 8] | (1u32 << (bit_pos % 8).to_u32()).to_u8()
+            }
+            bit_pos += 1
+        }
+    }
+    out
+}
+
+/// Writes the 80 noise LUT bits (`NoiseParams::kNumNoisePoints` x 10-bit values).
+@overflow(wrap)
+pub fn write_noise_lut(mut w: BitWriter, lut: [f32; 8]) {
+    for value in lut {
+        let q: i64 = (value * NOISE_PRECISION).round().to_i64()
+        w.write(q.to_u64() & 0x3ff, 10)
+    }
+}
+
 @derive(Copy, Eq)
 pub struct Noise {
     pub lut: [f32; 8],
