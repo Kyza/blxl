@@ -139,8 +139,35 @@ function sniffImageType(bytes) {
   return ''
 }
 
-// WebCodecs ImageDecoder + VideoFrame.copyTo returns the source pixels without the canvas
-// color-management rounding that createImageBitmap/drawImage can introduce.
+// WebCodecs ImageDecoder + VideoFrame.copyTo returns the coded (unrotated) source pixels
+// without the canvas color-management rounding createImageBitmap/drawImage can introduce.
+// Orient them into the frame's display orientation: clockwise rotation, then horizontal flip.
+function orientRgba(pixels, width, height, rotation, flip) {
+  const rotate = ((rotation % 360) + 360) % 360
+  if (rotate === 0 && !flip) return { width, height, pixels }
+  const swap = rotate === 90 || rotate === 270
+  const outWidth = swap ? height : width
+  const outHeight = swap ? width : height
+  const out = new Uint8Array(outWidth * outHeight * 4)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let nx = x
+      let ny = y
+      if (rotate === 90) { nx = height - 1 - y; ny = x }
+      else if (rotate === 180) { nx = width - 1 - x; ny = height - 1 - y }
+      else if (rotate === 270) { nx = y; ny = width - 1 - x }
+      if (flip) nx = outWidth - 1 - nx
+      const si = (y * width + x) * 4
+      const di = (ny * outWidth + nx) * 4
+      out[di] = pixels[si]
+      out[di + 1] = pixels[si + 1]
+      out[di + 2] = pixels[si + 2]
+      out[di + 3] = pixels[si + 3]
+    }
+  }
+  return { width: outWidth, height: outHeight, pixels: out }
+}
+
 async function readPixelsExact(bytes) {
   if (typeof ImageDecoder !== 'function') return null
   const type = sniffImageType(bytes)
@@ -151,11 +178,11 @@ async function readPixelsExact(bytes) {
     decoder = new ImageDecoder({ data: bytes, type })
     const result = await decoder.decode()
     frame = result.image
-    const width = frame.displayWidth || frame.codedWidth
-    const height = frame.displayHeight || frame.codedHeight
+    const width = frame.codedWidth
+    const height = frame.codedHeight
     const pixels = new Uint8Array(width * height * 4)
     await frame.copyTo(pixels, { format: 'RGBA' })
-    return { width, height, pixels }
+    return orientRgba(pixels, width, height, frame.rotation, frame.flip)
   } catch {
     return null
   } finally {

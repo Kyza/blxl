@@ -53,15 +53,15 @@ VarDCT; RGBA with VarDCT is rejected). Nothing is uploaded.
 ## 2. Word budget and visual principles
 
 The page is a visual presentation, not a documentation book. Measured in headless Chromium
-over CDP on the final build at 1280×900: **1005 total visible words**
-(`document.body.innerText`) and **844 visible prose words** (excluding `<pre>`, `<code>`,
+over CDP on the final build at 1280×900: **1124 total visible words**
+(`document.body.innerText`) and **620 visible prose words** (excluding `<pre>`, `<code>`,
 `<svg>`, `<script>`, `<style>` and closed `<details>`). The target is ≤ 1,500 total visible
-words; the pre-polish baseline was 1,149 total / 384 prose. Per band: hero 54, blocked 20,
-parity 123, converter 188, results 37, benchmarks 486, codec 53, reference 24, footer 20.
+words; the pre-polish baseline was 1,149 total / 384 prose. Per band: hero 144, blocked 20,
+parity 123, converter 230, results 37, benchmarks 473, codec 53, reference 24, footer 20.
 Only benchmarks exceeds 250 visible words because the speed cockpit renders all 10 featured
 images × 3 decoders at once plus the three-language corpus totals strip; the raw bench
 commands, modes and binary sizes stay folded into one closed `<details id="bench-raw">`. At
-390×844 the same 1005 total visible words are measured with no horizontal overflow.
+390×844 the same 1124 total visible words are measured with no horizontal overflow.
 
 How the budget is kept: all reference tables, option suites, commands, ABI code, worker
 boundary, gates and limits live in closed `<details>`; the visible page is visual-first:
@@ -245,11 +245,23 @@ Page order: hero → blocked → parity → converter → results → benchmarks
   - `prefers-reduced-motion: reduce`: the loop does not auto-start, `data-reduced="true"`,
     `data-playing="false"`, toggle reads `Play`, and a meaningful static frame (phase 0.35)
     is drawn. Pressing Play is explicit opt-in.
-- Build commands live in a closed `<details class="hero-build">` (`Build And Run`, 6 commands,
-  Copy Commands button, GitHub + Specification links).
-- The old hero tool-chip wall, hero parity strip, hero wins row, pipeline card and caveat
-  were removed from the hero; the corresponding facts live in the parity band, results band,
-  benchmarks band and codec map.
+- Hero results at a glance (`heroStats()` / `#hero-stats`): four compact cells `Decoded
+  120/120`, `Within 6.1e-5 120/120`, `Conformance Decoded 38/38`, `Conformance Match
+  38/38`, all derived from `bench.json` at runtime.
+- Hero wins strip (`heroWins()` / `#hero-wins`): `Speed Wins` (`Blood 93 / Rust 91 / C++
+  0`), `Memory Wins` (`Blood 48 / Rust 136 / C++ 0`), `Binary Size` (`8.48×` plus
+  `{ours B} vs {ref B} = {ours_count} vs {ref_count} binaries / {jxl_cli B} Rust jxl_cli`),
+  and `Tests` (`686/686`, `all suites · 0 failed` from `VERIFIED_TEST_COUNT`). The hero runs
+  the Blood `hero-stats` / `hero-wins` grid; cell sizes and spacing were increased for
+  legibility.
+- Build commands live in `<details class="hero-build" open>` (`Build And Run`, 6 commands,
+  Copy Commands button, GitHub + Specification links), styled as a Blood console panel
+  (layered radial/linear gradients, inset highlight, accent top rule, `▾` summary marker,
+  mono command lines with `$` prompts, highlighted `blood`/`node` binary tokens).
+- The old hero tool-chip wall, hero parity strip and pipeline card were removed; the
+  corresponding facts live in the parity band, results band, benchmarks band and codec map.
+  The hero stats and wins strips were restored in the converter/hero polish and are shown
+  above the codec showcase.
 
 ### 4.2 Blocked on Blood + CLI parity
 
@@ -269,9 +281,9 @@ Page order: hero → blocked → parity → converter → results → benchmarks
   `${e.key}: ${e.supported}/${e.total} supported · ${e.note}` (no duplicated counts).
   - `djxl` 86% (`24/28`) note: `4 partial · EXR + .npy-only flags not implemented yet ·
     --use_sjpeg blocked on Blood pkg/image`.
-  - `cjxl` 61% (`37/61`) note: `${partial} partial · 6 blocked on Blood (pkg/brotli,
+  - `cjxl` 64% (`39/61`) note: `${partial} partial · 6 blocked on Blood (pkg/brotli,
     pkg/image) · ${ignored - 6} not implemented yet` → `9 partial · 6 blocked on Blood
-    (pkg/brotli, pkg/image) · 9 not implemented yet`.
+    (pkg/brotli, pkg/image) · 7 not implemented yet`.
   - `jxltran` 99% (`67/68`) note: `--brob=compress blocked on Blood pkg/brotli`.
   - `cjxl_tiny` 100% (`1/1`) note: `100% = 1/1: only -d DISTANCE (0 = lossless, >0 VarDCT
     tiny)`.
@@ -295,13 +307,15 @@ Page order: hero → blocked → parity → converter → results → benchmarks
   and `dropzone … dragging` while a drag is over the window; drag-over highlight covers the
   whole card). It contains:
   - **Empty state:** the card itself is the dropzone: `.dropzone-icon`, `.dropzone-title`
-    `drop .jxl / png / jpeg / webp`, `.dropzone-sub` `local wasm · no upload`, primary
-    button `Choose File` (clicks `#file`), and `.preview-empty-meta` with
+    `drop .jxl / png / jpeg / webp or paste`, `.dropzone-sub` `local wasm · no upload`,
+    primary button `Choose File` (clicks `#file`), `sourceControls()` (`Paste From
+    Clipboard` + the URL link input/`Load Link` row), and `.preview-empty-meta` with
     `Image preview` + `choose a file to preview it here.` and the `.render-badge`
     (`render: native JXL` or `render: canvas`) inside `div.preview-frame`.
   - **Loaded state:** an integrated `.preview-toolbar` (`Image preview`, the dimensions
-    from `ui.previewDims`, the `.render-badge`, and a `Choose File` replace button) above
-    `div.preview-frame`.
+    from `ui.previewDims`, the `.render-badge`, and a `Choose File` replace button),
+    `sourceControls()` (so clipboard and link input stay available for replacing the
+    current image), and `div.preview-frame`.
     The preview frame has `padding: 0`; the revealer stage, single `#preview` `<img>` or
     single `#preview` `<canvas>` spans 100% of the card's content width edge-to-edge,
     clipped by the card's `overflow: hidden` and border radius. `.preview-img` stays
@@ -313,15 +327,32 @@ Page order: hero → blocked → parity → converter → results → benchmarks
     (`reading` / `codec` / `rendering`) are set in `beginJob`, `handleFile`, `runSample` and
     `acceptReply`. While `ui.loading.val` is true `converterBand` renders `loadingCard()`
     instead of the empty upload prompt (even though `clearOutput` reset `previewUrl`). The
-    card shows `.preview-loading` inside `.preview-frame.preview-frame-loading`:
-    `.preview-spinner` (`@keyframes preview-spin`), a label (`reading file…`,
-    `decoding…` or `encoding…`, `rendering preview…`), an indeterminate
-    `.preview-progress` / `.preview-progress-bar` (`@keyframes preview-sweep`) and a phase
-    stepper `.preview-phases` (`reading file`, `decoding`/`encoding`, `rendering preview`)
-    with the active phase `.preview-phase.active`. No fake percentages are shown: the wasm
-    codec is one synchronous call, so the UI shows phase progress plus the indeterminate bar.
+    card shows `.preview-loading` inside `.preview-frame.preview-frame-loading` with
+    distinct direction classes and data attributes:
+    - Encode: frame class `loading-encode`, `.preview-loading.loading-encode`,
+      `data-loading-kind="encode"`, `data-loading-direction="forward"`, spinner
+      `.preview-spinner.spinner-encode` (square pixel-clot), forward flow
+      `.preview-flow` `Pixels → Blocks → Bitstream` with `→` arrows and `.flow-node`
+      `node-pixels` / `node-blocks` / `node-bitstream`, progress
+      `.preview-progress.progress-encode` (`aria-label="encoding"`), phase labels
+      `Reading Image` / `Encoding` / `Rendering Preview`.
+    - Decode: frame class `loading-decode`, `.preview-loading.loading-decode`,
+      `data-loading-kind="decode"`, `data-loading-direction="reverse"`, spinner
+      `.preview-spinner.spinner-decode` (circular ANS ring), reverse flow
+      `Bitstream → ANS → Pixels` rendered right-to-left with `←` arrows and `.flow-node`
+      `node-bitstream` / `node-ans` / `node-pixels`, progress
+      `.preview-progress.progress-decode` (`aria-label="decoding"`), phase labels
+      `Reading Codestream` / `Decoding` / `Rendering Pixels`.
+    `.preview-spinner` has `@keyframes preview-spin` (encode clockwise sweep, decode reverse
+    sweep), the progress bar uses `@keyframes preview-sweep` (encode left-to-right, decode
+    right-to-left, 270deg gradient), and `.preview-phases` shows the active phase
+    `.preview-phase.active`. No fake percentages are shown: the wasm codec is one
+    synchronous call, so the UI shows phase progress plus the indeterminate bar.
     `prefers-reduced-motion: reduce` disables the animations. The status line still says
-    `converting…`.
+    `converting…`. The Codec Map tabs already distinguish direction (decode order
+    `Bitstream → Entropy → Transforms → Render → Pixels`, encode order
+    `Pixels → Transform → Entropy → Bitstream`, with per-direction stage notes), so no
+    extra Codec Map change was needed.
   - **Native JXL detection and canvas fallback (normative):** `probeJxlSupport()` runs once
     at mount: `new Image()` with `JXL_PROBE_DATA_URL` (the 52-byte
     `orientation2_flip_horizontal.jxl` as `data:image/jxl;base64,…`); `onload` sets
@@ -360,10 +391,18 @@ Page order: hero → blocked → parity → converter → results → benchmarks
   The encode status is deliberately lossless-neutral: the gauge reports whether the round-trip
   is exact or lossy.
 - **Encode default vs `-d 0` (normative):** the default active encode command is
-  `./cjxl photo.png photo.jxl -d 0`, so a dropped PNG/JPEG/WebP encodes with the modular
+  `./cjxl photo.png photo.jxl -d 0`, so a dropped PNG/WebP encodes with the modular
   lossless encoder and the live gauge shows `lossless ✓ · max Δ 0 · 0 pixels differ · vs
-  original PNG`. The converter flag selectors switch between lossless and lossy (`-d` /
-  `-q`, mutually exclusive), `--effort`, `--modular`, `--container=1` and `--num_threads`;
+  original PNG`. **JPEG photos default to lossy VarDCT `-d 1`** (`isJpegInput()` checks
+  MIME `image/jpeg`, `.jpg`/`.jpeg` name, or magic bytes `FF D8 FF`;
+  `setDefaultDistanceForInput()` sets `#flag-distance` to `1` and leaves it at `0` for
+  non-JPEG inputs). This avoids the huge/slow lossless re-encode of an already-lossy
+  camera JPEG; the hint `JPEG photos default to lossy -d 1; set -d 0 for lossless.` is
+  shown in the flags panel. Editing `#flag-distance` or `#flag-quality` sets
+  `distanceOverridden = true` so the automatic default never overwrites a user choice; the
+  JPEG default applies to file input, drag/drop, clipboard and link-loaded JPEGs. The
+  converter flag selectors switch between lossless and lossy (`-d` / `-q`, mutually
+  exclusive), `--effort`, `--modular`, `--container=1` and `--num_threads`;
   the resulting command updates `ui.activeEncodeCommand` / `ui.activeDecodeCommand` live
   and is shown in `.converter-flags-command` and `.preview-command`. Empty wasm args and
   `-d > 0` without `--modular=1` use cjxl's default distance 1.0 / VarDCT; `-d 0`,
@@ -373,31 +412,116 @@ Page order: hero → blocked → parity → converter → results → benchmarks
   rejects four-channel RGBA input with status 3 and the exact message `VarDCT encoding does
   not support alpha channels; use --modular=1 or -d 0 to encode with modular lossless
   instead.`, shown in `#status` and `.preview-error`.
-- **Cohesive Blood stats system (normative):** the two stat displays are one design
-  system: (a) `#preview-gauge` inside the image card (`Conversion Quality`, `Live Speed`,
-  `Parity`, Title Case labels, `animatedText()` count-up) and (b) `#converter-stats`
-  beneath it (`File`, `Input`, `Output`, `Time`, same glass/clot card language, wet
-  gradients, grain, glow, aligned grid, `animatedText()` values). Both use
-  `#fff3ea`/cream type, deep maroon glass backgrounds with layered crimson gradients and
-  inset highlights, and animate numeric readouts on every change.
-- Stats `#converter-stats`: `File`, `Input`, `Output`, `Time`; `Time` is the worker codec
-  call interval only (`t0 = performance.now()` immediately before the final
+- **Cohesive Blood stats system (normative):** `#preview-gauge` and `#converter-stats` are
+  merged into ONE panel inside the converter card: `div#converter-stats.converter-stats.preview-stats`
+  (class adds `preview-stats-loading` while `ui.loading.val`), rendered in both empty/loading
+  and loaded states. It has a shared `.stats-head` (`Conversion Stats` + `.stats-sub`
+  `converted image · wasm`, or `measuring wasm codec…` while loading), a `.stats-grid` of
+  five `statCell()` cells (`File` `#stat-file`, `Input` `#stat-input`, `Output`
+  `#stat-output`, `Time` `#stat-time`, `Size Ratio` `#stat-ratio` = `output / input` to two
+  decimals + `x`), then `previewGauge()` rows (`Conversion Quality` `#gauge-quality`,
+  `Live Speed` `#gauge-speed`, `Parity` `#gauge-parity`, `Destruction Check`
+  `#gauge-destruction`), then the integrated `#size-meter` (`.size-meter-label` /
+  `.size-meter-track` / `.size-meter-fill`, `source KB → output KB · ratio`). Empty and
+  loading states use `awaiting input` / `measuring…` placeholders. All values use
+  `animatedText()` (`MOTION_MS = 180`) and honor `prefers-reduced-motion`. Shared Blood
+  styling: cream `#fff3ea` type, deep maroon glass, crimson dividers, inset highlights.
+  Responsive: 5 columns at desktop, 3 columns ≤760 px, 2 columns ≤520 px with the last cell
+  spanning both columns. The same panel updates together on every conversion and never
+  renders separate floating stat cards.
+- Stats `#converter-stats`: `File`, `Input`, `Output`, `Time`, `Size Ratio`; `Time` is the
+  worker codec call interval only (`t0 = performance.now()` immediately before the final
   `ex.blxl_decode`/`ex.blxl_encode`, `t1` immediately after, `elapsedMs = t1 - t0`;
   formatted `formatMs(Math.round(elapsedMs * 10))`). File size formatting follows the
   previous spec (`B`, one-decimal `KB`, two-decimal `MB`).
 - Download link `#download` appears only after success: `Download {base}.png` for decode or
-  `Download {base}.jxl` for encode.
+  `Download {base}.jxl` for encode, in `.download-row` inside `#dropzone` between the stats
+  panel and the flags.
 - Worker boundary code panel lists the postMessage and timing lines and the option-aware
   wasm exports (`blxl_decode_args` / `blxl_encode_args`; legacy `blxl_decode` /
   `blxl_encode` unchanged).
 
+#### Clipboard and link input (normative)
+
+- `sourceControls()` renders in the empty preview state and in the loaded preview toolbar:
+  a Title Case button `#paste-clipboard` labelled `Paste From Clipboard` and a
+  `.link-row` with `input#link-url.link-input` (placeholder `https://…/image.png or .jxl`,
+  Enter runs the loader) and `#load-link` labelled `Load Link`.
+- Clipboard button `pasteFromClipboard()` calls `navigator.clipboard.read()` and scans
+  clipboard items for `CLIPBOARD_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp',
+  'image/gif']`; an image item becomes a `File` named by `clipboardFileName(type)`
+  (`clipboard.png` / `.jpg` / `.webp` / `.gif`) and goes through `handleFile()`. A
+  `text/plain` item is trimmed; if it looks like an image URL it goes to the link loader.
+  If the Clipboard API is missing/denied it shows the hint
+  `clipboard access was blocked · press Ctrl+V to paste an image or image link` (never a
+  silent failure).
+- A document-level `paste` listener (`handlePasteEvent`) ignores events whose target is an
+  `input`, `textarea`, `select` or contenteditable element (`pasteTargetIsEditable`), so
+  pasting into flag inputs still works. For other targets it accepts clipboard image files
+  (or the first clipboard file, so magic-byte JPEGs work) and passes them to `handleFile()`
+  (renamed `clipboard.<ext>` when the clipboard name is generic), or a pasted image URL
+  string to the link loader.
+- Link loader `loadFromUrl(raw)` / `loadFromLinkInput()` accepts `http(s)://` URLs and
+  `data:image/...` URLs. It fetches client-side, derives a filename from the URL path with
+  the query stripped (fallback `link.png` / `link.jxl`), and classifies by content type or
+  extension: `.jxl` or `image/jxl` decode; PNG/JPEG/WebP/GIF encode. Unknown content types
+  show `unsupported link content: <type>`; unsupported extensions show
+  `unsupported link: expected .jxl / png / jpeg / webp`; network/CORS failures show
+  `could not load <url>: network or CORS blocked · download the file and drop it here`
+  (HTTP errors show `HTTP <status> · download the file and drop it here`). Link-loaded bytes
+  go through the same `handleFile()`/job/gauges/stats/download pipeline, including the JPEG
+  `-d 1` default, lossy expected-loss messaging and native comparison where applicable.
+  The local wasm/no-upload wording stays accurate: only the user-supplied URL is fetched by
+  the browser; image bytes are never uploaded to blxl.
+- Dropping a URL (`text/uri-list` or text) on the window routes to `loadFromUrl()`.
+
+#### Output destruction checker (normative)
+
+- Independent of the roundtrip-vs-`reply.source` gauge:
+  `DESTRUCTION_TOLERANCE = 0`, `DESTRUCTION_NATIVE_TOLERANCE = 2`,
+  `DESTRUCTION_LOSSY_MIN_PSNR = 20`.
+- Lossless encode (`mode.lossless`): the original input blob is decoded on the main thread
+  with the orientation-correct `decodeImageToRgba()` (fixed `decodeImageExact`), and its
+  pixels are compared with the decoded JXL round-trip pixels (`compareDestruction()`). A
+  shape mismatch or any channel diff above tolerance `0` marks the result DESTROYED.
+- Lossless decode paths: against the bundled reference PNG (`decodeImageToRgba`, tolerance
+  `0`) or the native JXL render (`nativeRenderRgba`, tolerance `2` for browser 8-bit
+  rounding). Shape mismatches are DESTROYED.
+- Lossy encode (`-d > 0`): `compareLossyDestruction()` flags only shape mismatch, alpha
+  presence/absence mismatch (`alphaMismatch()`), or `PSNR < 20 dB`; normal `-d 1`/`-d 2`
+  expected loss (e.g. JPEG `-d 1` at PSNR 40.07 dB) passes and never shows FAIL or the issue
+  button. Adjusted decode flags skip the destruction check with an explicit
+  `not checked · expected decode adjustment` note.
+- DESTROYED state: `#gauge-destruction` reads `DESTROYED · <detail>`, tone `bad`, the
+  stats panel shows `div#destruction-alert.destruction-alert` (`role="alert"`) with the
+  detail, `#dropzone` gets class `destroyed` (red border/glow), and the existing
+  `#report-issue` `Report Issue on GitHub` button is rendered with a URL built by
+  `buildDestructionIssueUrl()` (title `Converter output DESTROYED: <file> (<kind>)`, body
+  includes command, file, dimensions, sizes, quality, parity, destruction detail, speed,
+  user agent and the public-sharing line). Passing checks show `pass · max Δ N · P pixels
+  differ` (lossless) or `pass · expected loss · PSNR N dB ≥ 20 dB · max Δ N` (lossy) and do
+  not show the alert or button.
+
+#### EXIF orientation (normative)
+
+- Both `site/codec-worker.js` `readPixelsExact()` and `site/site.js` `decodeImageExact()`
+  copy the CODED pixels (`frame.codedWidth` / `codedHeight`, `image.codedWidth` /
+  `codedHeight`) and then call `orientRgba(pixels, width, height, rotation, flip)` to
+  rotate clockwise by `rotation` (0/90/180/270) and apply horizontal `flip`. Neither
+  function uses `displayWidth` or `displayHeight`. This fixes the sheared/destroyed JXL for
+  EXIF orientations that swap width/height (verified for all 8 EXIF orientations with
+  60×40 synthetic JPEGs: worker/reply dims match `createImageBitmap`, source matches the
+  oriented bitmap within max Δ 1, lossless round-trip max Δ 0, and `blxl`, `djxl` and
+  `jxl_cli` all decode to the source pixels with max Δ 0).
+
 #### Converter flag selectors (normative)
 
-A compact panel `div#converter-flags.converter-flags` is rendered inside
-`converterBand()` **below the image/preview card, samples, size meter, status line, stats
-grid and download row**, and directly above the `#wasm-abi` reference details. It is part of
-the converter but never appears above the image. It shows only flags the wasm converter
-actually applies (`jxl_wasm/main.blood`); the full option suites remain below.
+A compact panel `div#converter-flags.converter-flags` is rendered **inside the image
+preview card** (`#dropzone`), below the preview frame, stats panel and download row, in
+both the empty state and the loaded state, so flags can be set before choosing a file. It
+is never a separate card below the converter and never appears above the image. It shows
+only flags the wasm converter actually applies (`jxl_wasm/main.blood`); the full option
+suites remain below in the reference band.
 
 - Header: `.code-title` `Converter Flags`, caption
   `only flags applied by the wasm converter are shown · full option suites are below`,
@@ -426,10 +550,13 @@ actually applies (`jxl_wasm/main.blood`); the full option suites remain below.
     hint `-1 = all cores`.
   - `#flag-norender-spotcolors` — checkbox `Norender Spotcolors`, hint
     `skip spot-colour rendering`.
-- **Converter order (normative):** `#dropzone` (empty/preview/loading card with
-  `#preview-gauge`) → `.samples` → `#size-meter` → `#status` → `#converter-stats`
-  (File, Input, Output, Time) → `#download` row when present → `#converter-flags` →
-  closed `#wasm-abi` details.
+- **Converter order (normative):** inside `#dropzone.dropzone`:
+  `loadingCard()|emptyPreview()|previewCard()` (preview frame / revealer) →
+  `converterStats()` (`#converter-stats`: stats grid → `previewGauge()` → `#size-meter`) →
+  `.download-row` (`#download`, when a result exists) → `#converter-flags` → closes
+  `#dropzone`. After the card: `.samples` → `#status` → `#wasm-abi` details. This replaces
+  the old order where `#converter-stats`, `#size-meter` and `#converter-flags` were
+  separate siblings below the card.
 - Command readout `.converter-flags-command` contains `#flag-encode-command` and
   `#flag-decode-command` bound to `ui.activeEncodeCommand` and `ui.activeDecodeCommand`.
   Builders `encodeCommandFromFlags()` / `decodeCommandFromFlags()` start from
@@ -452,11 +579,11 @@ actually applies (`jxl_wasm/main.blood`); the full option suites remain below.
 
 #### Live conversion gauge (normative)
 
-A visible `.preview-gauge` panel (`#preview-gauge`) sits inside the preview card directly
-under `.preview-frame` / the revealer. It is rendered in `previewCard()` whenever a result
-exists and in `loadingCard()` while a job is in flight (with `measuring…` placeholders and
-class `preview-gauge-loading`, plus the note `live gauge · Blood wasm runs in the browser.`).
-It always shows:
+A visible `.preview-gauge` panel (`#preview-gauge`) is the gauge section of the unified
+`converterStats()` panel inside the converter card, below the stats grid and above the
+integrated size meter. It is rendered in empty, loading and loaded states; while `ui.loading.val`
+is true it has class `preview-gauge-loading` with `measuring…` placeholders and the note
+`live gauge · Blood wasm runs in the browser.` It always shows:
 
 1. **Conversion Quality** (`#gauge-quality`, label `Conversion Quality`):
    - Encode (PNG/JPEG/WebP upload): the worker returns the exact source RGBA pixels it
@@ -537,7 +664,9 @@ It always shows:
    parity gap text, speed text, browser user agent, and the line
    `Attach the input file only if it can be shared publicly.` The body never contains image
    bytes. The button is hidden when parity passes or no reference exists, and is cleared in
-   `revokeUrls()` / `clearOutput()` (`ui.issueUrl.val = ''`).
+   `revokeUrls()` / `clearOutput()` (`ui.issueUrl.val = ''`). The same `#report-issue`
+   button is also activated by the destruction checker with the
+   `Converter output DESTROYED` issue URL (see Output destruction checker).
 
 #### CLI commands and option suites (normative)
 
@@ -763,7 +892,7 @@ before it resolves they show `loading benchmarks…`.
 
 Statuses are rendered as badges in every option row and in the suite header counts.
 
-**cjxl (61):** 37 supported, 9 partial, 15 ignored, 0 rejected.
+**cjxl (61):** 39 supported, 9 partial, 13 ignored, 0 rejected.
 - supported: `-V/--version`, `--quiet`, `-v/--verbose`, `-h/--help`, `--container=0|1`,
   `--disable_output`, `--num_threads` (honored: caps encode workers; `-1` default, `0` = 1
   worker/no multithreading, `N` = min(N, pool width); the encode status line prints the
@@ -826,7 +955,12 @@ Statuses are rendered as badges in every option row and in the suite header coun
   stats; `0` non-quiet prints `JPEGXL_TOOLS_CHECK: stats.Print(num_worker_threads)` and exits
   1, quiet writes 0 bytes and exits 0; wasm converter ignores), `--frame_indexing` (native
   cjxl: starting with `1` appends the single-frame `jxli` box (`OFCi` = codestream header
-  length, `TNUM=1`, `TDEN=1000`, `Ti=0`, `Fi=1`); wasm converter ignores).
+  length, `TNUM=1`, `TDEN=1000`, `Ti=0`, `Fi=1`); wasm converter ignores), `--photon_noise_iso`
+  (native cjxl + library API: libjxl SimulatePhotonNoise 8x10-bit LUT at start of LfGlobal +
+  FLAG_ENABLE_NOISE on VarDCT/modular regular frames (LF/DC frames unflagged); wasm converter
+  ignores), `--noise` (native cjxl + library API: 0 = disable, 1 = libjxl adaptive noise model
+  on VarDCT (modular clears non-photon noise like libjxl); default -1 stays off; wasm converter
+  ignores).
 - partial: `-d/--distance` (0 = lossless modular; >0 VarDCT lossy; the wasm converter
   follows the same rule: empty args/default distance 1.0 -> VarDCT, while the site's default
   encode command passes `-d 0`), `-q/--quality` (mapped
@@ -846,8 +980,8 @@ Statuses are rendered as badges in every option row and in the suite header coun
   (Blood `pkg/brotli` has no encoder), `-j/--lossless_jpeg`, `--allow_jpeg_reconstruction`,
   `--jpeg_reconstruction_lfs`, `--jpeg_reconstruction_cfl` (parsed/validated only: Blood
   `pkg/image` decodes pixels only and has no JPEG DCT coefficients/metadata for
-  encoder-side lossless transcode/reconstruction), `--photon_noise_iso` / `--noise` (no
-  noise synthesis/encoding path), `--dots` (dot generation not ported), `--patches` (patch
+  encoder-side lossless transcode/reconstruction), `--dots` (dot generation not ported),
+  `--patches` (patch
   dictionary/frame patches not ported), `--override_bitdepth`, plus the remaining
   level-4 modular/experimental options `--disable_perceptual_optimizations`,
   `--modular_lossy_palette` (no lossy modular palette quantization; accepted and the
@@ -1114,7 +1248,11 @@ When `testdata/corpus` is absent, `corpus/**` is omitted and `corpus.json` conta
   is accepted by the parser but not wired in the wasm path.
 - Encode: `readPixels()` first tries WebCodecs `ImageDecoder` + `VideoFrame.copyTo(pixels, { format: 'RGBA' })`
   (`readPixelsExact()`, with magic-byte type sniffing) so the encoder receives the exact
-  source pixels with no canvas color-management rounding. If `ImageDecoder` is unavailable
+  source pixels with no canvas color-management rounding. It copies the CODED frame
+  dimensions (`frame.codedWidth`, `frame.codedHeight`) and calls
+  `orientRgba(pixels, width, height, frame.rotation, frame.flip)` to apply the frame's
+  clockwise rotation (0/90/180/270) and horizontal flip before returning display-oriented
+  pixels. `displayWidth` / `displayHeight` are never used. If `ImageDecoder` is unavailable
   or fails it falls back to `createImageBitmap(blob, { colorSpaceConversion: 'none' })`
   (then plain `createImageBitmap(blob)` if the options are rejected) drawn into
   `new OffscreenCanvas(width, height, { colorSpace: 'srgb' })` (then plain
@@ -1220,8 +1358,10 @@ blood build site.serve -o ./bin/blxl-serve
   with exactly two `span({ class: 'stamp' }, ...)` stamps and the exact text tokens
   `a `, ` codec written in `, `.`, the combined converter helpers/classes (`emptyPreview`,
   `previewCard`, `loadingCard`, `loadingLabel`, `loadingPhase`, `preview-toolbar`,
-  `preview-dims`, `preview-loading`, `preview-progress`, `preview-phase`, `reading file…`,
-  `decoding…`, `encoding…`, `rendering preview…`, no `converter-top`/`converter-left`),
+  `preview-dims`, `preview-loading`, `preview-progress`, `preview-phase`, `reading image…`,
+  `reading codestream…`, `decoding…`, `encoding…`, `rendering preview…`,
+  `rendering pixels…`, `data-loading-kind`, `data-loading-direction`, `preview-flow`,
+  `flow-node`, `spinner-encode`, `spinner-decode`, no `converter-top`/`converter-left`),
   native-JXL detection/canvas helpers (`probeJxlSupport`, `JXL_PROBE_DATA_URL`,
   `data:image/jxl;base64,`, `render: native JXL`, `render: canvas`, `data-jxl-native`,
   `samplesToCanvas`, `fillSamples`, `preview-canvas`, 1/2/3/4 channels), the visual
@@ -1283,7 +1423,7 @@ blood build site.serve -o ./bin/blxl-serve
   computed from `CJXL_OPTIONS`/`DJXL_OPTIONS`, `parity = e.supported` and
   `parityPercent` rounding, `parityDetailLabel` partial/ignored detail strings, `parityNote`
   trimmed one-line notes (djxl EXR/.npy + `--use_sjpeg` blocked on Blood; cjxl
-  `6 blocked on Blood (pkg/brotli, pkg/image)` + `9 not implemented yet`; jxltran
+  `6 blocked on Blood (pkg/brotli, pkg/image)` + `7 not implemented yet`; jxltran
   `--brob=compress`; cjxl_tiny `100% = 1/1: only -d DISTANCE`), absence of the old long
   `Partial 9:` / `Partial: --output_format` paragraphs, `parityBand`/`parityGauge`
   markup (`data-tool`, `data-parity`, `data-fully-supported`, `#parity-gauges`,
@@ -1339,8 +1479,8 @@ blood build site.serve -o ./bin/blxl-serve
   `--pixels_to_jpeg` and `-q`/`--jpeg_quality` supported, `-J`/`--reconstruct_jpeg`
   supported, `--use_sjpeg` partial, `--output_format` note `png/apng, jpg/jpeg (lossless jbrd
   reconstruction when present), ...; exr rejected`, no `parsed; JPEG output unsupported` /
-  `parsed; JPEG reconstruction not implemented` notes, and status totals 61 supported / 13
-  partial / 15 ignored). It also asserts `statusEncoded` returns `encoded ${width} × ${height}`
+  `parsed; JPEG reconstruction not implemented` notes, and status totals 63 supported / 13
+  partial / 13 ignored). It also asserts `statusEncoded` returns `encoded ${width} × ${height}`
   (no `lossless` suffix) and rejects the superseded gate counts (including `picked=661`,
   `picked=630`,
   `picked=649`, `picked=657`, `22 supported`, `6 partial`, `picked=627`, `no findings in 168 files`, `no
@@ -1419,8 +1559,8 @@ blood build site.serve -o ./bin/blxl-serve
 ### 8.7 Performance budgets
 
 Measured asset byte sizes (final build):
-`index.html` 1,907 B, `style.css` 94,009 B, `site.js` 247,173 B, `codec-worker.js`
-12,575 B, `vendor/van-1.5.2.js` 4,864 B → 360,528 B (~352.1 KiB) of code;
+`index.html` 1,907 B, `style.css` 110,328 B, `site.js` 271,546 B, `codec-worker.js`
+13,657 B, `vendor/van-1.5.2.js` 4,864 B → 402,302 B (~392.9 KiB) of code;
 `bench.json` 164,875 B (corpus rows now carry RSS fields),
 `corpus.json` 31,331 B with the full corpus (268 B when
 `testdata/corpus` is absent), `codec.wasm` 2,801,046 B (lazy-loaded in the worker only).
@@ -1499,10 +1639,10 @@ only local static assets are requested.
 - B9. `prefers-reduced-motion: reduce` disables non-essential motion, still reveals all
   content, and leaves the hero canvas static at frame 0 (`data-reduced="true"`,
   `data-playing="false"`, toggle `Play`).
-- B10. Visible word count at 1280×900: **1005 total** and **844 prose** (excluding
-  pre/code/svg/script/style/closed details); per band: hero 54, blocked 20, parity 123,
-  converter 188, results 37, benchmarks 486, codec 53, reference 24, footer 20. At
-  390×844 the same 1005 total words with no horizontal overflow.
+- B10. Visible word count at 1280×900: **1124 total** and **620 prose** (excluding
+  pre/code/svg/script/style/closed details); per band: hero 144, blocked 20, parity 123,
+  converter 230, results 37, benchmarks 473, codec 53, reference 24, footer 20. At
+  390×844 the same 1124 total words with no horizontal overflow.
   (Pre-polish baseline: 1,149 total / 384 prose, benchmarks 629. Target ≤ 1,500.)
 - B11. Corpus browser renders 219 rows and 219 download links plus 3 LICENSE links; all
   222 hrefs return HTTP 200; every row's suite/name/dimensions/bytes and href matches
@@ -1581,10 +1721,11 @@ only local static assets are requested.
   accordingly (measured sign changes within 2.4 s), with the fading trail drawn opposite the
   motion; `data-activation` eases from `1.000,0.000,0.000,0.000` toward the new stage over
   ~200 ms (measured intermediate weights after selecting stage 2, no snap). The build
-  commands live in closed `<details class="hero-build">`.
+  commands live in `<details class="hero-build" open>`.
 - B18. Loading state: clicking a sample (e.g. `has_permutation.jxl`) shows
   `.preview-loading` inside `.preview-frame` while the job is in flight (label
-  `decoding…`/`rendering preview…`, `.preview-progress`, phase stepper with one
+  `reading codestream…`/`decoding…`/`rendering pixels…` for decode, `reading image…`/
+  `encoding…`/`rendering preview…` for encode, `.preview-progress`, phase stepper with one
   `.preview-phase.active`), the empty upload prompt is not shown during loading, and the
   overlay disappears after both success and an error (bad `.jxl` upload shows the decoder
   error and returns to the empty prompt); zero console errors.
@@ -1666,26 +1807,27 @@ only local static assets are requested.
   <https://github.com/anomalyco/blood/issues/6064>.
 - B26. Title and parity gauges: `document.title` is exactly `blxl: JPEG XL in Blood`;
   `#parity-gauges` renders exactly four `.parity-gauge` buttons (`data-tool` `djxl`, `cjxl`,
-  `jxltran`, `cjxl_tiny`, zero `blxl`): `86%` (24/28), `61%` (37/61), `99%` (67/68),
+  `jxltran`, `cjxl_tiny`, zero `blxl`): `86%` (24/28), `64%` (39/61), `99%` (67/68),
   `100%` (1/1), each with a one-line `.gauge-note`: djxl
   `4 partial · EXR + .npy-only flags not implemented yet · --use_sjpeg blocked on Blood pkg/image`;
-  cjxl `9 partial · 6 blocked on Blood (pkg/brotli, pkg/image) · 9 not implemented yet`;
+  cjxl `9 partial · 6 blocked on Blood (pkg/brotli, pkg/image) · 7 not implemented yet`;
   jxltran `--brob=compress blocked on Blood pkg/brotli`; cjxl_tiny
   `100% = 1/1: only -d DISTANCE (0 = lossless, >0 VarDCT tiny)`. The old long cjxl paragraph
   is absent. Clicking a gauge updates `#parity-live`, which is `.parity-live.sr-only` (1×1 px,
   clipped) and reads `${e.key}: ${e.supported}/${e.total} supported · ${e.note}` (e.g.
   `djxl: 24/28 supported · 4 partial · EXR + .npy-only flags not implemented yet ·
   --use_sjpeg blocked on Blood pkg/image` then
-  `cjxl: 37/61 supported · 9 partial · 6 blocked on Blood (pkg/brotli, pkg/image) · 9 not
+  `cjxl: 39/61 supported · 9 partial · 6 blocked on Blood (pkg/brotli, pkg/image) · 7 not
   implemented yet`). README has the same four-row table with short Details cells and the
   note that `blxl` is the combined CLI with no separate row or parity figure. Computed
   colors on all four parity cards, rings, tool names, counts and notes use the Blood
   crimson/plasma/peach/cream palette; none equals the C++ Linguist pink
   `rgb(243, 75, 125)`.
-- B27. Converter flag selectors: `#converter-flags` renders inside `#converter` **below
-  `#dropzone` (image/preview/gauge), samples, size meter, status, `#converter-stats` and the
-  download row**, directly above `#wasm-abi`, never above the image; the default commands
-  are `./cjxl photo.png photo.jxl -d 0` and `./djxl in.jxl out.png`; the eleven controls
+- B27. Converter flag selectors: `#converter-flags` renders **inside `#dropzone`
+  (the image preview card)**, below the preview frame, `#converter-stats` and the download
+  row, in both empty and loaded states; it is never a separate card or above the image.
+  The default commands are `./cjxl photo.png photo.jxl -d 0` and `./djxl in.jxl out.png`;
+  the eleven controls
   `#flag-distance`, `#flag-quality`, `#flag-effort`, `#flag-modular`, `#flag-container`,
   `#flag-encode-threads`, `#flag-downsampling`, `#flag-color-space`, `#flag-display-nits`,
   `#flag-norender-spotcolors`, `#flag-decode-threads` update
@@ -1728,12 +1870,16 @@ only local static assets are requested.
 - B32. Result rings: 4 rings at 112 px orbit with 16 px value text; at 1280×900 and
   390×844 max text corner radius 34.3 px < inner radius 40.67 px (~6.37 px padding); no
   `font-size: 34px`; labels are Title Case and not uppercased.
-- B33. Converter order and cohesive stats: `#converter` child order is `#dropzone`,
-  `.samples`, `#size-meter`, `#status`, `#converter-stats`, optional download,
-  `#converter-flags`, `#wasm-abi`; `#preview-gauge` and `#converter-stats` share the Blood
-  glass/clot styling and both animate values; a real sample conversion shows
-  `File`/`Input`/`Output`/`Time` and `Conversion Quality`/`Live Speed`/`Parity` with no
-  clipping or horizontal overflow at 1280×900 or 390×844.
+- B33. Converter order and cohesive stats: `#converter-flags` is a descendant of
+  `#dropzone`; within `#dropzone` the order is preview/loading/empty → `#converter-stats`
+  (five `statCell` cells File/Input/Output/Time/Size Ratio → `#preview-gauge` with
+  Conversion Quality/Live Speed/Parity/Destruction Check → `#size-meter`) → optional
+  `.download-row` → `#converter-flags`; after the card: `.samples` → `#status` →
+  `#wasm-abi`. The stats panel has one shared header/grid/divider system (no separate
+  floating stat cards), works in empty/loading/loaded states, animates numbers with
+  `animatedText()` and honors reduced motion, and fits without clipping or horizontal
+  overflow at 1280×900 and 390×844 (5 columns desktop, 3 at ≤760 px, 2 at ≤520 px with the
+  last cell spanning both columns).
 - B34. Lossless vs lossy converter: uploading
   `testdata/corpus/gb82/flowers-lossless.png` with `-d 0` shows `lossless ✓ · max Δ 0 · 0
   pixels differ · vs original PNG` and `parity gap: ... threshold 6.1e-5: PASS`, tone `good`,
@@ -1757,3 +1903,59 @@ only local static assets are requested.
   `text/plain` with a 16-hex token and `Cache-Control: no-store`, a missing file as 404, and
   `POST /` as 405. Changing a file under the served root changes the reload token; `/__blxl_reload`
   never appears in the request log and raw `../` traversal returns 404.
+- B36. Clipboard and link input: `sourceControls()` renders `Paste From Clipboard`,
+  `input#link-url` and `Load Link` in empty and loaded states. A synthetic clipboard paste
+  of a real PNG file and of an image URL both go through `handleFile()`/`loadFromUrl()`;
+  pasting while focused in a flag input is not intercepted. `Paste From Clipboard` with a
+  mocked `navigator.clipboard.read()` loads an image item as `clipboard.png` and a text URL
+  item as a link; a denied/unavailable Clipboard API shows
+  `clipboard access was blocked · press Ctrl+V to paste an image or image link`. Link
+  loading a PNG/JXL over http(s) and a `data:image/png` URL works; `.jxl` or `image/jxl`
+  selects decode and image types select encode; a downloaded file derives its name from
+  the URL path without the query; unsupported content type shows
+  `unsupported link content: <type>`; network/CORS failure shows
+  `could not load <url>: network or CORS blocked · download the file and drop it here`;
+  HTTP 404 shows `HTTP 404 · download the file and drop it here`. Verified in headless
+  Chromium at 1280×900 and 390×844 with zero console errors.
+- B37. Distinct encode/decode loading animation: verified with a real large PNG
+  (`codec_wiki.png`) and a real JXL (`bike.jxl`), capturing the loading DOM while visible:
+  encode has `preview-frame-loading loading-encode`, `.preview-loading.loading-encode`,
+  `data-loading-kind="encode"`, `data-loading-direction="forward"`, spinner
+  `spinner-encode`, flow `Pixels → Blocks → Bitstream`, progress `progress-encode`, phases
+  `Reading Image` / `Encoding` / `Rendering Preview`; decode has
+  `preview-frame-loading loading-decode`, `.preview-loading.loading-decode`,
+  `data-loading-kind="decode"`, `data-loading-direction="reverse"`, spinner
+  `spinner-decode`, flow `Bitstream ← ANS ← Pixels`, progress `progress-decode`, phases
+  `Reading Codestream` / `Decoding` / `Rendering Pixels`. Screenshots at both directions
+  confirm distinct shapes, gradients, arrow direction and phase labels. No artificial delay
+  is added; the loading screen appears only while a real conversion runs.
+- B38. Merged converter flags: in the browser DOM `#dropzone.contains(#converter-flags)` is
+  true in empty and loaded states; the preview frame precedes `#converter-stats`, which
+  precedes `#converter-flags`; clicking/typing in flag inputs does not open the file picker,
+  normal pasting into them works, and drag/drop still calls `handleFile()`. The old
+  standalone `#converter-flags` placement outside `#dropzone` is gone.
+- B39. Output destruction checker: lossless PNG encode shows
+  `pass · max Δ 0 · 0 pixels differ`, no `#destruction-alert`, no `#report-issue`; lossy
+  JPEG encode (`-d 1` default) shows
+  `pass · expected loss · PSNR 40.07 dB ≥ 20 dB · max Δ 96`, no alert, no issue button, and
+  the expected-loss parity info (never FAIL). Synthetic corruption of the decoded output
+  triggers `DESTROYED · max Δ 253 · 1 pixels differ · tolerance 0`, `#gauge-destruction`
+  class `bad`, `#destruction-alert`, `#dropzone.destroyed`, and `#report-issue` with href
+  starting `https://github.com/Kyza/blxl/issues/new?title=Converter%20output%20DESTROYED…`;
+  synthetic shape corruption triggers
+  `DESTROYED · shape mismatch · output 2561×1664 vs original 2560×1664`. Verified at
+  1280×900 and 390×844 with zero console errors and no overflow.
+- B40. EXIF orientation: with synthetic 60×40 JPEGs for all EXIF orientations 1..8, worker
+  reply dimensions equal `createImageBitmap` display dimensions (60×40 for 1–4, 40×60 for
+  5–8), `reply.source` matches the oriented bitmap within max Δ 1 (browser JPEG conversion
+  rounding), lossless `-d 0` round-trip max Δ 0, destruction check passes with max Δ 0, and
+  the encoded JXL decodes byte-for-byte to the source pixels (max Δ 0) with `blxl decode`,
+  `djxl` and `jxl_cli`. `site/codec-worker.js` `readPixelsExact` and `site/site.js`
+  `decodeImageExact` contain `orientRgba`, `codedWidth`, `codedHeight`, `rotation`, `flip`
+  and no `displayWidth` / `displayHeight`.
+- B41. JPEG default distance: uploading or pasting/linking a JPEG sets `#flag-distance` to
+  `1` and the encode command to `./cjxl photo.png photo.jxl -d 1`; a 576×576 test JPEG
+  converts to 45.8 KB from 51.6 KB (0.89x) in 39.5 ms with `PSNR 40.07 dB` and the
+  expected-loss parity info. Editing `#flag-distance` to `0` overrides the default and
+  produces `lossless ✓ · max Δ 0 · 0 pixels differ` (154.8 KB, 506.2 ms); uploading a PNG
+  afterwards returns to the `-d 0` lossless default.

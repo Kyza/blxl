@@ -298,8 +298,8 @@ const CJXL_OPTIONS = [
     syntax: "--photon_noise_iso=ISO_FILM_SPEED",
     name: "--photon_noise_iso",
     short: "",
-    status: "ignored",
-    note: "parsed, ignored",
+    status: "supported",
+    note: "native cjxl + library API: libjxl SimulatePhotonNoise 8x10-bit LUT at start of LfGlobal + FLAG_ENABLE_NOISE on VarDCT/modular regular frames (LF/DC frames unflagged); wasm converter ignores",
     token: "--photon_noise_iso=100",
     example: "./cjxl photo.png photo.jxl --photon_noise_iso=100",
     desc: "Add noise to the image emulating photographic film or sensor noise, default = 0. Higher values add more noise, e.g. 100 gives a low amount of noise, 3200 gives a lot of noise.",
@@ -551,8 +551,8 @@ const CJXL_OPTIONS = [
     syntax: "--noise=0|1",
     name: "--noise",
     short: "",
-    status: "ignored",
-    note: "parsed, ignored",
+    status: "supported",
+    note: "native cjxl + library API: 0 = disable, 1 = libjxl adaptive noise model on VarDCT (modular clears non-photon noise like libjxl); default -1 stays off; wasm converter ignores",
     token: "--noise=0",
     example: "./cjxl photo.png photo.jxl --noise=0",
     desc: "Disable/enable adaptive noise generation, default = encoder chooses. 0 = disable. 1 = enable. It is recommended to use --photon_noise_iso instead.",
@@ -1207,9 +1207,9 @@ const ENCODER_FACTS = [
 
 const LIMITATIONS = [
   ['blood', 'Blocked on Blood 0.0.23: jxltran --brob=compress has no Brotli encoder; target-architecture conditional compilation is unavailable for pure-Blood code (blxl is Blood plus a small native C helper in jxl/native/quant_bias.c, no unsafe, so the pure-Blood reciprocal fallback in jxl/vardct/approx_rcp.blood cannot be gated per target) and wasm FMA falls back to software fmaf; JPEG/GIF ICC/Exif/XMP metadata passthrough is unavailable because pkg/image decode returns pixels only.'],
-  ['encoder', 'VarDCT lossy uses the libjxl-tiny-derived encoder; native cjxl supports VarDCT alpha (modular extra channel), Gray/Gray+alpha, resampling, EPF/gaborish/faster_decoding, intensity_target, CfL/AQ, progressive AC/DC (--progressive, --progressive_ac, --qprogressive_ac, --progressive_dc), center-first group order (--group_order/--center_x/--center_y), ec_resampling, upsampling_mode, keep_invisible, alpha_distance, modular tuning, output_mode, streaming hints, num_reps and frame_indexing. No JPEG/GIF metadata passthrough; APNG/GIF input uses the first frame only; JPEG input is a pixel re-encode, not lossless transcode. G20 remaining: frame settings, debug/stats, JPEG transcode; documented blockers: pre/post-compact, photon_noise/noise, dots, patches, modular_lossy_palette, compress_boxes/brotli_effort. The wasm converter still rejects RGBA VarDCT and ignores native-only cjxl options.'],
+  ['encoder', 'VarDCT lossy uses the libjxl-tiny-derived encoder; native cjxl supports VarDCT alpha (modular extra channel), Gray/Gray+alpha, resampling, EPF/gaborish/faster_decoding, intensity_target, CfL/AQ, progressive AC/DC (--progressive, --progressive_ac, --qprogressive_ac, --progressive_dc), center-first group order (--group_order/--center_x/--center_y), ec_resampling, upsampling_mode, keep_invisible, alpha_distance, modular tuning, output_mode, streaming hints, num_reps, frame_indexing, --photon_noise_iso and --noise. No JPEG/GIF metadata passthrough; APNG/GIF input uses the first frame only; JPEG input is a pixel re-encode, not lossless transcode. G20 remaining: frame settings, debug/stats, JPEG transcode; documented blockers: pre/post-compact, dots, patches, modular_lossy_palette, compress_boxes/brotli_effort. The wasm converter still rejects RGBA VarDCT and ignores native-only cjxl options.'],
   ['decoder', '120/120 corpus within 6.1e-5 (max 5.9773e-05). CMS converts matrix/TRC ICC profiles and --display_nits applies the Rec.2408 tone map; CMYK/LUT ICC profiles are not converted. JPEG output is implemented: lossless reconstruction from jbrd for .jpg/.jpeg/--output_format=jpg|jpeg and -J/--reconstruct_jpeg, plus pixel output (-j/--pixels_to_jpeg, -q/--jpeg_quality; grayscale input writes 3-component RGB). Streaming events: BOX, BOX_COMPLETE, FRAME_PROGRESSION and JPEG_RECONSTRUCTION; output-buffer callbacks are not emitted.'],
-  ['cli', '--num_threads is honored by djxl and cjxl. --color_space, --display_nits and --allow_partial_files are wired in djxl (--allow_partial_files native only); --reconstruct_jpeg/-J is supported in native djxl (wasm converter ignores). cjxl honors --codestream_level, --premultiply, --strip_alpha, --intensity_target, --resampling, --already_downsampled, --epf, --gaborish, --faster_decoding, --effort, --progressive/-p, --progressive_ac, --qprogressive_ac, --progressive_dc, --group_order, --center_x, --center_y, --ec_resampling, --upsampling_mode, --keep_invisible, --alpha_distance, --modular_predictor, --modular_colorspace, --modular_group_size, --modular_nb_prev_channels, --modular_palette_colors, --iterations, --responsive, --output_mode, --streaming_input, --streaming_output, --buffering, --num_reps and --frame_indexing (native; the wasm converter only applies --distance/--quality, --effort, --container, --modular and --num_threads). --downsampling is wired in native djxl (libjxl progressive-pass hint, full output dimensions; ds8 DC pause) and mapped to downsampling_shift in the wasm converter. Remaining parsed-only cjxl flags: --disable_perceptual_optimizations, --modular_lossy_palette, --pre-compact and --post-compact (see option suites).'],
+  ['cli', '--num_threads is honored by djxl and cjxl. --color_space, --display_nits and --allow_partial_files are wired in djxl (--allow_partial_files native only); --reconstruct_jpeg/-J is supported in native djxl (wasm converter ignores). cjxl honors --codestream_level, --premultiply, --strip_alpha, --intensity_target, --resampling, --already_downsampled, --epf, --gaborish, --faster_decoding, --effort, --progressive/-p, --progressive_ac, --qprogressive_ac, --progressive_dc, --group_order, --center_x, --center_y, --ec_resampling, --upsampling_mode, --keep_invisible, --alpha_distance, --modular_predictor, --modular_colorspace, --modular_group_size, --modular_nb_prev_channels, --modular_palette_colors, --iterations, --responsive, --output_mode, --streaming_input, --streaming_output, --buffering, --num_reps, --frame_indexing, --photon_noise_iso and --noise (native; the wasm converter only applies --distance/--quality, --effort, --container, --modular and --num_threads). --downsampling is wired in native djxl (libjxl progressive-pass hint, full output dimensions; ds8 DC pause) and mapped to downsampling_shift in the wasm converter. Remaining parsed-only cjxl flags: --disable_perceptual_optimizations, --modular_lossy_palette, --pre-compact and --post-compact (see option suites).'],
   ['performance', 'Two decode passes closed the post-parity gap: scratch reuse, straight-line 8/16/32-point IDCT kernels, f32 approx reciprocal correction and vector dequant fast path, then eight-column f32x8 IDCT for 64/128/256 blocks, vectorized RGB/RGBA interleave, zero-clone patch planes and streamed 8-bit XYB decode. Measured native single-thread has_permutation -16.2%, tirr_photo -20.8%, max-thread tirr_photo -27.2%; 8-bit PPM has_permutation -19.3% time / -18.3% RSS, zoltan -12.0% / -13.9%. Third decode pass (merged at 35bbc5d, branch commits db28c59 and 8c0b8e5): bitset MA-tree matcher, in-place RCT, row-wise staging and fewer plane copies; 184-file corpus 14,534.11 → 13,267.83 ms (-8.7%) threads 1 and 4,837.90 → 4,186.42 ms (-13.5%) max, 4 new outputs (e.g. codec_wiki max 115.45 → 75.14 ms, RSS 214.1 → 168.2 MiB), bit-exact on 188 files. Decoder pass 2 (312fa70, merged e9dbf47): general row-streaming f32 decode/output (StreamRowsInfo, stream_rows_info, decode_codestream_f32_rows, stream_frame_planes, stream_interleave_rows) so CLI .npy writes row chunks without full interleaved materialization; release_non_output_buffers; bitset matcher loops over real property count; WP cached xsize; hybrid_read_config_420 inline; AnsReader.read inlines alias decode body. Verified bit-exact 188/188 files at threads 1 and max. CLI corpus threads=1 (2 reps min, same-run): 16,434.5 → 15,754.1 ms (-4.14%), mean peak RSS 51.96 → 43.73 MiB (-15.8%), wins vs jxl_cli 49/184 → 59/184, RSS wins 0/184 → 7/184; jxl_cli same-run 13,864.8 ms; in-process bench --corpus --runs 3: 13,262.96 → 13,008.40 ms (-1.92%); progressive_5 RSS 267.0 → 142.1 MiB; bitdepth_16 RSS 104.6 → 65.1 MiB; added streaming f32 rows test (+1). Blood still trails jxl_cli overall (15,754.1 vs 13,864.8 ms same-run). Encoder pass 2 (cdbc078, merged a0a642e): weighted SampleCache dedup (FNV-1a open addressing, multiplicity weights, adaptive probe disable), indexed property dispatch/validated CONTEXT_BIN_TABLE, candidate token stream reuse/preallocation, eager release of per-class buffers; 35-PNG encode 20,491.7 ms → 8.718 s ± 0.047 s default threads (5.36x vs original 46,729.1 ms), peak RSS 830.2 → 563.9 MiB; BLOOD_THREADS=1 39,285.9 → 23.692 s; output still byte-identical 9,358,455 B (35/35); 4-sample max ms flowers 199.7 → 180.82, night 363.2 → 169.93, codec_wiki 1601.3 → 642.90, gui 925.7 → 307.26; codec_wiki max RSS 707.8 → 438.70 MiB; context_bin test added (+1). Hot-loop LoopTrap checks removed (static profile total 1332/8670 → 1198/6700); full file-by-file idiomatic review complete (99 files, 863 insertions / 966 deletions). wasm is still somewhat slower than pre-parity because parity-required FMA lowers to software fmaf. Per-row decoder/encoder winners are highlighted in the benchmark tables and blxl is not fastest on every image. Pass 3 (encoder 861e370, decoder b848837, merged aac568d/db698f5) plus the native C 8-lane dequant bias helper (015c8d2, merged 0b85b6a) cut 35-PNG encode to 7.789 s / 499.7 MiB (output still 9,358,455 B) and 184-file CLI t1 decode 16,360.7 → 15,831.7 ms (-3.2%, 184/184 bit-exact; zoltan -6.0%, effort_3 -7.7%).'],
   ['site', 'no size cap; bounded by browser memory.'],
 ]
@@ -1218,7 +1218,7 @@ const ROADMAP = [
   'jxltran --brob=compress (Blood brotli has no encoder).',
   'Target-architecture conditional compilation for pure-Blood code (blocked on Blood issues #270 and #3049); the reciprocal already uses the small native C helper jxl/native/quant_bias.c.',
   'JPEG/GIF metadata passthrough (blocked on Blood pkg/image decode returning pixels only).',
-  'CMYK/LUT ICC profiles · remaining G20 encoder items (frame settings, debug/stats) · encoder-side JPEG transcode · cjxl blockers: pre/post-compact, photon_noise/noise, dots, patches, modular_lossy_palette, compress_boxes/brotli_effort.',
+  'CMYK/LUT ICC profiles · remaining G20 encoder items (frame settings, debug/stats) · encoder-side JPEG transcode · cjxl blockers: pre/post-compact, dots, patches, modular_lossy_palette, compress_boxes/brotli_effort.',
 ]
 
 const GATES_OUTCOMES = [
@@ -1275,6 +1275,9 @@ const ui = {
   gaugeParity: state(''),
   gaugeParityTone: state('muted'),
   gaugeNote: state(''),
+  destructionText: state(''),
+  destructionTone: state('muted'),
+  destroyed: state(false),
   issueUrl: state(''),
   nativeMismatch: state(false),
   nativeMismatchReason: state(''),
@@ -1323,20 +1326,39 @@ const dropClass = derive(() => {
   let cls = 'dropzone'
   if (ui.previewUrl.val !== EMPTY_PIXEL || ui.loading.val) cls += ' has-preview'
   if (ui.dragging.val) cls += ' dragging'
+  if (ui.destroyed.val) cls += ' destroyed'
   return cls
 })
 
+// Encode flows forward (pixels -> blocks -> bitstream); decode flows in reverse
+// (bitstream -> ANS -> pixels). Each direction has its own phase wording and animation.
+const LOADING_PHASES = {
+  encode: [
+    { key: 'reading', label: 'Reading Image', busy: 'reading image…' },
+    { key: 'codec', label: 'Encoding', busy: 'encoding…' },
+    { key: 'rendering', label: 'Rendering Preview', busy: 'rendering preview…' },
+  ],
+  decode: [
+    { key: 'reading', label: 'Reading Codestream', busy: 'reading codestream…' },
+    { key: 'codec', label: 'Decoding', busy: 'decoding…' },
+    { key: 'rendering', label: 'Rendering Pixels', busy: 'rendering pixels…' },
+  ],
+}
+
+function loadingDirection() {
+  return ui.loadingKind.val === 'encode' ? 'encode' : 'decode'
+}
+
 function loadingLabel() {
-  const stage = ui.loadingStage.val
-  if (stage === 'reading') return 'reading file…'
-  if (stage === 'rendering') return 'rendering preview…'
-  return ui.loadingKind.val === 'encode' ? 'encoding…' : 'decoding…'
+  const phases = LOADING_PHASES[loadingDirection()]
+  const phase = phases.find((p) => p.key === ui.loadingStage.val) || phases[0]
+  return phase.busy
 }
 
 function phaseLabel(stage) {
-  if (stage === 'reading') return 'reading file'
-  if (stage === 'rendering') return 'rendering preview'
-  return ui.loadingKind.val === 'encode' ? 'encoding' : 'decoding'
+  const phases = LOADING_PHASES[loadingDirection()]
+  const phase = phases.find((p) => p.key === stage) || phases[0]
+  return phase.label
 }
 
 function activeCommandLine() {
@@ -1897,6 +1919,33 @@ function updateConvertCommands() {
 }
 
 let flagRunTimer = null
+// False until the user edits the distance or quality field; the JPEG default only applies
+// while the user has not pinned their own distance.
+let distanceOverridden = false
+
+function isJpegInput(file, bytes) {
+  if (!file) return false
+  if ((file.type || '').toLowerCase() === 'image/jpeg') return true
+  if (/\.(jpe?g)$/i.test(file.name || '')) return true
+  if (!bytes) return false
+  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)
+  return view.length >= 3 && view[0] === 0xFF && view[1] === 0xD8 && view[2] === 0xFF
+}
+
+// JPEG photos are already lossy: default them to VarDCT distance 1 instead of lossless -d 0
+// (4x smaller and far faster). Non-JPEG inputs keep the lossless -d 0 default.
+function setDefaultDistanceForInput(isJpeg) {
+  const distance = document.getElementById('flag-distance')
+  if (distance) {
+    const quality = document.getElementById('flag-quality')
+    if (!distanceOverridden && (!quality || quality.value.trim() === '')) {
+      distance.value = isJpeg ? '1' : '0'
+      distance.disabled = false
+      if (quality) quality.disabled = true
+    }
+  }
+  updateConvertCommands()
+}
 
 function scheduleFlagRun(kind) {
   updateConvertCommands()
@@ -1932,6 +1981,9 @@ function bindFlagControls() {
   for (const [id, kind] of controls) {
     const el = document.getElementById(id)
     if (!el) continue
+    if (id === 'flag-distance' || id === 'flag-quality') {
+      el.addEventListener('input', () => { distanceOverridden = true })
+    }
     el.addEventListener('input', () => updateConvertCommands())
     el.addEventListener('change', () => scheduleFlagRun(kind))
   }
@@ -2638,6 +2690,69 @@ function createCanvas() {
   return canvas
 }
 
+const HERO_WIN_TOOLS = [
+  { key: 'blxl', label: 'Blood' },
+  { key: 'jxl_cli', label: 'Rust' },
+  { key: 'djxl', label: 'C++' },
+]
+
+// Compiled test count recorded by the last full `blood test` run of this branch.
+const VERIFIED_TEST_COUNT = 686
+
+function heroStats() {
+  return div({ class: 'hero-stats', id: 'hero-stats', 'aria-label': 'blxl results at a glance' },
+    ...RESULT_METRICS.map((m) => statTile(m.label.replace(/^Corpus /, ''), () => `${m.value}/${m.total}`)),
+  )
+}
+
+function heroWinCountsText(metric) {
+  const counts = corpusWinnerCounts(metric)
+  return HERO_WIN_TOOLS.map((t) => `${t.label} ${counts[t.key] ?? 0}`).join(' / ')
+}
+
+function heroSizeRatioText() {
+  const b = ui.benchData.val
+  const ratio = b && b.sizes && b.sizes.totals ? b.sizes.totals.ratio : null
+  return ratio === null || ratio === undefined ? '…' : `${fmt(ratio)}×`
+}
+
+function heroSizeNoteText() {
+  const b = ui.benchData.val
+  const t = b && b.sizes && b.sizes.totals
+  if (!t) return 'loading binary sizes…'
+  return `${fmtInt(t.ours_bytes ?? 0)} B vs ${fmtInt(t.reference_bytes ?? 0)} B = ${t.ours_count ?? 0} vs ${t.reference_count ?? 0} binaries / ${fmtInt(t.jxl_cli_bytes ?? 0)} B Rust jxl_cli`
+}
+
+function heroWinStat(key, valueText, noteText) {
+  return div({ class: 'stat hero-win win-stat' },
+    span({ class: 'stat-key' }, key),
+    span({ class: 'stat-value' }, animatedText(valueText)),
+    noteText ? span({ class: 'stat-note' }, typeof noteText === 'function' ? animatedText(noteText) : noteText) : '',
+  )
+}
+
+function heroWins() {
+  return div({ class: 'hero-wins', id: 'hero-wins', 'aria-label': 'blxl wins vs references' },
+    heroWinStat('Speed Wins', () => ui.benchData.val ? heroWinCountsText('speed') : 'loading…', ''),
+    heroWinStat('Memory Wins', () => ui.benchData.val ? heroWinCountsText('memory') : 'loading…', ''),
+    heroWinStat('Binary Size', heroSizeRatioText, heroSizeNoteText),
+    heroWinStat('Tests', () => `${VERIFIED_TEST_COUNT}/${VERIFIED_TEST_COUNT}`, 'all suites · 0 failed'),
+  )
+}
+
+function buildCommandRow(line) {
+  const space = line.indexOf(' ')
+  const bin = space < 0 ? line : line.slice(0, space)
+  const rest = space < 0 ? '' : line.slice(space)
+  return div({ class: 'build-cmd' },
+    span({ class: 'build-prompt', 'aria-hidden': 'true' }, '$'),
+    code({ class: 'build-cmd-text' },
+      span({ class: 'build-cmd-bin' }, bin),
+      rest,
+    ),
+  )
+}
+
 function hero() {
   return header({ class: 'hero' },
     div({ class: 'hero-bg', 'aria-hidden': 'true' },
@@ -2657,17 +2772,22 @@ function hero() {
             span({ class: 'badge' }, 'encoder: modular + VarDCT'),
             span({ class: 'badge blood' }, 'Blood 0.0.23'),
           ),
+          heroStats(),
+          heroWins(),
           heroCodec(),
         ),
       ),
-      details({ class: 'hero-build' },
-        summary({ class: 'opt-group-summary' }, span('Build And Run'), span({ class: 'opt-count' }, '6 commands')),
+      details({ class: 'hero-build', open: true },
+        summary({ class: 'opt-group-summary hero-build-summary' },
+          span('Build And Run'),
+          span({ class: 'opt-count' }, '6 commands'),
+        ),
         div({ class: 'build-panel' },
           div({ class: 'build-title' },
-            span({ class: 'code-title' }, 'Build And Run'),
-            button({ type: 'button', class: 'btn sm', onclick: copyCommands }, () => ui.copied.val ? 'Copied' : 'Copy Commands'),
+            span({ class: 'code-title' }, 'Local Commands'),
+            button({ type: 'button', id: 'copy-commands', class: 'btn sm', onclick: copyCommands }, () => ui.copied.val ? 'Copied' : 'Copy Commands'),
           ),
-          pre({ class: 'code' }, code(COMMANDS)),
+          div({ class: 'build-commands' }, ...COMMANDS.split('\n').map(buildCommandRow)),
           div({ class: 'actions' },
             linkButton('github.com/Kyza/blxl', URL_BLXL),
             linkButton('Specification', URL_ISO),
@@ -2845,6 +2965,40 @@ function previewArea() {
   }
 }
 
+function sourceControls() {
+  return div({ class: 'source-controls' },
+    button({
+      type: 'button',
+      id: 'paste-clipboard',
+      class: 'btn ghost sm',
+      onclick: pasteFromClipboard,
+    }, 'Paste From Clipboard'),
+    div({ class: 'link-row' },
+      input({
+        type: 'text',
+        id: 'link-url',
+        class: 'link-input',
+        placeholder: 'https://…/image.png or .jxl',
+        'aria-label': 'Image URL',
+        spellcheck: 'false',
+        autocomplete: 'off',
+        onkeydown: (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault()
+            loadFromLinkInput()
+          }
+        },
+      }),
+      button({
+        type: 'button',
+        id: 'load-link',
+        class: 'btn sm',
+        onclick: loadFromLinkInput,
+      }, 'Load Link'),
+    ),
+  )
+}
+
 // The card is the dropzone in both states; empty shows the upload prompt, loaded shows the
 // integrated toolbar + edge-to-edge preview.
 function emptyPreview() {
@@ -2860,13 +3014,14 @@ function emptyPreview() {
       : '',
     div({ class: 'preview-empty' },
       uploadIcon(),
-      div({ class: 'dropzone-title' }, 'drop .jxl / png / jpeg / webp'),
+      div({ class: 'dropzone-title' }, 'drop .jxl / png / jpeg / webp or paste'),
       div({ class: 'dropzone-sub' }, 'local wasm · no upload'),
       button({
         type: 'button',
         class: 'btn primary lg',
         onclick: () => document.getElementById('file').click(),
       }, 'Choose File'),
+      sourceControls(),
       div({ class: 'preview-empty-meta' },
         span({ class: 'preview-empty-title' }, 'Image preview'),
         span({ class: 'preview-empty-sub' }, 'choose a file to preview it here.'),
@@ -2879,27 +3034,47 @@ function emptyPreview() {
 function loadingPhase(key) {
   return () => span({
     class: ui.loadingStage.val === key ? 'preview-phase active' : 'preview-phase',
+    'data-phase': key,
   }, phaseLabel(key))
 }
 
+function gaugePlaceholder() {
+  return ui.loading.val ? 'measuring…' : 'awaiting input'
+}
+
 function previewGauge() {
-  return div({ class: 'preview-gauge', id: 'preview-gauge', 'aria-live': 'polite' },
+  return div({
+    class: () => ui.loading.val ? 'preview-gauge preview-gauge-loading' : 'preview-gauge',
+    id: 'preview-gauge',
+    'aria-live': 'polite',
+  },
     div({ class: 'gauge-row' },
       span({ class: 'gauge-label' }, 'Conversion Quality'),
       span({ id: 'gauge-quality', class: () => `gauge-value ${ui.gaugeTone.val}` },
-        animatedText(() => ui.gaugeQuality.val || 'measuring…')),
+        animatedText(() => ui.gaugeQuality.val || gaugePlaceholder())),
     ),
     div({ class: 'gauge-row' },
       span({ class: 'gauge-label' }, 'Live Speed'),
       span({ id: 'gauge-speed', class: 'gauge-value' },
-        animatedText(() => ui.gaugeSpeed.val || 'measuring…')),
+        animatedText(() => ui.gaugeSpeed.val || gaugePlaceholder())),
     ),
     div({ class: 'gauge-row' },
       span({ class: 'gauge-label' }, 'Parity'),
       span({ id: 'gauge-parity', class: () => `gauge-value ${ui.gaugeParityTone.val}` },
-        animatedText(() => ui.gaugeParity.val || 'measuring…')),
+        animatedText(() => ui.gaugeParity.val || gaugePlaceholder())),
     ),
-    () => ui.gaugeNote.val ? div({ class: 'gauge-note', id: 'gauge-note' }, ui.gaugeNote.val) : '',
+    div({ class: 'gauge-row' },
+      span({ class: 'gauge-label' }, 'Destruction Check'),
+      span({ id: 'gauge-destruction', class: () => `gauge-value ${ui.destructionTone.val}` },
+        animatedText(() => ui.destructionText.val || gaugePlaceholder())),
+    ),
+    () => ui.destroyed.val
+      ? div({ class: 'destruction-alert', id: 'destruction-alert', role: 'alert' },
+          ui.destructionText.val)
+      : '',
+    () => ui.loading.val
+      ? div({ class: 'gauge-note' }, 'live gauge · Blood wasm runs in the browser.')
+      : (ui.gaugeNote.val ? div({ class: 'gauge-note', id: 'gauge-note' }, ui.gaugeNote.val) : ''),
     () => ui.issueUrl.val
       ? a({
           id: 'report-issue',
@@ -2910,6 +3085,22 @@ function previewGauge() {
         }, 'Report Issue on GitHub')
       : '',
   )
+}
+
+function loadingFlowNodes() {
+  const encode = loadingDirection() === 'encode'
+  // Decode lists the target (Pixels) on the left and points arrows left, so the flow reads
+  // right-to-left: Bitstream -> ANS -> Pixels.
+  const nodes = encode
+    ? [['pixels', 'Pixels'], ['blocks', 'Blocks'], ['bitstream', 'Bitstream']]
+    : [['pixels', 'Pixels'], ['ans', 'ANS'], ['bitstream', 'Bitstream']]
+  return nodes.map(([key, label], i) => span({ class: `flow-step flow-step-${key}` },
+    i > 0 ? span({ class: 'flow-arrow', 'aria-hidden': 'true' }, encode ? '→' : '←') : '',
+    span({ class: `flow-node node-${key}` },
+      span({ class: 'flow-shape', 'aria-hidden': 'true' }),
+      span({ class: 'flow-label' }, label),
+    ),
+  ))
 }
 
 function loadingCard() {
@@ -2924,11 +3115,25 @@ function loadingCard() {
         onclick: () => document.getElementById('file').click(),
       }, 'Choose File'),
     ),
-    div({ class: 'preview-frame preview-frame-loading' },
-      div({ class: 'preview-loading', role: 'status', 'aria-live': 'polite' },
-        div({ class: 'preview-spinner', 'aria-hidden': 'true' }),
+    div({
+      class: () => `preview-frame preview-frame-loading ${loadingDirection() === 'encode' ? 'loading-encode' : 'loading-decode'}`,
+    },
+      div({
+        class: () => `preview-loading loading-${loadingDirection()}`,
+        role: 'status',
+        'aria-live': 'polite',
+        'data-loading-kind': () => loadingDirection(),
+        'data-loading-direction': () => loadingDirection() === 'encode' ? 'forward' : 'reverse',
+        'data-loading-stage': () => ui.loadingStage.val,
+      },
+        div({ class: () => `preview-spinner spinner-${loadingDirection()}`, 'aria-hidden': 'true' }),
+        div({ class: 'preview-flow', 'aria-hidden': 'true' }, ...loadingFlowNodes()),
         () => div({ class: 'preview-loading-label' }, loadingLabel()),
-        div({ class: 'preview-progress', role: 'progressbar', 'aria-label': 'converting' },
+        div({
+          class: () => `preview-progress progress-${loadingDirection()}`,
+          role: 'progressbar',
+          'aria-label': () => loadingDirection() === 'encode' ? 'encoding' : 'decoding',
+        },
           div({ class: 'preview-progress-bar' }),
         ),
         div({ class: 'preview-phases' },
@@ -2937,17 +3142,6 @@ function loadingCard() {
           loadingPhase('rendering'),
         ),
       ),
-    ),
-    div({ class: 'preview-gauge preview-gauge-loading', id: 'preview-gauge', 'aria-live': 'polite' },
-      div({ class: 'gauge-row' },
-        span({ class: 'gauge-label' }, 'Conversion Quality'),
-        span({ class: 'gauge-value muted' }, 'measuring after conversion…'),
-      ),
-      div({ class: 'gauge-row' },
-        span({ class: 'gauge-label' }, 'Live Speed'),
-        span({ class: 'gauge-value muted' }, 'measuring wasm codec…'),
-      ),
-      div({ class: 'gauge-note' }, 'live gauge · Blood wasm runs in the browser.'),
     ),
   )
 }
@@ -2971,9 +3165,257 @@ function previewCard() {
         onclick: () => document.getElementById('file').click(),
       }, 'Choose File'),
     ),
+    sourceControls(),
     div({ class: 'preview-frame' }, previewArea()),
-    previewGauge(),
   )
+}
+
+function statCell(key, value, valueId = '') {
+  return div({ class: 'stat converter-stat' },
+    span({ class: 'stat-key' }, key),
+    span({ class: 'stat-value', id: valueId || undefined }, animatedText(value)),
+  )
+}
+
+function sizeRatioText() {
+  const input = ui.sizeInput.val
+  const output = ui.sizeOutput.val
+  if (!input || !output) return '—'
+  return `${(output / input).toFixed(2)}x`
+}
+
+// One stats panel for the converted image: file/input/output/time/ratio, quality gauge
+// and size meter share a header, dividers and grid.
+function converterStats() {
+  return div({
+    class: () => ui.loading.val ? 'converter-stats preview-stats preview-stats-loading' : 'converter-stats preview-stats',
+    id: 'converter-stats',
+    'aria-live': 'polite',
+  },
+    div({ class: 'stats-head' },
+      span({ class: 'code-title' }, 'Conversion Stats'),
+      span({ class: 'stats-sub' }, () => ui.loading.val ? 'measuring wasm codec…' : 'converted image · wasm'),
+    ),
+    div({ class: 'stats-grid' },
+      statCell('File', () => ui.file.val, 'stat-file'),
+      statCell('Input', () => ui.input.val, 'stat-input'),
+      statCell('Output', () => ui.output.val, 'stat-output'),
+      statCell('Time', () => ui.time.val, 'stat-time'),
+      statCell('Size Ratio', sizeRatioText, 'stat-ratio'),
+    ),
+    previewGauge(),
+    div({ class: 'size-meter', id: 'size-meter', 'aria-live': 'polite' },
+      animatedText(() => ui.loading.val ? 'measuring size…' : (ui.sizeLabel.val || 'size meter · drop a file or try a sample'), { class: 'size-meter-label' }),
+      div({ class: 'size-meter-track' },
+        div({ class: 'size-meter-fill', style: () => `width: ${sizeMeterWidth()}%` }),
+      ),
+    ),
+  )
+}
+
+const CLIPBOARD_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+const LINK_IMAGE_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.webp', '.gif']
+const CLIPBOARD_BLOCKED_HINT = 'clipboard access was blocked · press Ctrl+V to paste an image or image link'
+
+function clipboardFileName(type) {
+  const subtype = String(type || 'image/png').split('/')[1] || 'png'
+  return `clipboard.${subtype === 'jpeg' ? 'jpg' : subtype}`
+}
+
+// Plain text is treated as a link only when it is an http(s) or data:image URL.
+function linkText(text) {
+  const lines = String(text || '').split(/[\r\n]+/).map((line) => line.trim())
+    .filter((line) => line && !line.startsWith('#'))
+  const first = lines[0] || ''
+  return /^(https?:\/\/|data:image\/)/i.test(first) ? first : ''
+}
+
+function linkContentType(res) {
+  return String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase()
+}
+
+function linkExtension(contentType) {
+  if (contentType === 'image/jxl') return '.jxl'
+  if (contentType === 'image/png') return '.png'
+  if (contentType === 'image/jpeg') return '.jpg'
+  if (contentType === 'image/webp') return '.webp'
+  if (contentType === 'image/gif') return '.gif'
+  return ''
+}
+
+// Derives a filename from the URL path (query stripped); falls back to link.<ext>.
+function linkFileName(url, contentType) {
+  let base = ''
+  if (!url.startsWith('data:')) {
+    try {
+      const path = new URL(url).pathname
+      base = decodeURIComponent(path.split('/').filter(Boolean).pop() || '')
+    } catch {
+      base = ''
+    }
+  }
+  const ext = linkExtension(contentType)
+  if (!base) return `link${ext || '.png'}`
+  if (ext === '.jxl' && !base.toLowerCase().endsWith('.jxl')) {
+    return base.replace(/\.[^.]+$/, '') + '.jxl'
+  }
+  if (!/\.[a-z0-9]+$/i.test(base)) return base + ext
+  return base
+}
+
+function classifyLink(url, contentType) {
+  const name = linkFileName(url, contentType)
+  const lower = name.toLowerCase()
+  const knownType = contentType === 'image/jxl' || CLIPBOARD_IMAGE_TYPES.includes(contentType)
+  if (!knownType && contentType && contentType !== 'application/octet-stream') {
+    return { kind: '', name, reason: `unsupported link content: ${contentType}` }
+  }
+  if (lower.endsWith('.jxl') || contentType === 'image/jxl') {
+    return { kind: 'decode', name: lower.endsWith('.jxl') ? name : `${name}.jxl` }
+  }
+  const imageExt = LINK_IMAGE_EXTENSIONS.some((ext) => lower.endsWith(ext))
+  if (CLIPBOARD_IMAGE_TYPES.includes(contentType) || imageExt) {
+    return { kind: 'encode', name }
+  }
+  const reason = contentType
+    ? `unsupported link content: ${contentType}`
+    : 'unsupported link: expected .jxl / png / jpeg / webp'
+  return { kind: '', name, reason }
+}
+
+function showConvertHint(message) {
+  ui.errorMessage.val = ''
+  ui.hintMessage.val = message
+  setStatus(message, false)
+}
+
+function showLinkError(message) {
+  ui.hintMessage.val = ''
+  ui.errorMessage.val = message
+  setStatus(message, true)
+}
+
+async function loadFromUrl(raw) {
+  const url = linkText(raw)
+  if (!url) {
+    showLinkError('unsupported link: use an http(s) URL to an image or a data:image/ URL')
+    return
+  }
+  if (jobState.busy) return
+  ui.errorMessage.val = ''
+  ui.hintMessage.val = ''
+  setStatus('loading link…', false)
+  let res
+  try {
+    res = await fetch(url)
+  } catch {
+    showLinkError(`could not load ${url}: network or CORS blocked · download the file and drop it here`)
+    return
+  }
+  if (!res.ok) {
+    showLinkError(`could not load ${url}: HTTP ${res.status} · download the file and drop it here`)
+    return
+  }
+  const contentType = linkContentType(res)
+  const link = classifyLink(url, contentType)
+  if (!link.kind) {
+    showLinkError(`${link.reason} · ${url}`)
+    return
+  }
+  let blob
+  try {
+    blob = await res.blob()
+  } catch {
+    showLinkError(`could not read ${url} · download the file and drop it here`)
+    return
+  }
+  if (!blob || blob.size === 0) {
+    showLinkError(`could not load ${url}: empty response · download the file and drop it here`)
+    return
+  }
+  const file = new File([blob], link.name, { type: contentType || blob.type || 'application/octet-stream' })
+  await handleFile(file)
+}
+
+function loadFromLinkInput() {
+  const el = document.getElementById('link-url')
+  const url = el ? el.value.trim() : ''
+  if (!url) {
+    showConvertHint('enter an image URL or data:image/ URL, or press Ctrl+V to paste one')
+    return
+  }
+  loadFromUrl(url)
+}
+
+async function pasteFromClipboard() {
+  if (jobState.busy) return
+  if (!navigator.clipboard || typeof navigator.clipboard.read !== 'function') {
+    showConvertHint(CLIPBOARD_BLOCKED_HINT)
+    return
+  }
+  try {
+    const items = await navigator.clipboard.read()
+    for (const item of items) {
+      const type = CLIPBOARD_IMAGE_TYPES.find((t) => item.types.includes(t))
+      if (type) {
+        const blob = await item.getType(type)
+        await handleFile(new File([blob], clipboardFileName(type), { type }))
+        return
+      }
+    }
+    for (const item of items) {
+      if (item.types.includes('text/plain')) {
+        const text = await (await item.getType('text/plain')).text()
+        const url = linkText(text)
+        if (url) {
+          loadFromUrl(url)
+          return
+        }
+      }
+    }
+    showConvertHint('clipboard has no image or image link · press Ctrl+V to paste')
+  } catch {
+    showConvertHint(CLIPBOARD_BLOCKED_HINT)
+  }
+}
+
+function pasteTargetIsEditable(target) {
+  if (!target || !(target instanceof Element)) return false
+  const tag = target.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable
+}
+
+function handlePasteEvent(event) {
+  if (pasteTargetIsEditable(event.target)) return
+  const data = event.clipboardData
+  if (!data) return
+  const files = []
+  if (data.files) {
+    for (const file of data.files) files.push(file)
+  }
+  if (data.items) {
+    for (const item of data.items) {
+      if (item.kind !== 'file') continue
+      const file = item.getAsFile()
+      if (file && !files.includes(file)) files.push(file)
+    }
+  }
+  const image = files.find((file) => CLIPBOARD_IMAGE_TYPES.includes(file.type)
+    || /\.(png|jpe?g|webp|gif)$/i.test(file.name || '')) || files[0]
+  if (image) {
+    event.preventDefault()
+    if (jobState.busy) return
+    const type = image.type || 'image/png'
+    const generic = !image.name || image.name.toLowerCase() === 'image.png'
+    const name = generic ? clipboardFileName(type) : image.name
+    handleFile(new File([image], name, { type }))
+    return
+  }
+  const url = linkText(data.getData('text/plain') || data.getData('text/uri-list'))
+  if (url) {
+    event.preventDefault()
+    loadFromUrl(url)
+  }
 }
 
 function converterFlags() {
@@ -2989,6 +3431,9 @@ function converterFlags() {
       span({ class: 'code-title' }, 'Converter Flags'),
       span({ class: 'converter-flags-caption' }, 'only flags applied by the wasm converter are shown · full option suites are below'),
       button({ type: 'button', id: 'apply-flags', class: 'btn primary sm converter-flags-apply', onclick: applyFlags }, 'Apply & Convert'),
+    ),
+    div({ class: 'converter-hint', id: 'jpeg-default-hint' },
+      'JPEG photos default to lossy -d 1; set -d 0 for lossless.',
     ),
     div({ class: 'converter-flags-groups' },
       div({ class: 'flag-group', role: 'group', 'aria-labelledby': 'flag-encode-label' },
@@ -3097,38 +3542,27 @@ function converterBand() {
         if (ui.loading.val) return loadingCard()
         return ui.previewUrl.val === EMPTY_PIXEL ? emptyPreview() : previewCard()
       },
+      converterStats(),
+      () => ui.hasResult.val
+        ? div({ class: 'download-row' },
+            a({
+              id: 'download',
+              class: 'btn primary lg',
+              href: ui.downloadUrl.val,
+              download: ui.downloadName.val,
+            }, `Download ${ui.downloadName.val}`),
+          )
+        : '',
+      converterFlags(),
     ),
     div({ class: 'samples' },
       span({ class: 'mini-label' }, 'samples:'),
       div({ class: 'sample-row' }, ...SAMPLES.map(sampleButton)),
     ),
-    div({ class: 'size-meter', id: 'size-meter', 'aria-live': 'polite' },
-      animatedText(() => ui.sizeLabel.val || 'size meter · drop a file or try a sample', { class: 'size-meter-label' }),
-      div({ class: 'size-meter-track' },
-        div({ class: 'size-meter-fill', style: () => `width: ${sizeMeterWidth()}%` }),
-      ),
-    ),
     div({ id: 'status', class: statusClass, role: 'status', 'aria-live': 'polite' },
       span({ class: 'dot' }),
       span(ui.status),
     ),
-    div({ id: 'converter-stats', class: 'stat-grid converter-stats' },
-      statTile('File', ui.file),
-      statTile('Input', ui.input),
-      statTile('Output', ui.output),
-      statTile('Time', ui.time),
-    ),
-    () => ui.hasResult.val
-      ? div({ class: 'download-row' },
-          a({
-            id: 'download',
-            class: 'btn primary lg',
-            href: ui.downloadUrl.val,
-            download: ui.downloadName.val,
-          }, `Download ${ui.downloadName.val}`),
-        )
-      : '',
-    converterFlags(),
     details({ class: 'reference-details', id: 'wasm-abi' },
       summary({ class: 'opt-group-summary' }, span('Worker Boundary (jxl_wasm ABI)'), span({ class: 'opt-count' }, 'code')),
       codePanel('worker boundary (jxl_wasm ABI)', [
@@ -5128,6 +5562,9 @@ function revokeUrls() {
   ui.gaugeParity.val = ''
   ui.gaugeParityTone.val = 'muted'
   ui.gaugeNote.val = ''
+  ui.destructionText.val = ''
+  ui.destructionTone.val = 'muted'
+  ui.destroyed.val = false
   ui.issueUrl.val = ''
   ui.nativeMismatch.val = false
   ui.nativeMismatchReason.val = ''
@@ -5138,6 +5575,9 @@ function resetStats() {
   ui.input.val = '—'
   ui.output.val = '—'
   ui.time.val = '—'
+  ui.sizeInput.val = 0
+  ui.sizeOutput.val = 0
+  ui.sizeLabel.val = ''
   ui.hasResult.val = false
 }
 
@@ -5347,6 +5787,7 @@ function buildIssueUrl(info) {
 }
 
 function updateIssueReport(kind, fileName, width, height, parity) {
+  if (ui.destroyed.val) return
   if (!parity || parity.passed !== false) {
     ui.issueUrl.val = ''
     return
@@ -5364,6 +5805,138 @@ function updateIssueReport(kind, fileName, width, height, parity) {
     speed: ui.gaugeSpeed.val,
     userAgent: navigator.userAgent,
   })
+}
+
+// Output integrity check, independent of the roundtrip-vs-reply.source gauge: the browser
+// decodes the original image in display orientation and compares it with the decoded output.
+const DESTRUCTION_TOLERANCE = 0
+const DESTRUCTION_NATIVE_TOLERANCE = 2
+const DESTRUCTION_LOSSY_MIN_PSNR = 20
+
+function buildDestructionIssueUrl(info) {
+  const title = `Converter output DESTROYED: ${info.fileName} (${info.kind})`
+  const body = [
+    'Converter output DESTROYED',
+    '',
+    `converter: ${info.kind}`,
+    `command: ${info.command}`,
+    `file: ${info.fileName}`,
+    `dimensions: ${info.width} × ${info.height}`,
+    `input size: ${info.input}`,
+    `output size: ${info.output}`,
+    `conversion quality: ${info.quality}`,
+    `parity: ${info.parity}`,
+    `destruction: ${info.destruction}`,
+    `speed: ${info.speed}`,
+    `user agent: ${info.userAgent}`,
+    '',
+    'Attach the input file only if it can be shared publicly.',
+  ].join('\n')
+  return `${URL_ISSUE_NEW}?title=${encodeURIComponent(title)}&body=${encodeURIComponent(body)}`
+}
+
+function destructionIssueUrl(kind, fileName, width, height, detail) {
+  return buildDestructionIssueUrl({
+    kind,
+    fileName,
+    width,
+    height,
+    command: kind === 'encode' ? ui.activeEncodeCommand.val : ui.activeDecodeCommand.val,
+    input: ui.input.val,
+    output: ui.output.val,
+    quality: ui.gaugeQuality.val,
+    parity: ui.gaugeParity.val,
+    destruction: detail,
+    speed: ui.gaugeSpeed.val,
+    userAgent: navigator.userAgent,
+  })
+}
+
+function setDestructionPass(text, tone = 'good') {
+  ui.destroyed.val = false
+  ui.destructionTone.val = tone
+  ui.destructionText.val = text
+}
+
+function setDestructionUnchecked(text) {
+  ui.destroyed.val = false
+  ui.destructionTone.val = 'muted'
+  ui.destructionText.val = text
+}
+
+function markDestroyed(kind, fileName, width, height, detail) {
+  ui.destroyed.val = true
+  ui.destructionTone.val = 'bad'
+  ui.destructionText.val = `DESTROYED · ${detail}`
+  ui.issueUrl.val = destructionIssueUrl(kind, fileName, width, height, detail)
+  ui.gaugeNote.val = `output integrity check failed: ${detail}`
+}
+
+function alphaRange(pixels) {
+  let min = 255
+  let max = 0
+  for (let i = 3; i < pixels.length; i += 4) {
+    const a = pixels[i]
+    if (a < min) min = a
+    if (a > max) max = a
+  }
+  return { min, max }
+}
+
+function alphaMismatch(originalPixels, outputPixels) {
+  const original = alphaRange(originalPixels)
+  const output = alphaRange(outputPixels)
+  if (original.min < 255 && output.min === 255) return 'alpha channel lost · original has transparency, output is opaque'
+  if (original.min === 255 && output.min < 255) return 'unexpected alpha channel · original is opaque, output has transparency'
+  return ''
+}
+
+// Lossless output: every channel of the browser-decoded original must match the decoded JXL
+// output within `tolerance` (0 for ImageDecoder references, 2 for native JXL render rounding).
+function compareDestruction(kind, fileName, output, reference, tolerance = DESTRUCTION_TOLERANCE) {
+  if (!reference) {
+    setDestructionUnchecked('not checked · no browser original reference')
+    return
+  }
+  if (reference.width !== output.width || reference.height !== output.height) {
+    markDestroyed(kind, fileName, reference.width, reference.height,
+      `shape mismatch · output ${output.width}×${output.height} vs original ${reference.width}×${reference.height}`)
+    return
+  }
+  const cmp = maxChannelDiff(output.pixels, reference.pixels)
+  if (cmp.maxDiff <= tolerance) {
+    setDestructionPass(`pass · max Δ ${cmp.maxDiff} · ${cmp.diffPixels} pixels differ`)
+  } else {
+    markDestroyed(kind, fileName, reference.width, reference.height,
+      `max Δ ${cmp.maxDiff} · ${cmp.diffPixels} pixels differ · tolerance ${tolerance}`)
+  }
+}
+
+// Lossy output: normal expected loss passes; only a shape/alpha mismatch or an absurdly low PSNR
+// is treated as destruction.
+function compareLossyDestruction(kind, fileName, output, reference) {
+  if (!reference) {
+    setDestructionUnchecked('not checked · no browser original reference')
+    return
+  }
+  if (reference.width !== output.width || reference.height !== output.height) {
+    markDestroyed(kind, fileName, reference.width, reference.height,
+      `shape mismatch · output ${output.width}×${output.height} vs original ${reference.width}×${reference.height}`)
+    return
+  }
+  const alpha = alphaMismatch(reference.pixels, output.pixels)
+  if (alpha) {
+    markDestroyed(kind, fileName, reference.width, reference.height, alpha)
+    return
+  }
+  const cmp = maxChannelDiff(output.pixels, reference.pixels)
+  const psnr = Number.isFinite(cmp.psnr) ? `${cmp.psnr.toFixed(2)} dB` : '∞ dB'
+  if (cmp.psnr < DESTRUCTION_LOSSY_MIN_PSNR) {
+    markDestroyed(kind, fileName, reference.width, reference.height,
+      `PSNR ${psnr} < ${DESTRUCTION_LOSSY_MIN_PSNR} dB · max Δ ${cmp.maxDiff} · ${cmp.diffPixels} pixels differ`)
+    return
+  }
+  setDestructionPass(`pass · expected loss · PSNR ${psnr} ≥ ${DESTRUCTION_LOSSY_MIN_PSNR} dB · max Δ ${cmp.maxDiff}`)
 }
 
 function qualityText(cmp, reference) {
@@ -5411,6 +5984,34 @@ function sniffImageType(bytes) {
   return ''
 }
 
+// WebCodecs ImageDecoder + VideoFrame.copyTo returns the coded (unrotated) source pixels.
+// Orient them into the frame's display orientation: clockwise rotation, then horizontal flip.
+function orientRgba(pixels, width, height, rotation, flip) {
+  const rotate = ((rotation % 360) + 360) % 360
+  if (rotate === 0 && !flip) return { width, height, pixels }
+  const swap = rotate === 90 || rotate === 270
+  const outWidth = swap ? height : width
+  const outHeight = swap ? width : height
+  const out = new Uint8Array(outWidth * outHeight * 4)
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let nx = x
+      let ny = y
+      if (rotate === 90) { nx = height - 1 - y; ny = x }
+      else if (rotate === 180) { nx = width - 1 - x; ny = height - 1 - y }
+      else if (rotate === 270) { nx = y; ny = width - 1 - x }
+      if (flip) nx = outWidth - 1 - nx
+      const si = (y * width + x) * 4
+      const di = (ny * outWidth + nx) * 4
+      out[di] = pixels[si]
+      out[di + 1] = pixels[si + 1]
+      out[di + 2] = pixels[si + 2]
+      out[di + 3] = pixels[si + 3]
+    }
+  }
+  return { width: outWidth, height: outHeight, pixels: out }
+}
+
 async function decodeImageExact(blob) {
   if (typeof ImageDecoder !== 'function') return null
   try {
@@ -5421,11 +6022,11 @@ async function decodeImageExact(blob) {
     try {
       const { image } = await decoder.decode()
       try {
-        const width = image.displayWidth || image.codedWidth
-        const height = image.displayHeight || image.codedHeight
+        const width = image.codedWidth
+        const height = image.codedHeight
         const pixels = new Uint8Array(width * height * 4)
         await image.copyTo(pixels, { format: 'RGBA' })
-        return { width, height, pixels }
+        return orientRgba(pixels, width, height, image.rotation, image.flip)
       } finally {
         if (typeof image.close === 'function') image.close()
       }
@@ -5501,6 +6102,21 @@ async function nativeRenderCompare(url, expectedRgba, width, height) {
   }
 }
 
+// Native JXL render in its own (orientation-correct) dimensions, for the destruction check.
+async function nativeRenderRgba(url) {
+  try {
+    const image = await loadImageElement(url)
+    const width = image.naturalWidth || image.width
+    const height = image.naturalHeight || image.height
+    if (!width || !height) return null
+    const { ctx } = makeCanvasContext(width, height)
+    ctx.drawImage(image, 0, 0)
+    return { width, height, pixels: ctx.getImageData(0, 0, width, height).data }
+  } catch {
+    return null
+  }
+}
+
 function makeLiveGauge(op, fileName, width, height, elapsedMs) {
   const mp = (width * height) / 1000000
   const mps = elapsedMs > 0 ? mp / (elapsedMs / 1000) : 0
@@ -5533,6 +6149,9 @@ async function updateEncodeGauge(reply, fileName, original) {
   ui.gaugeQuality.val = 'measuring original pixels…'
   ui.gaugeTone.val = 'muted'
   ui.gaugeNote.val = ''
+  ui.destroyed.val = false
+  ui.destructionTone.val = 'muted'
+  ui.destructionText.val = 'checking…'
   const wasmRgba = samplesToRgba(reply.decodedWidth, reply.decodedHeight, reply.decodedChannels, reply.decoded)
   const mode = encodeMode(jobState.lastCommand || ui.activeEncodeCommand.val)
   let reference = null
@@ -5564,6 +6183,11 @@ async function updateEncodeGauge(reply, fileName, original) {
     updateIssueReport('encode', fileName, reply.width, reply.height, parity)
   }
   await checkNativePreview(wasmRgba, reply.decodedWidth, reply.decodedHeight)
+  let browserOriginal = null
+  if (original && original.blob) browserOriginal = await decodeImageToRgba(original.blob)
+  const output = { width: reply.decodedWidth, height: reply.decodedHeight, pixels: wasmRgba }
+  if (mode.lossless) compareDestruction('encode', fileName, output, browserOriginal, DESTRUCTION_TOLERANCE)
+  else compareLossyDestruction('encode', fileName, output, browserOriginal)
 }
 
 function setDecodeComparison(fileName, reply, cmp, referenceLabel, adjustment = '') {
@@ -5585,6 +6209,9 @@ async function updateDecodeGauge(reply, fileName, original) {
   ui.gaugeQuality.val = 'measuring reference…'
   ui.gaugeTone.val = 'muted'
   ui.gaugeNote.val = ''
+  ui.destroyed.val = false
+  ui.destructionTone.val = 'muted'
+  ui.destructionText.val = 'checking…'
   const wasmRgba = samplesToRgba(reply.width, reply.height, reply.channels, reply.samples)
   const adjustment = decodeAdjustment(jobState.lastCommand || ui.activeDecodeCommand.val)
   let nativeCmp = null
@@ -5600,12 +6227,17 @@ async function updateDecodeGauge(reply, fileName, original) {
       ui.gaugeNote.val = `native JXL render mismatch (max Δ ${nativeCmp.maxDiff}); showing canvas preview`
     }
   }
+  const output = { width: reply.width, height: reply.height, pixels: wasmRgba }
   if (original && original.url) {
     try {
       const reference = await decodeImageToRgba(await (await fetch(original.url)).blob())
-      if (reference && reference.width === reply.width && reference.height === reply.height) {
-        setDecodeComparison(fileName, reply, maxChannelDiff(wasmRgba, reference.pixels), 'vs bundled libjxl reference PNG', adjustment)
-        return
+      if (reference) {
+        if (adjustment) setDestructionUnchecked('not checked · expected decode adjustment')
+        else compareDestruction('decode', fileName, output, reference, DESTRUCTION_TOLERANCE)
+        if (reference.width === reply.width && reference.height === reply.height) {
+          setDecodeComparison(fileName, reply, maxChannelDiff(wasmRgba, reference.pixels), 'vs bundled libjxl reference PNG', adjustment)
+          return
+        }
       }
     } catch {
       // no bundled reference available
@@ -5613,6 +6245,14 @@ async function updateDecodeGauge(reply, fileName, original) {
   }
   if (nativeCmp) {
     setDecodeComparison(fileName, reply, nativeCmp, 'vs native JXL render', adjustment)
+    if (!ui.destroyed.val) {
+      if (adjustment) {
+        setDestructionUnchecked('not checked · expected decode adjustment')
+      } else {
+        const nativeRef = await nativeRenderRgba(ui.previewNativeUrl.val)
+        compareDestruction('decode', fileName, output, nativeRef, DESTRUCTION_NATIVE_TOLERANCE)
+      }
+    }
     return
   }
   if (adjustment) {
@@ -5621,6 +6261,7 @@ async function updateDecodeGauge(reply, fileName, original) {
     ui.gaugeParity.val = `decode adjusted (${adjustment}) · reference comparison skipped · expected adjustment (${PARITY_THRESHOLD_LABEL} parity threshold not applied)`
     ui.gaugeParityTone.val = 'info'
     updateIssueReport('decode', fileName, reply.width, reply.height, null)
+    if (!ui.destroyed.val) setDestructionUnchecked('not checked · expected decode adjustment')
     return
   }
   ui.gaugeQuality.val = 'no reference available'
@@ -5629,6 +6270,7 @@ async function updateDecodeGauge(reply, fileName, original) {
   ui.gaugeParity.val = parity.text
   ui.gaugeParityTone.val = parity.tone
   updateIssueReport('decode', fileName, reply.width, reply.height, parity)
+  if (!ui.destroyed.val) setDestructionUnchecked('not checked · no browser JXL reference')
 }
 
 async function acceptReply(reply, fileName, inputLen, original) {
@@ -5736,8 +6378,10 @@ async function handleFile(file) {
   const kind = isJxl ? 'decode' : 'encode'
   jobState.lastSource = { kind, file }
   try {
+    if (kind === 'encode') setDefaultDistanceForInput(isJpegInput(file, null))
     await beginJob(kind)
     const bytes = await file.arrayBuffer()
+    if (kind === 'encode') setDefaultDistanceForInput(isJpegInput(file, bytes))
     const inputLen = bytes.byteLength
     const original = isJxl
       ? { jxlBlob: file, beforeLabel: 'Original', afterLabel: 'Decoded' }
@@ -5803,6 +6447,7 @@ async function runActiveCommand(kind) {
   }
   jobState.busy = true
   try {
+    if (src.kind === 'encode' && src.file) setDefaultDistanceForInput(isJpegInput(src.file, null))
     await beginJob(k)
     let bytes, fileName, original
     if (src.sample) {
@@ -5820,6 +6465,7 @@ async function runActiveCommand(kind) {
     } else {
       fileName = src.file.name
       bytes = await src.file.arrayBuffer()
+      if (src.kind === 'encode') setDefaultDistanceForInput(isJpegInput(src.file, bytes))
       original = src.kind === 'decode'
         ? { jxlBlob: src.file, beforeLabel: 'Original', afterLabel: 'Decoded' }
         : { blob: src.file, beforeLabel: 'Original', afterLabel: 'Decoded .jxl' }
@@ -5918,9 +6564,16 @@ function mount() {
     e.preventDefault()
     dragDepth = 0
     ui.dragging.val = false
-    const files = e.dataTransfer && e.dataTransfer.files
-    if (files && files.length > 0) handleFile(files[0])
+    const dt = e.dataTransfer
+    const files = dt && dt.files
+    if (files && files.length > 0) {
+      handleFile(files[0])
+      return
+    }
+    const url = linkText(dt && (dt.getData('text/uri-list') || dt.getData('text/plain')))
+    if (url) loadFromUrl(url)
   })
+  document.addEventListener('paste', handlePasteEvent)
 
   initMotion()
   initCodecVisual()
