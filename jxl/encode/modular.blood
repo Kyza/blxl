@@ -647,11 +647,17 @@ priv fn build_tree_plan(classes: [ClassPlan], counts: [u64], num_lf_groups: u64,
 /// Writes the MA tree: tree structure histogram (6 contexts, all mapped to histogram 0),
 /// the planned splits/leaves with their predictors, then one ANS leaf histogram per leaf.
 @overflow(wrap)
-priv fn write_tree(mut w: BitWriter, plan: TreePlan, predictors: [u32], cluster_map: [u8], configs: [HybridUintConfig], dists: [AnsDistribution]) {
+priv fn write_tree(mut w: BitWriter, plan: TreePlan, predictors: [u32], cluster_map: [u8], configs: [HybridUintConfig], dists: [AnsDistribution], lz77_enabled: bool) {
     // tree structure histograms: 6 contexts
-    w.write(0, 1) // lz77 disabled
-    w.write(1, 1) // context map: simple
-    w.write(0, 2) // bits_per_entry = 0 -> all zeros
+    if lz77_enabled {
+        write_lz77_header(mut w, ENC_LZ77_MIN_SYMBOL, ENC_LZ77_MIN_LENGTH)
+        let tree_contexts: [u8; 7] = [0u8, 0, 0, 0, 0, 0, 0]
+        write_context_map(mut w, tree_contexts)
+    } else {
+        w.write(0, 1) // lz77 disabled
+        w.write(1, 1) // context map: simple
+        w.write(0, 2) // bits_per_entry = 0 -> all zeros
+    }
     w.write(1, 1) // use_prefix_code
     w.write(4, 4) // split_exponent = 4
     w.write(2, 3) // msb_in_token = 2
@@ -674,10 +680,16 @@ priv fn write_tree(mut w: BitWriter, plan: TreePlan, predictors: [u32], cluster_
         }
     }
     // leaf histograms: clustered ANS histograms, context map from tree leaf to cluster
+    // (plus the trailing LZ77 distance context when LZ77 is enabled).
     let num_leaves = plan.leaf_refs.len()
-    w.write(0, 1) // lz77 disabled
-    if num_leaves > 1 {
+    if lz77_enabled {
+        write_lz77_header(mut w, ENC_LZ77_MIN_SYMBOL, ENC_LZ77_MIN_LENGTH)
         write_context_map(mut w, cluster_map)
+    } else {
+        w.write(0, 1) // lz77 disabled
+        if num_leaves > 1 {
+            write_context_map(mut w, cluster_map)
+        }
     }
     write_ans_histograms_with_configs(mut w, configs, dists)
 }
@@ -1812,6 +1824,8 @@ priv struct BuiltSection {
     pub kind: u64,
     pub uu: Vec<u32>,
     pub leaves: Vec<u16>,
+    /// Non-empty for an LZ77 stream: 1 marks a length token at that position.
+    pub is_length: Vec<u8> = Vec.new(),
 }
 
 /// Channel slots of a section, mirroring `modular_section_channel_ids` in
@@ -4045,6 +4059,65 @@ priv fn build_section_tokens(sections: [SectionPlan], classes: [ClassPlan], para
     (built, leaf_counts)
 }
 
+/// `image_widths[stream]` for a section: the largest tile width in the section,
+/// matching `SymbolReader.new`'s `max_width` (the LZ77 distance multiplier).
+priv fn section_distance_multiplier(sections: [SectionPlan], si: u64) -> u32 {
+    if si >= sections.len() { return 0 }
+    let max_w: u64 = 0
+    for job in sections[si].jobs {
+        if job.tw > max_w { max_w = job.tw }
+    }
+    if max_w > 0xffffffffu64 { 0xffffffff } else { max_w.to_u32() }
+}
+
+/// LZ77-compresses every section's token stream independently (the decoder resets
+/// its window per section). Returns an empty vector when no match was found so the
+/// caller can keep the plain stream unchanged.
+@overflow(wrap)
+priv fn lz77_compress_sections(built: [BuiltSection], sections: [SectionPlan], num_leaves: u64) -> Vec<BuiltSection> {
+    let out: Vec<BuiltSection> = Vec.with_capacity(built.len())
+    let matches: u64 = 0
+    let distance_context: u16 = num_leaves.to_u16()
+    for si in 0..built.len() {
+        let section: BuiltSection = built[si]
+        let multiplier: u32 = section_distance_multiplier(sections, si)
+        let res: Lz77EncodedTokens = lz77_encode_tokens(section.uu.view_of(), section.leaves.view_of(), distance_context, multiplier)
+        matches += res.matches
+        out.push(BuiltSection { kind: section.kind, uu: res.uu, leaves: res.leaves, is_length: res.lengths })
+    }
+    if matches == 0 { return Vec.new() }
+    out
+}
+
+/// Token counts for clustering the LZ77 streams: `num_leaves` literal contexts plus
+/// the trailing distance context. Uses 256 bins because length tokens are >= min_symbol.
+@overflow(wrap)
+priv fn lz77_leaf_counts(built: [BuiltSection], num_leaves: u64) -> Vec<Vec<u32>> {
+    let counts: Vec<Vec<u32>> = Vec.with_capacity(num_leaves + 1)
+    for _ in 0..(num_leaves + 1) {
+        counts.push(Vec.filled(256, 0))
+    }
+    let length_cfg: HybridUintConfig = lz77_length_config()
+    for section in built {
+        let n: u64 = section.uu.len()
+        let has_flags: bool = section.is_length.len() == n
+        for i in 0..n {
+            let leaf: u64 = if i < section.leaves.len() { section.leaves[i].to_u64() } else { 0 }
+            let uu_v: u32 = section.uu[i]
+            let is_len: bool = has_flags && section.is_length[i] != 0
+            let token: u32 = if is_len {
+                ENC_LZ77_MIN_SYMBOL + hybrid_encode(length_cfg, uu_v).0
+            } else {
+                ans_token(uu_v)
+            }
+            if leaf < counts.len() && token.to_u64() < counts[leaf].len() {
+                counts[leaf][token.to_u64()] += 1
+            }
+        }
+    }
+    counts
+}
+
 // ── Section serialization ─────────────────────────────────────────────────────────────────────
 
 /// Tokens and extra-bit counts of `value` for the four standard `hybrid_uint_candidates`
@@ -4082,7 +4155,7 @@ priv fn hybrid_encode_std_four(value: u32) -> ([u32; 4], [u32; 4]) {
 /// the normalized ANS distributions and codecs. Returns (leaf -> cluster map, configs,
 /// dists, codecs).
 @overflow(wrap)
-priv fn build_leaf_codecs(leaf_counts: [Vec<u32>], built: [BuiltSection], parallel: bool) -> (Vec<u8>, Vec<HybridUintConfig>, Vec<AnsDistribution>, Vec<AnsCodec>) needs { std.tasks.Tasks } {
+priv fn build_leaf_codecs(leaf_counts: [Vec<u32>], built: [BuiltSection], parallel: bool, lz77_enabled: bool) -> (Vec<u8>, Vec<HybridUintConfig>, Vec<AnsDistribution>, Vec<AnsCodec>) needs { std.tasks.Tasks } {
     let leaf_map: Vec<u8> = cluster_histogram_counts(leaf_counts, MAX_CLUSTERS)
     let num_clusters: u64 = 0
     for c in leaf_map {
@@ -4097,14 +4170,32 @@ priv fn build_leaf_codecs(leaf_counts: [Vec<u32>], built: [BuiltSection], parall
         && cands[3].split_exponent == 2u32 && cands[3].msb_in_token == 0u32 && cands[3].lsb_in_token == 1u32
     let cfg_counts: Vec<u32> = Vec.filled(ncand * num_clusters * 256, 0)
     let cfg_extra: Vec<u64> = Vec.filled(ncand * num_clusters, 0)
+    // min_symbol = 224 reserves tokens >= 224 for LZ77 lengths; reject a candidate
+    // config whose literal token would land in that range. The default (4, 2, 0) tops
+    // out at 127 for every u32, so at least one candidate always stays valid.
+    let cfg_valid: Vec<u8> = Vec.filled(ncand * num_clusters, 1)
+    let length_cfg: HybridUintConfig = lz77_length_config()
     for section in built {
         let uu_vals: [u32] = section.uu.view_of()
         let leaves: [u16] = section.leaves.view_of()
+        let has_flags: bool = section.is_length.len() == uu_vals.len()
         for i in 0..uu_vals.len() {
             let leaf: u64 = if i < leaves.len() { leaves[i].to_u64() } else { 0 }
             let cl: u64 = if leaf < leaf_map.len() { leaf_map[leaf].to_u64() } else { 0 }
             let uu_v: u32 = uu_vals[i]
-            if std_four {
+            if lz77_enabled && has_flags && section.is_length[i] != 0 {
+                let (ltoken, lnbits, _lbits) = hybrid_encode(length_cfg, uu_v)
+                let tok: u64 = (ENC_LZ77_MIN_SYMBOL + ltoken).to_u64()
+                for c in 0..ncand {
+                    let idx: u64 = c * num_clusters + cl
+                    let at: u64 = idx * 256 + tok
+                    if at < cfg_counts.len() {
+                        let old: u32 = cfg_counts[at]
+                        cfg_counts[at] = old + 1
+                    }
+                    if idx < cfg_extra.len() { cfg_extra[idx] += lnbits.to_u64() }
+                }
+            } else if std_four {
                 let (tokens, nbits) = hybrid_encode_std_four(uu_v)
                 for c in 0..4 {
                     let idx: u64 = c * num_clusters + cl
@@ -4114,6 +4205,9 @@ priv fn build_leaf_codecs(leaf_counts: [Vec<u32>], built: [BuiltSection], parall
                         cfg_counts[at] = old + 1
                     }
                     if idx < cfg_extra.len() { cfg_extra[idx] += nbits[c].to_u64() }
+                    if lz77_enabled && tokens[c] >= ENC_LZ77_MIN_SYMBOL && idx < cfg_valid.len() {
+                        cfg_valid[idx] = 0
+                    }
                 }
             } else {
                 for c in 0..ncand {
@@ -4125,6 +4219,9 @@ priv fn build_leaf_codecs(leaf_counts: [Vec<u32>], built: [BuiltSection], parall
                         cfg_counts[at] = old + 1
                     }
                     if idx < cfg_extra.len() { cfg_extra[idx] += nbits.to_u64() }
+                    if lz77_enabled && token >= ENC_LZ77_MIN_SYMBOL && idx < cfg_valid.len() {
+                        cfg_valid[idx] = 0
+                    }
                 }
             }
         }
@@ -4137,6 +4234,7 @@ priv fn build_leaf_codecs(leaf_counts: [Vec<u32>], built: [BuiltSection], parall
         let first = true
         for c in 0..cands.len() {
             let idx: u64 = c * num_clusters + cl
+            if lz77_enabled && idx < cfg_valid.len() && cfg_valid[idx] == 0 { continue }
             let base: u64 = idx * 256
             if idx < cfg_extra.len() && base + 256 <= cfg_counts.len() {
                 let cost: f64 = entropy_cost_bits(cfg_counts[base..base + 256], cfg_extra[idx])
@@ -4198,10 +4296,10 @@ priv fn build_leaf_codecs(leaf_counts: [Vec<u32>], built: [BuiltSection], parall
 
 /// LfQuantFactors default, global tree and modular GroupHeader shared by the single-section
 /// and LfGlobal sections.
-priv fn write_section_prologue(mut w: BitWriter, channels: u64, layout: Layout, plan: TreePlan, predictors: [u32], cluster_map: [u8], configs: [HybridUintConfig], dists: [AnsDistribution]) {
+priv fn write_section_prologue(mut w: BitWriter, channels: u64, layout: Layout, plan: TreePlan, predictors: [u32], cluster_map: [u8], configs: [HybridUintConfig], dists: [AnsDistribution], lz77_enabled: bool) {
     w.write(1, 1) // LfQuantFactors: all_default
     w.write(1, 1) // global tree present
-    write_tree(mut w, plan, predictors, cluster_map, configs, dists)
+    write_tree(mut w, plan, predictors, cluster_map, configs, dists, lz77_enabled)
     write_group_header(mut w, layout)
 }
 
@@ -4223,9 +4321,74 @@ priv fn build_group_section_bytes(built: BuiltSection, configs: [HybridUintConfi
 priv fn write_section_symbols(mut w: BitWriter, configs: [HybridUintConfig], codecs: [AnsCodec], section: BuiltSection) {
     let leaves32: Vec<u32> = Vec.with_capacity(section.leaves.len())
     for leaf in section.leaves { leaves32.push(leaf.to_u32()) }
-    let stream: AnsTokenStream = AnsTokenStream { uu: section.uu.clone(), leaves: leaves32 }
+    let stream: AnsTokenStream = AnsTokenStream { uu: section.uu.clone(), leaves: leaves32, lengths: section.is_length.clone() }
     let plan: AnsStreamPlan = plan_ans_stream_configs(codecs, configs, stream)
     write_ans_symbols_configs(mut w, plan, configs, stream)
+}
+
+/// Builds every coded section's bytes for one entropy configuration (plain or LZ77).
+priv fn build_sections_with_entropy(
+    mut built: Vec<BuiltSection>,
+    leaf_counts: [Vec<u32>],
+    plan: TreePlan,
+    predictors: [u32],
+    channels: u64,
+    layout: Layout,
+    lz77_enabled: bool,
+    parallel: bool,
+    num_lf_groups: u64,
+    multi_section: bool,
+    has_noise: bool,
+    noise_lut: [f32; 8],
+) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
+    let (cluster_map, configs, dists, codecs) = build_leaf_codecs(leaf_counts, built.view_of(), parallel, lz77_enabled)
+    for si in 0..built.len() {
+        for i in 0..built[si].leaves.len() {
+            let old_leaf: u64 = built[si].leaves[i].to_u64()
+            built[si].leaves[i] = cluster_map[old_leaf].to_u16()
+        }
+    }
+    let section_bytes: Vec<Vec<u8>> = Vec.new()
+    let w0: BitWriter = BitWriter.new()
+    if has_noise { write_noise_lut(mut w0, noise_lut) }
+    write_section_prologue(mut w0, channels, layout, plan, predictors, cluster_map.view_of(), configs.view_of(), dists.view_of(), lz77_enabled)
+    write_section_symbols(mut w0, configs.view_of(), codecs.view_of(), built[0])
+    section_bytes.push(w0.bytes())
+    if multi_section {
+        // Group sections: LF groups followed by HF groups, pass-major. Built in parallel when
+        // the frame is large.
+        let body_ids: Vec<u64> = Vec.with_capacity(built.len() - 1)
+        for i in 1..built.len() { body_ids.push(i) }
+        let bodies: Vec<Vec<u8>> = if parallel && body_ids.len() > 1 {
+            std.tasks.par_map_dynamic<u64, Vec<u8>>(body_ids.view_of(), 1u64, |i: u64| -> Vec<u8> {
+                build_group_section_bytes(built[i], configs.view_of(), codecs.view_of())
+            })
+        } else {
+            let tmp: Vec<Vec<u8>> = Vec.with_capacity(body_ids.len())
+            for i in 1..built.len() {
+                tmp.push(build_group_section_bytes(built[i], configs.view_of(), codecs.view_of()))
+            }
+            tmp
+        }
+        for i in 0..num_lf_groups {
+            let b: Vec<u8> = bodies[i]
+            section_bytes.push(std.mem.replace(mut b, Vec.new()))
+        }
+        // HfGlobal.
+        section_bytes.push(Vec.new())
+        for i in num_lf_groups..bodies.len() {
+            let b: Vec<u8> = bodies[i]
+            section_bytes.push(std.mem.replace(mut b, Vec.new()))
+        }
+    }
+    section_bytes
+}
+
+/// Total bytes of all coded sections.
+priv fn total_coded_section_bytes(sections: [Vec<u8>]) -> u64 {
+    let total: u64 = 0
+    for sec in sections { total += sec.len() }
+    total
 }
 
 /// Number of LF groups for a modular frame (matches `FrameHeader.size_lf_groups`, where
@@ -4359,52 +4522,25 @@ priv fn encode_codestream_with_layout(width: u64, height: u64, channels: u64, sa
         c.wp_props = Vec.new()
         c.ref_props = Vec.new()
     }
-    let (cluster_map, configs, dists, codecs) = build_leaf_codecs(leaf_counts.view_of(), built.view_of(), parallel)
-    for si in 0..built.len() {
-        for i in 0..built[si].leaves.len() {
-            let old_leaf: u64 = built[si].leaves[i].to_u64()
-            built[si].leaves[i] = cluster_map[old_leaf].to_u16()
-        }
-    }
     // Predictor per global leaf = predictor of its class.
     let predictors: Vec<u32> = Vec.with_capacity(plan.leaf_refs.len())
     for r in plan.leaf_refs {
         let ci: u64 = class_id_of(counts.view_of(), r.kind, r.pos)
         predictors.push(classes[ci].leaf_predictors[r.local])
     }
-
-    let section_bytes: Vec<Vec<u8>> = Vec.new()
-    let w0: BitWriter = BitWriter.new()
-    if has_noise { write_noise_lut(mut w0, noise_lut) }
-    write_section_prologue(mut w0, channels, layout, plan, predictors.view_of(), cluster_map.view_of(), configs.view_of(), dists.view_of())
-    write_section_symbols(mut w0, configs.view_of(), codecs.view_of(), built[0])
-    section_bytes.push(w0.bytes())
-    if multi_section {
-        // Group sections: LF groups followed by HF groups, pass-major. Built in parallel when
-        // the frame is large.
-        let body_ids: Vec<u64> = Vec.with_capacity(built.len() - 1)
-        for i in 1..built.len() { body_ids.push(i) }
-        let bodies: Vec<Vec<u8>> = if parallel && body_ids.len() > 1 {
-            std.tasks.par_map_dynamic<u64, Vec<u8>>(body_ids.view_of(), 1u64, |i: u64| -> Vec<u8> {
-                build_group_section_bytes(built[i], configs.view_of(), codecs.view_of())
-            })
+    let num_leaves: u64 = plan.leaf_refs.len()
+    let lz_built: Vec<BuiltSection> = lz77_compress_sections(built.view_of(), sections.view_of(), num_leaves)
+    let section_bytes: Vec<Vec<u8>> = if lz_built.len() == built.len() {
+        let plain_bytes: Vec<Vec<u8>> = build_sections_with_entropy(mut built, leaf_counts.view_of(), plan, predictors.view_of(), channels, layout, false, parallel, num_lf_groups, multi_section, has_noise, noise_lut)
+        let lz_counts: Vec<Vec<u32>> = lz77_leaf_counts(lz_built.view_of(), num_leaves)
+        let lz_bytes: Vec<Vec<u8>> = build_sections_with_entropy(mut lz_built, lz_counts.view_of(), plan, predictors.view_of(), channels, layout, true, parallel, num_lf_groups, multi_section, has_noise, noise_lut)
+        if total_coded_section_bytes(lz_bytes.view_of()) < total_coded_section_bytes(plain_bytes.view_of()) {
+            lz_bytes
         } else {
-            let tmp: Vec<Vec<u8>> = Vec.with_capacity(body_ids.len())
-            for i in 1..built.len() {
-                tmp.push(build_group_section_bytes(built[i], configs.view_of(), codecs.view_of()))
-            }
-            tmp
+            plain_bytes
         }
-        for i in 0..num_lf_groups {
-            let b: Vec<u8> = bodies[i]
-            section_bytes.push(std.mem.replace(mut b, Vec.new()))
-        }
-        // HfGlobal.
-        section_bytes.push(Vec.new())
-        for i in num_lf_groups..bodies.len() {
-            let b: Vec<u8> = bodies[i]
-            section_bytes.push(std.mem.replace(mut b, Vec.new()))
-        }
+    } else {
+        build_sections_with_entropy(mut built, leaf_counts.view_of(), plan, predictors.view_of(), channels, layout, false, parallel, num_lf_groups, multi_section, has_noise, noise_lut)
     }
 
     // Center-first group order: reorder HF sections in the body and TOC.

@@ -1,0 +1,127 @@
+namespace jxl
+
+// Modular encoder LZ77 tests (A7 / jixel opportunity #3).
+
+/// 16-color RGB pattern tiled in 8x8 blocks: the residual stream repeats every row.
+@overflow(wrap)
+priv fn lz77_repeat_samples(width: u64, height: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width * height * 3)
+    for y in 0..height {
+        for x in 0..width {
+            let idx: u64 = ((x % 8) + (y % 8) * 8) % 16
+            out.push((idx * 16 + 3).to_u8())
+            out.push((idx * 7 + 11).to_u8())
+            out.push((idx * 13 + 29).to_u8())
+        }
+    }
+    out
+}
+
+/// Deterministic pseudo-random bytes with no repeated 3-token sequence.
+@overflow(wrap)
+priv fn lz77_no_repeat_samples(width: u64, height: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width * height * 3)
+    let state: u32 = 123456789u32
+    for _ in 0..(width * height * 3) {
+        state = state * 1664525u32 + 1013904223u32
+        out.push(((state >> 24) & 0xffu32).to_u8())
+    }
+    out
+}
+
+/// Reads the global MA tree (including the pixel-stream `Histograms`) of a frame whose
+/// LfGlobal is the only TOC section.
+priv fn lz77_read_first_tree(codestream: [u8]) -> Tree fails { Error } {
+    let br: BitReader = BitReader.new(codestream)
+    let file: FileHeader = read_file_header(mut br)?
+    let ctx: FrameHeaderContext = frame_header_context(file, false)
+    let fh: FrameHeader = read_frame_header(mut br, ctx)?
+    postprocess_frame_header(mut fh, ctx)
+    let toc: Toc = read_toc(mut br, fh.num_toc_entries())?
+    if toc.entries.len() != 1 { fail Error.Unsupported }
+    let byte_offset: u64 = br.total_bits_read() / 8
+    let section: [u8] = codestream[byte_offset..byte_offset + toc.entries[0].to_u64()]
+    let sbr: BitReader = BitReader.new(section)
+    let _lfq: LfQuantFactors = read_lf_quant_factors(mut sbr)?
+    if sbr.read(1)? != 1 { fail Error.Unsupported }
+    let area: u64 = fh.width.to_u64() * fh.height.to_u64()
+    let channels: u64 = 3 + file.image_metadata.extra_channel_info.len()
+    let lim: u64 = 1024 + area * channels / 16
+    let size_limit: u64 = if lim < (1u64 << 22) { lim } else { 1u64 << 22 }
+    let lz77: Vec<u32> = Vec.new()
+    let tree: Tree = read_tree(mut sbr, size_limit, true, mut lz77)?
+    tree
+}
+
+/// Simple deterministic checksum used to pin the plain (non-LZ77) bitstream bytes.
+@overflow(wrap)
+priv fn lz77_checksum(data: [u8]) -> u64 {
+    let h: u64 = 0u64
+    for b in data { h = (h * 131u64 + b.to_u64()) % 1000000007u64 }
+    h
+}
+
+test "lz77 encoder shrinks repeated pattern and round-trips" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width: u64 = 128
+        let height: u64 = 128
+        let samples: Vec<u8> = lz77_repeat_samples(width, height)
+        let encoded: Vec<u8> = encode_modular_lossless(width, height, 3, samples.view_of())?
+        // Trunk 4529bbe (LZ77 disabled) encodes this image in 683 bytes.
+        assert encoded.len() < 683
+        let tree: Tree = lz77_read_first_tree(encoded.view_of())?
+        assert tree.histograms.lz77_params.enabled
+        assert tree.histograms.lz77_params.min_symbol == 224
+        assert tree.histograms.lz77_params.min_length == 3
+        let length_opt: Option<HybridUint> = tree.histograms.lz77_length_uint
+        let .Some(length_uint) = length_opt else { fail Error.Unsupported }
+        assert length_uint.split_exponent == 4
+        assert length_uint.msb_in_token == 0
+        assert length_uint.lsb_in_token == 0
+        // The decoder appends one distance context after the tree leaves.
+        let num_leaves: u64 = (tree.nodes.len() + 1) / 2
+        assert tree.histograms.context_map.len() == num_leaves + 1
+        assert tree.histograms.lz_dist_cluster.to_u64() < tree.histograms.uint_configs.len()
+        let img: DecodedImage = decode_codestream(encoded.view_of())?
+        assert img.width == width && img.height == height && img.channels == 3
+        assert img.data.len() == samples.len()
+        for i in 0..samples.len() {
+            assert img.data[i] == samples[i]
+        }
+    }
+}
+
+test "lz77 encoder leaves non-repeating image byte-identical" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width: u64 = 16
+        let height: u64 = 16
+        let samples: Vec<u8> = lz77_no_repeat_samples(width, height)
+        let encoded: Vec<u8> = encode_modular_lossless(width, height, 3, samples.view_of())?
+        // Captured from trunk 4529bbe: no LZ77 candidate wins, so the plain stream is kept.
+        assert encoded.len() == 922
+        assert lz77_checksum(encoded.view_of()) == 342896468u64
+        let tree: Tree = lz77_read_first_tree(encoded.view_of())?
+        assert !tree.histograms.lz77_params.enabled
+        assert tree.histograms.lz77_length_uint.is_none()
+        let img: DecodedImage = decode_codestream(encoded.view_of())?
+        assert img.data.len() == samples.len()
+        for i in 0..samples.len() {
+            assert img.data[i] == samples[i]
+        }
+    }
+}
+
+test "lz77 encoder round-trips multi-group repeated pattern" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width: u64 = 1100
+        let height: u64 = 16
+        let samples: Vec<u8> = lz77_repeat_samples(width, height)
+        let encoded: Vec<u8> = encode_modular_lossless(width, height, 3, samples.view_of())?
+        let img: DecodedImage = decode_codestream(encoded.view_of())?
+        assert img.width == width && img.height == height && img.channels == 3
+        assert img.data.len() == samples.len()
+        for i in 0..samples.len() {
+            assert img.data[i] == samples[i]
+        }
+    }
+}
