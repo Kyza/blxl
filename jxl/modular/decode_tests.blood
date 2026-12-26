@@ -1,0 +1,288 @@
+namespace jxl
+
+// Tests for modular local (per-stream) transforms carried by a non-global GroupHeader
+// (jxl-rs `frame/modular/transforms/apply_local.rs`, libjxl `ModularDecode`).
+//
+// Each test builds a minimal modular sub-bitstream: a GroupHeader with local transforms, a
+// one-or-more-leaf MA tree, single-symbol ANS leaf histograms, and the 32-bit ANS initial state
+// (the state never changes for a single-symbol histogram), then decodes it with
+// `decode_modular_subbitstream(..., has_header = false, ...)` — the path used by VarDCT LF groups,
+// HF metadata and quant tables.
+
+/// Bit-reverses the low `n` bits of `v` (encoder `bit_reverse`).
+priv fn local_transform_bit_reverse(v: u32, n: u32) -> u32 {
+    let r: u32 = 0
+    for i in 0..n {
+        r = (r << 1) | ((v >> i) & 1)
+    }
+    r
+}
+
+/// Writes one tree-structure symbol: token via the equal-length 8-bit Huffman table of alphabet
+/// size 256, then the HybridUint (4, 2, 0) extra bits.
+priv fn write_tree_symbol(mut w: BitWriter, value: u32) {
+    let token: u32 = ans_token(value)
+    w.write(local_transform_bit_reverse(token, 8).to_u64(), 8)
+    let nbits: u32 = ans_token_extra_bits(token)
+    if nbits > 0 {
+        w.write(ans_token_extra(value, token).to_u64(), nbits)
+    }
+}
+
+/// Writes the tree-structure histogram header used by the encoder's `write_tree`: no lz77, a
+/// simple all-zero context map, and one equal-length Huffman table over 256 symbols.
+priv fn write_tree_header(mut w: BitWriter) {
+    w.write(0, 1) // lz77 disabled
+    w.write(1, 1) // simple context map
+    w.write(0, 2) // bits_per_entry = 0 -> all contexts map to histogram 0
+    w.write(1, 1) // use_prefix_code
+    w.write(4, 4) // split_exponent = 4
+    w.write(2, 3) // msb_in_token = 2
+    w.write(0, 2) // lsb_in_token = 0
+    // HuffmanCodes.decode(num = 1): varint16(255) then code length 8 for all 256 symbols.
+    w.write(1, 1)
+    w.write(7, 4)
+    w.write(127, 7)
+    w.write(0, 2) // full code-length format
+    let order: [u8; 18] = [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    for entry in order {
+        if entry.to_u32() == 8 {
+            w.write(7, 4)
+        } else {
+            w.write(0, 2)
+        }
+    }
+}
+
+/// Writes one leaf node: property 0 (leaf), predictor Zero (0), offset 0, multiplier 1.
+priv fn write_tree_leaf(mut w: BitWriter) {
+    write_tree_symbol(mut w, 0) // property 0 -> leaf
+    write_tree_symbol(mut w, 0) // predictor = Zero
+    write_tree_symbol(mut w, 0) // offset = 0
+    write_tree_symbol(mut w, 0) // mul_log = 0
+    write_tree_symbol(mut w, 0) // mul_bits = 0 -> multiplier 1
+}
+
+/// Writes one split node on `property` with split value `val`.
+priv fn write_tree_split(mut w: BitWriter, property: u32, val: i32) {
+    write_tree_symbol(mut w, property + 1)
+    write_tree_symbol(mut w, residual_u(val))
+}
+
+/// Writes the leaf histograms (one single-symbol ANS histogram per leaf, identity context map).
+priv fn write_leaf_histogram_header(mut w: BitWriter, symbols: [u32]) {
+    w.write(0, 1) // lz77 disabled
+    let num_leaves: u64 = symbols.len()
+    if num_leaves > 1 {
+        let bits: u32 = if num_leaves <= 2 { 1u32 } else { 2u32 }
+        w.write(1, 1) // simple context map
+        w.write(bits.to_u64(), 2)
+        for i in 0..num_leaves {
+            w.write(i, bits)
+        }
+    }
+    let configs: Vec<HybridUintConfig> = Vec.with_capacity(num_leaves)
+    let dists: Vec<AnsDistribution> = Vec.with_capacity(num_leaves)
+    for i in 0..num_leaves {
+        configs.push(HybridUintConfig.default())
+        // Leaf symbols are signed values: encode the zig-zag `u` (`unpack_signed` inverse).
+        let u: u32 = residual_u(symbols[i].to_i32())
+        let counts: Vec<u32> = Vec.filled(u.to_u64() + 1, 0)
+        counts[u.to_u64()] = 1
+        dists.push(normalize_ans_frequencies(counts.view_of()))
+    }
+    write_ans_histograms_with_configs(mut w, configs.view_of(), dists.view_of())
+}
+
+/// Writes the leaf histograms followed by the 32-bit ANS initial state of the channel data.
+priv fn write_leaf_histograms(mut w: BitWriter, symbols: [u32]) {
+    write_leaf_histogram_header(mut w, symbols)
+    w.write(ANS_INITIAL_STATE.to_u64(), 32)
+}
+
+test "non-global GroupHeader applies a local RCT transform" {
+    let w: BitWriter = BitWriter.new()
+    // GroupHeader: local tree, default weighted predictor, one RCT transform (type 2).
+    w.write(0, 1) // use_global_tree = 0
+    w.write(1, 1) // wp_header all_default = 1
+    w.write(1, 2) // transforms count = 1
+    w.write(0, 2) // transform id = Rct
+    w.write(0, 2) // begin_channel selector = Bits(3)
+    w.write(0, 3) // begin_channel = 0
+    w.write(1, 2) // rct_type selector = Bits(2)
+    w.write(2, 2) // rct_type = 2 -> op 2, perm 0 (add first to second)
+    // Tree: split on channel (property 0): channels > 0 -> leaf 0, channel 0 -> leaf 1.
+    write_tree_header(mut w)
+    write_tree_split(mut w, 0, 0)
+    write_tree_leaf(mut w) // leaf 0 (channels 1, 2)
+    write_tree_leaf(mut w) // leaf 1 (channel 0)
+    // Coded values: channels 1 and 2 are 2, channel 0 is 1.
+    let symbols: Vec<u32> = [2u32, 1]
+    write_leaf_histograms(mut w, symbols.view_of())
+
+    let data: Vec<u8> = w.bytes()
+    let br: BitReader = BitReader.new(data.view_of())
+    let buffers: Vec<ModularChannel> = Vec.new()
+    for _ in 0..3 {
+        buffers.push(ModularChannel.new_shifted(4, 3, 0, 0, false, 8))
+    }
+    let ids: Vec<u64> = [0u64, 1, 2]
+    let bufs: [ModularChannel] = buffers.items.slice_mut(0, 3)
+    decode_modular_subbitstream(mut bufs, ids.view_of(), 0u64, GroupHeader.default(), false, .None, mut br)?
+
+    // Inverse RCT op 2: (v0, v1 + v0, v2) = (1, 2 + 1, 2).
+    for i in 0..12 {
+        assert buffers[0].data[i] == 1
+        assert buffers[1].data[i] == 3
+        assert buffers[2].data[i] == 2
+    }
+}
+
+test "non-global GroupHeader applies a local squeeze transform" {
+    let w: BitWriter = BitWriter.new()
+    // GroupHeader: local tree, default weighted predictor, one horizontal in-place squeeze.
+    w.write(0, 1) // use_global_tree = 0
+    w.write(1, 1) // wp_header all_default = 1
+    w.write(1, 2) // transforms count = 1
+    w.write(2, 2) // transform id = Squeeze
+    w.write(1, 2) // squeeze count selector = Bits(4) + 1
+    w.write(0, 4) // 1 squeeze
+    w.write(1, 1) // horizontal
+    w.write(1, 1) // in_place
+    w.write(0, 2) // begin_channel selector = Bits(3)
+    w.write(0, 3) // begin_channel = 0
+    w.write(0, 2) // num_channels selector = constant 1
+    // Tree: split on channel (property 0): channel 0 (average) -> leaf 1, channel 1 (residual) -> leaf 0.
+    write_tree_header(mut w)
+    write_tree_split(mut w, 0, 0)
+    write_tree_leaf(mut w) // leaf 0 (residual, channel 1)
+    write_tree_leaf(mut w) // leaf 1 (average, channel 0)
+    // Coded values: residual 1, average 2.
+    let symbols: Vec<u32> = [1u32, 2]
+    write_leaf_histograms(mut w, symbols.view_of())
+
+    let data: Vec<u8> = w.bytes()
+    let br: BitReader = BitReader.new(data.view_of())
+    let buffers: Vec<ModularChannel> = Vec.new()
+    buffers.push(ModularChannel.new_shifted(5, 3, 0, 0, false, 8))
+    let ids: Vec<u64> = [0u64]
+    let bufs: [ModularChannel] = buffers.items.slice_mut(0, 1)
+    decode_modular_subbitstream(mut bufs, ids.view_of(), 0u64, GroupHeader.default(), false, .None, mut br)?
+
+    // Inverse horizontal squeeze of average 2 and residual 1: [2, 1, 2, 1, 2] on every row.
+    for y in 0..3u64 {
+        for x in 0..5u64 {
+            assert buffers[0].data[y * 5 + x] == if (x & 1) == 0 { 2 } else { 1 }
+        }
+    }
+}
+
+test "non-global GroupHeader applies a local palette transform" {
+    let w: BitWriter = BitWriter.new()
+    // GroupHeader: local tree, default weighted predictor, one 3-channel palette with 2 colours.
+    w.write(0, 1) // use_global_tree = 0
+    w.write(1, 1) // wp_header all_default = 1
+    w.write(1, 2) // transforms count = 1
+    w.write(1, 2) // transform id = Palette
+    w.write(0, 2) // begin_channel selector = Bits(3)
+    w.write(0, 3) // begin_channel = 0
+    w.write(1, 2) // num_channels selector = constant 3
+    w.write(0, 2) // num_colors selector = Bits(8)
+    w.write(2, 8) // num_colors = 2
+    w.write(0, 2) // num_deltas selector = constant 0
+    w.write(0, 4) // predictor_id = Zero
+    // Tree: channel 0 is the palette (split on x), channel 1 is the index channel.
+    write_tree_header(mut w)
+    write_tree_split(mut w, 0, 0)
+    write_tree_leaf(mut w) // leaf 0 (index channel, channel 1): symbol 1
+    write_tree_split(mut w, 3, 0) // palette: x > 0 -> node 3, x == 0 -> node 4
+    write_tree_leaf(mut w) // leaf 1 (palette x = 1): symbol 6
+    write_tree_leaf(mut w) // leaf 2 (palette x = 0): symbol 5
+    // Palette entries: [5, 6] per channel; every index is 1 -> every output sample is 6.
+    let symbols: Vec<u32> = [1u32, 6, 5]
+    write_leaf_histograms(mut w, symbols.view_of())
+
+    let data: Vec<u8> = w.bytes()
+    let br: BitReader = BitReader.new(data.view_of())
+    let buffers: Vec<ModularChannel> = Vec.new()
+    for _ in 0..3 {
+        buffers.push(ModularChannel.new_shifted(4, 4, 0, 0, false, 8))
+    }
+    let ids: Vec<u64> = [0u64, 1, 2]
+    let bufs: [ModularChannel] = buffers.items.slice_mut(0, 3)
+    decode_modular_subbitstream(mut bufs, ids.view_of(), 0u64, GroupHeader.default(), false, .None, mut br)?
+
+    for c in 0..3u64 {
+        for i in 0..16u64 {
+            assert buffers[c].data[i] == 6
+        }
+    }
+}
+
+test "non-global GroupHeader local transforms work with the global tree" {
+    // Read the shared tree from its own bitstream (the tree uses the same channel split as the
+    // RCT test above).
+    let tw: BitWriter = BitWriter.new()
+    write_tree_header(mut tw)
+    write_tree_split(mut tw, 0, 0)
+    write_tree_leaf(mut tw) // leaf 0 (channels 1, 2)
+    write_tree_leaf(mut tw) // leaf 1 (channel 0)
+    write_leaf_histogram_header(mut tw, [2u32, 1])
+    let tdata: Vec<u8> = tw.bytes()
+    let tbr: BitReader = BitReader.new(tdata.view_of())
+    let tlz77: Vec<u32> = Vec.new()
+    let tree: Tree = read_tree(mut tbr, 1024, true, mut tlz77)?
+
+    let w: BitWriter = BitWriter.new()
+    w.write(1, 1) // use_global_tree = 1
+    w.write(1, 1) // wp_header all_default = 1
+    w.write(1, 2) // transforms count = 1
+    w.write(0, 2) // transform id = Rct
+    w.write(0, 2) // begin_channel selector = Bits(3)
+    w.write(0, 3) // begin_channel = 0
+    w.write(1, 2) // rct_type selector = Bits(2)
+    w.write(2, 2) // rct_type = 2
+    w.write(ANS_INITIAL_STATE.to_u64(), 32)
+
+    let data: Vec<u8> = w.bytes()
+    let br: BitReader = BitReader.new(data.view_of())
+    let buffers: Vec<ModularChannel> = Vec.new()
+    for _ in 0..3 {
+        buffers.push(ModularChannel.new_shifted(4, 3, 0, 0, false, 8))
+    }
+    let ids: Vec<u64> = [0u64, 1, 2]
+    let bufs: [ModularChannel] = buffers.items.slice_mut(0, 3)
+    decode_modular_subbitstream(mut bufs, ids.view_of(), 0u64, GroupHeader.default(), false, .Some(tree), mut br)?
+
+    for i in 0..12 {
+        assert buffers[0].data[i] == 1
+        assert buffers[1].data[i] == 3
+        assert buffers[2].data[i] == 2
+    }
+}
+
+test "non-global GroupHeader local transform rejects an invalid channel range" {
+    let w: BitWriter = BitWriter.new()
+    w.write(0, 1) // use_global_tree = 0
+    w.write(1, 1) // wp_header all_default = 1
+    w.write(1, 2) // transforms count = 1
+    w.write(0, 2) // transform id = Rct (needs 3 channels)
+    w.write(0, 2) // begin_channel selector = Bits(3)
+    w.write(0, 3) // begin_channel = 0
+    w.write(1, 2) // rct_type selector = Bits(2)
+    w.write(2, 2) // rct_type = 2
+
+    let data: Vec<u8> = w.bytes()
+    let br: BitReader = BitReader.new(data.view_of())
+    let buffers: Vec<ModularChannel> = Vec.new()
+    for _ in 0..2 {
+        buffers.push(ModularChannel.new_shifted(4, 3, 0, 0, false, 8))
+    }
+    let ids: Vec<u64> = [0u64, 1]
+    let bufs: [ModularChannel] = buffers.items.slice_mut(0, 2)
+    let rejected: bool = try {
+        decode_modular_subbitstream(mut bufs, ids.view_of(), 0u64, GroupHeader.default(), false, .None, mut br)?
+        false
+    } catch { Error.InvalidChannelCount => true, e => fail e }
+    assert rejected
+}

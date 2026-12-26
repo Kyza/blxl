@@ -320,8 +320,8 @@ pub fn decode_modular_channel(mut buffers: [ModularChannel], channel_ids: [u64],
 /// Decodes a modular sub-bitstream over `channel_ids` (buffer ids in bitstream order).
 ///
 /// `header` is used when `has_header` is true (the global stream); otherwise a GroupHeader is
-/// read from `br`. `global_tree` is used when the header says `use_global_tree`.
-/// Local (per-stream) transforms are not applied yet.
+/// read from `br` and its local (per-stream) transforms are applied to the decoded buffers.
+/// `global_tree` is used when the header says `use_global_tree`.
 @overflow(wrap)
 pub fn decode_modular_subbitstream(mut buffers: [ModularChannel], channel_ids: [u64], stream_id: u64, header: GroupHeader, has_header: bool, global_tree: Option<Tree>, mut br: BitReader) -> () fails { Error } {
     let is_empty = true
@@ -332,10 +332,18 @@ pub fn decode_modular_subbitstream(mut buffers: [ModularChannel], channel_ids: [
 
     let gh: GroupHeader = if has_header { header } else { read_group_header(mut br)? }
     if !has_header && gh.transforms.len() > 0 {
-        fail Error.Unsupported
+        decode_local_transforms(mut buffers, channel_ids, stream_id, gh, global_tree, mut br)?
+        return
     }
 
-    let tree: Tree = if gh.use_global_tree {
+    decode_subbitstream_tree(mut buffers, channel_ids, stream_id, gh, global_tree, mut br)?
+}
+
+/// Decodes the coded channels of a sub-bitstream: reads its tree (or uses `global_tree`) and
+/// runs `decode_modular_channels`.
+@overflow(wrap)
+priv fn decode_subbitstream_tree(mut buffers: [ModularChannel], channel_ids: [u64], stream_id: u64, gh: GroupHeader, global_tree: Option<Tree>, mut br: BitReader) -> () fails { Error } {
+    if gh.use_global_tree {
         match global_tree {
             .Some(t) => {
                 decode_modular_channels(mut buffers, channel_ids, stream_id, gh.wp_header, t, mut br)?
@@ -343,17 +351,61 @@ pub fn decode_modular_subbitstream(mut buffers: [ModularChannel], channel_ids: [
             },
             .None => fail Error.NoGlobalTree,
         }
-    } else {
-        let num_samples: u64 = 0
-        for id in channel_ids {
-            num_samples += buffers[id].width * buffers[id].height
-        }
-        let size_limit: u64 = if 1024 + num_samples < (1u64 << 20) { 1024 + num_samples } else { 1u64 << 20 }
-        let lz77: Vec<u32> = Vec.new()
-        read_tree(mut br, size_limit, true, mut lz77)?
     }
-
+    let num_samples: u64 = 0
+    for id in channel_ids {
+        num_samples += buffers[id].width * buffers[id].height
+    }
+    let size_limit: u64 = if 1024 + num_samples < (1u64 << 20) { 1024 + num_samples } else { 1u64 << 20 }
+    let lz77: Vec<u32> = Vec.new()
+    let tree: Tree = read_tree(mut br, size_limit, true, mut lz77)?
     decode_modular_channels(mut buffers, channel_ids, stream_id, gh.wp_header, tree, mut br)?
+}
+
+/// Decodes a sub-bitstream whose non-global GroupHeader has local transforms (jxl-rs
+/// `meta_apply_local_transforms`): applies the transforms to a temporary copy of the channel
+/// list, decodes the coded channels, undoes the transforms in reverse order and copies the
+/// results back into the caller's buffers.
+@overflow(wrap)
+priv fn decode_local_transforms(mut buffers: [ModularChannel], channel_ids: [u64], stream_id: u64, gh: GroupHeader, global_tree: Option<Tree>, mut br: BitReader) -> () fails { Error } {
+    let n: u64 = channel_ids.len()
+    let tmp_buffers: Vec<ModularChannel> = Vec.with_capacity(n)
+    let tmp_slots: Vec<ChannelSlot> = Vec.with_capacity(n)
+    let out_ids: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let src: u64 = channel_ids[i]
+        let w: u64 = buffers[src].width
+        let h: u64 = buffers[src].height
+        let hs: u32 = buffers[src].hshift
+        let vs: u32 = buffers[src].vshift
+        let meta: bool = buffers[src].is_meta
+        let bd: u32 = buffers[src].bit_depth
+        tmp_buffers.push(ModularChannel.new_shifted(w, h, hs, vs, meta, bd))
+        tmp_slots.push(ChannelSlot.new(i, w, h, hs, vs, meta, bd, .Some(i)))
+        out_ids.push(i)
+    }
+    let tmp: ModularImage = ModularImage {
+        buffers: tmp_buffers,
+        slots: tmp_slots,
+        steps: Vec.new(),
+        header: gh.clone(),
+        output_buffers: out_ids,
+        section0: Vec.new(),
+        section0_only: true,
+        num_color_channels: 0,
+        num_extra_channels: 0,
+        group_dim: 0,
+    }
+    build_modular_image(mut tmp)?
+    let coded_ids: Vec<u64> = Vec.with_capacity(tmp.slots.len())
+    for sl in tmp.slots { coded_ids.push(sl.buffer_id) }
+    let coded_bufs: [ModularChannel] = tmp.buffers.items.slice_mut(0, tmp.buffers.len())
+    decode_subbitstream_tree(mut coded_bufs, coded_ids.view_of(), stream_id, gh, global_tree, mut br)?
+    finish_modular_image(mut tmp)
+    for i in 0..n {
+        let data: Vec<i32> = std.mem.replace(mut tmp.buffers[i].data, Vec.new())
+        buffers[channel_ids[i]].data = data
+    }
 }
 
 /// Decodes every non-empty channel of `channel_ids` with `tree`, sharing one symbol reader.
