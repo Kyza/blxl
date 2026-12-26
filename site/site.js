@@ -1125,17 +1125,35 @@ function parityPercent(value, total) {
 // Parity = fully supported / documented reference options. Partial and ignored options are
 // shown as secondary detail but do not count as parity.
 // cjxl and djxl come from CJXL_OPTIONS / DJXL_OPTIONS so they never drift from the option suites.
+// The cjxl ignored options that are blocked on Blood rather than unimplemented.
+const CJXL_BLOCKED_FLAGS = [
+  '--compress_boxes', '--brotli_effort',
+  '--lossless_jpeg', '--allow_jpeg_reconstruction',
+  '--jpeg_reconstruction_lfs', '--jpeg_reconstruction_cfl',
+]
+
+function parityNote(key, e) {
+  if (key === 'djxl') {
+    return `${e.partial} partial · EXR + .npy-only flags not implemented yet · --use_sjpeg blocked on Blood pkg/image`
+  }
+  if (key === 'cjxl') {
+    return `${e.partial} partial · ${CJXL_BLOCKED_FLAGS.length} blocked on Blood (pkg/brotli, pkg/image) · ${e.ignored - CJXL_BLOCKED_FLAGS.length} not implemented yet`
+  }
+  if (key === 'jxltran') return '--brob=compress blocked on Blood pkg/brotli'
+  return '100% = 1/1: only -d DISTANCE (0 = lossless, >0 VarDCT tiny)'
+}
+
 function cliParityEntries() {
   const raw = [
     {
       key: 'djxl',
       ...parityCounts(DJXL_OPTIONS),
-      detail: 'Partial: --output_format rejects EXR (no EXR encoder yet); --use_sjpeg falls back to normal JPEG (Blood pkg/image has no sjpeg path); --preview_out/--metadata_out are .npy-only.',
+      detail: '4 partial: --use_sjpeg blocked on Blood pkg/image (no sjpeg path); EXR output and .npy-only --preview_out/--metadata_out not implemented yet',
     },
     {
       key: 'cjxl',
       ...parityCounts(CJXL_OPTIONS),
-      detail: 'Partial 9: --distance/--quality (tiny-derived VarDCT), --modular, --dec-hints, --buffering, --streaming_input/--streaming_output, --output_mode, --allow_expert_options. Ignored 15: 6 blocked on Blood (--compress_boxes/--brotli_effort: no brotli encoder; --lossless_jpeg, --allow_jpeg_reconstruction, --jpeg_reconstruction_lfs, --jpeg_reconstruction_cfl: pixels only), 9 not implemented yet.',
+      detail: '9 partial (reduced semantics: --distance/--quality tiny-derived VarDCT, --modular, --dec-hints, --buffering, --streaming_input/--streaming_output, --output_mode, --allow_expert_options); 15 ignored: 6 blocked on Blood (pkg/brotli encoder: --compress_boxes, --brotli_effort; pkg/image: --lossless_jpeg, --allow_jpeg_reconstruction, --jpeg_reconstruction_lfs, --jpeg_reconstruction_cfl), 9 not implemented yet',
     },
     { key: 'jxltran', ...CLI_PARITY_FIXED.jxltran },
     { key: 'cjxl_tiny', ...CLI_PARITY_FIXED.cjxl_tiny },
@@ -1146,6 +1164,7 @@ function cliParityEntries() {
       ...e,
       parity,
       parityPct: parityPercent(parity, e.total),
+      note: parityNote(e.key, e),
     }
   })
 }
@@ -1266,6 +1285,19 @@ const ui = {
   benchError: state(false),
   corpusData: state(null),
   corpusError: state(false),
+  benchTab: state(0),
+  benchMode: state('max'),
+  benchReplay: state(0),
+  corpusSelected: state(null),
+  corpusFilter: state('all'),
+  parityActive: state('djxl'),
+  resultActive: state(0),
+  blockedActive: state('brotli'),
+  codecDirection: state('decode'),
+  codecMapStage: state('bitstream'),
+  sizeInput: state(0),
+  sizeOutput: state(0),
+  sizeLabel: state(''),
 }
 
 const statusClass = derive(() => {
@@ -1968,140 +2000,272 @@ async function copyCommands() {
   }
 }
 
-function heroToolChips() {
-  const tools = [
-    ['blxl', 'blxl', 'combined CLI (info, decode, debug, djxl, cjxl, jxltran, cjxl_tiny)'],
-    ['djxl', 'djxl', 'drop-in decoder'],
-    ['cjxl', 'cjxl', 'drop-in encoder'],
-    ['jxltran', 'jxltran', 'drop-in transcoder / rewriter'],
-    ['cjxl_tiny', 'tiny', 'tiny VarDCT PFM encoder'],
-    ['jxl', 'lib', 'JPEG XL library'],
-    ['jxl_wasm', 'wasm', 'WebAssembly converter'],
-  ]
-  return div({ class: 'hero-tools', role: 'list', 'aria-label': 'implemented tools and libraries' },
-    span({ class: 'hero-tools-label' }, 'Blood implements:'),
-    ...tools.map(([name, cls, desc]) => span({
-      class: `hero-tool hero-blood tool-${cls}`,
-      role: 'listitem',
-      title: `Blood · ${desc}`,
-    }, name)),
+// ---------------------------------------------------------------------------
+// Hero codec animation (canvas 2D, interactive)
+// ---------------------------------------------------------------------------
+
+const CODEC_STAGES = [
+  { key: 'source', label: 'Source pixels', note: 'source pixels · RGBA input, decoded locally' },
+  { key: 'blocks', label: 'Transform blocks', note: 'transform blocks · VarDCT DCT 2–256 · modular MA tree' },
+  { key: 'bitstream', label: 'Entropy bitstream', note: 'entropy bitstream · hybrid uint · ANS · Huffman' },
+  { key: 'pixels', label: 'Rendered pixels', note: 'rendered pixels · XYB → RGB · CMS · Rec.2408' },
+]
+
+const codecView = { stage: 0, playing: false, frame: 0, reduced: false, width: 0, height: 0 }
+let codecCanvasEl = null
+let codecRaf = 0
+
+function codecPixelColor(i, j, t, smooth) {
+  const v = 0.5 + 0.5 * Math.sin(i * 0.72 + j * 0.53 + t * 2.1)
+  const w = 0.5 + 0.5 * Math.cos(i * 0.31 - j * 0.67 + t * 1.3)
+  const r = Math.round(smooth ? 170 + 55 * v : 190 + 50 * v)
+  const g = Math.round(smooth ? 36 + 80 * w : 28 + 70 * w)
+  const b = Math.round(smooth ? 48 + 95 * (1 - v) : 40 + 110 * (1 - v))
+  return `rgb(${r},${g},${b})`
+}
+
+function drawCodecCanvas(phase = 0.35) {
+  const canvas = codecCanvasEl
+  if (!canvas) return
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return
+  const dpr = Math.min(window.devicePixelRatio || 1, 2)
+  const rect = canvas.getBoundingClientRect()
+  const w = Math.max(320, Math.round(rect.width))
+  const h = Math.max(220, Math.round(rect.height))
+  if (codecView.width !== w || codecView.height !== h) {
+    codecView.width = w
+    codecView.height = h
+    canvas.width = Math.round(w * dpr)
+    canvas.height = Math.round(h * dpr)
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  ctx.clearRect(0, 0, w, h)
+  ctx.fillStyle = '#0a0a0a'
+  ctx.fillRect(0, 0, w, h)
+  ctx.strokeStyle = 'rgba(255,255,255,.045)'
+  ctx.lineWidth = 1
+  for (let x = 0; x < w; x += 32) {
+    ctx.beginPath(); ctx.moveTo(x + .5, 0); ctx.lineTo(x + .5, h); ctx.stroke()
+  }
+  for (let y = 0; y < h; y += 32) {
+    ctx.beginPath(); ctx.moveTo(0, y + .5); ctx.lineTo(w, y + .5); ctx.stroke()
+  }
+  const pad = 14
+  const gap = 12
+  const panelW = (w - pad * 2 - gap * (CODEC_STAGES.length - 1)) / CODEC_STAGES.length
+  const panelH = h - 30
+  const top = 12
+  const active = codecView.stage
+  for (let s = 0; s < CODEC_STAGES.length; s++) {
+    const x = pad + s * (panelW + gap)
+    const y = top
+    ctx.save()
+    ctx.beginPath()
+    ctx.roundRect ? ctx.roundRect(x, y, panelW, panelH, 8) : ctx.rect(x, y, panelW, panelH)
+    ctx.fillStyle = s === active ? 'rgba(220,31,58,.10)' : 'rgba(17,17,17,.92)'
+    ctx.fill()
+    ctx.lineWidth = s === active ? 2 : 1
+    ctx.strokeStyle = s === active ? '#dc1f3a' : '#252525'
+    ctx.stroke()
+    ctx.clip()
+    const px = x + 12
+    const py = y + 12
+    const pw = panelW - 24
+    const ph = panelH - 46
+    if (s === 0) {
+      const cols = 12, rows = 8
+      const cw = pw / cols, ch = ph / rows
+      for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
+        ctx.fillStyle = codecPixelColor(i, j, phase, false)
+        ctx.fillRect(px + i * cw + 1, py + j * ch + 1, Math.max(1, cw - 2), Math.max(1, ch - 2))
+      }
+    } else if (s === 1) {
+      const n = 6
+      const cw = pw / n, ch = ph / n
+      for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+        const amp = 0.5 + 0.5 * Math.sin(i * 1.1 + j * 0.8 + phase * 3)
+        ctx.fillStyle = `rgba(220,31,58,${0.12 + amp * 0.55})`
+        ctx.fillRect(px + i * cw + 2, py + j * ch + 2, cw - 4, ch - 4)
+        if ((i + j) % 4 === 0) {
+          ctx.fillStyle = 'rgba(245,242,236,.7)'
+          ctx.fillRect(px + i * cw + 5, py + j * ch + 5, Math.max(2, (cw - 10) * amp), 2)
+        }
+      }
+    } else if (s === 2) {
+      const cols = 10, rows = 9
+      const cw = pw / cols, ch = ph / rows
+      const shift = Math.floor(phase * 10)
+      for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
+        const bit = (Math.sin((i + shift) * 12.9898 + j * 78.233) * 43758.5453) % 1
+        const on = Math.abs(bit) > 0.5
+        ctx.fillStyle = on ? 'rgba(220,31,58,.85)' : 'rgba(168,163,155,.25)'
+        if (on) ctx.fillRect(px + i * cw + 2, py + j * ch + 2, Math.max(1, cw - 4), Math.max(2, ch - 4))
+        else ctx.fillRect(px + i * cw + cw / 2 - 1, py + j * ch + ch / 2 - 1, 2, 2)
+      }
+      ctx.fillStyle = 'rgba(245,242,236,.35)'
+      ctx.fillRect(px + ((shift % cols) * cw), py, 1, ph)
+    } else {
+      const cols = 12, rows = 8
+      const cw = pw / cols, ch = ph / rows
+      for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
+        ctx.fillStyle = codecPixelColor(i, j, phase, true)
+        ctx.fillRect(px + i * cw + 1, py + j * ch + 1, Math.max(1, cw - 2), Math.max(1, ch - 2))
+      }
+      const sx = px + ((0.5 + 0.5 * Math.sin(phase * 4)) * pw)
+      ctx.fillStyle = 'rgba(255,255,255,.35)'
+      ctx.fillRect(sx, py, 2, ph)
+    }
+    ctx.restore()
+    ctx.fillStyle = s === active ? '#ff7a85' : '#a8a39b'
+    ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace'
+    ctx.textBaseline = 'bottom'
+    ctx.fillText(['SRC', 'DCT', 'ANS', 'RGB'][s], x + 12, y + panelH - 8)
+    // data packet between stages
+    if (s < CODEC_STAGES.length - 1) {
+      const t = (phase + s * 0.25) % 1
+      const cx = x + panelW + gap * t
+      const cy = y + panelH / 2
+      ctx.beginPath()
+      ctx.arc(cx, cy, 3.5, 0, Math.PI * 2)
+      ctx.fillStyle = s === active ? '#dc1f3a' : 'rgba(220,31,58,.55)'
+      ctx.fill()
+      ctx.beginPath()
+      ctx.moveTo(x + panelW + 1, cy)
+      ctx.lineTo(x + panelW + gap - 1, cy)
+      ctx.strokeStyle = 'rgba(220,31,58,.35)'
+      ctx.lineWidth = 1
+      ctx.stroke()
+    }
+  }
+  canvas.dataset.frame = String(codecView.frame)
+  canvas.dataset.playing = codecView.playing ? 'true' : 'false'
+  canvas.dataset.stage = CODEC_STAGES[codecView.stage].key
+}
+
+function syncCodecUi() {
+  const stage = CODEC_STAGES[codecView.stage]
+  const label = document.getElementById('codec-label')
+  if (label) label.textContent = stage.note
+  const toggle = document.getElementById('codec-toggle')
+  if (toggle) toggle.textContent = codecView.playing ? 'Pause' : 'Play'
+  const canvas = codecCanvasEl
+  if (canvas) {
+    canvas.dataset.stage = stage.key
+    canvas.dataset.reduced = codecView.reduced ? 'true' : 'false'
+    canvas.dataset.playing = codecView.playing ? 'true' : 'false'
+  }
+  document.querySelectorAll('.codec-stage').forEach((el) => {
+    const on = el.dataset.stage === stage.key
+    el.classList.toggle('active', on)
+    el.setAttribute('aria-selected', on ? 'true' : 'false')
+  })
+}
+
+function codecLoop() {
+  if (!codecView.playing) return
+  codecView.frame += 1
+  if (codecView.frame % 90 === 0) {
+    codecView.stage = (codecView.stage + 1) % CODEC_STAGES.length
+    syncCodecUi()
+  }
+  drawCodecCanvas((codecView.frame % 180) / 60)
+  codecRaf = requestAnimationFrame(codecLoop)
+}
+
+function startCodecAnimation() {
+  if (codecView.playing) return
+  codecView.playing = true
+  syncCodecUi()
+  cancelAnimationFrame(codecRaf)
+  codecRaf = requestAnimationFrame(codecLoop)
+}
+
+function stopCodecAnimation() {
+  codecView.playing = false
+  cancelAnimationFrame(codecRaf)
+  syncCodecUi()
+}
+
+function toggleCodecAnimation() {
+  if (codecView.playing) stopCodecAnimation()
+  else startCodecAnimation()
+}
+
+function selectCodecStage(i) {
+  codecView.stage = ((i % CODEC_STAGES.length) + CODEC_STAGES.length) % CODEC_STAGES.length
+  syncCodecUi()
+  drawCodecCanvas((codecView.frame % 180) / 60)
+}
+
+function stepCodecAnimation() {
+  stopCodecAnimation()
+  codecView.frame += 30
+  selectCodecStage(codecView.stage + 1)
+}
+
+function resetCodecAnimation() {
+  stopCodecAnimation()
+  codecView.frame = 0
+  codecView.stage = 0
+  syncCodecUi()
+  drawCodecCanvas(0.35)
+}
+
+function initCodecVisual() {
+  codecCanvasEl = document.getElementById('codec-canvas')
+  if (!codecCanvasEl) return
+  codecView.reduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+  codecView.playing = false
+  codecView.frame = 0
+  codecView.stage = 0
+  codecCanvasEl.dataset.reduced = codecView.reduced ? 'true' : 'false'
+  drawCodecCanvas(0.35)
+  syncCodecUi()
+  if (!codecView.reduced) startCodecAnimation()
+  window.addEventListener('resize', () => drawCodecCanvas((codecView.frame % 180) / 60))
+}
+
+function heroCodec() {
+  return div({ class: 'hero-codec', id: 'hero-codec' },
+    div({ class: 'codec-head' },
+      span({ class: 'codec-title' }, 'JPEG XL codec pipeline'),
+      span({ class: 'codec-label', id: 'codec-label', 'aria-live': 'polite' }, CODEC_STAGES[0].note),
+    ),
+    div({ class: 'codec-frame' },
+      canvasEl(),
+    ),
+    div({ class: 'codec-controls' },
+      div({ class: 'codec-stages', role: 'tablist', 'aria-label': 'codec pipeline stages' },
+        ...CODEC_STAGES.map((st, i) => button({
+          type: 'button',
+          class: 'codec-stage',
+          role: 'tab',
+          'data-stage': st.key,
+          'aria-selected': i === 0 ? 'true' : 'false',
+          onclick: () => selectCodecStage(i),
+        }, st.label)),
+      ),
+      div({ class: 'codec-buttons' },
+        button({ type: 'button', id: 'codec-toggle', class: 'btn sm', onclick: toggleCodecAnimation }, 'Play'),
+        button({ type: 'button', id: 'codec-step', class: 'btn ghost sm', onclick: stepCodecAnimation }, 'Step'),
+        button({ type: 'button', id: 'codec-reset', class: 'btn ghost sm', onclick: resetCodecAnimation }, 'Reset'),
+      ),
+    ),
   )
 }
 
-function heroParityStrip() {
-  const entries = cliParityEntries()
-  return div({ class: 'hero-parity', id: 'hero-parity', role: 'list', 'aria-label': 'JPEG XL CLI feature parity' },
-    span({ class: 'hero-parity-label' }, 'CLI feature parity:'),
-    ...entries.map((e) => span({
-      class: `hero-parity-item tool-${e.key}`,
-      role: 'listitem',
-      'data-tool': e.key,
-      'data-parity': `${e.parity}/${e.total}`,
-      'data-fully-supported': `${e.supported}/${e.total}`,
-      title: e.detail || `${e.supported} supported + ${e.partial} partial of ${e.total} documented options`,
-    },
-      span({ class: 'hero-parity-tool' }, e.key),
-      span({ class: 'hero-parity-pct' }, `${e.parityPct}% parity`),
-      span({ class: 'hero-parity-detail' }, parityDetailLabel(e)),
-      e.detail ? span({ class: 'hero-parity-note-item' }, e.detail) : '',
-    )),
-    span({ class: 'hero-parity-note' }, 'parity = fully supported options / documented reference options · partial options are not counted · full details and statuses are in the option suites below'),
-  )
+function canvasEl() {
+  return createCanvas()
 }
 
-function heroWinsPlaceholder() {
-  if (ui.benchError.val) return span({ class: 'stat-value win-unavailable' }, 'benchmark data unavailable')
-  return span({ class: 'stat-value win-loading' }, '…')
-}
-
-function heroSpeedTile() {
-  return div({ class: 'stat win-stat' },
-    span({ class: 'stat-key' }, 'speed wins'),
-    () => {
-      if (!benchData()) return heroWinsPlaceholder()
-      const corpus = corpusWinnerCounts()
-      const featured = countToolWins(featuredRows(), ['1', 'max'], TOOL_KEYS, (t) => t ? t.mean_ms : Infinity)
-      const featuredTotal = featuredRows().length * 2
-      return div({ class: 'win-stat-body' },
-        span({ class: 'stat-value' }, ...joinSpans(toolCountSpans(corpus, TOOL_KEYS))),
-        span({ class: 'stat-note' },
-          ...joinSpans([
-            `corpus ${corpusRows().length}`,
-            `featured ${featuredTotal}`,
-            ...toolCountSpans(featured, TOOL_KEYS),
-          ]),
-        ),
-      )
-    },
-  )
-}
-
-function heroMemoryTile() {
-  return div({ class: 'stat win-stat' },
-    span({ class: 'stat-key' }, 'memory wins'),
-    () => {
-      if (!benchData()) return heroWinsPlaceholder()
-      const featured = countToolWins(featuredRows(), ['1', 'max'], TOOL_KEYS, (t) => t ? t.rss_mean_mib : null)
-      const encode = countToolWins(encodeRows(), ['1', 'max'], ['blxl', 'cjxl'], (t) => t ? t.rss_mean_mib : null)
-      const featuredTotal = featuredRows().length * 2
-      const encodeTotal = encodeRows().length * 2
-      const tiny = benchData().tiny
-      const transcode = benchData().transcode
-      const tinyLower = tiny && tiny.rows && tiny.rows.ours && tiny.rows.ref && tiny.rows.ours.rss_mean_mib < tiny.rows.ref.rss_mean_mib
-      const transLower = transcode && transcode.rows && transcode.rows.ours && transcode.rows.ref && transcode.rows.ours.rss_mean_mib < transcode.rows.ref.rss_mean_mib
-      return div({ class: 'win-stat-body' },
-        span({ class: 'stat-value' }, ...joinSpans(toolCountSpans(featured, TOOL_KEYS))),
-        span({ class: 'stat-note' },
-          ...joinSpans([
-            `featured RSS ${featuredTotal}`,
-            `encode ${encodeTotal}`,
-            ...toolCountSpans(encode, ['blxl', 'cjxl']),
-            tinyLower && transLower ? 'tiny/transcode: Blood lower' : '',
-          ].filter(Boolean)),
-        ),
-      )
-    },
-  )
-}
-
-function heroSizeTile() {
-  return div({ class: 'stat win-stat' },
-    span({ class: 'stat-key' }, 'binary size wins'),
-    () => {
-      if (!benchData()) return heroWinsPlaceholder()
-      const sizes = benchData().sizes || {}
-      const binaries = sizes.binaries || []
-      // Only real counterparts count: blxl is the combined CLI (no reference implements everything)
-      // and codec.wasm has no reference; accept null ratio or empty reference from the export.
-      const ours = binaries.filter((e) => e.kind === 'ours'
-        && e.name !== 'blxl' && e.name !== 'codec.wasm'
-        && e.ratio !== null && e.ratio !== undefined
-        && e.reference !== undefined && e.reference !== null && String(e.reference).length > 0)
-      const smaller = ours.filter((e) => e.ratio < 1).length
-      const totals = sizes.totals || {}
-      const ratio = totals.ratio
-      const oursBytes = totals.ours_bytes ?? 0
-      const refBytes = totals.reference_bytes ?? 0
-      return div({ class: 'win-stat-body' },
-        span({ class: 'stat-value' },
-          span({ class: smaller > 0 ? 'size-ratio-good' : 'size-ratio-bad' }, `${smaller} of ${ours.length} smaller`),
-        ),
-        span({ class: 'stat-note' },
-          `Blood ${totals.ours_count ?? 0}: ${fmtInt(oursBytes)} B / ${fmtKib(oursBytes)} KiB · `,
-          `references ${totals.reference_count ?? 0}: ${fmtInt(refBytes)} B / ${fmtKib(refBytes)} KiB = `,
-          span({ class: ratio > 1 ? 'size-ratio-bad' : 'size-ratio-good' }, ratio === null || ratio === undefined ? 'n/a' : `${fmt(ratio)}x`),
-        ),
-      )
-    },
-  )
-}
-
-function heroWinsRow() {
-  return div({ class: 'hero-stats hero-wins', id: 'hero-wins' },
-    heroSpeedTile(),
-    heroMemoryTile(),
-    heroSizeTile(),
-  )
+function createCanvas() {
+  const canvas = document.createElement('canvas')
+  canvas.id = 'codec-canvas'
+  canvas.className = 'codec-canvas'
+  canvas.setAttribute('role', 'img')
+  canvas.setAttribute('aria-label', 'animated JPEG XL codec pipeline: source pixels to transform blocks to entropy bitstream to rendered pixels')
+  return canvas
 }
 
 function hero() {
@@ -2123,38 +2287,21 @@ function hero() {
             span({ class: 'badge' }, 'encoder: modular + VarDCT'),
             span({ class: 'badge blood' }, 'Blood 0.0.23'),
           ),
-          p({ class: 'caveat' }, 'VarDCT lossy: libjxl-tiny-derived; alpha uses a modular extra channel (wasm converter still needs -d 0 for alpha).'),
-          heroToolChips(),
-          heroParityStrip(),
+          heroCodec(),
         ),
-        div({ class: 'hero-card' },
-          div({ class: 'hero-card-head' }, span('JPEG XL'), span('codec pipeline')),
-          div({ class: 'pipeline' },
-            div({ class: 'pipe-node' }, '.jxl', span('input')),
-            div({ class: 'pipe-arrow' }, '→'),
-            div({ class: 'pipe-node accent' }, 'codec.wasm', span('worker')),
-            div({ class: 'pipe-arrow' }, '→'),
-            div({ class: 'pipe-node' }, '.png · .jxl', span('output')),
+      ),
+      details({ class: 'hero-build' },
+        summary({ class: 'opt-group-summary' }, span('build and run'), span({ class: 'opt-count' }, '6 commands')),
+        div({ class: 'build-panel' },
+          div({ class: 'build-title' },
+            span({ class: 'code-title' }, 'build and run'),
+            button({ type: 'button', class: 'btn sm', onclick: copyCommands }, () => ui.copied.val ? 'Copied' : 'Copy Commands'),
           ),
-          div({ class: 'hero-card-foot' }, 'no upload · no server · no size limit'),
-        ),
-      ),
-      div({ class: 'hero-stats' },
-        statTile('decoded', '120 / 120'),
-        statTile('within 6.1e-5', '120 / 120'),
-        statTile('conformance decoded', '38 / 38'),
-        statTile('conformance match', '34 / 38'),
-      ),
-      heroWinsRow(),
-      div({ class: 'build-panel' },
-        div({ class: 'build-title' },
-          span({ class: 'code-title' }, 'build and run'),
-          button({ type: 'button', class: 'btn sm', onclick: copyCommands }, () => ui.copied.val ? 'Copied' : 'Copy Commands'),
-        ),
-        pre({ class: 'code' }, code(COMMANDS)),
-        div({ class: 'actions' },
-          linkButton('github.com/Kyza/blxl', URL_BLXL),
-          linkButton('specification', URL_ISO),
+          pre({ class: 'code' }, code(COMMANDS)),
+          div({ class: 'actions' },
+            linkButton('github.com/Kyza/blxl', URL_BLXL),
+            linkButton('specification', URL_ISO),
+          ),
         ),
       ),
     ),
@@ -2162,27 +2309,116 @@ function hero() {
 }
 
 // ---------------------------------------------------------------------------
-// Blocked on Blood
+// Blocked on Blood (compact strip; full text in closed details)
 // ---------------------------------------------------------------------------
 
+const BLOCKED_ITEMS = [
+  { key: 'brotli', label: 'jxltran --brob=compress' },
+  { key: 'target-arch', label: 'target_arch' },
+  { key: 'metadata', label: 'JPEG/GIF metadata' },
+]
+
+function selectBlocked(key, detailsEl) {
+  ui.blockedActive.val = key
+  if (detailsEl) detailsEl.open = true
+  document.querySelectorAll('.blocked-chip').forEach((el) => {
+    const on = el.dataset.blocked === key
+    el.classList.toggle('active', on)
+    el.setAttribute('aria-pressed', on ? 'true' : 'false')
+  })
+  document.querySelectorAll('.blocked-item').forEach((el) => {
+    el.classList.toggle('active', el.dataset.blocked === key)
+  })
+}
+
 function blockedBand() {
-  return band(
-    'blocked',
-    'BLOCKED ON BLOOD',
-    'what Blood 0.0.23 does not expose yet.',
-    '',
+  const detailsEl = details({ class: 'blocked-details', id: 'blocked-details' },
+    summary({ class: 'opt-group-summary' }, span('Blocked on Blood (0.0.23)'), span({ class: 'opt-count' }, '3 items')),
     div({ class: 'callout danger' },
-      span({ class: 'callout-title' }, 'Blocked on Blood (0.0.23)'),
       ul({ class: 'list' },
-        li('jxltran --brob=compress: Blood 0.0.23 pkg/brotli exposes only decompression and has no Brotli encoder. jxltran prints the reference-compatible error and exits non-zero. Open Blood issue: ',
+        li({ class: 'blocked-item active', 'data-blocked': 'brotli' },
+          'jxltran --brob=compress: Blood 0.0.23 pkg/brotli exposes only decompression and has no Brotli encoder. jxltran prints the reference-compatible error and exits non-zero. Open Blood issue: ',
           a({ href: URL_BLOOD_2490 }, URL_BLOOD_2490), ', open PR: ', a({ href: URL_BLOOD_3136 }, URL_BLOOD_3136), '.'),
-        li('Target-architecture conditional compilation: Blood 0.0.23 has no user-visible @cfg(target_arch) or target_arch query for pure-Blood code. @target_feature is restricted to the std/compiler realm and accepts only avx512_v4, avx512_vnni, avx512_vbmi2 and avx512_bitalg; std.cpu exposes only those four runtime probes (no has_avx2, no arch()). blxl is Blood plus one small native C helper (jxl/native/quant_bias.c) compiled per target and statically linked, with no unsafe; the pure-Blood reciprocal fallback in jxl/vardct/approx_rcp.blood remains ungated, and wasm FMA parity falls back to software fmaf. Open Blood issues: ',
+        li({ class: 'blocked-item', 'data-blocked': 'target-arch' },
+          'Target-architecture conditional compilation: Blood 0.0.23 has no user-visible @cfg(target_arch) or target_arch query for pure-Blood code. @target_feature is restricted to the std/compiler realm and accepts only avx512_v4, avx512_vnni, avx512_vbmi2 and avx512_bitalg; std.cpu exposes only those four runtime probes (no has_avx2, no arch()). blxl is Blood plus one small native C helper (jxl/native/quant_bias.c) compiled per target and statically linked, with no unsafe; the pure-Blood reciprocal fallback in jxl/vardct/approx_rcp.blood remains ungated, and wasm FMA parity falls back to software fmaf. Open Blood issues: ',
           a({ href: URL_BLOOD_270 }, URL_BLOOD_270), ', ', a({ href: URL_BLOOD_3049 }, URL_BLOOD_3049), '.'),
-        li('JPEG/GIF metadata passthrough: Blood 0.0.23 pkg/image decode returns pixels only, so JPEG/GIF ICC/Exif/XMP metadata passthrough is unavailable. PNG metadata is parsed directly by blxl/input.blood. Open Blood issue: ',
+        li({ class: 'blocked-item', 'data-blocked': 'metadata' },
+          'JPEG/GIF metadata passthrough: Blood 0.0.23 pkg/image decode returns pixels only, so JPEG/GIF ICC/Exif/XMP metadata passthrough is unavailable. PNG metadata is parsed directly by blxl/input.blood. Open Blood issue: ',
           a({ href: URL_BLOOD_6064 }, URL_BLOOD_6064), '.'),
       ),
     ),
     p({ class: 'caption' }, 'source: README.md · docs/CHECKLIST.md · docs/SITE_SPEC.md'),
+  )
+  return band(
+    'blocked',
+    'BLOCKED ON BLOOD',
+    'Blood 0.0.23 gaps.',
+    '',
+    div({ class: 'blocked-strip', role: 'group', 'aria-label': 'Blocked on Blood items' },
+      div({ class: 'blocked-strip-title' }, 'Blocked on Blood'),
+      ...BLOCKED_ITEMS.map((item, i) => button({
+        type: 'button',
+        class: i === 0 ? 'blocked-chip active' : 'blocked-chip',
+        'data-blocked': item.key,
+        'aria-pressed': i === 0 ? 'true' : 'false',
+        onclick: () => selectBlocked(item.key, detailsEl),
+      }, item.label)),
+    ),
+    detailsEl,
+  )
+}
+
+// ---------------------------------------------------------------------------
+// CLI parity gauges
+// ---------------------------------------------------------------------------
+
+function parityGauge(e) {
+  const r = 30
+  const circ = 2 * Math.PI * r
+  const dash = circ * (e.parityPct / 100)
+  return div({ class: `parity-card tool-${e.key}` },
+    button({
+      type: 'button',
+      class: () => `parity-gauge ${ui.parityActive.val === e.key ? 'active' : ''}`,
+      'data-tool': e.key,
+      'data-parity': `${e.parity}/${e.total}`,
+      'data-fully-supported': `${e.supported}/${e.total}`,
+      'data-parity-pct': String(e.parityPct),
+      'aria-label': `${e.key} ${e.parityPct}% parity, ${e.supported} of ${e.total} options fully supported`,
+      'aria-pressed': () => ui.parityActive.val === e.key ? 'true' : 'false',
+      onclick: () => { ui.parityActive.val = e.key },
+    },
+      svg.svg({ class: 'gauge-ring', viewBox: '0 0 80 80', 'aria-hidden': 'true' },
+        svg.circle({ class: 'gauge-ring-bg', cx: 40, cy: 40, r, fill: 'none' }),
+        svg.circle({
+          class: 'gauge-ring-fg', cx: 40, cy: 40, r, fill: 'none',
+          'stroke-dasharray': `${dash.toFixed(1)} ${(circ - dash).toFixed(1)}`,
+          transform: 'rotate(-90 40 40)',
+        }),
+      ),
+      span({ class: 'gauge-pct' }, `${e.parityPct}%`),
+      span({ class: 'gauge-tool' }, e.key),
+      span({ class: 'gauge-count' }, parityDetailLabel(e)),
+    ),
+    span({ class: 'gauge-note' }, e.note),
+  )
+}
+
+function parityBand() {
+  const entries = cliParityEntries()
+  return band(
+    'parity',
+    'CLI PARITY',
+    'fully supported / documented options.',
+    '',
+    div({ class: 'parity-grid', id: 'parity-gauges', role: 'list', 'aria-label': 'JPEG XL CLI feature parity' },
+      ...entries.map((e) => div({ class: 'parity-cell', role: 'listitem' }, parityGauge(e))),
+    ),
+    div({ class: 'parity-live', id: 'parity-live', 'aria-live': 'polite' }, () => {
+      const e = entries.find((x) => x.key === ui.parityActive.val) || entries[0]
+      return `${e.key}: ${e.supported}/${e.total} supported · ${e.partial} partial · ${e.ignored} ignored · ${e.note}`
+    }),
+    p({ class: 'caption' }, 'blxl is the combined CLI of djxl, cjxl, jxltran and cjxl_tiny: no separate row. Full statuses in the option suites below.'),
   )
 }
 
@@ -2454,12 +2690,28 @@ function converterFlags() {
   )
 }
 
+function sizeMeterWidth() {
+  const input = ui.sizeInput.val
+  const output = ui.sizeOutput.val
+  if (!input || !output) return 0
+  return Math.max(4, Math.min(100, Math.round((output / input) * 100)))
+}
+
+function updateSizeMeter(inputBytes, outputBytes) {
+  ui.sizeInput.val = inputBytes
+  ui.sizeOutput.val = outputBytes
+  const ratio = inputBytes > 0 ? (outputBytes / inputBytes) : 0
+  ui.sizeLabel.val = inputBytes > 0
+    ? `${formatBytes(inputBytes)} → ${formatBytes(outputBytes)} · ${ratio.toFixed(2)}x`
+    : ''
+}
+
 function converterBand() {
   return band(
     'converter',
     'CONVERTER',
-    'local wasm · worker · nothing uploaded.',
-    'drop a file, choose one, or try a sample.',
+    'local wasm · nothing uploaded.',
+    '',
     converterFlags(),
     div({
       id: 'dropzone',
@@ -2475,6 +2727,12 @@ function converterBand() {
     div({ class: 'samples' },
       span({ class: 'mini-label' }, 'samples:'),
       div({ class: 'sample-row' }, ...SAMPLES.map(sampleButton)),
+    ),
+    div({ class: 'size-meter', id: 'size-meter', 'aria-live': 'polite' },
+      span({ class: 'size-meter-label' }, () => ui.sizeLabel.val || 'size meter · drop a file or try a sample'),
+      div({ class: 'size-meter-track' },
+        div({ class: 'size-meter-fill', style: () => `width: ${sizeMeterWidth()}%` }),
+      ),
     ),
     div({ id: 'status', class: statusClass, role: 'status', 'aria-live': 'polite' },
       span({ class: 'dot' }),
@@ -2496,16 +2754,19 @@ function converterBand() {
           }, `Download ${ui.downloadName.val}`),
         )
       : '',
-    codePanel('worker boundary (jxl_wasm ABI)', [
-      '// site/site.js (main thread)',
-      'worker.postMessage({ id, op, fileName, bytes, args }, [bytes])',
-      '// site/codec-worker.js (worker)',
-      'const t0 = performance.now()',
-      `const rc = codec.${ABI_DECODE_ARGS}(inPtr, inLen, argPtr, argLen, outPtr, outLen) >>> 0`,
-      'const t1 = performance.now()',
-      `// wasm exports: ${ABI_DECODE_ARGS} / ${ABI_ENCODE_ARGS} (legacy ${ABI_DECODE} / ${ABI_ENCODE} unchanged)`,
-      '// time = worker codec call only',
-    ]),
+    details({ class: 'reference-details', id: 'wasm-abi' },
+      summary({ class: 'opt-group-summary' }, span('worker boundary (jxl_wasm ABI)'), span({ class: 'opt-count' }, 'code')),
+      codePanel('worker boundary (jxl_wasm ABI)', [
+        '// site/site.js (main thread)',
+        'worker.postMessage({ id, op, fileName, bytes, args }, [bytes])',
+        '// site/codec-worker.js (worker)',
+        'const t0 = performance.now()',
+        `const rc = codec.${ABI_DECODE_ARGS}(inPtr, inLen, argPtr, argLen, outPtr, outLen) >>> 0`,
+        'const t1 = performance.now()',
+        `// wasm exports: ${ABI_DECODE_ARGS} / ${ABI_ENCODE_ARGS} (legacy ${ABI_DECODE} / ${ABI_ENCODE} unchanged)`,
+        '// time = worker codec call only',
+      ]),
+    ),
   )
 }
 
@@ -2513,54 +2774,95 @@ function converterBand() {
 // Results
 // ---------------------------------------------------------------------------
 
+const RESULT_METRICS = [
+  { key: 'decoded', label: 'corpus decoded', value: 120, total: 120, note: '120/120 corpus files decoded.' },
+  { key: 'within', label: 'within 6.1e-5', value: 120, total: 120, note: '120/120 corpus files within 6.1e-5 (max 5.9773e-05).' },
+  { key: 'conformance', label: 'conformance decoded', value: 38, total: 38, note: '38/38 conformance cases decoded.' },
+  { key: 'match', label: 'conformance match', value: 34, total: 38, note: '34/38 conformance cases match the reference.' },
+]
+
+function resultRing(metric, i) {
+  const r = 34
+  const circ = 2 * Math.PI * r
+  const pct = metric.total > 0 ? metric.value / metric.total : 0
+  const dash = circ * pct
+  return button({
+    type: 'button',
+    class: () => `score-ring ${ui.resultActive.val === i ? 'active' : ''}`,
+    'data-metric': metric.key,
+    'data-value': `${metric.value}/${metric.total}`,
+    'aria-pressed': () => ui.resultActive.val === i ? 'true' : 'false',
+    'aria-label': `${metric.label} ${metric.value} of ${metric.total}`,
+    onclick: () => { ui.resultActive.val = i },
+  },
+    svg.svg({ class: 'score-svg', viewBox: '0 0 84 84', 'aria-hidden': 'true' },
+      svg.circle({ class: 'score-bg', cx: 42, cy: 42, r, fill: 'none' }),
+      svg.circle({
+        class: 'score-fg', cx: 42, cy: 42, r, fill: 'none',
+        'stroke-dasharray': `${dash.toFixed(1)} ${(circ - dash).toFixed(1)}`,
+        transform: 'rotate(-90 42 42)',
+      }),
+    ),
+    span({ class: 'score-value' }, `${metric.value}/${metric.total}`),
+    span({ class: 'score-label' }, metric.label),
+  )
+}
+
 function resultsBand() {
   return band(
     'results',
     'RESULTS',
     '120-file corpus vs libjxl v0.13.0 djxl.',
     '',
+    div({ class: 'score-grid', id: 'result-rings', role: 'list', 'aria-label': 'corpus results' },
+      ...RESULT_METRICS.map((m, i) => div({ class: 'score-cell', role: 'listitem' }, resultRing(m, i))),
+    ),
+    div({ class: 'result-live', id: 'result-live', 'aria-live': 'polite' }, () => {
+      const m = RESULT_METRICS[ui.resultActive.val] || RESULT_METRICS[0]
+      return m.note
+    }),
     div({ class: 'stat-grid' },
-      statTile('corpus decode', '120 / 120'),
-      statTile('within 6.1e-5', '120 / 120'),
       statTile('shape mismatches', '0'),
-      statTile('conformance decode', '38 / 38'),
-      statTile('conformance match', '34 / 38'),
+      statTile('tolerance', PARITY_THRESHOLD_LABEL),
     ),
-    div({ class: 'table-scroll' },
-      table({ class: 'data-table' },
-        thead(tr(
-          th('file'),
-          th({ class: 'num' }, 'max abs error vs djxl'),
-          th({ class: 'num' }, 'samples over 6.1e-5'),
-        )),
-        tbody(...CORPUS_DIFFS.map((row) => tr(
-          td({ 'data-label': 'file' }, row.file),
-          td({ class: 'num', 'data-label': 'max abs error vs djxl' }, row.error),
-          td({ class: 'num', 'data-label': 'samples over 6.1e-5' }, row.samples),
-        ))),
+    details({ class: 'reference-details', id: 'result-details' },
+      summary({ class: 'opt-group-summary' }, span('per-file max error · gates · ABI'), span({ class: 'opt-count' }, '7 files')),
+      div({ class: 'table-scroll' },
+        table({ class: 'data-table' },
+          thead(tr(
+            th('file'),
+            th({ class: 'num' }, 'max abs error vs djxl'),
+            th({ class: 'num' }, 'samples over 6.1e-5'),
+          )),
+          tbody(...CORPUS_DIFFS.map((row) => tr(
+            td({ 'data-label': 'file' }, row.file),
+            td({ class: 'num', 'data-label': 'max abs error vs djxl' }, row.error),
+            td({ class: 'num', 'data-label': 'samples over 6.1e-5' }, row.samples),
+          ))),
+        ),
       ),
+      p({ class: 'muted small' }, 'Rust jxl-rs jxl_cli also differs (candle 0.00128, tirr_photo 0.2718, bike 0.000248, multiple_layers_noise_spline 0.000366, animation_spline 0.000154).'),
+      p({ class: 'muted small' }, 'tolerance 6.1e-5 · 2026-12-25 · ./jxl_tools compare FILE.jxl'),
+      statusPanel('gates', [
+        'blood check && blood test',
+        'bandage',
+        'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench',
+      ], true),
+      statusPanel('recorded outcomes', GATES_OUTCOMES),
+      codePanel(`jxl_wasm/main.blood (${ABI_DECODE_ARGS})`, [
+        'let jf: jxl.File = try { jxl.parse_jxl_file(data)? } catch { e => {',
+        '    provide { std.Log.Null } { std.Log.error(jxl.Error.message(e)) }',
+        '    write_u32(mut out, 0, 1)',
+        '    return 0',
+        '} }',
+        'let img: jxl.DecodedImage = try { jxl.decode_codestream(jf.codestream.view_of())? } catch { e => {',
+        '    provide { std.Log.Null } { std.Log.error(jxl.Error.message(e)) }',
+        '    write_u32(mut out, 0, 1)',
+        '    return 0',
+        '} }',
+      ]),
+      p({ class: 'caption' }, 'source: docs/CHECKLIST.md · README.md · jxl_wasm/main.blood'),
     ),
-    p({ class: 'muted small' }, 'Rust jxl-rs jxl_cli also differs (candle 0.00128, tirr_photo 0.2718, bike 0.000248, multiple_layers_noise_spline 0.000366, animation_spline 0.000154).'),
-    p({ class: 'muted small' }, 'tolerance 6.1e-5 · 2026-12-25 · ./jxl_tools compare FILE.jxl'),
-    statusPanel('gates', [
-      'blood check && blood test',
-      'bandage',
-      'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench',
-    ], true),
-    statusPanel('recorded outcomes', GATES_OUTCOMES),
-    codePanel(`jxl_wasm/main.blood (${ABI_DECODE_ARGS})`, [
-      'let jf: jxl.File = try { jxl.parse_jxl_file(data)? } catch { e => {',
-      '    provide { std.Log.Null } { std.Log.error(jxl.Error.message(e)) }',
-      '    write_u32(mut out, 0, 1)',
-      '    return 0',
-      '} }',
-      'let img: jxl.DecodedImage = try { jxl.decode_codestream(jf.codestream.view_of())? } catch { e => {',
-      '    provide { std.Log.Null } { std.Log.error(jxl.Error.message(e)) }',
-      '    write_u32(mut out, 0, 1)',
-      '    return 0',
-      '} }',
-    ]),
-    p({ class: 'caption' }, 'source: docs/CHECKLIST.md · README.md · jxl_wasm/main.blood'),
   )
 }
 
@@ -2704,16 +3006,20 @@ function benchChart(mode) {
   const bar = (name, nameCls, cls, tool, text) => div({ class: 'bench-line' },
     span({ class: `name ${nameCls}` }, name),
     div({ class: 'bench-track' },
-      div({ class: `bench-bar ${cls}`, style: `--w: ${Math.max(((tool ? tool.mean_ms : 0) / maxMs) * 100, 1.5).toFixed(2)}%` }),
+      div({
+        class: `bench-bar ${cls}`,
+        style: `--w: ${Math.max(((tool ? tool.mean_ms : 0) / maxMs) * 100, 1.5).toFixed(2)}%`,
+        title: text,
+      }),
     ),
-    span({ class: 'bench-val' }, text),
+    span({ class: 'bench-val' }, text.split(' · ')[0]),
   )
-  return div({ class: 'bench-list speed-list' },
+  return div({ class: 'bench-list speed-list', 'data-threads': mode },
     ...rows.map((r) => {
       const m = r.modes[mode] || {}
       return div({ class: 'bench-item' },
-        div({ class: 'bench-file' }, r.name, span(`  ${r.width}×${r.height}`)),
-        ...DECODE_TOOLS.filter((t) => m[t.key]).map((t) => bar(t.label, t.cls, t.bar, m[t.key], toolCellText(m[t.key]))),
+        div({ class: 'bench-file' }, r.name.replace(/^.*\//, ''), span(`  ${r.width}×${r.height}`)),
+        ...DECODE_TOOLS.filter((t) => m[t.key]).map((t) => bar(t.key, t.cls, t.bar, m[t.key], toolCellText(m[t.key]))),
       )
     }),
   )
@@ -2731,19 +3037,387 @@ function benchMemoryChart(mode) {
   const bar = (name, nameCls, cls, tool, text) => div({ class: 'bench-line' },
     span({ class: `name ${nameCls}` }, name),
     div({ class: 'bench-track' },
-      div({ class: `bench-bar mem-bar ${cls}`, style: `--w: ${Math.max(((tool && tool.rss_mean_mib ? tool.rss_mean_mib : 0) / maxRss) * 100, 1.5).toFixed(2)}%` }),
+      div({
+        class: `bench-bar mem-bar ${cls}`,
+        style: `--w: ${Math.max(((tool && tool.rss_mean_mib ? tool.rss_mean_mib : 0) / maxRss) * 100, 1.5).toFixed(2)}%`,
+        title: text,
+      }),
     ),
-    span({ class: 'bench-val' }, text),
+    span({ class: 'bench-val' }, `${tool && tool.rss_mean_mib ? fmt(tool.rss_mean_mib) : NULL_CELL} MiB`),
   )
-  return div({ class: 'bench-list mem-list' },
+  return div({ class: 'bench-list mem-list', 'data-threads': mode },
     ...rows.map((r) => {
       const m = r.modes[mode] || {}
       return div({ class: 'bench-item mem-item' },
-        div({ class: 'bench-file' }, r.name, span(`  ${r.width}×${r.height}`)),
+        div({ class: 'bench-file' }, r.name.replace(/^.*\//, ''), span(`  ${r.width}×${r.height}`)),
         ...DECODE_TOOLS.filter((t) => m[t.key] && m[t.key].rss_mean_mib !== null && m[t.key].rss_mean_mib !== undefined)
-          .map((t) => bar(t.label, t.cls, t.bar, m[t.key], rssText(m[t.key]))),
+          .map((t) => bar(t.key, t.cls, t.bar, m[t.key], rssText(m[t.key]))),
       )
     }),
+  )
+}
+
+function encodeSizeChart(mode) {
+  const rows = encodeRows()
+  if (!rows.length) return benchUnavailable()
+  const maxBytes = Math.max(...rows.flatMap((r) => {
+    const m = (r.modes || {})[mode] || {}
+    return ENCODE_TOOLS.map((t) => m[t.key] && m[t.key].output_bytes ? m[t.key].output_bytes : 0)
+  }), 1)
+  return div({ class: 'bench-list encode-size-list', 'data-threads': mode },
+    ...rows.map((r) => {
+      const m = (r.modes || {})[mode] || {}
+      return div({ class: 'bench-item' },
+        div({ class: 'bench-file' }, r.name.replace(/^.*\//, ''), span(`  ${r.width}×${r.height}`)),
+        ...ENCODE_TOOLS.filter((t) => m[t.key]).map((t) => {
+          const bytes = m[t.key].output_bytes || 0
+          return div({ class: 'bench-line' },
+            span({ class: `name ${t.cls}` }, t.key),
+            div({ class: 'bench-track' },
+              div({
+                class: `bench-bar ${t.bar}`,
+                style: `--w: ${Math.max((bytes / maxBytes) * 100, 1.5).toFixed(2)}%`,
+                title: `${t.label}: ${bytes} B`,
+                'data-bytes': String(bytes),
+              }),
+            ),
+            span({ class: 'bench-val' }, `${fmtInt(bytes)} B`),
+          )
+        }),
+      )
+    }),
+  )
+}
+
+function binarySizeChart() {
+  const b = benchData()
+  if (!b || !b.sizes) return benchUnavailable()
+  const t = b.sizes.totals || {}
+  const ours = t.ours_bytes ?? 0
+  const ref = t.reference_bytes ?? 0
+  const ratio = t.ratio
+  const r = 42
+  const circ = 2 * Math.PI * r
+  const share = ours + ref > 0 ? ours / (ours + ref) : 0
+  const dash = circ * share
+  const refWidth = ours > 0 ? Math.max(2, Math.min(100, (ref / ours) * 100)) : 0
+  return div({ class: 'bin-chart', id: 'binary-size-chart' },
+    div({ class: 'bin-donut' },
+      svg.svg({ viewBox: '0 0 120 120', 'aria-hidden': 'true' },
+        svg.circle({ class: 'bin-donut-bg', cx: 60, cy: 60, r, fill: 'none' }),
+        svg.circle({
+          class: 'bin-donut-ref', cx: 60, cy: 60, r, fill: 'none',
+          'stroke-dasharray': `${(circ - dash).toFixed(1)} ${dash.toFixed(1)}`,
+          transform: 'rotate(-90 60 60)',
+        }),
+        svg.circle({
+          class: 'bin-donut-ours', cx: 60, cy: 60, r, fill: 'none',
+          'stroke-dasharray': `${dash.toFixed(1)} ${(circ - dash).toFixed(1)}`,
+          transform: 'rotate(-90 60 60)',
+        }),
+      ),
+      span({ class: 'bin-donut-ratio' }, ratio === null || ratio === undefined ? 'n/a' : `${fmt(ratio)}x`),
+    ),
+    div({ class: 'bin-bars' },
+      div({ class: 'bin-row' },
+        span({ class: 'bin-row-label' }, `Blood · ${t.ours_count ?? 0} binaries`),
+        span({ class: 'bin-row-val' }, `${fmtInt(ours)} B`),
+        div({ class: 'bin-track' }, div({ class: 'bin-bar bin-bar-ours', style: '--w: 100%' })),
+      ),
+      div({ class: 'bin-row' },
+        span({ class: 'bin-row-label' }, `References · ${t.reference_count ?? 0} binaries`),
+        span({ class: 'bin-row-val' }, `${fmtInt(ref)} B`),
+        div({ class: 'bin-track' }, div({ class: 'bin-bar bin-bar-ref', style: `--w: ${refWidth.toFixed(1)}%` })),
+      ),
+      p({ class: 'caption' }, 'Blood includes combined blxl + codec.wasm.'),
+    ),
+  )
+}
+
+const CORPUS_FILTERS = [
+  { key: 'all', label: 'All' },
+  { key: 'blxl', label: 'Blood' },
+  { key: 'jxl_cli', label: 'jxl_cli' },
+  { key: 'djxl', label: 'djxl' },
+]
+
+function corpusHeatmap() {
+  return () => {
+    if (!benchData()) {
+      return div({ class: 'bench-unavailable' }, ui.benchError.val ? 'benchmark data unavailable' : 'loading benchmarks…')
+    }
+    const rows = corpusRows()
+    if (!rows.length) return benchUnavailable()
+    const filter = ui.corpusFilter.val
+    const selected = ui.corpusSelected.val
+    return div({ class: 'heatmap', id: 'corpus-heatmap', role: 'grid', 'aria-label': `${rows.length}-file corpus decode winner heatmap` },
+      ...rows.map((r, i) => {
+        const times = DECODE_TOOLS.map((t) => {
+          const tool = r[t.key]
+          return `${t.key} ${tool && tool.mean_ms !== null && tool.mean_ms !== undefined ? `${fmt(tool.mean_ms)} ms` : NULL_CELL}`
+        }).join(' · ')
+        const dim = filter !== 'all' && r.winner !== filter
+        const sel = selected && selected.name === r.name && selected.suite === r.suite
+        return button({
+          type: 'button',
+          class: `heat-cell heat-${r.winner || 'none'}${dim ? ' dimmed' : ''}${sel ? ' selected' : ''}`,
+          role: 'gridcell',
+          'data-index': String(i),
+          'data-file': r.name,
+          'data-winner': r.winner || '',
+          title: `${r.name} · winner ${r.winner} · ${times}`,
+          'aria-label': `${r.name}, winner ${r.winner}, ${times}`,
+          onclick: () => { ui.corpusSelected.val = r },
+        })
+      }),
+    )
+  }
+}
+
+function corpusDetail() {
+  return () => {
+    const r = ui.corpusSelected.val
+    if (!r) {
+      return div({ class: 'corpus-detail', id: 'corpus-detail' },
+        span({ class: 'corpus-detail-hint' }, 'hover or click a cell for the winner and times'))
+    }
+    return div({ class: 'corpus-detail', id: 'corpus-detail', 'data-winner': r.winner || '' },
+      span({ class: 'corpus-detail-name' }, r.name),
+      span({ class: 'corpus-detail-winner' }, `winner ${r.winner}`),
+      ...DECODE_TOOLS.map((t) => {
+        const tool = r[t.key]
+        return span({ class: `corpus-detail-time ${t.cls}` },
+          `${t.key} ${tool && tool.mean_ms !== null && tool.mean_ms !== undefined ? `${fmt(tool.mean_ms)} ms` : NULL_CELL}`)
+      }),
+    )
+  }
+}
+
+function replayBenchmarks() {
+  ui.benchReplay.val = ui.benchReplay.val + 1
+  const panel = document.getElementById('bench-panel')
+  if (!panel) return
+  panel.dataset.replay = String(ui.benchReplay.val)
+  const reduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+  const bars = panel.querySelectorAll('.bench-bar')
+  bars.forEach((bar, i) => {
+    bar.style.width = '0%'
+  })
+  if (reduced) {
+    bars.forEach((bar) => { bar.style.width = 'var(--w)' })
+    return
+  }
+  requestAnimationFrame(() => {
+    bars.forEach((bar, i) => {
+      bar.style.transitionDelay = `${Math.min(i, 5) * 16}ms`
+      bar.style.width = 'var(--w)'
+    })
+  })
+}
+
+function benchCockpit() {
+  const tabs = [
+    { key: 'speed', label: 'Speed' },
+    { key: 'memory', label: 'Memory' },
+    { key: 'encode', label: 'Encode size' },
+    { key: 'binary', label: 'Binary size' },
+  ]
+  return div({ class: 'bench-cockpit', id: 'bench-cockpit' },
+    div({ class: 'bench-toolbar' },
+      div({ class: 'bench-tabs', role: 'tablist', 'aria-label': 'benchmark views' },
+        ...tabs.map((tab, i) => button({
+          type: 'button',
+          role: 'tab',
+          class: () => `bench-tab${ui.benchTab.val === i ? ' active' : ''}`,
+          'aria-selected': () => ui.benchTab.val === i ? 'true' : 'false',
+          'data-tab': tab.key,
+          onclick: () => { ui.benchTab.val = i },
+        }, tab.label)),
+      ),
+      div({ class: 'bench-mode', role: 'group', 'aria-label': 'thread count' },
+        button({
+          type: 'button',
+          class: () => `mode-btn${ui.benchMode.val === '1' ? ' active' : ''}`,
+          'data-mode': '1',
+          'aria-pressed': () => ui.benchMode.val === '1' ? 'true' : 'false',
+          onclick: () => { ui.benchMode.val = '1' },
+        }, '1 thread'),
+        button({
+          type: 'button',
+          class: () => `mode-btn${ui.benchMode.val === 'max' ? ' active' : ''}`,
+          'data-mode': 'max',
+          'aria-pressed': () => ui.benchMode.val === 'max' ? 'true' : 'false',
+          onclick: () => { ui.benchMode.val = 'max' },
+        }, 'max threads'),
+      ),
+      button({ type: 'button', id: 'bench-replay', class: 'btn sm', onclick: replayBenchmarks }, 'Replay race'),
+    ),
+    div({ class: 'bench-panel', id: 'bench-panel', role: 'tabpanel' }, () => {
+      if (!benchData()) {
+        return div({ class: 'bench-unavailable' }, ui.benchError.val ? 'benchmark data unavailable' : 'loading benchmarks…')
+      }
+      const tab = ui.benchTab.val
+      const mode = ui.benchMode.val
+      if (tab === 0) return div({ class: 'bench-bars', 'data-panel': 'speed' }, benchChart(mode))
+      if (tab === 1) return div({ class: 'bench-bars', 'data-panel': 'memory' }, benchMemoryChart(mode))
+      if (tab === 2) return div({ class: 'bench-bars', 'data-panel': 'encode' }, encodeSizeChart(mode))
+      return div({ class: 'bench-bars', 'data-panel': 'binary' }, binarySizeChart())
+    }),
+  )
+}
+
+function benchmarksBand() {
+  return band(
+    'benchmarks',
+    'BENCHMARKS',
+    'hyperfine · real corpus images.',
+    '',
+    () => {
+      if (!benchData()) return ''
+      return p({ class: 'muted small bench-headline' }, benchHeadline())
+    },
+    benchCockpit(),
+    div({ class: 'heatmap-block', id: 'corpus-heatmap-block' },
+      div({ class: 'heatmap-head' },
+        span({ class: 'mini-label' }, 'corpus winners'),
+        div({ class: 'heat-filters', role: 'group', 'aria-label': 'filter heatmap by winner' },
+          ...CORPUS_FILTERS.map((f) => button({
+            type: 'button',
+            class: () => `heat-filter${ui.corpusFilter.val === f.key ? ' active' : ''}`,
+            'data-filter': f.key,
+            'aria-pressed': () => ui.corpusFilter.val === f.key ? 'true' : 'false',
+            onclick: () => { ui.corpusFilter.val = f.key },
+          }, f.label)),
+        ),
+      ),
+      corpusHeatmap(),
+      corpusDetail(),
+      div({ class: 'heat-legend' },
+        span({ class: 'legend-item' }, span({ class: 'legend-swatch heat-swatch heat-blxl' }), 'Blood blxl'),
+        span({ class: 'legend-item' }, span({ class: 'legend-swatch heat-swatch heat-jxl_cli' }), 'Rust jxl_cli'),
+        span({ class: 'legend-item' }, span({ class: 'legend-swatch heat-swatch heat-djxl' }), 'C++ libjxl djxl'),
+      ),
+    ),
+    details({ class: 'bench-details', id: 'bench-data-source' },
+      summary({ class: 'opt-group-summary' }, span('data source · implementations · legend'), span({ class: 'opt-count' }, 'bench.json')),
+      () => benchData() ? p({ class: 'caption' }, benchCaption()) : benchUnavailable(),
+      () => {
+        const host = benchHost()
+        return host ? p({ class: 'caption' }, host) : ''
+      },
+      implLegend(),
+      div({ class: 'bench-legend' },
+        span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-blxl' }), IMPL.blood),
+        span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-djxl' }), IMPL.libjxlDjxl),
+        span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-jxlrs' }), IMPL.jxlrsCli),
+        span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-cjxl' }), IMPL.libjxlCjxl),
+        span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-ref' }), IMPL.tinyCjxl),
+        span({ class: 'legend-item' }, 'shorter = faster · ▲ = fastest · ▼ = lowest RSS'),
+      ),
+    ),
+    () => {
+      if (!benchData()) return ''
+      return details({ class: 'bench-details', id: 'featured-benchmarks' },
+        summary({ class: 'opt-group-summary' }, span(`featured decode · speed + memory · ${featuredRows().length} real corpus images`), span({ class: 'opt-count' }, 'threads 1 + max')),
+        div({ class: 'bench-table-block' },
+          p({ class: 'mini-label' }, 'speed chart · threads: 1 (matched) · shorter = faster'),
+          benchChart('1'),
+          p({ class: 'mini-label' }, 'speed chart · threads: max (machine default) · shorter = faster'),
+          benchChart('max'),
+          p({ class: 'mini-label' }, 'speed table · threads: 1 (matched)'),
+          benchTable('1'),
+          p({ class: 'mini-label' }, 'speed table · threads: max (machine default)'),
+          benchTable('max'),
+          p({ class: 'mini-label' }, 'peak memory (RSS, MiB) · threads: 1 (matched) · shorter = less memory'),
+          benchMemoryChart('1'),
+          p({ class: 'mini-label' }, 'peak memory (RSS, MiB) · threads: max (machine default) · shorter = less memory'),
+          benchMemoryChart('max'),
+          p({ class: 'mini-label' }, 'memory table (RSS, MiB) · threads: 1 (matched)'),
+          benchMemoryTable('1'),
+          p({ class: 'mini-label' }, 'memory table (RSS, MiB) · threads: max (machine default)'),
+          benchMemoryTable('max'),
+        ),
+      )
+    },
+    () => {
+      if (!benchData()) return ''
+      const rows = corpusRows()
+      const means = DECODE_TOOLS.map((t) => {
+        let total = 0, count = 0
+        for (const r of rows) {
+          if (r[t.key] && r[t.key].mean_ms !== null && r[t.key].mean_ms !== undefined) {
+            total += r[t.key].mean_ms
+            count += 1
+          }
+        }
+        return `${t.label} ${count ? fmt(total / count) : NULL_CELL}`
+      })
+      return details({ class: 'bench-details', id: 'corpus-benchmarks' },
+        summary({ class: 'opt-group-summary' },
+          span(`full corpus decode · ${rows.length} .jxl files`),
+          span({ class: 'opt-count' }, `mean ms ${means.join(' · ')}`),
+        ),
+        div({ class: 'bench-table-block' },
+          p({ class: 'mini-label' }, 'corpus decode speed (mean ms / MP/s) · threads 1'),
+          corpusTable(),
+        ),
+      )
+    },
+    () => {
+      if (!benchData()) return ''
+      return details({ class: 'bench-details', id: 'encode-benchmarks' },
+        summary({ class: 'opt-group-summary' }, span(`encode · ${encodeRows().length} real PNG images`), span({ class: 'opt-count' }, 'Blood blxl vs C++ libjxl cjxl')),
+        div({ class: 'bench-table-block' },
+          p({ class: 'mini-label' }, 'encode speed table · threads: 1 (matched)'),
+          encodeTable('1'),
+          p({ class: 'mini-label' }, 'encode speed table · threads: max (machine default)'),
+          encodeTable('max'),
+          p({ class: 'mini-label' }, 'encode memory table (RSS, MiB) · threads: 1 (matched)'),
+          encodeMemoryTable('1'),
+          p({ class: 'mini-label' }, 'encode memory table (RSS, MiB) · threads: max (machine default)'),
+          encodeMemoryTable('max'),
+          p({ class: 'mini-label' }, 'encode output size · threads: 1 (matched)'),
+          encodeSizeTable('1'),
+          p({ class: 'mini-label' }, 'encode output size · threads: max (machine default)'),
+          encodeSizeTable('max'),
+        ),
+      )
+    },
+    () => {
+      const b = benchData()
+      if (!b) return ''
+      const confCount = b.conformance && b.conformance.cases ? b.conformance.cases.length : 0
+      return details({ class: 'bench-details', id: 'tiny-transcode-conformance' },
+        summary({ class: 'opt-group-summary' }, span('Blood cjxl_tiny vs C++ libjxl-tiny · Blood jxltran vs C++ libjxl jxltran · conformance'), span({ class: 'opt-count' }, String(confCount))),
+        div({ class: 'bench-table-block' },
+          p({ class: 'mini-label' }, 'cjxl_tiny · speed'),
+          pairSpeedTable('tiny', b.tiny),
+          p({ class: 'mini-label' }, 'cjxl_tiny · memory (RSS, MiB)'),
+          pairMemoryTable('tiny', b.tiny),
+          p({ class: 'mini-label' }, 'cjxl_tiny · output size'),
+          pairSizeTable('tiny', b.tiny),
+          p({ class: 'mini-label' }, 'jxltran · speed'),
+          pairSpeedTable('transcode', b.transcode),
+          p({ class: 'mini-label' }, 'jxltran · memory (RSS, MiB)'),
+          pairMemoryTable('transcode', b.transcode),
+          p({ class: 'mini-label' }, 'jxltran · output size'),
+          pairSizeTable('transcode', b.transcode),
+          p({ class: 'mini-label' }, 'conformance'),
+          conformanceTable(),
+        ),
+      )
+    },
+    () => {
+      if (!benchData()) return ''
+      return details({ class: 'bench-details', id: 'binary-sizes-details' },
+        summary({ class: 'opt-group-summary' }, span('binary size matrix'), span({ class: 'opt-count' }, 'all binaries')),
+        benchSizesBlock(),
+      )
+    },
+    () => codePanel('bench suite', benchCommands()),
+    () => statusPanel('bench modes', modesLines()),
+    () => codePanel('binary sizes', sizesLines()),
+    corpusBrowser(),
   )
 }
 
@@ -3250,133 +3924,6 @@ function implLegend() {
   )
 }
 
-function benchmarksBand() {
-  return band(
-    'benchmarks',
-    'BENCHMARKS',
-    'hyperfine · real corpus images.',
-    '',
-    () => benchData() ? p({ class: 'caption' }, benchCaption()) : benchUnavailable(),
-    () => {
-      const host = benchHost()
-      return host ? p({ class: 'caption' }, host) : ''
-    },
-    implLegend(),
-    div({ class: 'bench-legend' },
-      span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-blxl' }), IMPL.blood),
-      span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-djxl' }), IMPL.libjxlDjxl),
-      span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-jxlrs' }), IMPL.jxlrsCli),
-      span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-cjxl' }), IMPL.libjxlCjxl),
-      span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-ref' }), IMPL.tinyCjxl),
-      span({ class: 'legend-item' }, 'shorter = faster · ▲ = fastest · ▼ = lowest RSS'),
-    ),
-    () => {
-      if (!benchData()) return ''
-      return p({ class: 'muted small' }, benchHeadline())
-    },
-    () => {
-      if (!benchData()) return ''
-      return benchSizesBlock()
-    },
-    () => {
-      if (!benchData()) return ''
-      return details({ class: 'bench-details', id: 'featured-benchmarks' },
-        summary({ class: 'opt-group-summary' }, span(`featured decode · speed + memory · ${featuredRows().length} real corpus images`), span({ class: 'opt-count' }, 'threads 1 + max')),
-        div({ class: 'bench-table-block' },
-          p({ class: 'mini-label' }, 'speed chart · threads: 1 (matched) · shorter = faster'),
-          benchChart('1'),
-          p({ class: 'mini-label' }, 'speed chart · threads: max (machine default) · shorter = faster'),
-          benchChart('max'),
-          p({ class: 'mini-label' }, 'speed table · threads: 1 (matched)'),
-          benchTable('1'),
-          p({ class: 'mini-label' }, 'speed table · threads: max (machine default)'),
-          benchTable('max'),
-          p({ class: 'mini-label' }, 'peak memory (RSS, MiB) · threads: 1 (matched) · shorter = less memory'),
-          benchMemoryChart('1'),
-          p({ class: 'mini-label' }, 'peak memory (RSS, MiB) · threads: max (machine default) · shorter = less memory'),
-          benchMemoryChart('max'),
-          p({ class: 'mini-label' }, 'memory table (RSS, MiB) · threads: 1 (matched)'),
-          benchMemoryTable('1'),
-          p({ class: 'mini-label' }, 'memory table (RSS, MiB) · threads: max (machine default)'),
-          benchMemoryTable('max'),
-        ),
-      )
-    },
-    () => {
-      if (!benchData()) return ''
-      const rows = corpusRows()
-      const means = DECODE_TOOLS.map((t) => {
-        let total = 0, count = 0
-        for (const r of rows) {
-          if (r[t.key] && r[t.key].mean_ms !== null && r[t.key].mean_ms !== undefined) {
-            total += r[t.key].mean_ms
-            count += 1
-          }
-        }
-        return `${t.label} ${count ? fmt(total / count) : NULL_CELL}`
-      })
-      return details({ class: 'bench-details', id: 'corpus-benchmarks' },
-        summary({ class: 'opt-group-summary' },
-          span(`full corpus decode · ${rows.length} .jxl files`),
-          span({ class: 'opt-count' }, `mean ms ${means.join(' · ')}`),
-        ),
-        div({ class: 'bench-table-block' },
-          p({ class: 'mini-label' }, 'corpus decode speed (mean ms / MP/s) · threads 1'),
-          corpusTable(),
-        ),
-      )
-    },
-    () => {
-      if (!benchData()) return ''
-      return details({ class: 'bench-details', id: 'encode-benchmarks' },
-        summary({ class: 'opt-group-summary' }, span(`encode · ${encodeRows().length} real PNG images`), span({ class: 'opt-count' }, 'Blood blxl vs C++ libjxl cjxl')),
-        div({ class: 'bench-table-block' },
-          p({ class: 'mini-label' }, 'encode speed table · threads: 1 (matched)'),
-          encodeTable('1'),
-          p({ class: 'mini-label' }, 'encode speed table · threads: max (machine default)'),
-          encodeTable('max'),
-          p({ class: 'mini-label' }, 'encode memory table (RSS, MiB) · threads: 1 (matched)'),
-          encodeMemoryTable('1'),
-          p({ class: 'mini-label' }, 'encode memory table (RSS, MiB) · threads: max (machine default)'),
-          encodeMemoryTable('max'),
-          p({ class: 'mini-label' }, 'encode output size · threads: 1 (matched)'),
-          encodeSizeTable('1'),
-          p({ class: 'mini-label' }, 'encode output size · threads: max (machine default)'),
-          encodeSizeTable('max'),
-        ),
-      )
-    },
-    () => {
-      const b = benchData()
-      if (!b) return ''
-      const confCount = b.conformance && b.conformance.cases ? b.conformance.cases.length : 0
-      return details({ class: 'bench-details', id: 'tiny-transcode-conformance' },
-        summary({ class: 'opt-group-summary' }, span('Blood cjxl_tiny vs C++ libjxl-tiny · Blood jxltran vs C++ libjxl jxltran · conformance'), span({ class: 'opt-count' }, String(confCount))),
-        div({ class: 'bench-table-block' },
-          p({ class: 'mini-label' }, 'cjxl_tiny · speed'),
-          pairSpeedTable('tiny', b.tiny),
-          p({ class: 'mini-label' }, 'cjxl_tiny · memory (RSS, MiB)'),
-          pairMemoryTable('tiny', b.tiny),
-          p({ class: 'mini-label' }, 'cjxl_tiny · output size'),
-          pairSizeTable('tiny', b.tiny),
-          p({ class: 'mini-label' }, 'jxltran · speed'),
-          pairSpeedTable('transcode', b.transcode),
-          p({ class: 'mini-label' }, 'jxltran · memory (RSS, MiB)'),
-          pairMemoryTable('transcode', b.transcode),
-          p({ class: 'mini-label' }, 'jxltran · output size'),
-          pairSizeTable('transcode', b.transcode),
-          p({ class: 'mini-label' }, 'conformance'),
-          conformanceTable(),
-        ),
-      )
-    },
-    () => codePanel('bench suite', benchCommands()),
-    () => statusPanel('bench modes', modesLines()),
-    () => codePanel('binary sizes', sizesLines()),
-    corpusBrowser(),
-  )
-}
-
 // ---------------------------------------------------------------------------
 // Decoder
 // ---------------------------------------------------------------------------
@@ -3390,12 +3937,69 @@ const ABI_LINES = [
   `wasm exports: ${ABI_DECODE_ARGS}, ${ABI_ENCODE_ARGS} (legacy ${ABI_DECODE}, ${ABI_ENCODE} unchanged)`,
 ]
 
-function decoderBand() {
-  return band(
-    'decoder',
-    'DECODER',
-    'Blood · blxl decoder (jxl_wasm) · ISO/IEC 18181 · modular + VarDCT.',
-    '',
+const CODEC_MAP_STAGES = {
+  decode: [
+    { key: 'bitstream', label: 'Bitstream', note: 'parse JXL container + codestream' },
+    { key: 'entropy', label: 'Entropy', note: 'hybrid uint · ANS · Huffman · context maps' },
+    { key: 'transforms', label: 'Transforms', note: 'VarDCT DCT 2–256 · modular MA tree · RCT' },
+    { key: 'render', label: 'Render', note: 'gaborish · EPF · upsampling · XYB → RGB' },
+    { key: 'pixels', label: 'Pixels', note: 'RGBA / gray / alpha · PNG or PPM' },
+  ],
+  encode: [
+    { key: 'pixels', label: 'Pixels', note: 'PNG · PNM · PAM · PFM · PGX · JPEG · GIF · JXL' },
+    { key: 'transforms', label: 'Transforms', note: 'modular lossless or VarDCT lossy (-d > 0)' },
+    { key: 'entropy', label: 'Entropy', note: 'ANS · MA-tree contexts · 14 predictors · squeeze' },
+    { key: 'bitstream', label: 'Bitstream', note: 'ISOBMFF container · codestream box' },
+  ],
+}
+
+function codecMap() {
+  const stages = () => CODEC_MAP_STAGES[ui.codecDirection.val] || CODEC_MAP_STAGES.decode
+  const active = () => {
+    const list = stages()
+    return list.find((s) => s.key === ui.codecMapStage.val) || list[0]
+  }
+  const stageList = (direction) => CODEC_MAP_STAGES[direction].map((st, i) => span({ class: 'codec-map-item' },
+    i > 0 ? span({ class: 'codec-map-arrow', 'aria-hidden': 'true' }, '→') : '',
+    button({
+      type: 'button',
+      class: () => `codec-map-stage${ui.codecDirection.val === direction && ui.codecMapStage.val === st.key ? ' active' : ''}`,
+      'data-stage': st.key,
+      'data-direction': direction,
+      'aria-selected': () => ui.codecDirection.val === direction && ui.codecMapStage.val === st.key ? 'true' : 'false',
+      onclick: () => { ui.codecMapStage.val = st.key },
+    }, st.label),
+  ))
+  return div({ class: 'codec-map', id: 'codec-map' },
+    div({ class: 'codec-map-bar' },
+      div({ class: 'codec-direction', role: 'tablist', 'aria-label': 'codec direction' },
+        button({
+          type: 'button', role: 'tab', class: () => `mode-btn${ui.codecDirection.val === 'decode' ? ' active' : ''}`,
+          'aria-selected': () => ui.codecDirection.val === 'decode' ? 'true' : 'false',
+          onclick: () => { ui.codecDirection.val = 'decode'; ui.codecMapStage.val = 'bitstream' },
+        }, 'Decode'),
+        button({
+          type: 'button', role: 'tab', class: () => `mode-btn${ui.codecDirection.val === 'encode' ? ' active' : ''}`,
+          'aria-selected': () => ui.codecDirection.val === 'encode' ? 'true' : 'false',
+          onclick: () => { ui.codecDirection.val = 'encode'; ui.codecMapStage.val = 'pixels' },
+        }, 'Encode'),
+      ),
+      span({ class: 'codec-map-label', id: 'codec-map-label', 'aria-live': 'polite' }, () => `${active().key}: ${active().note}`),
+    ),
+    div({
+      class: () => `codec-map-track${ui.codecDirection.val === 'decode' ? ' active' : ''}`,
+      role: 'tablist', 'aria-label': 'decode stages',
+    }, ...stageList('decode')),
+    div({
+      class: () => `codec-map-track${ui.codecDirection.val === 'encode' ? ' active' : ''}`,
+      role: 'tablist', 'aria-label': 'encode stages',
+    }, ...stageList('encode')),
+  )
+}
+
+function decoderDetails() {
+  return details({ class: 'reference-details', id: 'decoder-reference' },
+    summary({ class: 'opt-group-summary' }, span('Decoder reference'), span({ class: 'opt-count' }, 'features · ABI · djxl options')),
     div({ class: 'feature-grid' },
       ...DECODER_FEATURES.map(([name, text]) => div({ class: 'feature-card' },
         div({ class: 'feature-name' }, name),
@@ -3417,21 +4021,15 @@ function decoderBand() {
   )
 }
 
-// ---------------------------------------------------------------------------
-// Encoder
-// ---------------------------------------------------------------------------
-
-function encoderBand() {
-  return band(
-    'encoder',
-    'ENCODER',
-    'Blood · blxl encoder (jxl_wasm) · modular + VarDCT · round-trips Blood · C++ libjxl · Rust jxl-rs.',
-    '',
+function encoderDetails() {
+  return details({ class: 'reference-details', id: 'encoder-reference' },
+    summary({ class: 'opt-group-summary' }, span('Encoder reference'), span({ class: 'opt-count' }, 'facts · cjxl options')),
     ul({ class: 'list' }, ...ENCODER_FACTS.map((f) => li(f))),
     div({ class: 'callout danger' },
       span({ class: 'callout-title' }, 'modular + VarDCT'),
       'cjxl -d > 0 writes VarDCT (libjxl-tiny-derived); -d 0 or --modular=1 stays lossless modular. Native cjxl supports VarDCT alpha and Gray/Gray+alpha; the wasm converter still rejects RGBA VarDCT.',
     ),
+    p({ class: 'caption' }, 'VarDCT lossy: libjxl-tiny-derived; alpha uses a modular extra channel (wasm converter still needs -d 0 for alpha).'),
     codePanel('Blood · blxl commands', [
       './cjxl photo.png photo.jxl -d 1',
       './cjxl photo.png photo.jxl -d 0',
@@ -3446,6 +4044,24 @@ function encoderBand() {
     ]),
     optionSuite('cjxl', CJXL_OPTIONS, './cjxl photo.png photo.jxl', 'docs/reference/cjxl-help.txt · -vvvv'),
     p({ class: 'caption' }, 'source: README.md · docs/CHECKLIST.md · docs/PORT_MAP.md · jxl/encode/modular.blood'),
+  )
+}
+
+function codecBand() {
+  return band(
+    'codec',
+    'CODEC MAP',
+    'bitstream → pixels · and back.',
+    '',
+    codecMap(),
+    div({ class: 'codec-chips' },
+      statTile('standard', 'ISO/IEC 18181'),
+      statTile('decoder', 'modular + VarDCT'),
+      statTile('encoder', 'modular + VarDCT'),
+      statTile('in browser', 'codec.wasm'),
+    ),
+    decoderDetails(),
+    encoderDetails(),
   )
 }
 
@@ -3481,12 +4097,9 @@ const TAB_CODE = {
 const TAB_NAMES = ['library', 'cli', 'wasm']
 const TAB_LABELS = ['Library', 'CLI', 'WASM']
 
-function interfacesBand() {
-  return band(
-    'interfaces',
-    'INTERFACES',
-    '4 surfaces.',
-    '',
+function interfacesDetails() {
+  return details({ class: 'reference-details', id: 'interfaces-reference' },
+    summary({ class: 'opt-group-summary' }, span('Interfaces'), span({ class: 'opt-count' }, 'library · CLI · wasm')),
     div({ class: 'tabs', role: 'tablist', 'aria-label': 'codec interfaces' },
       ...TAB_NAMES.map((name, i) => button({
         type: 'button',
@@ -3532,16 +4145,10 @@ function interfacesBand() {
   )
 }
 
-// ---------------------------------------------------------------------------
-// Provenance
-// ---------------------------------------------------------------------------
-
-function provenanceBand() {
-  return band(
-    'provenance',
-    'PROVENANCE',
-    'a Blood implementation of JPEG XL (ISO/IEC 18181), drawing on jxl-rs, libjxl, libjxl-tiny and jxltran.',
-    '',
+function provenanceDetails() {
+  return details({ class: 'reference-details', id: 'provenance-reference' },
+    summary({ class: 'opt-group-summary' }, span('Provenance'), span({ class: 'opt-count' }, 'ISO/IEC 18181')),
+    p({ class: 'rail-exp' }, 'a Blood implementation of JPEG XL (ISO/IEC 18181), drawing on jxl-rs, libjxl, libjxl-tiny and jxltran.'),
     ul({ class: 'list' },
       li('ISO/IEC 18181-1:2024 · -2:2026 · -3:2025 · -4:2022'),
       li('Blood 0.0.23 · workspace.blood'),
@@ -3559,16 +4166,9 @@ function provenanceBand() {
   )
 }
 
-// ---------------------------------------------------------------------------
-// Limits
-// ---------------------------------------------------------------------------
-
-function limitsBand() {
-  return band(
-    'limits',
-    'LIMITS',
-    'what blxl does not do yet.',
-    '',
+function limitsDetails() {
+  return details({ class: 'reference-details', id: 'limits-reference' },
+    summary({ class: 'opt-group-summary' }, span('Limits &amp; roadmap'), span({ class: 'opt-count' }, 'what blxl does not do yet')),
     div({ class: 'feature-grid' },
       ...LIMITATIONS.map(([name, text]) => div({ class: 'feature-card' },
         div({ class: 'feature-name' }, name),
@@ -3580,6 +4180,18 @@ function limitsBand() {
       ol({ class: 'roadmap-list' }, ...ROADMAP.map((item) => li(item))),
     ),
     p({ class: 'caption' }, 'source: docs/CHECKLIST.md · docs/PORT_MAP.md · docs/DEPLOY.md'),
+  )
+}
+
+function referenceBand() {
+  return band(
+    'reference',
+    'REFERENCE',
+    'interfaces · provenance · limits.',
+    '',
+    interfacesDetails(),
+    provenanceDetails(),
+    limitsDetails(),
   )
 }
 
@@ -4138,6 +4750,7 @@ async function acceptReply(reply, fileName, inputLen, original) {
     ui.output.val = formatBytes(pngBlob.size)
     ui.time.val = formatMs(Math.round(reply.elapsedMs * 10))
     ui.hasResult.val = true
+    updateSizeMeter(inputLen, pngBlob.size)
     setStatus(statusDecoded(reply.width, reply.height, reply.channels), false)
     await updateDecodeGauge(reply, fileName, original)
   } else if (reply.kind === KIND_ENCODED) {
@@ -4173,6 +4786,7 @@ async function acceptReply(reply, fileName, inputLen, original) {
     ui.output.val = formatBytes(outBlob.size)
     ui.time.val = formatMs(Math.round(reply.elapsedMs * 10))
     ui.hasResult.val = true
+    updateSizeMeter(inputLen, outBlob.size)
     setStatus(statusEncoded(reply.width, reply.height), false)
     await updateEncodeGauge(reply, fileName, original)
   } else {
@@ -4335,14 +4949,12 @@ function mount() {
   van.add(document.getElementById('app'),
     hero(),
     blockedBand(),
+    parityBand(),
     converterBand(),
     resultsBand(),
     benchmarksBand(),
-    decoderBand(),
-    encoderBand(),
-    interfacesBand(),
-    provenanceBand(),
-    limitsBand(),
+    codecBand(),
+    referenceBand(),
     footerBand(),
   )
 
@@ -4393,6 +5005,7 @@ function mount() {
   })
 
   initMotion()
+  initCodecVisual()
 }
 
 if (document.readyState === 'loading') {
