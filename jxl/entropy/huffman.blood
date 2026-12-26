@@ -360,17 +360,22 @@ pub fn HuffmanTable.decode(al_size: u64, mut br: BitReader) -> HuffmanTable fail
     HuffmanTable { entries }
 }
 
+@cold
+priv fn invalid_huffman() -> () fails { Error } {
+    fail Error.InvalidHuffman
+}
+
 @inline(always)
 @overflow(wrap)
 pub fn HuffmanTable.read(t: HuffmanTable, mut br: BitReader) -> u32 fails { Error } {
     let pos: u64 = br.peek(TABLE_BITS)
-    if pos >= t.entries.len() { fail Error.InvalidHuffman }
+    if pos >= t.entries.len() { invalid_huffman()? }
     let e0: TableEntry = t.entries[pos]
     let n_bits: u32 = e0.bits.to_u32()
     if n_bits > TABLE_BITS {
         br.consume(TABLE_BITS)?
         let final_pos: u64 = pos + e0.value.to_u64() + br.peek(n_bits - TABLE_BITS)
-        if final_pos >= t.entries.len() { fail Error.InvalidHuffman }
+        if final_pos >= t.entries.len() { invalid_huffman()? }
         let entry: TableEntry = t.entries[final_pos]
         br.consume_optimistic(entry.bits.to_u32())
         return entry.value.to_u32()
@@ -407,7 +412,42 @@ pub fn HuffmanCodes.decode(num: u64, mut br: BitReader) -> HuffmanCodes fails { 
 @overflow(wrap)
 pub fn HuffmanCodes.read(c: HuffmanCodes, mut br: BitReader, ctx: u64) -> u32 fails { Error } {
     if ctx >= c.tables.len() { fail Error.InvalidHuffman }
-    c.tables[ctx].read(mut br)?
+    let entries: [TableEntry] = c.tables[ctx].entries
+    let pos: u64 = br.peek(TABLE_BITS)
+    if pos >= entries.len() { invalid_huffman()? }
+    let e0: TableEntry = entries[pos]
+    let n_bits: u32 = e0.bits.to_u32()
+    if n_bits > TABLE_BITS {
+        br.consume(TABLE_BITS)?
+        let final_pos: u64 = pos + e0.value.to_u64() + br.peek(n_bits - TABLE_BITS)
+        if final_pos >= entries.len() { invalid_huffman()? }
+        let entry: TableEntry = entries[final_pos]
+        br.consume_optimistic(entry.bits.to_u32())
+        return entry.value.to_u32()
+    }
+    br.consume_optimistic(n_bits)
+    e0.value.to_u32()
+}
+
+/// Huffman symbol read for decoder tables built by `HuffmanCodes.decode`, which guarantees
+/// every root and second-level index is in range.
+@inline(always)
+@overflow(wrap)
+priv fn huffman_codes_read_fast(c: HuffmanCodes, mut br: BitReader, ctx: u64) -> u32 fails { Error } {
+    if ctx >= c.tables.len() { fail Error.InvalidHuffman }
+    let entries: [TableEntry] = c.tables[ctx].entries
+    let pos: u64 = br.peek(TABLE_BITS)
+    let e0: TableEntry = entries[pos]
+    let n_bits: u32 = e0.bits.to_u32()
+    if n_bits > TABLE_BITS {
+        br.consume(TABLE_BITS)?
+        let final_pos: u64 = pos + e0.value.to_u64() + br.peek(n_bits - TABLE_BITS)
+        let entry: TableEntry = entries[final_pos]
+        br.consume_optimistic(entry.bits.to_u32())
+        return entry.value.to_u32()
+    }
+    br.consume_optimistic(n_bits)
+    e0.value.to_u32()
 }
 
 pub fn HuffmanCodes.single_symbol(c: HuffmanCodes, ctx: u64) -> Option<u32> {

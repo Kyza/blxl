@@ -112,6 +112,11 @@ pub fn gaborish(mut channels: Vec<ImageF32>, weight1: [f32; 3], weight2: [f32; 3
     if width == 0 || height == 0 { return }
 
     let workers: u64 = std.tasks.Tasks.width()
+    let parallel: bool = height > 1 && width * height >= PARALLEL_MIN_SAMPLES && workers > 1
+    let scratch: ImageF32 = if parallel { ImageF32.new(width, height) } else { ImageF32.new(0, 0) }
+    let target: u64 = workers * 2
+    let bh: u64 = if height == 0 { 1 } else { (height + target - 1) / target }
+    let band_h: u64 = if bh == 0 { 1 } else { bh }
     for c in 0..nch {
         // libjxl `GaborishStage` normalizes once by reciprocal and multiplies each weight.
         let weight_total: f32 = 1.0 + 4.0 * (weight1[c] + weight2[c])
@@ -119,14 +124,10 @@ pub fn gaborish(mut channels: Vec<ImageF32>, weight1: [f32; 3], weight2: [f32; 3
         let w0: f32 = mul
         let w1: f32 = weight1[c] * mul
         let w2: f32 = weight2[c] * mul
-        if height > 1 && width * height >= PARALLEL_MIN_SAMPLES && workers > 1 {
-            let out: ImageF32 = ImageF32.new(width, height)
+        if parallel {
             let src: [f32] = channels[c].data
-            let target: u64 = workers * 2
-            let bh: u64 = (height + target - 1) / target
-            let band_h: u64 = if bh == 0 { 1 } else { bh }
             {
-                let dst: [f32] = out.data.view_of_mut()
+                let dst: [f32] = scratch.data.view_of_mut()
                 std.tasks.par_for_chunks_mut<f32>(mut dst, width * band_h, |b: u64, mut band: [f32]| {
                     let y0: u64 = b * band_h
                     let rows: u64 = band.len() / width
@@ -135,7 +136,8 @@ pub fn gaborish(mut channels: Vec<ImageF32>, weight1: [f32; 3], weight2: [f32; 3
                     }
                 })
             }
-            channels[c] = out
+            let old: Vec<f32> = std.mem.replace(mut channels[c].data, Vec.new())
+            channels[c].data = std.mem.replace(mut scratch.data, old)
         } else {
             gaborish_plane_inplace(mut channels[c].data, width, height, w0, w1, w2)
         }

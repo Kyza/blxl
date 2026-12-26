@@ -245,10 +245,9 @@ priv fn xyb_rgb_x8(p: XybSimd, xv: simd<f32, 8>, yv: simd<f32, 8>, bv: simd<f32,
     let r = std.simd.f32x8.fma(p.mat2, s, std.simd.f32x8.fma(p.mat1, m, p.mat0 * l))
     let g = std.simd.f32x8.fma(p.mat5, s, std.simd.f32x8.fma(p.mat4, m, p.mat3 * l))
     let b = std.simd.f32x8.fma(p.mat8, s, std.simd.f32x8.fma(p.mat7, m, p.mat6 * l))
-    let out_r = if tf_kind == 0 { linear_to_srgb_x8(r) } else if tf_kind == 1 { linear_to_bt709_x8(r) } else { r }
-    let out_g = if tf_kind == 0 { linear_to_srgb_x8(g) } else if tf_kind == 1 { linear_to_bt709_x8(g) } else { g }
-    let out_b = if tf_kind == 0 { linear_to_srgb_x8(b) } else if tf_kind == 1 { linear_to_bt709_x8(b) } else { b }
-    [out_r, out_g, out_b]
+    if tf_kind == 0 { return [linear_to_srgb_x8(r), linear_to_srgb_x8(g), linear_to_srgb_x8(b)] }
+    if tf_kind == 1 { return [linear_to_bt709_x8(r), linear_to_bt709_x8(g), linear_to_bt709_x8(b)] }
+    [r, g, b]
 }
 
 /// Converts pixels `start..start + len` of the three XYB channels into flattened
@@ -313,7 +312,7 @@ priv fn xyb_convert_inplace(mut c0: [f32], mut c1: [f32], mut c2: [f32], params:
 /// Converts XYB pixels `start..start+len` into interleaved RGB at `dst[0..3*len]`, matching the
 /// SIMD/scalar split of `xyb_convert_inplace` bit for bit.
 @overflow(wrap)
-pub fn xyb_interleave_range(mut dst: [f32], c0: [f32], c1: [f32], c2: [f32], start: u64, len: u64, params: XybParams, tf_kind: u32, info: OutputColorInfo) {
+pub fn xyb_interleave_range(mut dst: [f32], c0: [f32], c1: [f32], c2: [f32], start: u64, len: u64, params: XybParams, tf_kind: u32, info: OutputColorInfo) requires dst.len() >= len * 3 && c0.len() >= start + len && c1.len() >= start + len && c2.len() >= start + len {
     let x: u64 = 0
     if tf_kind != 3 {
         let p: XybSimd = XybSimd.new(params)
@@ -325,12 +324,13 @@ pub fn xyb_interleave_range(mut dst: [f32], c0: [f32], c1: [f32], c2: [f32], sta
             let ra: [f32; 8] = std.simd.f32x8.to_array(rgb[0])
             let ga: [f32; 8] = std.simd.f32x8.to_array(rgb[1])
             let ba: [f32; 8] = std.simd.f32x8.to_array(rgb[2])
-            for j in 0..8u64 {
-                let d: u64 = (x + j) * 3
-                dst[d] = ra[j]
-                dst[d + 1] = ga[j]
-                dst[d + 2] = ba[j]
-            }
+            let o0: simd<f32, 8> = std.simd.f32x8.from_array([ra[0], ga[0], ba[0], ra[1], ga[1], ba[1], ra[2], ga[2]])
+            let o1: simd<f32, 8> = std.simd.f32x8.from_array([ba[2], ra[3], ga[3], ba[3], ra[4], ga[4], ba[4], ra[5]])
+            let o2: simd<f32, 8> = std.simd.f32x8.from_array([ga[5], ba[5], ra[6], ga[6], ba[6], ra[7], ga[7], ba[7]])
+            let d: u64 = x * 3
+            std.simd.f32x8.store_slice(o0, mut dst, d)
+            std.simd.f32x8.store_slice(o1, mut dst, d + 8)
+            std.simd.f32x8.store_slice(o2, mut dst, d + 16)
             x += 8
         }
     }
