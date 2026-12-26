@@ -2,9 +2,12 @@ namespace jxl
 
 // VarDCT encoder ported from libjxl-tiny
 // (https://github.com/libjxl/libjxl-tiny, BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
-// It implements libjxl-tiny's documented simplified tool set: DCT8 only, fixed 89-node DC context
+// It implements libjxl-tiny's documented simplified tool set: fixed 89-node DC context
 // tree with Gradient prediction, default block entropy contexts, default coefficient order,
 // per-cluster hybrid uint config selection, ANS-only entropy coding, no LZ77 / backward references.
+// AC strategy search follows libjxl-tiny `EstimateEntropy` + `FindBest16x16Transform` and libjxl
+// `ProcessRectACS`: per-block DCT8 costs, hierarchical 16x16 and 32x32 merges into DCT16x8,
+// DCT8x16, DCT16x16, DCT32x16, DCT16x32 and DCT32x32 (bounded to one 32x32 block group).
 //
 // Generalized beyond libjxl-tiny for the `cjxl` VarDCT path: `encode_vardct_f32` accepts an
 // explicit `VardctOptions` (effort maps to quant field, CfL, AQ, gaborish and EPF; explicit
@@ -27,10 +30,10 @@ namespace jxl
 //     decoded from `kContextTreeTokens` in encoder/enc_frame.cc.
 //   - AC_CONTEXT_MAP: `kACContextMap` in encoder/static_entropy_codes.h.
 //   - COMPACT_BLOCK_CONTEXT_MAP: `kCompactBlockContextMap` in encoder/ac_context.h.
-//   - TINY_COEFF_ORDER_8X8: `kCoeffOrders[0..64]` in encoder/enc_group.cc.
 //   - TINY_QUANT_BIASES: `kQuantBias` in encoder/enc_group.cc; TINY_INV_DC_QUANT:
-//     `kInvDcQuant` in encoder/quant_weights.h; quant weight parameters in `tiny_qm_8x8`:
-//     `lib_dct` / `kQuantWeights` in encoder/quant_weights.cc.
+//     `kInvDcQuant` in encoder/quant_weights.h; quant weight parameters in `tiny_qm_table`:
+//     `lib_dct` / `lib_dct16x16` / `lib_dct32x32` / `lib_dct8x16` / `lib_dct8x32` /
+//     `lib_dct16x32` in lib/jxl/quant_weights.cc.
 //   - XYB forward transform constants: encoder/enc_xyb.cc + encoder/fast_math-inl.h.
 //   - Distance -> global_scale / quant_dc / x_qm_scale / epf_iters: `ComputeDistanceParams` in
 //     encoder/enc_frame.cc.
@@ -38,15 +41,17 @@ namespace jxl
 //     encoder/enc_entropy_code.cc, encoder/enc_frame.cc, encoder/enc_group.cc.
 //   - The PFM reader is in jxl/encode/pfm.blood, ported from encoder/read_pfm.cc.
 //
-// Not ported from libjxl-tiny: AC strategy search (DCT8 only; 8x16/16x8 and all larger
-// transforms are not searched), which is why every block uses raw strategy 0 with a single
-// 8x8 coefficient order. Adaptive quantization follows libjxl-tiny's idea (per-block quant
-// field from local XYB detail, mean-normalized) and chroma-from-luma follows
-// `ComputeCmapTile` + `FindBestMultiplier`, both gated by effort. Lossy alpha and patches
-// are not encoded (progressive AC passes, progressive DC LF frames, center-first group
-// ordering and photon noise LUTs are). Decoder-side behaviour was verified
-// against jxl-rs (BSD-3-Clause) and this repo's jxl/vardct, jxl/headers and jxl/entropy
-// modules.
+// AC strategy support: the search chooses between DCT8 (raw strategy 0), DCT16x16 (4),
+// DCT32x32 (5), DCT16x8 (6), DCT8x16 (7), DCT32x16 (10), DCT16x32 (11) per 32x32 block
+// group; DCT32x8 (8) and DCT8x32 (9) have full transform/quant/tokenization support but are
+// not selected by the search (libjxl's merge heuristic omits 4:1 transforms too). Hornuss,
+// DCT2x2, DCT4x4, DCT4x8, DCT8x4, AFV and the 64x64+ transforms are not encoded. Adaptive
+// quantization follows libjxl-tiny's idea (per-block quant field from local XYB detail,
+// mean-normalized) and chroma-from-luma follows `ComputeCmapTile` + `FindBestMultiplier`,
+// both gated by effort. Lossy alpha and patches are not encoded (progressive AC passes,
+// progressive DC LF frames, center-first group ordering and photon noise LUTs are).
+// Decoder-side behaviour was verified against jxl-rs (BSD-3-Clause) and this repo's
+// jxl/vardct, jxl/headers and jxl/entropy modules.
 
 priv const TREE_PROP: [u8; 89] = [1, 0, 9, 0, 0, 9, 9, 255, 2, 255, 255, 9, 9, 9, 9, 7, 7, 9, 9, 9, 9, 9, 9, 9, 9, 7, 7, 7, 7, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 9, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 9, 255, 255, 255, 255]
 priv const TREE_VAL: [i32; 89] = [3, 1, 0, 2, 0, 47, -31, 0, 0, 0, 0, 191, 11, -7, -127, 5, 5, 392, 95, 23, 5, -3, -15, -63, -255, 11, 3, 11, 3, 500, 255, 127, 63, 31, 15, 7, 3, -1, -4, -11, -23, -47, -95, -191, -392, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -500, 0, 0, 0, 0]
@@ -140,6 +145,9 @@ pub struct VardctOptions {
     pub photon_noise_iso: f32 = 0.0,
     /// `--noise`: -1 default (disabled), 0 = disable, 1 = enable adaptive noise modeling.
     pub noise: i64 = -1,
+    /// AC strategy search: -1 = default (enabled when effort >= 5), 0 = DCT8 only,
+    /// 1 = search (DCT8, 16x16, 32x32, 16x8, 8x16, 32x16, 16x32).
+    pub ac_strategy: i64 = -1,
 }
 
 priv const TINY_GROUP_DIM: u64 = 256
@@ -161,13 +169,6 @@ priv const TINY_QUANT_BIASES: [f32; 4] = [
     1.0 - 0.07005449891748593,
     1.0 - 0.049935103337343655,
     0.145,
-]
-priv const TINY_COEFF_ORDER_8X8: [u8; 64] = [
-    // bandage-ignore-next-line code-duplication -- kJPEGNaturalOrder in jxl/jpeg/jpeg_data.blood mirrors this zig-zag table
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
-    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
-    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
-    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ]
 
 // ===== Small helpers =====
@@ -282,6 +283,21 @@ priv fn vardct_effort_use_cfl(effort: u64) -> bool { effort >= 5 }
 /// True when effort enables adaptive quantization (per-block quant field).
 priv fn vardct_effort_use_aq(effort: u64) -> bool { effort >= 7 }
 
+/// True when effort enables AC strategy search beyond DCT8 (libjxl enables it up to
+/// SpeedTier kHare; ours starts at effort 5, same as CfL).
+priv fn vardct_effort_use_ac_strategy(effort: u64) -> bool { effort >= 5 }
+
+/// `--ac_strategy` override: 1 forces the search, 0 forces DCT8, -1/other follows effort.
+priv fn vardct_resolve_ac_strategy(option: i64, effort: u64) -> bool {
+    if option == 1 {
+        true
+    } else if option == 0 {
+        false
+    } else {
+        vardct_effort_use_ac_strategy(effort)
+    }
+}
+
 /// libjxl `LoopFilterFromParams` for a VarDCT frame: returns `(epf_iters, gaborish)`.
 /// EPF thresholds are 0.7/1.5/4.0; gaborish is on when `speed_tier <= kHare` (effort >= 5),
 /// `faster_decoding < 4` and `distance > 0.5`. Explicit `epf`/`gaborish` override the
@@ -361,27 +377,81 @@ priv fn tiny_get_quant_weights(rows: u64, cols: u64, params: [[f32; 17]; 3], num
     out
 }
 
-priv fn tiny_qm_8x8() -> Vec<f32> {
+/// Fills one channel of a DCT quant-weight parameter block from `vals`.
+priv fn tiny_set_bands(mut params: [[f32; 17]; 3], c: u64, vals: [f32]) {
+    for i in 0..vals.len() {
+        params[c][i] = vals[i]
+    }
+}
+
+/// Non-inverted quantization weights of one library quant table (libjxl `QuantEncoding`
+/// library entries in lib/jxl/quant_weights.cc), indexed by quant table index:
+/// 0 = DCT8, 4 = DCT16x16, 5 = DCT32x32, 6 = DCT16x8/DCT8x16, 7 = DCT32x8/DCT8x32,
+/// 8 = DCT32x16/DCT16x32. Row/col counts match `DequantMatrices::decode` in
+/// jxl/vardct/quant_weights.blood (8 * QUANT_REQUIRED_SIZE_X x 8 * QUANT_REQUIRED_SIZE_Y).
+priv fn tiny_qm_table(table_idx: u64) -> Vec<f32> {
     let params: [[f32; 17]; 3] = [[0.0; 17], [0.0; 17], [0.0; 17]]
-    params[0][0] = 3150.0
-    params[0][1] = 0.0
-    params[0][2] = -0.4
-    params[0][3] = -0.4
-    params[0][4] = -0.4
-    params[0][5] = -2.0
-    params[1][0] = 560.0
-    params[1][1] = 0.0
-    params[1][2] = -0.3
-    params[1][3] = -0.3
-    params[1][4] = -0.3
-    params[1][5] = -0.3
-    params[2][0] = 512.0
-    params[2][1] = -2.0
-    params[2][2] = -1.0
-    params[2][3] = 0.0
-    params[2][4] = -1.0
-    params[2][5] = -2.0
-    tiny_get_quant_weights(8, 8, params, 6)
+    if table_idx == 0 {
+        tiny_set_bands(mut params, 0, [3150.0, 0.0, -0.4, -0.4, -0.4, -2.0])
+        tiny_set_bands(mut params, 1, [560.0, 0.0, -0.3, -0.3, -0.3, -0.3])
+        tiny_set_bands(mut params, 2, [512.0, -2.0, -1.0, 0.0, -1.0, -2.0])
+        return tiny_get_quant_weights(8, 8, params, 6)
+    }
+    if table_idx == 4 {
+        tiny_set_bands(mut params, 0, [8996.8725711814115328, -1.3000777393353804, -0.49424529824571225, -0.439093774457103443, -0.6350101832695744, -0.90177264050827612, -1.6162099239887414])
+        tiny_set_bands(mut params, 1, [3191.48366296844234752, -0.67424582104194355, -0.80745813428471001, -0.44925837484843441, -0.35865440981033403, -0.31322389111877305, -0.37615025315725483])
+        tiny_set_bands(mut params, 2, [1157.50408145487200256, -2.0531423165804414, -1.4, -0.50687130033378396, -0.42708730624733904, -1.4856834539296244, -4.9209142884401604])
+        return tiny_get_quant_weights(16, 16, params, 7)
+    }
+    if table_idx == 5 {
+        tiny_set_bands(mut params, 0, [15718.40830982518931456, -1.025, -0.98, -0.9012, -0.4, -0.48819395464, -0.421064, -0.27])
+        tiny_set_bands(mut params, 1, [7305.7636810695983104, -0.8041958212306401, -0.7633036457487539, -0.55660379990111464, -0.49785304658857626, -0.43699592683512467, -0.40180866526242109, -0.27321683125358037])
+        tiny_set_bands(mut params, 2, [3803.53173721215041536, -3.060733579805728, -2.0413270132490346, -2.0235650159727417, -0.5495389509954993, -0.4, -0.4, -0.3])
+        return tiny_get_quant_weights(32, 32, params, 8)
+    }
+    if table_idx == 6 {
+        tiny_set_bands(mut params, 0, [7240.7734393502, -0.7, -0.7, -0.2, -0.2, -0.2, -0.5])
+        tiny_set_bands(mut params, 1, [1448.15468787004, -0.5, -0.5, -0.5, -0.2, -0.2, -0.2])
+        tiny_set_bands(mut params, 2, [506.854140754517, -1.4, -0.2, -0.5, -0.5, -1.5, -3.6])
+        return tiny_get_quant_weights(8, 16, params, 7)
+    }
+    if table_idx == 7 {
+        tiny_set_bands(mut params, 0, [16283.2494710648897, -1.7812845336559429, -1.6309059012653515, -1.0382179034313539, -0.85, -0.7, -0.9, -1.2360638576849587])
+        tiny_set_bands(mut params, 1, [5089.15750884921511936, -0.320049391452786891, -0.35362849922161446, -0.30340000000000003, -0.61, -0.5, -0.5, -0.6])
+        tiny_set_bands(mut params, 2, [3397.77603275308720128, -0.321327362693153371, -0.34507619223117997, -0.70340000000000003, -0.9, -1.0, -1.0, -1.1754605576265209])
+        return tiny_get_quant_weights(8, 32, params, 8)
+    }
+    if table_idx == 8 {
+        tiny_set_bands(mut params, 0, [13844.97076442300573, -0.97113799999999995, -0.658, -0.42026, -0.22712, -0.2206, -0.226, -0.6])
+        tiny_set_bands(mut params, 1, [4798.964084220744293, -0.61125308982767057, -0.83770786552491361, -0.79014862079498627, -0.2692727459704829, -0.38272769465388551, -0.22924222653091453, -0.20719098826199578])
+        tiny_set_bands(mut params, 2, [1807.236946760964614, -1.2, -1.2, -0.7, -0.7, -0.7, -0.4, -0.5])
+        return tiny_get_quant_weights(16, 32, params, 8)
+    }
+    Vec.new()
+}
+
+/// Builds the encoder quant tables (non-inverted dequant weights) and their inverses,
+/// indexed by quant table index. Table 0 (DCT8) is always built; with `use_ac_strategy`
+/// the larger tables 4..8 are built too. Index 0 of each channel is zeroed in the forward
+/// table so the DC coefficient is never quantized as AC.
+priv fn tiny_build_quant_tables(use_ac_strategy: bool) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+    let qm_tables: Vec<Vec<f32>> = Vec.with_capacity(17)
+    let dqm_tables: Vec<Vec<f32>> = Vec.with_capacity(17)
+    for i in 0..17u64 {
+        let supported: bool = i == 0 || (use_ac_strategy && i >= 4 && i <= 8)
+        if !supported {
+            qm_tables.push(Vec.new())
+            dqm_tables.push(Vec.new())
+            continue
+        }
+        let table: Vec<f32> = tiny_qm_table(i)
+        let inv: Vec<f32> = tiny_invert_table(table.view_of())
+        let plane: u64 = table.len() / 3
+        for c in 0..3u64 { table[c * plane] = 0.0 }
+        qm_tables.push(table)
+        dqm_tables.push(inv)
+    }
+    (qm_tables, dqm_tables)
 }
 
 
@@ -464,6 +534,39 @@ priv fn tiny_dct8_plane(plane: [f32], stride: u64, px0: u64, py0: u64) -> [f32; 
         }
     }
     out
+}
+
+// ===== AC strategy helpers =====
+
+/// Maps an encoder strategy id (a JPEG XL HfTransformType value) to its transform type.
+priv fn tiny_strategy_transform(strategy_id: u64) -> HfTransformType {
+    hf_transform_from_u32(strategy_id.to_u32()) ?? HfTransformType.Dct
+}
+
+/// Coefficient-layout block dimensions of a transform: `(xsize, ysize)` in 8x8 blocks,
+/// where the coefficient array is `ysize` rows of `xsize * 8` values (rows are horizontal
+/// frequencies unless the transform is wider than tall).
+priv fn tiny_coeff_layout_blocks(ttype: HfTransformType) -> (u64, u64) {
+    let cx: u64 = covered_blocks_x(ttype).to_u64()
+    let cy: u64 = covered_blocks_y(ttype).to_u64()
+    if cx > cy { (cx, cy) } else { (cy, cx) }
+}
+
+/// Forward DCT of one block at stripe block position `(bx, by)`, returning
+/// `covered_blocks_x * covered_blocks_y * 64` coefficients in the library layout.
+/// DCT8 keeps libjxl-tiny's `tiny_dct8_plane`.
+priv fn tiny_dct_transform(plane: [f32], stride: u64, bx: u64, by: u64, ttype: HfTransformType) -> Vec<f32> {
+    let cx: u64 = covered_blocks_x(ttype).to_u64()
+    let cy: u64 = covered_blocks_y(ttype).to_u64()
+    if cx == 1 && cy == 1 {
+        let out: [f32; 64] = tiny_dct8_plane(plane, stride, bx * 8, by * 8)
+        let v: Vec<f32> = Vec.with_capacity(64)
+        for k in 0..64u64 { v.push(out[k]) }
+        return v
+    }
+    let v: Vec<f32> = Vec.filled(cx * cy * 64, 0.0)
+    dct2d_from_pixels(ttype, plane, stride, bx * 8, by * 8, mut v)
+    v
 }
 
 // ===== Quantization =====
@@ -779,8 +882,9 @@ priv struct TinyConfig {
     use_cfl: bool,
     intensity_mul: f32,
     dist: TinyDistanceParams,
-    qm_8x8: Vec<f32>,
-    dq_8x8: Vec<f32>,
+    use_ac_strategy: bool,
+    qm_tables: Vec<Vec<f32>>,
+    dqm_tables: Vec<Vec<f32>>,
 }
 
 priv struct TinyGroupResult {
@@ -990,11 +1094,15 @@ priv fn tiny_make_stripe(rgb: [f32], src_w: u64, src_h: u64, coded_w: u64, coded
 
 // ===== AC context helpers =====
 
-priv fn tiny_block_context(c: u64, raw_strategy: u64) -> u64 {
-    if raw_strategy == 0 {
-        if c == 1 { 0 } else { 2 }
+/// libjxl-tiny `BlockContext`: COMPACT_BLOCK_CONTEXT_MAP separates transforms by
+/// shape id < 4 (DCT8, 16x16, 32x32) vs >= 4 (rectangular 16x8 and larger).
+priv fn tiny_block_context(c: u64, strategy_id: u64) -> u64 {
+    let ttype: HfTransformType = tiny_strategy_transform(strategy_id)
+    let rectangular: bool = block_shape_id(ttype).to_u64() >= 4
+    if c == 1 {
+        if rectangular { 1 } else { 0 }
     } else {
-        if c == 1 { 1 } else { 3 }
+        if rectangular { 3 } else { 2 }
     }
 }
 
@@ -1010,15 +1118,17 @@ priv fn tiny_nonzero_context(nonzeros: u64, block_ctx: u64) -> u64 {
     b * TINY_NUM_BLOCK_CONTEXTS + block_ctx
 }
 
+/// libjxl-tiny `PredictFromTopAndLeft`: predicts a block's nonzero count from the block above
+/// and the block to the left in the group-wide nonzero grid (`grid[base + by * sbw + bx]`).
 @overflow(wrap)
-priv fn tiny_predict_nzeros(has_top: bool, top_row: [u8], cur_row: [u8], base: u64, x: u64) -> u64 {
-    let row_off: u64 = base + x
-    if x == 0 {
-        if has_top { top_row[base].to_u64() } else { 32 }
+priv fn tiny_predict_nzeros(has_top: bool, grid: [u8], base: u64, sbw: u64, bx: u64, by: u64) -> u64 {
+    let row_off: u64 = base + by * sbw
+    if bx == 0 {
+        if has_top { grid[row_off - sbw].to_u64() } else { 32 }
     } else if !has_top {
-        cur_row[row_off - 1].to_u64()
+        grid[row_off + bx - 1].to_u64()
     } else {
-        (top_row[row_off].to_u64() + cur_row[row_off - 1].to_u64() + 1) / 2
+        (grid[row_off - sbw + bx].to_u64() + grid[row_off + bx - 1].to_u64() + 1) / 2
     }
 }
 
@@ -1033,20 +1143,23 @@ priv fn progressive_shift_right_round0(v: i32, shift: u32) -> i32 {
     (v + add) >> s
 }
 
-/// Splits one DCT8 block's quantized coefficients into pass `pass_idx` of `spec`
-/// (`ProgressiveSplitter::SplitACCoefficients`, DCT8, 1x1 blocks).
+/// Splits one transform's quantized coefficients into pass `pass_idx` of `spec`
+/// (libjxl `ProgressiveSplitter::SplitACCoefficients`). `xsize_blocks`/`ysize_blocks` are
+/// the coefficient layout dimensions in 8x8 blocks.
 @overflow(wrap)
-priv fn vardct_split_block(block: [i32], pass_idx: u64, spec: ProgressiveSpec) -> [i32; 64] {
-    let out: [i32; 64] = [0; 64]
+priv fn vardct_split_transform(block: [i32], xsize_blocks: u64, ysize_blocks: u64, pass_idx: u64, spec: ProgressiveSpec) -> Vec<i32> {
+    let cw: u64 = xsize_blocks * 8
+    let size: u64 = xsize_blocks * ysize_blocks * 64
+    let out: Vec<i32> = Vec.filled(size, 0)
     let ncoeffs_done: u64 = 1
     let previous_shift: u32 = 0
     for p in 0..(pass_idx + 1) {
         let n: u64 = spec.passes[p].num_coefficients
         let shift: u32 = spec.passes[p].shift
-        for y in 0..n {
-            for x in 0..n {
-                if x < ncoeffs_done && y < ncoeffs_done { continue }
-                let pos: u64 = y * 8 + x
+        for y in 0..(ysize_blocks * n) {
+            for x in 0..(xsize_blocks * n) {
+                if x < xsize_blocks * ncoeffs_done && y < ysize_blocks * ncoeffs_done { continue }
+                let pos: u64 = y * cw + x
                 let v: i32 = block[pos]
                 let adjusted: i32 = if previous_shift != 0 {
                     v - (progressive_shift_right_round0(v, previous_shift).to_u32() << previous_shift).to_i32()
@@ -1065,6 +1178,10 @@ priv fn vardct_split_block(block: [i32], pass_idx: u64, spec: ProgressiveSpec) -
 }
 
 /// Tokenizes one channel of one block: nonzero count plus coefficient tokens.
+/// `covered_blocks` is the transform's block count (the decoder skips that many leading
+/// entries of the natural order) and `log2cb` its log2. The stored nonzero count is written
+/// to every covered block of `nzeros_grid` (libjxl `num_nzeroes`), which the prediction reads
+/// from the row above and the block to the left; `nzeros_base` is the channel's grid offset.
 @overflow(wrap)
 priv fn tiny_tokenize_channel(
     mut uu: Vec<u32>,
@@ -1074,26 +1191,31 @@ priv fn tiny_tokenize_channel(
     covered_blocks: u64,
     log2cb: u64,
     c: u64,
-    raw_strategy: u64,
+    strategy_id: u64,
     bx: u64,
-    mut nzeros_cur: Vec<u8>,
-    nzeros_prev: [u8],
+    by: u64,
+    sbw: u64,
+    mut nzeros_grid: Vec<u8>,
     nzeros_base: u64,
-    has_top: bool,
-    order: [u8],
+    order: [u32],
 ) -> () {
     let nzeros: u64 = 0
     for k in covered_blocks..size {
-        if block[k] != 0 { nzeros += 1 }
+        if block[order[k].to_u64()] != 0 { nzeros += 1 }
     }
-    let row_base: u64 = nzeros_base + c * 32
-    let predicted: u64 = tiny_predict_nzeros(has_top, nzeros_prev, nzeros_cur, row_base, bx)
-    let block_ctx: u64 = tiny_block_context(c, raw_strategy)
+    let has_top: bool = by > 0
+    let predicted: u64 = tiny_predict_nzeros(has_top, nzeros_grid.view_of(), nzeros_base, sbw, bx, by)
+    let block_ctx: u64 = tiny_block_context(c, strategy_id)
     let nzero_ctx: u64 = tiny_nonzero_context(predicted, block_ctx)
     tiny_emit(mut uu, mut leaves, AC_CONTEXT_MAP[nzero_ctx].to_u64(), nzeros.to_u32())
-    let xsize: u64 = if raw_strategy == 0 { 1 } else if raw_strategy == 1 { 1 } else { 2 }
-    for ix in 0..xsize {
-        nzeros_cur[row_base + bx + ix] = nzeros.to_u8()
+    let ttype: HfTransformType = tiny_strategy_transform(strategy_id)
+    let cx: u64 = covered_blocks_x(ttype).to_u64()
+    let cy: u64 = covered_blocks_y(ttype).to_u64()
+    let stored: u8 = shrc(nzeros, log2cb).to_u8()
+    for iy in 0..cy {
+        for ix in 0..cx {
+            nzeros_grid[nzeros_base + (by + iy) * sbw + bx + ix] = stored
+        }
     }
     let histo_offset: u64 = 148 + 458 * block_ctx
     let prev_init: u64 = if nzeros > size / 16 { 0 } else { 1 }
@@ -1217,6 +1339,351 @@ priv fn tiny_cfl_tiles(cy_all: [f32], cx_all: [f32], cb_all: [f32], sbw: u64, sb
     (ytox, ytob)
 }
 
+// ===== AC strategy search =====
+
+
+/// Marks `strategy_id` as covering blocks `(bx..bx+cx, by..by+cy)` in the encoder's
+/// per-block strategy map: `(strategy_id << 1) | first_block_flag`.
+priv fn tiny_set_strategy(mut strat: Vec<u8>, sbw: u64, bx: u64, by: u64, strategy_id: u64, ttype: HfTransformType) {
+    let cx: u64 = covered_blocks_x(ttype).to_u64()
+    let cy: u64 = covered_blocks_y(ttype).to_u64()
+    for iy in 0..cy {
+        for ix in 0..cx {
+            let first: u64 = if iy == 0 && ix == 0 { 1 } else { 0 }
+            strat[(by + iy) * sbw + bx + ix] = ((strategy_id << 1) | first).to_u8()
+        }
+    }
+}
+
+/// Stores a transform's cost at its first block and zeroes its covered blocks so that
+/// region sums see one total cost per transform (libjxl `SetEntropyForTransform`).
+priv fn tiny_set_cost(mut cost: Vec<f32>, sbw: u64, bx: u64, by: u64, ttype: HfTransformType, value: f32) {
+    let cx: u64 = covered_blocks_x(ttype).to_u64()
+    let cy: u64 = covered_blocks_y(ttype).to_u64()
+    for iy in 0..cy {
+        for ix in 0..cx {
+            cost[(by + iy) * sbw + bx + ix] = 0.0
+        }
+    }
+    cost[by * sbw + bx] = value
+}
+
+/// Estimated entropy (in bits) plus information-loss penalty of coding the transform at
+/// `(bx, by)` whose (unquantized) coefficients are `block_y`/`block_x`/`block_b`.
+/// Follows libjxl-tiny `EstimateEntropy`: squared-error-free coefficient cost
+/// (`sqrt(|q|) * cost_delta` + per-nonzero cost + per-block header estimate) and a rounding
+/// information-loss term weighted by the per-block masking factor.
+@overflow(wrap)
+priv fn tiny_estimate_entropy(
+    cfg: TinyConfig,
+    strategy_id: u64,
+    block_y: [f32],
+    block_x: [f32],
+    block_b: [f32],
+    qf_stripe: [u8],
+    sbw: u64,
+    bx: u64,
+    by: u64,
+    ytox: i32,
+    ytob: i32,
+) -> f32 {
+    let ttype: HfTransformType = tiny_strategy_transform(strategy_id)
+    let cx: u64 = covered_blocks_x(ttype).to_u64()
+    let cy: u64 = covered_blocks_y(ttype).to_u64()
+    let nb: u64 = cx * cy
+    let size: u64 = nb * 64
+    let qt: u64 = quant_table_index_for_strategy(ttype)
+    let qm: [f32] = cfg.qm_tables[qt]
+    let quant: f32 = 0.0
+    let mask: f32 = 0.0
+    let base_qf: f32 = if cfg.quant_field > 0 { cfg.quant_field.to_f32() } else { 1.0 }
+    for iy in 0..cy {
+        for ix in 0..cx {
+            let qf: f32 = qf_stripe[(by + iy) * sbw + bx + ix].to_f32()
+            if qf > quant { quant = qf }
+            let m: f32 = qf / base_qf
+            if m > mask { mask = m }
+        }
+    }
+    let qac: f32 = cfg.dist.scale * quant
+    let cmap: [f32; 3] = [ytox.to_f32() * (1.0 / 84.0), 0.0, 1.0 + ytob.to_f32() * (1.0 / 84.0)]
+    let slope: f32 = tiny_clamp_f32(cfg.dist.distance * (1.0 / 3.0), 0.0, 1.0)
+    let cost1: f32 = 1.0 + slope * 8.8703248061477744
+    let cost2: f32 = 4.4628149885273363
+    let cost_delta: f32 = 5.3359184934516337
+    // libjxl-tiny's 7.565053364251793 charges ~45 bits for a zero block's nonzero-count
+    // token, which over-favors merging detailed content; ANS context coding of the count
+    // costs a few bits, so use 1.0 (measured: same/better sizes on gb82-sc and gb82 and
+    // fewer spurious merges on checkerboards).
+    let zeros_mul: f32 = 1.0
+    let entropy: f32 = 0.0
+    let info_loss: f32 = 0.0
+    let info_loss2: f32 = 0.0
+    for c in 0..3u64 {
+        let block_c: [f32] = if c == 0 {
+            block_x
+        } else if c == 1 {
+            block_y
+        } else {
+            block_b
+        }
+        let nzeros: u64 = 0
+        for k in 0..size {
+            let in_v: f32 = block_c[k] - block_y[k] * cmap[c]
+            let val: f32 = in_v * qm[c * size + k] * qac
+            let rval: f32 = val.round()
+            let diff: f32 = (val - rval).abs()
+            info_loss += diff
+            info_loss2 += diff * diff
+            let q: f32 = rval.abs()
+            if q >= 1.5 { entropy += cost2 }
+            entropy += q.sqrt() * cost_delta
+            if rval != 0.0 { nzeros += 1 }
+        }
+        entropy += nzeros.to_f32() * cost1
+        let nbits: u64 = ceil_log2_u64(nzeros + 1) + 1
+        entropy += zeros_mul * (ceil_log2_u64(nbits + 17) + nbits).to_f32()
+    }
+    let info_loss_score: f32 = 138.0 * info_loss + 50.46839691767866 * (nb.to_f32() * info_loss2).sqrt()
+    entropy + mask * info_loss_score
+}
+
+/// Transforms the three channels of the block at `(bx, by)` and estimates its entropy.
+priv fn tiny_estimate_block_entropy(
+    cfg: TinyConfig,
+    stripe: TinyStripe,
+    strategy_id: u64,
+    bx: u64,
+    by: u64,
+    qf_stripe: [u8],
+    sbw: u64,
+    ytox: i32,
+    ytob: i32,
+) -> f32 {
+    let ttype: HfTransformType = tiny_strategy_transform(strategy_id)
+    let block_y: Vec<f32> = tiny_dct_transform(stripe.y.view_of(), stripe.width, bx, by, ttype)
+    let block_x: Vec<f32> = tiny_dct_transform(stripe.x.view_of(), stripe.width, bx, by, ttype)
+    let block_b: Vec<f32> = tiny_dct_transform(stripe.b.view_of(), stripe.width, bx, by, ttype)
+    tiny_estimate_entropy(cfg, strategy_id, block_y.view_of(), block_x.view_of(), block_b.view_of(), qf_stripe, sbw, bx, by, ytox, ytob)
+}
+
+/// Picks the best 2x2-block (16x16) combination among DCT8, DCT16x8, DCT8x16 and DCT16x16,
+/// following libjxl-tiny `FindBest16x16Transform` plus the 16x16 square candidate of
+/// libjxl `FindBestFirstLevelDivisionForSquare`.
+@overflow(wrap)
+priv fn tiny_select_16x16_region(
+    cfg: TinyConfig,
+    stripe: TinyStripe,
+    mut strat: Vec<u8>,
+    mut cost: Vec<f32>,
+    sbw: u64,
+    qf_stripe: [u8],
+    ytox: i32,
+    ytob: i32,
+    mul16x8: f32,
+    mul16x16: f32,
+    bx0: u64,
+    by0: u64,
+) {
+    let e00: f32 = cost[by0 * sbw + bx0]
+    let e01: f32 = cost[by0 * sbw + bx0 + 1]
+    let e10: f32 = cost[(by0 + 1) * sbw + bx0]
+    let e11: f32 = cost[(by0 + 1) * sbw + bx0 + 1]
+    let e_vert_l: f32 = mul16x8 * tiny_estimate_block_entropy(cfg, stripe, 6, bx0, by0, qf_stripe, sbw, ytox, ytob)
+    let e_vert_r: f32 = mul16x8 * tiny_estimate_block_entropy(cfg, stripe, 6, bx0 + 1, by0, qf_stripe, sbw, ytox, ytob)
+    let e_horiz_t: f32 = mul16x8 * tiny_estimate_block_entropy(cfg, stripe, 7, bx0, by0, qf_stripe, sbw, ytox, ytob)
+    let e_horiz_b: f32 = mul16x8 * tiny_estimate_block_entropy(cfg, stripe, 7, bx0, by0 + 1, qf_stripe, sbw, ytox, ytob)
+    let e_sq: f32 = mul16x16 * tiny_estimate_block_entropy(cfg, stripe, 4, bx0, by0, qf_stripe, sbw, ytox, ytob)
+    let cost_vert: f32 = tiny_min_f32(e_vert_l, e00 + e10) + tiny_min_f32(e_vert_r, e01 + e11)
+    let cost_horiz: f32 = tiny_min_f32(e_horiz_t, e00 + e01) + tiny_min_f32(e_horiz_b, e10 + e11)
+    let best88: f32 = e00 + e01 + e10 + e11
+    if e_sq < cost_vert && e_sq < cost_horiz && e_sq < best88 {
+        let t: HfTransformType = HfTransformType.Dct16x16
+        tiny_set_strategy(mut strat, sbw, bx0, by0, 4, t)
+        tiny_set_cost(mut cost, sbw, bx0, by0, t, e_sq)
+        return
+    }
+    if cost_vert <= cost_horiz && cost_vert < best88 {
+        let t: HfTransformType = HfTransformType.Dct16x8
+        if e_vert_l < e00 + e10 {
+            tiny_set_strategy(mut strat, sbw, bx0, by0, 6, t)
+            tiny_set_cost(mut cost, sbw, bx0, by0, t, e_vert_l)
+        }
+        if e_vert_r < e01 + e11 {
+            tiny_set_strategy(mut strat, sbw, bx0 + 1, by0, 6, t)
+            tiny_set_cost(mut cost, sbw, bx0 + 1, by0, t, e_vert_r)
+        }
+        return
+    }
+    if cost_horiz < best88 {
+        let t: HfTransformType = HfTransformType.Dct8x16
+        if e_horiz_t < e00 + e01 {
+            tiny_set_strategy(mut strat, sbw, bx0, by0, 7, t)
+            tiny_set_cost(mut cost, sbw, bx0, by0, t, e_horiz_t)
+        }
+        if e_horiz_b < e10 + e11 {
+            tiny_set_strategy(mut strat, sbw, bx0, by0 + 1, 7, t)
+            tiny_set_cost(mut cost, sbw, bx0, by0 + 1, t, e_horiz_b)
+        }
+    }
+}
+
+/// Picks the best 4x4-block (32x32) combination among the existing strategies, DCT32x16,
+/// DCT16x32 and DCT32x32, following libjxl `FindBestFirstLevelDivisionForSquare`.
+@overflow(wrap)
+priv fn tiny_select_32x32_region(
+    cfg: TinyConfig,
+    stripe: TinyStripe,
+    mut strat: Vec<u8>,
+    mut cost: Vec<f32>,
+    sbw: u64,
+    qf_stripe: [u8],
+    ytox: i32,
+    ytob: i32,
+    mul32x16: f32,
+    mul32x32: f32,
+    bx0: u64,
+    by0: u64,
+) {
+    let s00: f32 = tiny_cost_sum(cost.view_of(), sbw, bx0, by0, 2, 2)
+    let s01: f32 = tiny_cost_sum(cost.view_of(), sbw, bx0 + 2, by0, 2, 2)
+    let s10: f32 = tiny_cost_sum(cost.view_of(), sbw, bx0, by0 + 2, 2, 2)
+    let s11: f32 = tiny_cost_sum(cost.view_of(), sbw, bx0 + 2, by0 + 2, 2, 2)
+    let existing: f32 = s00 + s01 + s10 + s11
+    let e_vert_l: f32 = mul32x16 * tiny_estimate_block_entropy(cfg, stripe, 10, bx0, by0, qf_stripe, sbw, ytox, ytob)
+    let e_vert_r: f32 = mul32x16 * tiny_estimate_block_entropy(cfg, stripe, 10, bx0 + 2, by0, qf_stripe, sbw, ytox, ytob)
+    let e_horiz_t: f32 = mul32x16 * tiny_estimate_block_entropy(cfg, stripe, 11, bx0, by0, qf_stripe, sbw, ytox, ytob)
+    let e_horiz_b: f32 = mul32x16 * tiny_estimate_block_entropy(cfg, stripe, 11, bx0, by0 + 2, qf_stripe, sbw, ytox, ytob)
+    let e_sq: f32 = mul32x32 * tiny_estimate_block_entropy(cfg, stripe, 5, bx0, by0, qf_stripe, sbw, ytox, ytob)
+    let cost_vert: f32 = tiny_min_f32(e_vert_l, s00 + s10) + tiny_min_f32(e_vert_r, s01 + s11)
+    let cost_horiz: f32 = tiny_min_f32(e_horiz_t, s00 + s01) + tiny_min_f32(e_horiz_b, s10 + s11)
+    if e_sq < cost_vert && e_sq < cost_horiz && e_sq < existing {
+        let t: HfTransformType = HfTransformType.Dct32x32
+        tiny_set_strategy(mut strat, sbw, bx0, by0, 5, t)
+        tiny_set_cost(mut cost, sbw, bx0, by0, t, e_sq)
+        return
+    }
+    if cost_vert <= cost_horiz && cost_vert < existing {
+        let t: HfTransformType = HfTransformType.Dct32x16
+        if e_vert_l < s00 + s10 {
+            tiny_set_strategy(mut strat, sbw, bx0, by0, 10, t)
+            tiny_set_cost(mut cost, sbw, bx0, by0, t, e_vert_l)
+        }
+        if e_vert_r < s01 + s11 {
+            tiny_set_strategy(mut strat, sbw, bx0 + 2, by0, 10, t)
+            tiny_set_cost(mut cost, sbw, bx0 + 2, by0, t, e_vert_r)
+        }
+        return
+    }
+    if cost_horiz < existing {
+        let t: HfTransformType = HfTransformType.Dct16x32
+        if e_horiz_t < s00 + s01 {
+            tiny_set_strategy(mut strat, sbw, bx0, by0, 11, t)
+            tiny_set_cost(mut cost, sbw, bx0, by0, t, e_horiz_t)
+        }
+        if e_horiz_b < s10 + s11 {
+            tiny_set_strategy(mut strat, sbw, bx0, by0 + 2, 11, t)
+            tiny_set_cost(mut cost, sbw, bx0, by0 + 2, t, e_horiz_b)
+        }
+    }
+}
+
+priv fn tiny_min_f32(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+/// Sum of `cost` over a `w` x `h` block rectangle starting at `(bx0, by0)`.
+priv fn tiny_cost_sum(cost: [f32], sbw: u64, bx0: u64, by0: u64, w: u64, h: u64) -> f32 {
+    let total: f32 = 0.0
+    for iy in 0..h {
+        for ix in 0..w {
+            total += cost[(by0 + iy) * sbw + bx0 + ix]
+        }
+    }
+    total
+}
+
+/// Selects an AC strategy per block for one stripe. Per-block DCT8 costs are followed by
+/// hierarchical 16x16 and 32x32 merges (libjxl-tiny `FindBest16x16Transform` + libjxl
+/// `ProcessRectACS`). Every strategy is aligned to its own size, so transforms never
+/// overlap and never cross a stripe or color-tile boundary. If a region does not gain from
+/// a larger transform it keeps DCT8. Returns one byte per block:
+/// `(strategy_id << 1) | first_block_flag`.
+@overflow(wrap)
+priv fn tiny_select_ac_strategies(
+    cfg: TinyConfig,
+    stripe: TinyStripe,
+    sbw: u64,
+    sbh: u64,
+    qf_stripe: [u8],
+    ytox_tiles: [i32],
+    ytob_tiles: [i32],
+) -> Vec<u8> {
+    let strat: Vec<u8> = Vec.filled(sbw * sbh, 1u8)
+    let cost: Vec<f32> = Vec.filled(sbw * sbh, 0.0)
+    let distance: f32 = cfg.dist.distance
+    let mul8x8: f32 = 0.8051818265469467 - 0.4125 / (distance + 1.4)
+    // libjxl-tiny's 16x8 multiplier is tuned for its DCT8/16x8-only encoder and separate
+    // masking field. Our EstimateEntropy derives masking from the quant field and supports
+    // up to 32x32; with the unscaled constants the estimate under-selects larger transforms
+    // (gb82-sc at -d 1: 2,025,270 bytes unscaled vs 1,985,445 bytes with 0.85).
+    let mul16x8: f32 = (0.9019587899705066 - 0.55 / (distance + 1.6)) * 0.85
+    let mul16x16: f32 = mul16x8 * (1.34 / 1.21)
+    let mul32x16: f32 = mul16x8 * (1.49 / 1.21)
+    let mul32x32: f32 = mul16x8 * (1.48 / 1.21)
+    for by in 0..sbh {
+        for bx in 0..sbw {
+            let tx: u64 = bx / 8
+            let e: f32 = tiny_estimate_block_entropy(cfg, stripe, 0, bx, by, qf_stripe, sbw, ytox_tiles[tx], ytob_tiles[tx])
+            cost[by * sbw + bx] = (e + 3.0) * mul8x8
+        }
+    }
+    for by0 in 0..sbh {
+        if (by0 & 1) != 0 || by0 + 2 > sbh { continue }
+        for bx0 in 0..sbw {
+            if (bx0 & 1) != 0 || bx0 + 2 > sbw { continue }
+            let tx: u64 = bx0 / 8
+            tiny_select_16x16_region(cfg, stripe, mut strat, mut cost, sbw, qf_stripe, ytox_tiles[tx], ytob_tiles[tx], mul16x8, mul16x16, bx0, by0)
+        }
+    }
+    for by0 in 0..sbh {
+        if (by0 & 3) != 0 || by0 + 4 > sbh { continue }
+        for bx0 in 0..sbw {
+            if (bx0 & 3) != 0 || bx0 + 4 > sbw { continue }
+            let tx: u64 = bx0 / 8
+            tiny_select_32x32_region(cfg, stripe, mut strat, mut cost, sbw, qf_stripe, ytox_tiles[tx], ytob_tiles[tx], mul32x16, mul32x32, bx0, by0)
+        }
+    }
+    strat
+}
+
+/// libjxl-tiny `AdjustQuantField`: every block covered by a transform takes the maximum
+/// quant field of the covered blocks.
+@overflow(wrap)
+priv fn tiny_adjust_quant_field(strat: [u8], sbw: u64, sbh: u64, mut qf_stripe: Vec<u8>) {
+    for by in 0..sbh {
+        for bx in 0..sbw {
+            let sbyte: u8 = strat[by * sbw + bx]
+            if (sbyte & 1) == 0 { continue }
+            let ttype: HfTransformType = tiny_strategy_transform((sbyte >> 1).to_u64())
+            let cx: u64 = covered_blocks_x(ttype).to_u64()
+            let cy: u64 = covered_blocks_y(ttype).to_u64()
+            let max_q: u8 = qf_stripe[by * sbw + bx]
+            for iy in 0..cy {
+                for ix in 0..cx {
+                    let q: u8 = qf_stripe[(by + iy) * sbw + bx + ix]
+                    if q > max_q { max_q = q }
+                }
+            }
+            for iy in 0..cy {
+                for ix in 0..cx {
+                    qf_stripe[(by + iy) * sbw + bx + ix] = max_q
+                }
+            }
+        }
+    }
+}
+
 // ===== AC group encoding =====
 
 @overflow(wrap)
@@ -1235,8 +1702,10 @@ priv fn tiny_encode_ac_group(cfg: TinyConfig, rgb: [f32], gx: u64, gy: u64, spec
     let ac_strategy: Vec<u8> = Vec.filled(gbw * gbh, 1u8)
     let ytox: Vec<i32> = Vec.filled(ct_w * ct_h, 0)
     let ytob: Vec<i32> = Vec.filled(ct_w * ct_h, 0)
-    let nzeros_prev: Vec<u8> = Vec.filled(num_passes * 3 * 32, 0u8)
-    let nzeros_cur: Vec<u8> = Vec.filled(num_passes * 3 * 32, 0u8)
+    // Per-(pass, channel) grid of stored nonzero counts, one byte per block of the group
+    // (libjxl `num_nzeroes`): transforms write all their covered blocks, prediction reads the
+    // row above and the block to the left.
+    let nzeros_grid: Vec<u8> = Vec.filled(num_passes * 3 * gbh * gbw, 0u8)
     let num_stripes: u64 = tiny_div_ceil(gbh, 8)
     let x_qm_mul: f32 = 1.25f32.pow(cfg.dist.x_qm_scale.to_f32() - 2.0)
     let inv_factor_x: f32 = TINY_INV_DC_QUANT[0] * cfg.dist.scale_dc
@@ -1244,6 +1713,12 @@ priv fn tiny_encode_ac_group(cfg: TinyConfig, rgb: [f32], gx: u64, gy: u64, spec
     let inv_factor_b: f32 = TINY_INV_DC_QUANT[2] * cfg.dist.scale_dc
     let cfl_factor_b: f32 = 256.0 * (1.0 / 512.0)
     let plane_size: u64 = gbw * gbh
+    // Natural coefficient order per block shape (shape ids 0..6 cover DCT8 through 16x32).
+    let orders: Vec<Vec<u32>> = Vec.with_capacity(7)
+    for sh in 0..7u64 {
+        let t: HfTransformType = transform_type_for_order(sh) ?? HfTransformType.Dct
+        orders.push(natural_coeff_order(t))
+    }
     for srow in 0..num_stripes {
         let sby0: u64 = srow * 8
         let sbh: u64 = tiny_min_u64(8, gbh - sby0)
@@ -1254,7 +1729,7 @@ priv fn tiny_encode_ac_group(cfg: TinyConfig, rgb: [f32], gx: u64, gy: u64, spec
         let ph: u64 = sbh * 8
         let stripe: TinyStripe = tiny_make_stripe(rgb, cfg.src_w, cfg.src_h, cfg.width, cfg.height, px0, py0, pw, ph, cfg.resampling, cfg.inverse_gaborish, cfg.intensity_mul)
         let tile_cols: u64 = tiny_div_ceil(sbw, 8)
-        // Forward DCT of every block in the stripe once; CfL and AQ reuse these.
+        // Forward DCT of every block in the stripe once; CfL and the DCT8 path reuse these.
         let nblocks: u64 = sbw * sbh
         let cy_all: Vec<f32> = Vec.with_capacity(nblocks * 64)
         let cx_all: Vec<f32> = Vec.with_capacity(nblocks * 64)
@@ -1276,70 +1751,101 @@ priv fn tiny_encode_ac_group(cfg: TinyConfig, rgb: [f32], gx: u64, gy: u64, spec
         } else {
             Vec.filled(sbw * sbh, cfg.quant_field)
         }
-        if cfg.use_aq {
-            for by in 0..sbh {
-                for bx in 0..sbw {
-                    raw_quant[(sby0 + by) * gbw + bx] = qf_stripe[by * sbw + bx]
-                }
-            }
-        }
-        let strat_stripe: Vec<u8> = Vec.filled(sbw * sbh, 1u8)
         let cfl_pair: (Vec<i32>, Vec<i32>) = if cfg.use_cfl {
-            tiny_cfl_tiles(cy_all.view_of(), cx_all.view_of(), cb_all.view_of(), sbw, sbh, cfg.qm_8x8.view_of())
+            tiny_cfl_tiles(cy_all.view_of(), cx_all.view_of(), cb_all.view_of(), sbw, sbh, cfg.qm_tables[0].view_of())
         } else {
             (Vec.filled(tile_cols, 0i32), Vec.filled(tile_cols, 0i32))
         }
         let ytox_tiles: Vec<i32> = cfl_pair.0
         let ytob_tiles: Vec<i32> = cfl_pair.1
+        let strat_stripe: Vec<u8> = if cfg.use_ac_strategy {
+            tiny_select_ac_strategies(cfg, stripe, sbw, sbh, qf_stripe.view_of(), ytox_tiles.view_of(), ytob_tiles.view_of())
+        } else {
+            Vec.filled(sbw * sbh, 1u8)
+        }
+        tiny_adjust_quant_field(strat_stripe.view_of(), sbw, sbh, mut qf_stripe)
         for by in 0..sbh {
-            for entry in mut nzeros_cur { entry = 0 }
-            let has_top: bool = (sby0 + by) > 0
+            for bx in 0..sbw {
+                raw_quant[(sby0 + by) * gbw + bx] = qf_stripe[by * sbw + bx]
+                ac_strategy[(sby0 + by) * gbw + bx] = strat_stripe[by * sbw + bx]
+            }
+        }
+        for by in 0..sbh {
+            let grid_by: u64 = sby0 + by
             for bx in 0..sbw {
                 let strat_byte: u8 = strat_stripe[by * sbw + bx]
                 if (strat_byte & 1) == 0 { continue }
-                let raw_strategy: u64 = (strat_byte >> 1).to_u64()
-                let gby: u64 = sby0 + by
-                let blk_idx: u64 = gby * gbw + bx
+                let strategy_id: u64 = (strat_byte >> 1).to_u64()
+                let ttype: HfTransformType = tiny_strategy_transform(strategy_id)
+                let cx: u64 = covered_blocks_x(ttype).to_u64()
+                let cyy: u64 = covered_blocks_y(ttype).to_u64()
+                let num_blocks: u64 = cx * cyy
+                let size: u64 = num_blocks * 64
+                let log2cb: u64 = floor_log2_u64(num_blocks)
+                let (cw_blocks, ch_blocks) = tiny_coeff_layout_blocks(ttype)
+                let qt_idx: u64 = quant_table_index_for_strategy(ttype)
+                let qm: [f32] = cfg.qm_tables[qt_idx]
+                let dqm: [f32] = cfg.dqm_tables[qt_idx]
                 let quant_ac: u64 = qf_stripe[by * sbw + bx].to_u64()
                 let tx: u64 = bx / 8
                 let x_factor: f32 = ytox_tiles[tx].to_f32() * (1.0 / 84.0)
                 let b_factor: f32 = 1.0 + ytob_tiles[tx].to_f32() * (1.0 / 84.0)
                 let off: u64 = (by * sbw + bx) * 64
-                let cy: [f32] = cy_all[off..off + 64]
-                let cx: [f32] = cx_all[off..off + 64]
-                let cb: [f32] = cb_all[off..off + 64]
-                // Y: DC + roundtrip quantization (the unapplied CfL uses the dequantized Y).
-                let q_dc_y: i32 = (inv_factor_y * cy[0]).round().to_i32()
-                quant_dc[1 * plane_size + blk_idx] = q_dc_y
-                let (qy, dy) = tiny_quantize_roundtrip_y(cy, cfg.qm_8x8[64..128], cfg.dq_8x8[64..128], cfg.dist.scale, quant_ac, 1, 1)
-                let xcorr: [f32; 64] = [0.0; 64]
-                let bcorr: [f32; 64] = [0.0; 64]
-                for k in 0..64u64 {
-                    let yv: f32 = dy[k]
-                    xcorr[k] = cx[k] - x_factor * yv
-                    bcorr[k] = cb[k] - b_factor * yv
+                let cy: Vec<f32> = if strategy_id == 0 {
+                    cy_all.slice(off, off + 64)
+                } else {
+                    tiny_dct_transform(stripe.y.view_of(), stripe.width, bx, by, ttype)
                 }
-                let qx: Vec<i32> = tiny_quantize_block_ac(xcorr, 0, cfg.qm_8x8[0..64], quant_ac, cfg.dist.scale, x_qm_mul, 1, 1)
-                let qb: Vec<i32> = tiny_quantize_block_ac(bcorr, 2, cfg.qm_8x8[128..192], quant_ac, cfg.dist.scale, 1.0, 1, 1)
-                let q_dc_x: i32 = (inv_factor_x * xcorr[0]).round().to_i32()
-                let q_dc_b: i32 = (inv_factor_b * bcorr[0] - q_dc_y.to_f32() * cfl_factor_b).round().to_i32()
-                quant_dc[0 * plane_size + blk_idx] = q_dc_x
-                quant_dc[2 * plane_size + blk_idx] = q_dc_b
-                let qy_slice: [i32] = qy.view_of()
-                let qx_slice: [i32] = qx.view_of()
-                let qb_slice: [i32] = qb.view_of()
-                let order: [u8] = TINY_COEFF_ORDER_8X8
+                let cxv: Vec<f32> = if strategy_id == 0 {
+                    cx_all.slice(off, off + 64)
+                } else {
+                    tiny_dct_transform(stripe.x.view_of(), stripe.width, bx, by, ttype)
+                }
+                let cbv: Vec<f32> = if strategy_id == 0 {
+                    cb_all.slice(off, off + 64)
+                } else {
+                    tiny_dct_transform(stripe.b.view_of(), stripe.width, bx, by, ttype)
+                }
+                // Y: roundtrip quantization (the unapplied CfL uses the dequantized Y).
+                let (qy, dy) = tiny_quantize_roundtrip_y(cy.view_of(), qm[size..2 * size], dqm[size..2 * size], cfg.dist.scale, quant_ac, cw_blocks, ch_blocks)
+                let xcorr: Vec<f32> = Vec.with_capacity(size)
+                let bcorr: Vec<f32> = Vec.with_capacity(size)
+                for k in 0..size {
+                    let yv: f32 = dy[k]
+                    xcorr.push(cxv[k] - x_factor * yv)
+                    bcorr.push(cbv[k] - b_factor * yv)
+                }
+                let qx: Vec<i32> = tiny_quantize_block_ac(xcorr.view_of(), 0, qm[0..size], quant_ac, cfg.dist.scale, x_qm_mul, cw_blocks, ch_blocks)
+                let qb: Vec<i32> = tiny_quantize_block_ac(bcorr.view_of(), 2, qm[2 * size..3 * size], quant_ac, cfg.dist.scale, 1.0, cw_blocks, ch_blocks)
+                // Per-covered-block DC values from the unquantized lowest-frequency coefficients.
+                let dc_y: Vec<f32> = Vec.filled(num_blocks, 0.0)
+                let dc_x: Vec<f32> = Vec.filled(num_blocks, 0.0)
+                let dc_b: Vec<f32> = Vec.filled(num_blocks, 0.0)
+                dc_from_lowest_frequencies(ttype, cy.view_of(), mut dc_y)
+                dc_from_lowest_frequencies(ttype, cxv.view_of(), mut dc_x)
+                dc_from_lowest_frequencies(ttype, cbv.view_of(), mut dc_b)
+                for iy in 0..cyy {
+                    for ix in 0..cx {
+                        let bidx: u64 = (sby0 + by + iy) * gbw + bx + ix
+                        let lfi: u64 = iy * cx + ix
+                        let q_dc_y: i32 = (inv_factor_y * dc_y[lfi]).round().to_i32()
+                        quant_dc[1 * plane_size + bidx] = q_dc_y
+                        quant_dc[0 * plane_size + bidx] = (inv_factor_x * dc_x[lfi]).round().to_i32()
+                        quant_dc[2 * plane_size + bidx] = (inv_factor_b * dc_b[lfi] - q_dc_y.to_f32() * cfl_factor_b).round().to_i32()
+                    }
+                }
+                let shape: u64 = block_shape_id(ttype).to_u64()
+                let order: [u32] = orders[shape].view_of()
                 for p in 0..num_passes {
-                    let py: [i32; 64] = vardct_split_block(qy_slice, p, spec)
-                    let px: [i32; 64] = vardct_split_block(qx_slice, p, spec)
-                    let pb: [i32; 64] = vardct_split_block(qb_slice, p, spec)
-                    let nbase: u64 = p * 96
-                    tiny_tokenize_channel(mut pass_tokens[p].uu, mut pass_tokens[p].leaves, py, 64, 1, 0, 1, raw_strategy, bx, mut nzeros_cur, nzeros_prev.view_of(), nbase, has_top, order)
-                    tiny_tokenize_channel(mut pass_tokens[p].uu, mut pass_tokens[p].leaves, px, 64, 1, 0, 0, raw_strategy, bx, mut nzeros_cur, nzeros_prev.view_of(), nbase, has_top, order)
-                    tiny_tokenize_channel(mut pass_tokens[p].uu, mut pass_tokens[p].leaves, pb, 64, 1, 0, 2, raw_strategy, bx, mut nzeros_cur, nzeros_prev.view_of(), nbase, has_top, order)
+                    let py: Vec<i32> = vardct_split_transform(qy.view_of(), cw_blocks, ch_blocks, p, spec)
+                    let px: Vec<i32> = vardct_split_transform(qx.view_of(), cw_blocks, ch_blocks, p, spec)
+                    let pb: Vec<i32> = vardct_split_transform(qb.view_of(), cw_blocks, ch_blocks, p, spec)
+                    let plane_stride: u64 = gbh * sbw
+                    tiny_tokenize_channel(mut pass_tokens[p].uu, mut pass_tokens[p].leaves, py.view_of(), size, num_blocks, log2cb, 1, strategy_id, bx, grid_by, sbw, mut nzeros_grid, (p * 3 + 1) * plane_stride, order)
+                    tiny_tokenize_channel(mut pass_tokens[p].uu, mut pass_tokens[p].leaves, px.view_of(), size, num_blocks, log2cb, 0, strategy_id, bx, grid_by, sbw, mut nzeros_grid, (p * 3 + 0) * plane_stride, order)
+                    tiny_tokenize_channel(mut pass_tokens[p].uu, mut pass_tokens[p].leaves, pb.view_of(), size, num_blocks, log2cb, 2, strategy_id, bx, grid_by, sbw, mut nzeros_grid, (p * 3 + 2) * plane_stride, order)
                 }
             }
-            for i in 0..nzeros_cur.len() { nzeros_prev[i] = nzeros_cur[i] }
         }
         for tx in 0..tile_cols {
             ytox[srow * ct_w + tx] = ytox_tiles[tx]
@@ -1514,14 +2020,10 @@ priv fn tiny_build_dc_group(cfg: TinyConfig, dcx: u64, dcy: u64, results: [TinyG
     }
 }
 
-priv fn tiny_strategy_code(raw_strategy: u64) -> i32 {
-    if raw_strategy == 1 {
-        6
-    } else if raw_strategy == 2 {
-        7
-    } else {
-        0
-    }
+/// Encoder AC strategy map byte -> the JPEG XL transform id written to the HF metadata
+/// stream (libjxl `AcStrategy::Strategy()`). The encoder stores transform ids directly.
+priv fn tiny_strategy_code(strategy_id: u64) -> i32 {
+    strategy_id.to_i32()
 }
 
 // ===== Tree tokens =====
@@ -2174,6 +2676,9 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
         fail Error.Unsupported
     }
     validate_vardct_noise_options(options)?
+    if options.ac_strategy < -1 || options.ac_strategy > 1 {
+        fail Error.Unsupported
+    }
     let rs: u64 = if options.resampling <= 1 { 1 } else { options.resampling }
     if rs != 1 && rs != 2 && rs != 4 && rs != 8 {
         fail Error.Unsupported
@@ -2248,9 +2753,8 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
     let dcg_x: u64 = tiny_div_ceil(coded_w, TINY_DC_GROUP_DIM)
     let dcg_y: u64 = tiny_div_ceil(coded_h, TINY_DC_GROUP_DIM)
     let num_dc_groups: u64 = dcg_x * dcg_y
-    let qm_8x8: Vec<f32> = tiny_qm_8x8()
-    let dq_8x8: Vec<f32> = tiny_invert_table(qm_8x8.view_of())
-    for c in 0..3u64 { qm_8x8[c * 64] = 0.0 }
+    let use_ac_strategy: bool = vardct_resolve_ac_strategy(options.ac_strategy, options.effort)
+    let (qm_tables, dqm_tables) = tiny_build_quant_tables(use_ac_strategy)
     let cfg: TinyConfig = TinyConfig {
         width: coded_w,
         height: coded_h,
@@ -2268,8 +2772,9 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
         use_cfl: use_cfl,
         intensity_mul: intensity_mul,
         dist: dp,
-        qm_8x8: qm_8x8,
-        dq_8x8: dq_8x8,
+        use_ac_strategy: use_ac_strategy,
+        qm_tables: qm_tables,
+        dqm_tables: dqm_tables,
     }
     let group_ids: Vec<u64> = Vec.with_capacity(num_groups)
     for g in 0..num_groups { group_ids.push(g) }
@@ -2520,6 +3025,7 @@ pub fn encode_vardct_srgb(width: u64, height: u64, rgb: [u32], bits_per_sample: 
         keep_invisible: options.keep_invisible,
         photon_noise_iso: options.photon_noise_iso,
         noise: options.noise,
+        ac_strategy: options.ac_strategy,
     })?
 }
 

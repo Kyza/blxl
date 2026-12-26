@@ -508,6 +508,86 @@ test "natural_coeff_order is a permutation for all transform LUT entries" {
     }
 }
 
+// ===== dct2d_from_pixels / dc_from_lowest_frequencies tests =====
+
+test "forward dct round-trips through transform_to_pixels" {
+    let types: [HfTransformType; 9] = [
+        HfTransformType.Dct,
+        HfTransformType.Dct16x16,
+        HfTransformType.Dct32x32,
+        HfTransformType.Dct16x8,
+        HfTransformType.Dct8x16,
+        HfTransformType.Dct32x8,
+        HfTransformType.Dct8x32,
+        HfTransformType.Dct32x16,
+        HfTransformType.Dct16x32,
+    ]
+    for t in types {
+        let cx: u64 = covered_blocks_x(t).to_u64()
+        let cy: u64 = covered_blocks_y(t).to_u64()
+        let nb: u64 = cx * cy
+        let w: u64 = cx * 8
+        let h: u64 = cy * 8
+        let pixels: Vec<f32> = Vec.with_capacity(w * h)
+        for y in 0..h {
+            for x in 0..w {
+                pixels.push(((x * 13 + y * 7) % 17).to_f32() * 0.125 - 0.5)
+            }
+        }
+        let coeffs: Vec<f32> = Vec.filled(nb * 64, 0.0)
+        dct2d_from_pixels(t, pixels.view_of(), w, 0, 0, mut coeffs)
+        let shape: u64 = block_shape_id(t).to_u64()
+        let canon: HfTransformType = transform_type_for_order(shape) ?? HfTransformType.Dct
+        let order: Vec<u32> = natural_coeff_order(canon)
+        let lf: Vec<f32> = Vec.with_capacity(nb)
+        for _ in 0..nb {
+            lf.push(0.0)
+        }
+        dc_from_lowest_frequencies(t, coeffs.view_of(), mut lf)
+        let tb: Vec<f32> = Vec.with_capacity(nb * 64)
+        for _ in 0..nb * 64 {
+            tb.push(0.0)
+        }
+        for k in nb..nb * 64 {
+            let idx: u64 = order[k].to_u64()
+            tb[idx] = coeffs[idx]
+        }
+        transform_to_pixels(t, mut lf, mut tb)
+        for i in 0..w * h {
+            check_close(tb[i].to_f64(), pixels[i].to_f64(), 1e-4)
+        }
+    }
+}
+
+test "forward dct dc equals block average for constant input" {
+    let types: [HfTransformType; 9] = [
+        HfTransformType.Dct,
+        HfTransformType.Dct16x16,
+        HfTransformType.Dct32x32,
+        HfTransformType.Dct16x8,
+        HfTransformType.Dct8x16,
+        HfTransformType.Dct32x8,
+        HfTransformType.Dct8x32,
+        HfTransformType.Dct32x16,
+        HfTransformType.Dct16x32,
+    ]
+    for t in types {
+        let cx: u64 = covered_blocks_x(t).to_u64()
+        let cy: u64 = covered_blocks_y(t).to_u64()
+        let nb: u64 = cx * cy
+        let w: u64 = cx * 8
+        let h: u64 = cy * 8
+        let pixels: Vec<f32> = Vec.filled(w * h, 2.0f32)
+        let coeffs: Vec<f32> = Vec.filled(nb * 64, 0.0)
+        dct2d_from_pixels(t, pixels.view_of(), w, 0, 0, mut coeffs)
+        let lf: Vec<f32> = Vec.filled(nb, 0.0)
+        dc_from_lowest_frequencies(t, coeffs.view_of(), mut lf)
+        for i in 0..nb {
+            check_close(lf[i].to_f64(), 2.0, 1e-5)
+        }
+    }
+}
+
 // ===== transform_to_pixels tests =====
 
 priv fn transform_list() -> [HfTransformType; 27] {
