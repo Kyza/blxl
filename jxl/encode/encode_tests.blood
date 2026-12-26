@@ -1004,6 +1004,33 @@ test "vardct encoder round-trips 1x1, 8x8, 64x48 and non-multiple-of-8 sizes" {
     }
 }
 
+test "vardct encoder writes per-cluster hybrid configs readable by decoder" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width: u64 = 128
+        let height: u64 = 128
+        let samples: Vec<u32> = vardct_smooth_srgb(width, height, 8)
+        let encoded: Vec<u8> = encode_vardct_srgb(width, height, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7,
+            container: false,
+            bits_per_sample: 8,
+            srgb: true,
+        })?
+        let configs: Vec<HybridUint> = vardct_tree_uint_configs(encoded.view_of())?
+        assert configs.len() >= 1
+        let any_non_default = false
+        for cfg in configs {
+            assert cfg.split_exponent <= ANS_LOG_ALPHA_SIZE
+            assert cfg.msb_in_token + cfg.lsb_in_token <= cfg.split_exponent
+            if cfg.split_exponent != ENC_SPLIT_EXPONENT || cfg.msb_in_token != ENC_MSB_IN_TOKEN || cfg.lsb_in_token != ENC_LSB_IN_TOKEN {
+                any_non_default = true
+            }
+        }
+        assert any_non_default
+        let img: DecodedImageF32 = decode_codestream_f32(encoded.view_of())?
+        assert img.width == width && img.height == height && img.channels == 3
+    }
+}
+
 test "vardct encoder distance trades size for error" {
     provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let low: VardctRoundtrip = vardct_roundtrip(64, 48, 0.5, 7)?
@@ -1573,6 +1600,84 @@ test "hybrid uint encode matches decoder for all candidate configs" {
     }
 }
 
+test "extended hybrid uint candidates encode and decode" {
+    let configs: Vec<HybridUintConfig> = hybrid_uint_candidates_extended()
+    assert configs.len() == 14
+    let vals: [u32; 14] = [0u32, 1, 2, 3, 4, 5, 15, 16, 17, 127, 255, 1024, 65535, 131070]
+    for cfg in configs {
+        for v in vals {
+            let (token, nbits, bits) = hybrid_encode(cfg, v)
+            let w: BitWriter = BitWriter.new()
+            if nbits > 0 {
+                w.write(bits.to_u64(), nbits)
+            }
+            let data: Vec<u8> = w.bytes()
+            let br: BitReader = BitReader.new(data.view_of())
+            let h: HybridUint = HybridUint.new(cfg.split_exponent, cfg.msb_in_token, cfg.lsb_in_token)
+            let got: u32 = h.read(token, mut br)?
+            assert got == v
+        }
+    }
+}
+
+test "ans writer per-cluster hybrid configs round-trip through decoder" {
+    let configs: Vec<HybridUintConfig> = Vec.new()
+    configs.push(HybridUintConfig { split_exponent: 4, msb_in_token: 2, lsb_in_token: 0 })
+    configs.push(HybridUintConfig { split_exponent: 0, msb_in_token: 0, lsb_in_token: 0 })
+    configs.push(HybridUintConfig { split_exponent: 5, msb_in_token: 1, lsb_in_token: 0 })
+    let vals: [u32; 8] = [0u32, 1, 15, 16, 17, 100, 1000, 131070]
+    let all_uu: Vec<u32> = Vec.new()
+    let all_leaves: Vec<u32> = Vec.new()
+    let dists: Vec<AnsDistribution> = Vec.new()
+    for c in 0..3u64 {
+        let row: Vec<u32> = Vec.filled(256, 0)
+        for v in vals {
+            let token: u32 = hybrid_encode(configs[c], v).0
+            row[token.to_u64()] += 1
+            all_uu.push(v)
+            all_leaves.push(c.to_u32())
+        }
+        dists.push(normalize_ans_frequencies(row.view_of()))
+    }
+    let w: BitWriter = BitWriter.new()
+    w.write(0, 1) // lz77 disabled
+    let map: [u8; 3] = [0u8, 1, 2]
+    write_context_map(mut w, map)
+    w.write(0, 1) // use_prefix_code = 0 -> ANS
+    w.write((ANS_LOG_ALPHA_SIZE - 5).to_u64(), 2)
+    for c in 0..3u64 {
+        let cfg: HybridUintConfig = configs[c]
+        write_hybrid_uint(mut w, ANS_LOG_ALPHA_SIZE, cfg.split_exponent, cfg.msb_in_token, cfg.lsb_in_token)
+    }
+    for d in dists {
+        write_ans_histogram(mut w, d)
+    }
+    let codecs: Vec<AnsCodec> = Vec.new()
+    for d in dists {
+        codecs.push(ans_codec(d))
+    }
+    let stream: AnsTokenStream = AnsTokenStream { uu: all_uu, leaves: all_leaves }
+    let plan: AnsStreamPlan = plan_ans_stream_configs(codecs.view_of(), configs.view_of(), stream)
+    write_ans_symbols_configs(mut w, plan, configs.view_of(), stream)
+    let data: Vec<u8> = w.bytes()
+    let br: BitReader = BitReader.new(data.view_of())
+    let lz77: Vec<u32> = Vec.new()
+    let hist: Histograms = Histograms.decode(3, mut br, false, mut lz77)?
+    for c in 0..3u64 {
+        assert hist.map_context_to_cluster(c) == c
+        let got: HybridUint = hist.uint(c)
+        assert got.split_exponent == configs[c].split_exponent
+        assert got.msb_in_token == configs[c].msb_in_token
+        assert got.lsb_in_token == configs[c].lsb_in_token
+    }
+    let reader: SymbolReader = SymbolReader.new(hist, mut br, .None, mut lz77)?
+    for i in 0..stream.uu.len() {
+        let got: u32 = reader.read_unsigned(hist, mut br, stream.leaves[i].to_u64())?
+        assert got == stream.uu[i]
+    }
+    reader.check_final_state(hist, mut br)?
+}
+
 test "histogram clustering merges identical distributions" {
     let a: Vec<u32> = Vec.filled(256, 0)
     a[0] = 100
@@ -1606,6 +1711,42 @@ priv fn first_frame_toc(codestream: [u8]) -> Toc fails { Error } {
     let ctx: FrameHeaderContext = frame_header_context(file, false)
     let fh: FrameHeader = read_frame_header(mut br, ctx)?
     read_toc(mut br, fh.num_toc_entries())?
+}
+
+/// Reads the HybridUint configs written for the tree histogram of a single-section
+/// VarDCT codestream (parser mirror of `tiny_write_lf_global`).
+priv fn vardct_tree_uint_configs(codestream: [u8]) -> Vec<HybridUint> fails { Error } {
+    let br: BitReader = BitReader.new(codestream)
+    let file: FileHeader = read_file_header(mut br)?
+    let ctx: FrameHeaderContext = frame_header_context(file, false)
+    let fh: FrameHeader = read_frame_header(mut br, ctx)?
+    postprocess_frame_header(mut fh, ctx)
+    let toc: Toc = read_toc(mut br, fh.num_toc_entries())?
+    if toc.entries.len() != 1 { fail Error.Unsupported }
+    let byte_offset: u64 = br.total_bits_read() / 8
+    let section: [u8] = codestream[byte_offset..byte_offset + toc.entries[0].to_u64()]
+    let sbr: BitReader = BitReader.new(section)
+    let _lfq: LfQuantFactors = read_lf_quant_factors(mut sbr)?
+    let _qp: QuantizerParams = read_quantizer_params(mut sbr)?
+    assert sbr.read(1)? == 0 // non-default BlockCtxMap
+    assert sbr.read(16)? == 0 // no dc ctx / qf thresholds
+    let lz77: Vec<u32> = Vec.new()
+    let _block_map: Vec<u8> = decode_context_map(39, mut sbr, mut lz77)?
+    assert sbr.read(1)? == 1 // default DC color correlation
+    assert sbr.read(1)? == 1 // not an empty tree
+    assert sbr.read(1)? == 0 // lz77 disabled
+    let tree_map: Vec<u8> = decode_context_map(6, mut sbr, mut lz77)?
+    assert sbr.read(1)? == 0 // use_prefix_code = 0 -> ANS
+    let log_alpha: u32 = sbr.read(2)?.to_u32() + 5
+    let num_hist: u64 = 0
+    for v in tree_map {
+        if v.to_u64() + 1 > num_hist { num_hist = v.to_u64() + 1 }
+    }
+    let configs: Vec<HybridUint> = Vec.with_capacity(num_hist)
+    for _ in 0..num_hist {
+        configs.push(HybridUint.decode(mut sbr, log_alpha)?)
+    }
+    configs
 }
 
 /// True when two decoded float images have identical pixels.

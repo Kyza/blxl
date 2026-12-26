@@ -4,7 +4,7 @@ namespace jxl
 // (https://github.com/libjxl/libjxl-tiny, BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
 // It implements libjxl-tiny's documented simplified tool set: DCT8 only, fixed 89-node DC context
 // tree with Gradient prediction, default block entropy contexts, default coefficient order,
-// hybrid uint (4,2,0) config, ANS-only entropy coding, no LZ77 / backward references.
+// per-cluster hybrid uint config selection, ANS-only entropy coding, no LZ77 / backward references.
 //
 // Generalized beyond libjxl-tiny for the `cjxl` VarDCT path: `encode_vardct_f32` accepts an
 // explicit `VardctOptions` (effort maps to quant field, CfL, AQ, gaborish and EPF; explicit
@@ -144,7 +144,11 @@ priv const TINY_GROUP_DIM: u64 = 256
 priv const TINY_GROUP_BLOCKS: u64 = 32
 priv const TINY_DC_GROUP_DIM: u64 = 2048
 priv const TINY_DC_GROUP_BLOCKS: u64 = 256
-priv const TINY_MAX_CLUSTERS: u64 = 8
+priv const TINY_MAX_CLUSTERS: u64 = 128
+/// Minimum entropy saving (bits) for the greedy clusterer to open another cluster.
+/// The old 64-bit threshold was tuned for libjxl's 8-cluster fast path; beyond that a
+/// cluster must also pay for its ANS histogram header, so use 192 bits.
+priv const TINY_CLUSTER_MIN_DISTANCE_BITS: f64 = 192.0
 priv const TINY_AC_PRECLUSTERS: u64 = 64
 priv const TINY_NUM_DC_CONTEXTS: u64 = 45
 priv const TINY_NUM_AC_CONTEXTS: u64 = 1980
@@ -514,6 +518,7 @@ priv struct TinyCode {
     context_map: Vec<u8>,
     codecs: Vec<AnsCodec>,
     dists: Vec<AnsDistribution>,
+    configs: Vec<HybridUintConfig>,
 }
 
 @overflow(wrap)
@@ -576,7 +581,7 @@ priv fn tiny_cluster_counts(input: Vec<Vec<u32>>, max_clusters: u64) -> (Vec<u8>
             }
         }
         if !found { break }
-        if best_d < 64.0 { break }
+        if best_d < TINY_CLUSTER_MIN_DISTANCE_BITS { break }
         largest = best
     }
     for i in 0..n {
@@ -614,35 +619,75 @@ priv fn tiny_cluster_counts(input: Vec<Vec<u32>>, max_clusters: u64) -> (Vec<u8>
     (context_map, out_clusters)
 }
 
+/// Builds a VarDCT entropy code from raw per-context residuals: clusters the histograms
+/// (default HybridUint config), then picks the cheapest HybridUint config per cluster by
+/// exact ANS payload + serialized histogram bits + `hybrid_config_signal_bits`, and builds
+/// each cluster's ANS distribution from residuals tokenized with that config.
 @overflow(wrap)
 priv fn tiny_build_code(input: Vec<Vec<u32>>) -> TinyCode {
     let n = input.len()
+    let counts: Vec<Vec<u32>> = Vec.with_capacity(n)
+    for values in input {
+        let row: Vec<u32> = Vec.filled(256, 0)
+        for u in values {
+            row[ans_token(u).to_u64()] += 1
+        }
+        counts.push(row)
+    }
     let max_clusters: u64 = tiny_min_u64(TINY_MAX_CLUSTERS, n)
-    let (context_map, clusters) = tiny_cluster_counts(input, max_clusters)
-    let dists: Vec<AnsDistribution> = Vec.with_capacity(clusters.len())
-    let codecs: Vec<AnsCodec> = Vec.with_capacity(clusters.len())
-    for cluster in clusters {
-        let dist: AnsDistribution = normalize_ans_frequencies(cluster.view_of())
+    let (context_map, _clusters) = tiny_cluster_counts(counts, max_clusters)
+    let num_clusters: u64 = 0
+    for c in context_map {
+        if c.to_u64() + 1 > num_clusters { num_clusters = c.to_u64() + 1 }
+    }
+    let cluster_values: Vec<Vec<u32>> = Vec.with_capacity(num_clusters)
+    for _ in 0..num_clusters { cluster_values.push(Vec.new()) }
+    for ctx in 0..n {
+        let cl: u64 = context_map[ctx].to_u64()
+        for u in input[ctx] {
+            cluster_values[cl].push(u)
+        }
+    }
+    let cands: Vec<HybridUintConfig> = hybrid_uint_candidates_extended()
+    let configs: Vec<HybridUintConfig> = Vec.with_capacity(num_clusters)
+    let dists: Vec<AnsDistribution> = Vec.with_capacity(num_clusters)
+    let codecs: Vec<AnsCodec> = Vec.with_capacity(num_clusters)
+    for cl in 0..num_clusters {
+        let best_cfg: HybridUintConfig = cands[0]
+        let best_dist: AnsDistribution = normalize_ans_frequencies(Vec.filled(256, 0u32).view_of())
+        let best_cost: f64 = 0.0
+        let first = true
+        for cand in cands {
+            let row: Vec<u32> = Vec.filled(256, 0)
+            let extra: u64 = 0
+            for u in cluster_values[cl] {
+                let (token, nbits, _bits) = hybrid_encode(cand, u)
+                row[token.to_u64()] += 1
+                extra += nbits.to_u64()
+            }
+            let dist: AnsDistribution = normalize_ans_frequencies(row.view_of())
+            let cost: f64 = ans_coding_cost_bits(row.view_of(), dist, extra) + hybrid_config_signal_bits(cand)
+            if first || cost < best_cost {
+                first = false
+                best_cost = cost
+                best_cfg = cand
+                best_dist = dist
+            }
+        }
+        configs.push(best_cfg)
+        let dist: AnsDistribution = best_dist
         dists.push(dist.clone())
         codecs.push(ans_codec(dist))
     }
-    TinyCode { context_map: context_map, codecs: codecs, dists: dists }
+    TinyCode { context_map: context_map, codecs: codecs, dists: dists, configs: configs }
 }
 
-@overflow(wrap)
-priv fn tiny_write_histogram_header(mut w: BitWriter, num_contexts: u64, context_map: [u8], dists: [AnsDistribution]) {
+priv fn tiny_write_histogram_header(mut w: BitWriter, num_contexts: u64, context_map: [u8], configs: [HybridUintConfig], dists: [AnsDistribution]) {
     w.write(0, 1) // lz77 disabled
     if num_contexts > 1 {
         write_context_map(mut w, context_map)
     }
-    w.write(0, 1) // use_prefix_code = 0 -> ANS
-    w.write((ANS_LOG_ALPHA_SIZE - 5).to_u64(), 2)
-    for _ in 0..dists.len() {
-        write_hybrid_uint(mut w, ANS_LOG_ALPHA_SIZE, ENC_SPLIT_EXPONENT, ENC_MSB_IN_TOKEN, ENC_LSB_IN_TOKEN)
-    }
-    for dist in dists {
-        write_ans_histogram(mut w, dist)
-    }
+    write_ans_histograms_with_configs(mut w, configs, dists)
 }
 
 // ===== Entropy streams =====
@@ -1510,24 +1555,21 @@ priv fn tiny_tree_tokens(num_dc_groups: u64) -> AnsTokenStream {
 // ===== Histogram helpers =====
 
 @overflow(wrap)
-priv fn tiny_empty_counts(num_contexts: u64) -> Vec<Vec<u32>> {
-    let counts: Vec<Vec<u32>> = Vec.with_capacity(num_contexts)
+priv fn tiny_empty_values(num_contexts: u64) -> Vec<Vec<u32>> {
+    let values: Vec<Vec<u32>> = Vec.with_capacity(num_contexts)
     for _ in 0..num_contexts {
-        let row: Vec<u32> = Vec.with_capacity(256)
-        for _ in 0..256u64 { row.push(0) }
-        counts.push(row)
+        values.push(Vec.new())
     }
-    counts
+    values
 }
 
 @overflow(wrap)
-priv fn tiny_add_stream_counts(mut counts: Vec<Vec<u32>>, stream: AnsTokenStream) -> () {
+priv fn tiny_add_stream_values(mut values: Vec<Vec<u32>>, stream: AnsTokenStream) -> () {
     let uu: [u32] = stream.uu.view_of()
     let leaves: [u32] = stream.leaves.view_of()
     for i in 0..uu.len() {
         let ctx: u64 = leaves[i].to_u64()
-        let tok: u64 = ans_token(uu[i]).to_u64()
-        counts[ctx][tok] += 1
+        values[ctx].push(uu[i])
     }
 }
 
@@ -1692,17 +1734,17 @@ priv fn tiny_write_lf_global(
     write_context_map(mut w, COMPACT_BLOCK_CONTEXT_MAP)
     w.write(1, 1) // default DC color correlation
     w.write(1, 1) // not an empty tree
-    tiny_write_histogram_header(mut w, 6, tree_code.context_map.view_of(), tree_code.dists.view_of())
-    let tree_plan: AnsStreamPlan = plan_ans_stream(tree_code.codecs.view_of(), tree_stream)
-    write_ans_symbols(mut w, tree_plan, tree_stream)
-    tiny_write_histogram_header(mut w, TINY_NUM_DC_CONTEXTS, dc_code.context_map.view_of(), dc_code.dists.view_of())
+    tiny_write_histogram_header(mut w, 6, tree_code.context_map.view_of(), tree_code.configs.view_of(), tree_code.dists.view_of())
+    let tree_plan: AnsStreamPlan = plan_ans_stream_configs(tree_code.codecs.view_of(), tree_code.configs.view_of(), tree_stream)
+    write_ans_symbols_configs(mut w, tree_plan, tree_code.configs.view_of(), tree_stream)
+    tiny_write_histogram_header(mut w, TINY_NUM_DC_CONTEXTS, dc_code.context_map.view_of(), dc_code.configs.view_of(), dc_code.dists.view_of())
     if has_alpha {
         // Global modular GroupHeader for the alpha extra channel: use the global tree,
         // default weighted predictor, no transforms.
         w.write(3, 4)
         if alpha_small {
-            let plan: AnsStreamPlan = plan_ans_stream(dc_code.codecs.view_of(), alpha_global)
-            write_ans_symbols(mut w, plan, alpha_global)
+            let plan: AnsStreamPlan = plan_ans_stream_configs(dc_code.codecs.view_of(), dc_code.configs.view_of(), alpha_global)
+            write_ans_symbols_configs(mut w, plan, dc_code.configs.view_of(), alpha_global)
         }
     }
 }
@@ -1712,15 +1754,15 @@ priv fn tiny_write_dc_group_into(mut w: BitWriter, ds: TinyDcStreams, dc_code: T
     if write_lf {
         w.write(0, 2) // extra_dc_precision
         w.write(3, 4) // group header: global tree, default wp, no transforms
-        let lf_plan: AnsStreamPlan = plan_ans_stream(dc_code.codecs.view_of(), ds.lf)
-        write_ans_symbols(mut w, lf_plan, ds.lf)
+        let lf_plan: AnsStreamPlan = plan_ans_stream_configs(dc_code.codecs.view_of(), dc_code.configs.view_of(), ds.lf)
+        write_ans_symbols_configs(mut w, lf_plan, dc_code.configs.view_of(), ds.lf)
     }
     if ds.count_bits != 0 {
         w.write(ds.count - 1, ds.count_bits)
     }
     w.write(3, 4) // group header: global tree, default wp, no transforms
-    let meta_plan: AnsStreamPlan = plan_ans_stream(dc_code.codecs.view_of(), ds.meta)
-    write_ans_symbols(mut w, meta_plan, ds.meta)
+    let meta_plan: AnsStreamPlan = plan_ans_stream_configs(dc_code.codecs.view_of(), dc_code.configs.view_of(), ds.meta)
+    write_ans_symbols_configs(mut w, meta_plan, dc_code.configs.view_of(), ds.meta)
 }
 
 @overflow(wrap)
@@ -1738,14 +1780,14 @@ priv fn tiny_write_hf_global(
     for p in 0..ac_codes.len() {
         w.write(3, 2) // used_orders selector 3
         w.write(0, 13) // all default coefficient orders
-        tiny_write_histogram_header(mut w, TINY_NUM_AC_CONTEXTS, ac_context_maps[p].view_of(), ac_codes[p].dists.view_of())
+        tiny_write_histogram_header(mut w, TINY_NUM_AC_CONTEXTS, ac_context_maps[p].view_of(), ac_codes[p].configs.view_of(), ac_codes[p].dists.view_of())
     }
 }
 
 priv fn tiny_write_hf_group(mut w: BitWriter, ac_code: TinyCode, stream: AnsTokenStream) -> () {
     // One AC histogram set, so the per-group histogram index takes zero bits.
-    let plan: AnsStreamPlan = plan_ans_stream(ac_code.codecs.view_of(), stream)
-    write_ans_symbols(mut w, plan, stream)
+    let plan: AnsStreamPlan = plan_ans_stream_configs(ac_code.codecs.view_of(), ac_code.configs.view_of(), stream)
+    write_ans_symbols_configs(mut w, plan, ac_code.configs.view_of(), stream)
 }
 
 // ===== Public API =====
@@ -2258,34 +2300,34 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
     let alpha_global: AnsTokenStream = alpha_streams.1
     let alpha_groups: Vec<AnsTokenStream> = alpha_streams.2
     // Global DC (tree leaf) entropy code.
-    let dc_counts: Vec<Vec<u32>> = tiny_empty_counts(TINY_NUM_DC_CONTEXTS)
+    let dc_values: Vec<Vec<u32>> = tiny_empty_values(TINY_NUM_DC_CONTEXTS)
     for dc_stream in dc_streams {
-        tiny_add_stream_counts(mut dc_counts, dc_stream.lf)
-        tiny_add_stream_counts(mut dc_counts, dc_stream.meta)
+        tiny_add_stream_values(mut dc_values, dc_stream.lf)
+        tiny_add_stream_values(mut dc_values, dc_stream.meta)
     }
     if alpha_small {
-        tiny_add_stream_counts(mut dc_counts, alpha_global)
+        tiny_add_stream_values(mut dc_values, alpha_global)
     }
     for g in 0..num_groups {
         if has_alpha && !alpha_small {
-            tiny_add_stream_counts(mut dc_counts, alpha_groups[g])
+            tiny_add_stream_values(mut dc_values, alpha_groups[g])
         }
     }
-    let dc_code: TinyCode = tiny_build_code(dc_counts)
+    let dc_code: TinyCode = tiny_build_code(dc_values)
     // Tree structure entropy code.
     let tree_tokens: AnsTokenStream = tiny_tree_tokens(num_dc_groups)
-    let tree_counts: Vec<Vec<u32>> = tiny_empty_counts(6)
-    tiny_add_stream_counts(mut tree_counts, tree_tokens)
-    let tree_code: TinyCode = tiny_build_code(tree_counts)
-    // Global AC entropy codes (64 pre-cluster contexts -> <= 8 clusters), one set per pass.
+    let tree_values: Vec<Vec<u32>> = tiny_empty_values(6)
+    tiny_add_stream_values(mut tree_values, tree_tokens)
+    let tree_code: TinyCode = tiny_build_code(tree_values)
+    // Global AC entropy codes (64 pre-cluster contexts -> clusters), one set per pass.
     let ac_codes: Vec<TinyCode> = Vec.with_capacity(num_passes)
     let ac_context_maps: Vec<Vec<u8>> = Vec.with_capacity(num_passes)
     for p in 0..num_passes {
-        let ac_counts: Vec<Vec<u32>> = tiny_empty_counts(TINY_AC_PRECLUSTERS)
+        let ac_values: Vec<Vec<u32>> = tiny_empty_values(TINY_AC_PRECLUSTERS)
         for g in 0..num_groups {
-            tiny_add_stream_counts(mut ac_counts, results[g].pass_tokens[p])
+            tiny_add_stream_values(mut ac_values, results[g].pass_tokens[p])
         }
-        let ac_code: TinyCode = tiny_build_code(ac_counts)
+        let ac_code: TinyCode = tiny_build_code(ac_values)
         let ac_context_map: Vec<u8> = Vec.with_capacity(TINY_NUM_AC_CONTEXTS)
         for i in 0..TINY_NUM_AC_CONTEXTS {
             ac_context_map.push(ac_code.context_map[AC_CONTEXT_MAP[i].to_u64()])
@@ -2343,8 +2385,8 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
         tiny_write_hf_group(mut w, ac_codes[0], results[0].pass_tokens[0])
         if has_alpha && !alpha_small {
             w.write(3, 4) // modular group header: global tree, default wp, no transforms
-            let plan: AnsStreamPlan = plan_ans_stream(dc_code.codecs.view_of(), alpha_groups[0])
-            write_ans_symbols(mut w, plan, alpha_groups[0])
+            let plan: AnsStreamPlan = plan_ans_stream_configs(dc_code.codecs.view_of(), dc_code.configs.view_of(), alpha_groups[0])
+            write_ans_symbols_configs(mut w, plan, dc_code.configs.view_of(), alpha_groups[0])
         }
         sections.push(w.bytes())
     } else {
@@ -2365,8 +2407,8 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
                 tiny_write_hf_group(mut wg, ac_codes[p], results[g].pass_tokens[p])
                 if has_alpha && !alpha_small && p + 1 == num_passes {
                     wg.write(3, 4) // modular group header: global tree, default wp, no transforms
-                    let plan: AnsStreamPlan = plan_ans_stream(dc_code.codecs.view_of(), alpha_groups[g])
-                    write_ans_symbols(mut wg, plan, alpha_groups[g])
+                    let plan: AnsStreamPlan = plan_ans_stream_configs(dc_code.codecs.view_of(), dc_code.configs.view_of(), alpha_groups[g])
+                    write_ans_symbols_configs(mut wg, plan, dc_code.configs.view_of(), alpha_groups[g])
                 }
                 sections.push(wg.bytes())
             }
