@@ -1268,6 +1268,89 @@ priv fn cjxl_test_file_header(data: [u8]) -> jxl.FileHeader fails { jxl.Error } 
     jxl.read_file_header(mut br)?
 }
 
+/// First 80 bits of the first frame's LfGlobal section and whether FLAG_ENABLE_NOISE is set.
+priv fn cjxl_first_frame_noise(data: [u8]) -> ([u8; 10], bool) fails { jxl.Error } {
+    let br: jxl.BitReader = jxl.BitReader.new(data)
+    let file: jxl.FileHeader = jxl.read_file_header(mut br)?
+    if file.image_metadata.color_encoding.want_icc {
+        let _icc: Vec<u8> = jxl.decode_icc_profile(mut br, true)?
+        br.jump_to_byte_boundary()?
+    }
+    let ctx: jxl.FrameHeaderContext = jxl.frame_header_context(file, false)
+    let fh: jxl.FrameHeader = jxl.read_frame_header(mut br, ctx)?
+    let spans: Vec<jxl.SectionSpan> = jxl.read_frame_sections(data, mut br, fh)?
+    let raw: [u8; 10] = [0; 10]
+    if spans.len() > 0 && spans[0].present && spans[0].len >= 10 {
+        let sbr: jxl.BitReader = jxl.BitReader.new(data[spans[0].start..spans[0].start + spans[0].len])
+        for i in 0..80u64 {
+            if sbr.read(1)? != 0 {
+                raw[i / 8] = raw[i / 8] | (1u32 << (i % 8).to_u32()).to_u8()
+            }
+        }
+    }
+    (raw, fh.has_noise())
+}
+
+test "cjxl_run encodes photon noise and adaptive noise" {
+    let ppm: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient.ppm")? }
+    provide { jxl.QuantBiasLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/in.ppm", ppm) ?? ()
+        let expected_lut: [u8; 10] = [0x00, 0x08, 0x30, 0x00, 0x01, 0x05, 0x18, 0x70, 0x40, 0x02]
+        let expected_auto: [u8; 10] = [0x02, 0x08, 0x20, 0x80, 0x00, 0x02, 0x08, 0x20, 0x80, 0x00]
+        assert cjxl_run(["/in.ppm", "/base.jxl", "-d", "1", "--quiet"]) == 0
+        let base: Vec<u8> = std.sys.Fs.read("/base.jxl") ?? Vec.new()
+        let base_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(base.view_of())?
+        assert !cjxl_frame_header_of(base.view_of())?.has_noise()
+        // Explicit 0 and --noise=0 leave the output byte-identical to the default.
+        assert cjxl_run(["/in.ppm", "/zero.jxl", "-d", "1", "--photon_noise_iso=0", "--quiet"]) == 0
+        let zero: Vec<u8> = std.sys.Fs.read("/zero.jxl") ?? Vec.new()
+        assert !bytes_differ(base, zero)
+        assert cjxl_run(["/in.ppm", "/noise0.jxl", "-d", "1", "--noise=0", "--quiet"]) == 0
+        let noise0: Vec<u8> = std.sys.Fs.read("/noise0.jxl") ?? Vec.new()
+        assert !bytes_differ(base, noise0)
+        // Photon noise writes FLAG_ENABLE_NOISE and the reference 8x10-bit LUT at the start of
+        // LfGlobal; the noisy codestream decodes with both our decoder and djxl.
+        assert cjxl_run(["/in.ppm", "/photon.jxl", "-d", "1", "--photon_noise_iso=100", "--quiet"]) == 0
+        let photon: Vec<u8> = std.sys.Fs.read("/photon.jxl") ?? Vec.new()
+        assert bytes_differ(base, photon)
+        let (lut, has_noise) = cjxl_first_frame_noise(photon.view_of())?
+        assert has_noise
+        for i in 0..10u64 {
+            assert lut[i] == expected_lut[i]
+        }
+        let photon_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(photon.view_of())?
+        assert cjxl_img_max_diff(base_img, photon_img) > 0.0
+        assert djxl_run(["--quiet", "/photon.jxl", "/photon.npy"]) == 0
+        assert (std.sys.Fs.read("/photon.npy") ?? Vec.new()).len() > 128
+        // --noise=1 models the same LUT as libjxl on gradient.ppm; --noise=0 disables it.
+        assert cjxl_run(["/in.ppm", "/auto.jxl", "-d", "1", "--noise=1", "--quiet"]) == 0
+        let auto: Vec<u8> = std.sys.Fs.read("/auto.jxl") ?? Vec.new()
+        let (auto_lut, auto_has_noise) = cjxl_first_frame_noise(auto.view_of())?
+        assert auto_has_noise
+        for i in 0..10u64 {
+            assert auto_lut[i] == expected_auto[i]
+        }
+        let auto_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(auto.view_of())?
+        assert cjxl_img_max_diff(base_img, auto_img) > 0.0
+        // Photon noise also works on the modular lossless path.
+        assert cjxl_run(["/in.ppm", "/mod.jxl", "-d", "0", "--quiet"]) == 0
+        let mod_base: Vec<u8> = std.sys.Fs.read("/mod.jxl") ?? Vec.new()
+        assert cjxl_run(["/in.ppm", "/modnoise.jxl", "-d", "0", "--photon_noise_iso=100", "--quiet"]) == 0
+        let mod_noise: Vec<u8> = std.sys.Fs.read("/modnoise.jxl") ?? Vec.new()
+        assert bytes_differ(mod_base, mod_noise)
+        let (mod_lut, mod_has_noise) = cjxl_first_frame_noise(mod_noise.view_of())?
+        assert mod_has_noise
+        for i in 0..10u64 {
+            assert mod_lut[i] == expected_lut[i]
+        }
+        let _mod_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(mod_noise.view_of())?
+        // Negative photon_noise_iso is rejected by the parser.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/bad.jxl", "--photon_noise_iso=-1"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Error parsing flag --photon_noise_iso=-1")
+    }
+}
+
 test "cjxl_run reads PFM, PAM, PGX and JXL inputs" {
     let pfm: std.bytes.Bytes = std.bytes.Bytes.new()
     pfm.push_bytes([80, 70, 10, 49, 32, 49, 10, 45, 49, 46, 48, 10])

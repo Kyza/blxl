@@ -42,9 +42,9 @@ namespace jxl
 // transforms are not searched), which is why every block uses raw strategy 0 with a single
 // 8x8 coefficient order. Adaptive quantization follows libjxl-tiny's idea (per-block quant
 // field from local XYB detail, mean-normalized) and chroma-from-luma follows
-// `ComputeCmapTile` + `FindBestMultiplier`, both gated by effort. Lossy alpha, noise frames
-// and patches are not encoded (progressive AC passes, progressive DC LF frames and
-// center-first group ordering are). Decoder-side behaviour was verified
+// `ComputeCmapTile` + `FindBestMultiplier`, both gated by effort. Lossy alpha and patches
+// are not encoded (progressive AC passes, progressive DC LF frames, center-first group
+// ordering and photon noise LUTs are). Decoder-side behaviour was verified
 // against jxl-rs (BSD-3-Clause) and this repo's jxl/vardct, jxl/headers and jxl/entropy
 // modules.
 
@@ -133,6 +133,11 @@ pub struct VardctOptions {
     pub upsampling_mode: i64 = -1,
     /// `--keep_invisible`: 0 zeroes RGB where alpha is 0, 1/-1 preserves it.
     pub keep_invisible: i64 = -1,
+    /// `--photon_noise_iso`: photon noise ISO (0 = disabled); the noise LUT is written in
+    /// LfGlobal and the frame header gets `FLAG_ENABLE_NOISE`.
+    pub photon_noise_iso: f32 = 0.0,
+    /// `--noise`: -1 default (disabled), 0 = disable, 1 = enable adaptive noise modeling.
+    pub noise: i64 = -1,
 }
 
 priv const TINY_GROUP_DIM: u64 = 256
@@ -789,6 +794,57 @@ priv fn tiny_xyb_pixel(rgb: [f32], src_w: u64, src_h: u64, cx: u64, cy: u64, res
     }
     let inv: f32 = 1.0 / cnt.to_f32()
     (sx * inv, sy * inv, sb * inv)
+}
+
+/// libjxl `GetNoiseParameter` input: X/Y opsin planes of the full source frame plus the
+/// distance-based quality ramp from `ComputeNoiseParams` (lib/jxl/enc_frame.cc).
+@overflow(wrap)
+priv fn vardct_model_noise_lut(rgb: [f32], width: u64, height: u64, intensity_mul: f32, distance: f32) -> [f32; 8] {
+    let x_plane: ImageF32 = ImageF32.new(width, height)
+    let y_plane: ImageF32 = ImageF32.new(width, height)
+    for y in 0..height {
+        for x in 0..width {
+            let o: u64 = (y * width + x) * 3
+            let (xx, yy, _bb) = tiny_to_xyb(rgb[o], rgb[o + 1], rgb[o + 2], intensity_mul)
+            let idx: u64 = y * width + x
+            x_plane.data[idx] = xx
+            y_plane.data[idx] = yy
+        }
+    }
+    let quality_coef: f32 = 1.0f32
+    let rampup: f32 = (distance - 1.0f32) / 0.6f32
+    if rampup < 1.0f32 {
+        quality_coef = 0.25f32 + (1.0f32 - 0.25f32) * rampup
+    }
+    if rampup < 0.0f32 {
+        quality_coef = 1.0f32
+    }
+    model_noise_lut(x_plane, y_plane, quality_coef)
+}
+
+priv fn validate_vardct_noise_options(options: VardctOptions) -> () fails { Error } {
+    if options.photon_noise_iso < 0.0 {
+        fail Error.Unsupported
+    }
+    if options.noise < -1 || options.noise > 1 {
+        fail Error.Unsupported
+    }
+}
+
+/// Resolves the noise LUT and flag for a VarDCT frame: photon noise takes priority;
+/// `--noise=1` models adaptive noise; default/`--noise=0` leaves noise disabled.
+priv fn vardct_resolve_noise(photon_noise_iso: f32, noise_option: i64, rgb: [f32], width: u64, height: u64, display_w: u64, display_h: u64, intensity_mul: f32, distance: f32) -> (bool, [f32; 8]) {
+    let has_photon_noise: bool = photon_noise_iso > 0.0
+    let auto_noise: bool = !has_photon_noise && noise_option == 1
+    let lut: [f32; 8] = if has_photon_noise {
+        simulate_photon_noise(display_w, display_h, photon_noise_iso)
+    } else if auto_noise {
+        vardct_model_noise_lut(rgb, width, height, intensity_mul, distance)
+    } else {
+        [0.0f32; 8]
+    }
+    let has_noise: bool = has_photon_noise || (auto_noise && noise_lut_has_any(lut))
+    (has_noise, lut)
 }
 
 @overflow(wrap)
@@ -1532,12 +1588,13 @@ priv fn tiny_write_quant_scales(mut w: BitWriter, global_scale: u32, quant_dc: u
 }
 
 @overflow(wrap)
-priv fn tiny_write_frame_header(mut w: BitWriter, x_qm_scale: u32, epf_iters: u32, gab: bool, upsampling: u64, ec_upsampling: u64, ec_count: u64, spec: ProgressiveSpec, has_lf_frame: bool) {
+priv fn tiny_write_frame_header(mut w: BitWriter, x_qm_scale: u32, epf_iters: u32, gab: bool, upsampling: u64, ec_upsampling: u64, ec_count: u64, spec: ProgressiveSpec, has_lf_frame: bool, has_noise: bool) {
     w.write(0, 1) // not all default
     w.write(0, 2) // regular frame
     w.write(0, 1) // VarDCT
     w.write(2, 2) // flags selector: 17 + read(8)
-    w.write(if has_lf_frame { 143 } else { 111 }, 8) // flags = 128 | (has_lf_frame ? 32 : 0)
+    let flags_val: u64 = (if has_lf_frame { 143u64 } else { 111u64 }) + (if has_noise { 1u64 } else { 0u64 })
+    w.write(flags_val, 8) // flags = 128 (skip adaptive LF smoothing) | (has_lf_frame ? 32 : 0) | (has_noise ? 1 : 0)
     if has_lf_frame {
         // With kUseDcFrame the upsampling and ec_upsampling fields are not present.
         // (progressive_dc requires resampling == 1.)
@@ -1624,7 +1681,10 @@ priv fn tiny_write_lf_global(
     has_alpha: bool,
     alpha_global: AnsTokenStream,
     alpha_small: bool,
+    has_noise: bool,
+    noise_lut: [f32; 8],
 ) -> () {
+    if has_noise { write_noise_lut(mut w, noise_lut) }
     w.write(1, 1) // default LF quant factors
     tiny_write_quant_scales(mut w, global_scale, quant_dc)
     w.write(0, 1) // non-default BlockCtxMap
@@ -2067,6 +2127,7 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
     if options.faster_decoding > 4 {
         fail Error.Unsupported
     }
+    validate_vardct_noise_options(options)?
     let rs: u64 = if options.resampling <= 1 { 1 } else { options.resampling }
     if rs != 1 && rs != 2 && rs != 4 && rs != 8 {
         fail Error.Unsupported
@@ -2170,6 +2231,9 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
         tiny_encode_ac_group(cfg, rgb_data, g % groups_x, g / groups_x, spec)
     })
     let use_dc_frame: bool = progressive_dc > 0
+    // Photon noise uses the full-frame dims (display_w x display_h); `--noise=1` models
+    // adaptive noise from the X/Y opsin planes. The decoder synthesizes noise from the LUT.
+    let (has_noise, noise_lut) = vardct_resolve_noise(options.photon_noise_iso, options.noise, rgb_data, width, height, display_w, display_h, intensity_mul, dist)
     let lf_frame_bytes: Vec<Vec<u8>> = tiny_build_lf_frames(
         coded_w,
         coded_h,
@@ -2273,7 +2337,7 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
     let sections: Vec<Vec<u8>> = Vec.new()
     if single_section {
         let w: BitWriter = BitWriter.new()
-        tiny_write_lf_global(mut w, dp.global_scale, dp.quant_dc, dc_code, tree_code, tree_tokens, has_alpha, alpha_global, alpha_small)
+        tiny_write_lf_global(mut w, dp.global_scale, dp.quant_dc, dc_code, tree_code, tree_tokens, has_alpha, alpha_global, alpha_small, has_noise, noise_lut)
         tiny_write_dc_group_into(mut w, dc_streams[0], dc_code, !use_dc_frame)
         tiny_write_hf_global(mut w, num_groups, ac_codes.view_of(), ac_context_maps.view_of())
         tiny_write_hf_group(mut w, ac_codes[0], results[0].pass_tokens[0])
@@ -2285,7 +2349,7 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
         sections.push(w.bytes())
     } else {
         let w0: BitWriter = BitWriter.new()
-        tiny_write_lf_global(mut w0, dp.global_scale, dp.quant_dc, dc_code, tree_code, tree_tokens, has_alpha, alpha_global, alpha_small)
+        tiny_write_lf_global(mut w0, dp.global_scale, dp.quant_dc, dc_code, tree_code, tree_tokens, has_alpha, alpha_global, alpha_small, has_noise, noise_lut)
         sections.push(w0.bytes())
         for dc_stream in dc_streams {
             let wd: BitWriter = BitWriter.new()
@@ -2335,7 +2399,7 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
     }
     out_w.zero_pad_to_byte()
     tiny_write_frames(mut out_w, lf_frame_bytes)
-    tiny_write_frame_header(mut out_w, dp.x_qm_scale, epf_iters, gab, rs, ec_rs, ec_count, spec, use_dc_frame)
+    tiny_write_frame_header(mut out_w, dp.x_qm_scale, epf_iters, gab, rs, ec_rs, ec_count, spec, use_dc_frame, has_noise)
     write_toc_permutation(mut out_w, permutation.view_of())
     out_w.zero_pad_to_byte()
     for stream_section in stream_sections {
@@ -2407,6 +2471,8 @@ pub fn encode_vardct_srgb(width: u64, height: u64, rgb: [u32], bits_per_sample: 
         alpha_distance: options.alpha_distance,
         upsampling_mode: options.upsampling_mode,
         keep_invisible: options.keep_invisible,
+        photon_noise_iso: options.photon_noise_iso,
+        noise: options.noise,
     })?
 }
 
