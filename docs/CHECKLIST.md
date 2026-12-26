@@ -345,7 +345,7 @@ rare.
         `acTL`/`fcTL`/`fdAT`/default-frame parsing, per-frame decode, and composition with
         `dispose_op`/`blend_op`. Parent verification: synthetic 2-frame RGBA APNG (50/120 ms, loop 3,
         with transparent and semi-transparent pixels) → 143 B JXL with `extra channels: 1` decoded by
-        both decoders to APNG byte-identical to source. 16-bit APNG animation remains open as A22.
+        both decoders to APNG byte-identical to source. 16-bit APNG animation is tracked and done as A22 (`9a9ad16`, merged `9851f40`).
 
 - [ ] **A5. JPEG/GIF metadata passthrough (ICC / Exif / XMP).**
       - Current behavior: PNG metadata is parsed (`blxl/input.blood` `png_apply_chunk` 757-796:
@@ -565,7 +565,7 @@ rare.
       - Blood: implementable in blxl.
       - Size/priority: **M–L**, **P0** (explicitly requested: all JXL features).
 
-- [ ] **A22. 16-bit APNG animation input.**
+- [x] **A22. 16-bit APNG animation input.**
       - Feature: multi-frame APNG with 16-bit samples, preserving 16-bit samples through
         `InputAnimationFrame` and the animation encoder.
       - Current behavior: `blxl/input.blood` `png_apng_frame_rgba` (lines 1214-1221) returns
@@ -576,6 +576,16 @@ rare.
       - Blood: implementable in blxl (extend the APNG frame composer to 16-bit and carry 16-bit
         frames through `encode_modular_animation`, which already takes `bits_per_sample`).
       - Size/priority: **S–M**, **P0** (explicitly requested: all JXL features).
+      - **Status: done** (commit `9a9ad16`, merged `9851f40`): `InputAnimationFrame.samples16`,
+        `png_apng_frame_rgba16`/`png_read_animation16` with 16-bit composition/dispose/blend,
+        `cjxl_run_animation` accepts `bits == 16`, and tests in `blxl/input_tests.blood`,
+        `blxl/cli_tests.blood`, `jxl/encode/encode_tests.blood`. Parent verification on `9851f40`:
+        `718/718` tests; synthetic 4×2 RGBA16 APNG (2 frames, delays 5/100 and 12/100, loop 3) →
+        `cjxl -d 0` `184 B` JXL, `blxl info` shows `size: 4x2`, `bit depth: 16 (integer)`,
+        `extra channels: 1`, `animation: true`; both `./bin/djxl` and `/usr/sbin/djxl` decode to
+        16-bit RGBA APNG with `IHDR (4, 2, 16, 6)`, `acTL (2, 3)`, `fcTL` delays `5` and `12`.
+        Remaining: 16-bit gray/gray+alpha/RGB and tRNS-keyed APNG paths share the same code but
+        lack dedicated tests.
 
 ### B. Blocked only by Blood packages
 
