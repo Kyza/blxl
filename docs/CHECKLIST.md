@@ -190,6 +190,471 @@ The seven "Next moves, in order" from the private phone-images report. Status no
         headers (`.github/workflows/site.yml` deploys with `actions/deploy-pages` and sets no
         headers), so cross-origin isolation / `SharedArrayBuffer` is unavailable.
 
+## Unimplemented JXL features audit (2026-12-26)
+
+Complete inventory of every unimplemented JPEG XL codec feature in blxl, verified against code on
+trunk `f99b5db`. Sources audited: every open `- [ ]` item and keyword note in this file
+(`remaining`, `blocked`, `not implemented`, `parsed only/ignored`, `first frame`,
+`single-frame`, `DCT8-only`, residual-limits), `README.md` "Known gaps and roadmap",
+`site/site.js` LIMITATIONS / ROADMAP / CJXL_OPTIONS / DJXL_OPTIONS, and source comments/code in
+`jxl/`, `blxl/`, `cli/`, `jxl_wasm/`, `jxl/jxltran/`. Reference surfaces:
+`/home/kyza/Projects/.reference/libjxl` (encoder + decoder),
+`/home/kyza/Projects/.reference/jxl-rs` (decoder) and Blood 0.0.23 packages
+(`blood map --sig 'image.*'`, `blood map --sig 'brotli.*'`, `blood show image.GifReader`, ...).
+
+Class legend:
+- **A. Implementable in blxl** — the codec/tool code lives in this repo; no Blood package change is
+  needed.
+- **B. Blocked only by Blood packages** — needs a Blood 0.0.23 `pkg/*` capability that does not
+  exist yet.
+- **C. External / reference-only** — not a blxl codec gap (the reference has the same limit, or it
+  is a tool/documentation nuance).
+
+Sizes: S = under a day, M = a few days, L = a week or more. Priorities: P0 = user asked first
+(animation + per-frame alpha), P1 = headline codec features, P2 = parity depth, P3 = low value or
+rare.
+
+### A. Implementable in blxl
+
+- [ ] **A1. Multi-frame animation encoding (the encoder writes a single frame).**
+      - Feature: encode an animated JPEG XL file: `ImageMetadata.animation` (`have_animation`,
+        `tps_numerator`, `tps_denominator`, `num_loops`, `have_timecodes`), multiple regular
+        frames with per-frame `duration`, optional crop/region, `blending_info` /
+        `ec_blending_info`, `is_last = 0` for every frame but the last, `save_as_reference` /
+        reference slots, frame names/timecodes, and a multi-frame `jxli` frame index.
+      - Current behavior: exactly one frame. `have_animation` is never set (0); the frame header
+        always has `is_last = 1`; there is no frame loop, duration, loop count, frame crop,
+        reference slot or frame index.
+      - Evidence (encoder):
+        - `jxl/encode/modular.blood` `write_metadata_extra_fields` (lines 796-805) writes
+          `w.write(0, 1) // have_intrinsic_size` (801), `w.write(0, 1) // have_preview` (802) and
+          `w.write(0, 1) // have_animation` (803); it is called from `write_image_metadata`
+          (832) at line 835.
+        - `jxl/encode/modular.blood` `write_frame_header` (908-947) writes `have_crop = 0` (933),
+          `blending_info` Replace (934), `ec_blending_info[0]` Replace (935-937) and
+          `is_last = 1` (938); no `duration`, `timecode` or `save_as_reference` bits.
+        - `jxl/encode/modular.blood` `encode_codestream_with_layout` (4056) writes the signature,
+          size header, metadata and optional ICC once (4187-4197), one `write_frame_header`
+          (4198), one TOC and sections (4199-4204). `EncodeOptions` (4405-4466) has no
+          frame/animation fields.
+        - `jxl/encode/vardct.blood` `tiny_write_frame_header` (1635-1698) writes no custom
+          size/origin (1673), Replace color blend (1674), Replace EC blend (1675-1677),
+          `is_last = 1` (1678) and no name (1679). `encode_vardct_f32` (2148) writes one frame
+          (2437-2465). `VardctOptions` (78-143) has no frame/animation fields and no frame name.
+        - `jxl_wasm/main.blood` `encode_samples` (191-240) and `blxl/cjxl.blood`
+          `encode_cjxl_image` (457-626) encode one image. `blxl/cjxl.blood` `append_jxli_box`
+          (408-430) hardcodes a single-frame `jxli` (`NF = 1`); `finalize_cjxl_output` (435-451)
+          wraps one codestream.
+        - Input side: `blxl/input.blood` `read_input_image` (79-89) returns one `InputImage`;
+          `read_gif` (456-459) and `read_png` (1016-1020) are first-frame only;
+          `read_jxl_input` (466-540) calls `decode_codestream_f32` (470).
+      - Reference: libjxl `cjxl` encodes animated GIF/APNG:
+        `lib/extras/dec/gif.cc:155-160` (`have_animation`, tps 100/1),
+        `gif.cc:285-303` (frame duration/crop/blend/save_as_reference),
+        `lib/extras/dec/apng.cc:925-933` (tps 1000/1), `apng.cc:1288-1289` (duration);
+        `lib/include/jxl/codestream_header.h:185,238` (`JxlBasicInfo.have_animation`,
+        `JxlAnimationHeader`), `lib/include/jxl/encode.h:583` (`JxlEncoderSetFrameHeader`),
+        `lib/jxl/encode.cc:1640-1655` (animation metadata).
+      - Decoder already supports it: `jxl/headers/image_metadata.blood` `AnimationHeader`
+        (25-31) and `read_animation_header` (33-39), metadata read at 104-122;
+        `jxl/headers/frame_header.blood` reads `duration` (452), `timecode` (457) and `is_last`
+        (458); `jxl/api/decoder.blood` `FrameMetadata` (10-21) and
+        `decode_codestream_frames_f32` (846); `blxl/djxl.blood` writes multi-frame APNG
+        (307-334); `blxl/output.blood` `png_encode_animated` (373). Tests:
+        `blxl/cli_tests.blood:148-175` and `:1213-1240`, `jxl/api/decoder_tests.blood:27,935`.
+      - Blood: implementable in blxl; no Blood change needed. The decoder is already complete for
+        animation, so round-trip tests are possible immediately. GIF frames come from `pkg/image`
+        (A3); APNG frames from our own parser (A4).
+      - Size/priority: **L**, **P0** (user's explicit first ask).
+
+- [ ] **A2. Per-frame alpha consistency and per-frame blending in animated output.**
+      - Feature: every animated frame carries the same extra-channel layout; each frame has its
+        own `blending_info` / `ec_blending_info` (`Replace` / `Add` / `Blend` /
+        `AlphaWeightedAdd` / `Mul`, `alpha_channel`, `clamp`, `source`).
+      - Current behavior: image metadata declares at most one Alpha extra channel
+        (`jxl/encode/modular.blood:846-862`, `jxl/encode/vardct.blood:1825-1836`); the frame writes
+        color `Replace` and `ec_blending_info[0]` `Replace` only (`modular.blood:934-937`,
+        `vardct.blood:1674-1677`); no `alpha_channel` / `clamp` / `source`, no non-Replace modes,
+        no per-frame extra-channel set.
+      - Reference: libjxl ensures that if any GIF frame has alpha, every frame gets an alpha channel
+        (`lib/extras/dec/gif.cc:424-440`: "if any frame has an alpha-channel, every frame will
+        need to have an alpha-channel"); per-frame blend/crop/reference is set at
+        `gif.cc:285-303`; `JxlBlendInfo` and `JxlEncoderSetFrameHeader` are in
+        `lib/include/jxl/codestream_header.h:343,378` and `encode.h:583`;
+        `JxlEncoderSetExtraChannelBlendInfo` is `encode.h:597`.
+      - Decoder already supports it: `jxl/headers/frame_header.blood` `BlendingMode` (28-37),
+        `BlendingInfo` (167-175), `blending_info`/`ec_blending_info` (343-344);
+        `jxl/features/blending.blood` `patch_blending_from_info` (33) and
+        `perform_blending_row` (144); `jxl/api/decoder.blood` `blend_frame_onto_canvas`
+        (1341-1451); `jxl/render/downsample.blood` `needs_full_resolution_blending` (24-31).
+      - Blood: implementable in blxl together with A1.
+      - Size/priority: **M** (part of the animation API), **P0**.
+
+- [ ] **A3. Multi-frame GIF animation input (via the existing Blood `pkg/image` GIF reader).**
+      - Current behavior: `blxl/input.blood` `read_gif` (456-459) calls `read_via_image_package`
+        (334-375), which uses `image.decode` (335): first frame only, no frame delays, disposal,
+        loop count or animation alpha consistency.
+      - Available API in Blood 0.0.23 (verified with `blood map --sig 'image.*'`,
+        `blood show image.GifReader`, `blood show image.GifFrame`, `blood show image.GifDisposal`):
+        `image.gif_open(data, caps) -> GifReader`, `image.gif_next(data, r) ->
+        Option<GifFrame>`, `image.GifReader.frame(r) -> view Image`,
+        `image.GifReader.loop_count(r) -> Option<u32>`, `image.GifFrame { delay_ms: u32,
+        disposal: GifDisposal }`, `image.GifDisposal { Unspecified, Keep, Background, Previous }`.
+        `gif_next` composites the canvas in place.
+      - Reference: libjxl `lib/extras/dec/gif.cc` reads all frames, sets animation tps 100/1,
+        durations from the GCB delay, per-frame crop/blend/reference, and makes alpha consistent
+        across frames.
+      - Blood: implementable in blxl; the package already exposes the frame reader, so no Blood
+        change is needed.
+      - Size/priority: **M**, **P0** (directly feeds A1).
+
+- [ ] **A4. Multi-frame APNG animation input.**
+      - Current behavior: `blxl/input.blood` `read_png` (1016-1020) doc says "Reads a PNG (or
+        APNG, first frame)"; `png_apply_chunk` (736-797) handles IHDR/IDAT/PLTE/tRNS/iCCP/sRGB/
+        gAMA/cHRM/eXIf/tEXt/zTXt/iTXt only — there is no `acTL`/`fcTL`/`fdAT` branch, so only the
+        IDAT image is decoded. Blood `pkg/image` has no APNG frame API (`blood show
+        image.PngFrame` is a static PNG chunk descriptor; the package sources contain no
+        `acTL`/`fcTL`/`fdAT`).
+      - Reference: libjxl `lib/extras/dec/apng.cc` decodes all frames; `acTL` sets
+        `have_animation` with tps 1000/1 (925-933); `fcTL` carries frame rect, delays and
+        dispose/blend; `fdAT` carries frames; duration is `delay_num * 1000 / (delay_den ?
+        delay_den : 100)` (1288-1289).
+      - Blood: implementable in blxl (extend our own `png_read_chunks`; pkg/image not needed).
+      - Size/priority: **M–L**, **P1**.
+
+- [ ] **A5. JPEG/GIF metadata passthrough (ICC / Exif / XMP).**
+      - Current behavior: PNG metadata is parsed (`blxl/input.blood` `png_apply_chunk` 757-796:
+        iCCP, sRGB, gAMA, cHRM, eXIf, tEXt/zTXt/iTXt XMP); JXL input carries
+        `icc`/`exif`/`xmp`/`jumbf` (`read_jxl_input` 486-490); JPEG input reads only the Exif
+        orientation (`jpeg_exif_orientation` 411-445, `read_jpeg` 450-454) and drops APP1
+        Exif/XMP and APP2 ICC; GIF input reads nothing. `read_via_image_package` (334-375) keeps
+        only pixels and does not set `color_from_file`.
+      - Reference: libjxl `extras/dec/jpg.cc` carries ICC/Exif/XMP into `PackedPixelFile` boxes;
+        `lib/extras/enc/jxl.cc` writes them.
+      - Blood: implementable in blxl by scanning raw JPEG segments (same mechanism as
+        `jpeg_exif_orientation`) for APP2 `ICC_PROFILE` and APP1 `Exif`/XMP; GIF XMP is an
+        application extension. Not blocked by Blood. PNG and JXL passthrough already work.
+      - Size/priority: **S–M**, **P2**.
+
+- [ ] **A6. VarDCT AC strategy search (DCT8 only).**
+      - Feature: choose per-block AC strategies beyond DCT8 (16x16, 32x32, 16x8, 8x16, 32x8,
+        8x32, 32x16, 16x32, 64x64/64x32/32x64/..., AFV0-3, 4x8/8x4, 4x4/2x2, identity).
+      - Current behavior: every block is a DCT8 block; no strategy search and no multi-block
+        transforms.
+      - Evidence: `jxl/encode/vardct.blood:5-7` ("DCT8 only, fixed 89-node DC context tree…"),
+        `41-45` ("AC strategy search (DCT8 only; 8x16/16x8 and all larger transforms are not
+        searched)"), `tiny_dct8_plane` (444) is the only forward transform,
+        `ac_strategy = Vec.filled(gbw * gbh, 1u8)` (1235) and `strat_stripe` (1286) so
+        `raw_strategy = (strat_byte >> 1)` is always 0 (1300), `tiny_strategy_code` (1517-1525)
+        only maps raw 1/2 (never produced), and `TINY_COEFF_ORDER_8X8` (165-171) is the only
+        coefficient order.
+      - Reference: libjxl `AcStrategyType` `lib/jxl/ac_strategy.h:35-79` and
+        `lib/jxl/enc_ac_strategy.cc` (not ported).
+      - Blood: implementable in blxl.
+      - Size/priority: **L**, **P1** (compression quality; not a correctness blocker).
+
+- [ ] **A7. VarDCT/modular encoder compression and entropy simplifications beyond AC strategy.**
+      - Current behavior: fixed 89-node DC context tree with Gradient prediction
+        (`jxl/encode/vardct.blood:5-6`, `TREE_PROP` 51); fixed `COMPACT_BLOCK_CONTEXT_MAP` (58,
+        written at 1736); default LF quant factors, no DC/QF thresholds, default DC color
+        correlation (1732-1737); all-default quant matrices (1777); all-default coefficient
+        orders (1783-1784); always sets `FLAG_SKIP_ADAPTIVE_LF_SMOOTHING` (selector 2 encodes
+        `flags_val = 111`, i.e. flags 128; 1639-1641); ANS only with no LZ77/backward references
+        (`vardct.blood:688`, `ans_writer.blood:696`, `modular.blood:652,678`); no dots/patches/
+        splines generation; the modular palette is written with `num_deltas = 0`
+        (`modular.blood:1120-1121`).
+      - Evidence: `jxl/encode/vardct.blood` comments 5-7 and 41-47; `docs/CHECKLIST.md:1051-1053`;
+        `site/site.js:1192-1207`.
+      - Blood: implementable in blxl.
+      - Size/priority: **M–L** per sub-feature, **P2**.
+
+- [ ] **A8. `cjxl --pre-compact` / `--post-compact` (global / per-group channel palette).**
+      - Current behavior: parsed and validated only (`cli/cjxl.blood:99-100`, parsing 382-385,
+        validation 523-528); no encoder effect. Help text (`blxl/cjxl_help.blood:611-616`): pre =
+        global channel palette when sample count is below a percentage of the nominal range, post
+        = local (per-group) channel palette. The encoder writes only whole-image palette/RCT/
+        squeeze transforms (`jxl/encode/modular.blood:1108-1138`).
+      - Evidence: `cli/cjxl.blood:19-23` ("Parsed and validated, but not applied by our encoder:
+        ... pre_compact/post_compact ..."), `docs/CHECKLIST.md:433-435`,
+        `site/site.js:763-778` ("parsed and validated; no effect").
+      - Blood: implementable in blxl (channel-wise palette transform and per-group local modular
+        transforms; the decoder already supports palette).
+      - Size/priority: **M**, **P2**.
+
+- [ ] **A9. `cjxl --modular_lossy_palette` and lossy modular mode.**
+      - Current behavior: parsed/validated but ignored (`cli/cjxl.blood:98,275`; help at
+        `blxl/cjxl_help.blood:608-610` "Use delta palette in a lossy way"); the only effect is
+        the progressive warning `WARNING: --modular_lossy_palette is ignored in progressive mode.`
+        (`blxl/cjxl.blood:203-205`). `blxl/cjxl.blood:243` sets
+        `lossless = options.distance == 0.0 || options.modular == 1`, so `--modular=1 -d 1`
+        encodes lossless; the modular encoder has no distance quantization and writes
+        `num_deltas = 0` (`jxl/encode/modular.blood:1120`).
+      - Reference: libjxl `lib/jxl/enc_modular.cc:783-788` quantizes XYB for lossy modular.
+      - Blood: implementable in blxl.
+      - Size/priority: **M**, **P2**.
+
+- [ ] **A10. `cjxl --dots` and `--patches` (dot and patch dictionary generation).**
+      - Current behavior: parsed and validated only (`cli/cjxl.blood:88-89, 364-367, 429-430`);
+        no dot/patch generation in the encoder. The decoder supports both
+        (`jxl/features/patches.blood`, `jxl/render/frame_render.blood:25-28`).
+      - Evidence: `jxl/encode/vardct.blood:45-47` ("Lossy alpha and patches are not encoded";
+        the "lossy alpha" half of that comment is stale: `--alpha_distance` quantizes alpha at
+        `vardct.blood:1918-1930`); `docs/CHECKLIST.md:436-437` ("dot generation not ported",
+        "patch dictionary/frame patches not ported"); `site/site.js:631-646`.
+      - Blood: implementable in blxl (ports of libjxl `enc_dot_dictionary.cc` and
+        `enc_patch_dictionary.cc`).
+      - Size/priority: **S–M** (dots) / **M–L** (patches), **P3**.
+
+- [ ] **A11. `cjxl --disable_perceptual_optimizations` and `--override_bitdepth`.**
+      - Current behavior: parsed and validated only (`cli/cjxl.blood:91` and `:81`, comment
+        19-23); no effect on encoder output. Reference libjxl maps them to encoder settings
+        (`JXL_ENC_FRAME_SETTING_DISABLE_PERCEPTUAL_HEURISTICS`,
+        `JXL_ENC_FRAME_SETTING_OVERRIDE_BITDEPTH`); help at `blxl/cjxl_help.blood:553-554` and
+        585-586.
+      - Blood: implementable in blxl.
+      - Size/priority: **S–M**, **P3**.
+
+- [ ] **A12. Extra-channel encoding beyond alpha (depth / spot / selection mask / black / CFA /
+      thermal, `dim_shift`, per-extra-channel distance).**
+      - Current behavior: the encoder writes only one Alpha extra channel: `jxl/encode/modular.blood:846-862`
+        (`ec_type` selector 0 -> Alpha at 851, `dim_shift` selector 0 -> 0 at 857) and
+        `jxl/encode/vardct.blood:1825-1836` (1828, 1830). Options: `EncodeOptions.extra_channel_name`/
+        `alpha_associated` (`modular.blood:4412-4415`), `VardctOptions.alpha`/`alpha_associated`/
+        `alpha_distance` (`vardct.blood:108-110, 131-133`).
+      - Reference: libjxl `JxlEncoderSetExtraChannelInfo`/`SetExtraChannelBuffer`/
+        `SetExtraChannelDistance` (`lib/include/jxl/encode.h:1029,1295,1313,1505`); extra channel
+        types in `lib/include/jxl/codestream_header.h`. The decoder parses all EC types
+        (`jxl/headers/extra_channels.blood:7-17`, `read_extra_channel_info` 48-77) and renders
+        spot colours (`jxl/render/frame_render.blood:209-227`).
+      - Blood: implementable in blxl.
+      - Size/priority: **M**, **P2**.
+
+- [ ] **A13. `have_intrinsic_size` encoding and library exposure.**
+      - Current behavior: the encoder always writes `have_intrinsic_size = 0`
+        (`jxl/encode/modular.blood:801`); no option field in `EncodeOptions`/`VardctOptions`. The
+        decoder parses `have_intrinsic_size`/`intrinsic_size`
+        (`jxl/headers/image_metadata.blood:106-107`) but never reads them again (no consumer
+        outside the header/tests). Reference libjxl encodes `intrinsic_xsize`/`intrinsic_ysize`
+        in `JxlEncoderSetBasicInfo` (`libjxl/lib/jxl/encode.cc:1575-1585`).
+      - Blood: implementable in blxl.
+      - Size/priority: **S**, **P3**.
+
+- [ ] **A14. Encoder library API: frame settings object, debug image, stats, encoder object.**
+      - Current behavior: only free functions in `jxl/encode/{modular,vardct}.blood`; `jxl/api/`
+        has `box.blood`, `decoder.blood`, `streaming.blood` and no encoder module. There is no
+        `JxlEncoderFrameSettings`, `JxlEncoderCollectStats`,
+        `JxlEncoderSetDebugImageCallback`, `JxlEncoderAddBox`, `JxlEncoderSetOutputProcessor` or
+        `JxlEncoderReset` equivalent.
+      - Evidence: `docs/CHECKLIST.md:755-756` ("Remaining G20 surface: frame settings object,
+        debug/stats, JPEG transcode"); reference `lib/include/jxl/encode.h:460-1641`.
+      - Blood: implementable in blxl.
+      - Size/priority: **M–L**, **P2**.
+
+- [ ] **A15. Streaming decoder output-buffer statuses/callbacks not emitted.**
+      - Current behavior: `jxl/api/streaming.blood` `DecoderStatus` (60-76) has no
+        `NeedImageOutBuffer` / `NeedPreviewOutBuffer` / `BoxNeedMoreOutput` / `JpegNeedMoreOutput`;
+        `set_input` copies input instead of borrowing it.
+      - Evidence: `docs/CHECKLIST.md:712-715` and `:732-735`; reference
+        `lib/include/jxl/decode.h` statuses.
+      - Blood: implementable in blxl.
+      - Size/priority: **S–M**, **P2**.
+
+- [ ] **A16. Decoder: modular local (per-stream) transforms in non-global GroupHeaders.**
+      - Current behavior: `jxl/modular/decode.blood:324` comment "Local (per-stream) transforms
+        are not applied yet."; lines 334-336 `if !has_header && gh.transforms.len() > 0 { fail
+        Error.Unsupported }`. Global transforms work through
+        `jxl/modular/modular.blood:126-135`.
+      - Reference: jxl-rs `jxl/src/frame/modular/transforms/apply_local.rs`; libjxl
+        `lib/jxl/modular/encoding/encoding.cc:557-580` (`Bundle::Read(br, &header)` +
+        `transform.MetaApply(image)`).
+      - Blood: implementable in blxl.
+      - Size/priority: **S–M**, **P2**.
+
+- [ ] **A17. Decoder/CMS: CMYK and LUT-based ICC profiles (plus the Black extra channel).**
+      - Current behavior: `jxl/color/cms.blood` `parse_icc_profile` (277-330) accepts only `RGB `/
+        `GRAY` data colour space (282-284) with PCS `XYZ ` (281) and `curv`/`para` TRCs; anything
+        else returns `valid = false` (275-330). `build_cms_transform` (863-954) returns the
+        identity transform for an invalid profile (896-899; `enabled` at 952). `ExtraChannel.Black`
+        is parsed (`jxl/headers/extra_channels.blood:7,14`) but never used by rendering/CMS.
+        Docs: `docs/CHECKLIST.md:18`; `site/site.js:1213` ("CMYK/LUT ICC profiles are not
+        converted").
+      - Reference: libjxl `lib/jxl/cms/jxl_cms.cc:425-426` (spec says CMYK is encoded as RGB plus
+        a Black extra channel), `:703-704`, `:1254-1354`;
+        `lib/jxl/cms/color_encoding_cms.h:40-43`.
+      - Blood: implementable in blxl (LUT tag parsing + CMYK transform pipeline).
+      - Size/priority: **L**, **P2**.
+
+- [ ] **A18. Decoder: `jbrd` JPEG reconstruction limits.**
+      - Current behavior: `jxl/jpeg/reconstruct.blood` fails `Error.Unsupported` when the frame is
+        Modular (507), `xyb_encoded` (508), has an LF frame (509), has components other than 1 or
+        3 (511; libjxl also rejects non-1/3 at `libjxl/lib/jxl/jpeg/jpeg_data.cc:184-185`), or
+        exceeds 65535 in either dimension (512); it also requires `section0_only` (66),
+        DCT-type transforms (177) and no color correlation (45-52). Standard non-XYB VarDCT RGB/
+        gray JPEGs reconstruct byte-identically (`docs/CHECKLIST.md:596-622`).
+      - Blood: implementable in blxl (extend reconstruction for the spec-valid cases).
+      - Size/priority: **M**, **P3**.
+
+- [ ] **A19. Wasm converter applies only a subset of codec options (codec-feature gap, separate
+      from site UX).**
+      - Current behavior: encode supports only `--distance`/`--quality`, `--effort`, `--container`,
+        `--modular`, `--num_threads` (`jxl_wasm/main.blood:52-61`, `encode_samples` 191-240,
+        `blxl_encode_args` 379-393); decode supports only `--num_threads`, `--downsampling`
+        (mapped to `downsampling_shift`, not libjxl's progressive hint), `--norender_spotcolors`,
+        `--color_space`, `--display_nits` (301-335). All other parsed flags are ignored
+        (progressive, epf/gaborish/faster_decoding, resampling, alpha_distance, intensity_target,
+        photon_noise/noise, keep_invisible, upsampling_mode, ec_resampling, codestream_level,
+        preview/metadata/icc outputs, allow_partial_files, output_frames, output_extra_channels,
+        alpha_blend/background, ...).
+      - Blood: implementable in blxl by forwarding the existing option structs; no Blood change.
+      - Size/priority: **S–M**, **P2**.
+
+- [ ] **A20. Tiny encoder (`cjxl_tiny` / `jxl.encode_tiny_f32`) feature set.**
+      - Current behavior: `jxl/encode/tiny.blood:11-13` `encode_tiny_f32` is a thin wrapper over
+        `encode_vardct_f32(width, height, rgb, distance, VardctOptions {})`. `VardctOptions`
+        defaults `effort` to 7 (`jxl/encode/vardct.blood:79`), so chroma-from-luma
+        (`vardct_effort_use_cfl`, `effort >= 5`, line 280) and adaptive quantization
+        (`vardct_effort_use_aq`, `effort >= 7`, line 283) are ON. Remaining tiny gaps are the
+        shared VarDCT encoder limits: DCT8 only (A6), fixed 89-node DC tree / block context /
+        default coefficient order / ANS-only (A7), no alpha (the entry point takes RGB f32 only;
+        `alpha` stays empty), and single frame (A1). The `cjxl_tiny` CLI exposes only `-d DISTANCE`
+        (`site/site.js:1113`).
+      - Note: the "no adaptive quantization, no chroma-from-luma" description in the earlier phone
+        report notes is outdated; both are enabled since the effort-driven CfL/AQ commit.
+      - Blood: implementable in blxl.
+      - Size/priority: the remaining tiny gaps are the shared A1/A6/A7 items, **P2–P3** by
+        themselves.
+
+### B. Blocked only by Blood packages
+
+- [ ] **B1. JPEG lossless transcode and `jbrd` generation** (`cjxl --lossless_jpeg=1`,
+      `--allow_jpeg_reconstruction`, `--jpeg_reconstruction_lfs`, `--jpeg_reconstruction_cfl`).
+      - Current behavior: flags are parsed/validated only (`cli/cjxl.blood:19-23, 50, 67, 83-84,
+        324-325, 356-359`); `blxl/cjxl.blood:193-195` resets `lossless_jpeg = 0` for non-JPEG,
+        prints the libjxl Note at 239-241 and the `lossless transcode` label at 245. JPEG input is
+        decoded to pixels (`blxl/input.blood:447-454`) and encoded as lossless modular pixels.
+        There is no `jbrd` writer: `jxl/jpeg/jpeg_data.blood:362` has `decode_jpeg_data` and
+        `jxl/jpeg/jpeg_writer.blood:652` has `write_jpeg`, but no `encode_jpeg_data`.
+      - Blocked by: Blood `pkg/image` 0.0.23 returns pixels only (`image.decode`; its private
+        `image.jpeg.Metadata` has only dimensions/restart/Adobe/JFIF/progressive) and exposes no
+        JPEG DCT coefficients, Huffman tables or markers (Blood issue #6064 per
+        `docs/CHECKLIST.md:98`). Also Blood `pkg/brotli` 0.0.23 has no encoder, and the `jbrd`
+        box stores a Brotli-compressed APP/COM/inter-marker/tail stream
+        (`jxl/jpeg/jpeg_data.blood:359-372` reads it with `brotli.decompress`).
+      - Evidence in docs: `docs/CHECKLIST.md:95-100` (Status: blocked), `README.md:18,28`,
+        `site/site.js:279-283,1131-1135`.
+      - Verdict: **blocked on Blood** (pkg/image + pkg/brotli). Size once unblocked: **L**.
+        Priority: **P1**.
+
+- [ ] **B2. Brotli compression of container boxes** (`cjxl --compress_boxes`/`--brotli_effort`,
+      `jxltran --brob=compress`).
+      - Current behavior: `jxl/encode/modular.blood` `append_metadata_boxes` (4271-4278) writes raw
+        boxes (no `brob` wrapper); the box reader supports `brob` (`jxl/api/box.blood:238-243`);
+        `jxl/jxltran/operations.blood:331-350` decompresses `brob`;
+        `jxl/jxltran/cli.blood:683` prints `jxltran: brotli compression is not available in this
+        build; --brob=compress is not supported`; flag parsing at `cli/cjxl.blood:63-64, 305-308`.
+      - Blocked by: Blood `pkg/brotli` v0.0.23 (`jxl/package.blood:9`) exposes only
+        `decompress`/`decompress_into` (`blood map --sig 'brotli.*'`); no encoder (Blood issue
+        #2490, PR #3136 per `README.md:28`).
+      - Evidence in docs: `docs/CHECKLIST.md:19, 441, 543-546`; `README.md:28,311`;
+        `site/site.js:1211,1220`.
+      - Verdict: **blocked on Blood**. Size: **S** after the package gains an encoder. Priority:
+        **P2**.
+
+- [ ] **B3. `djxl --use_sjpeg`.**
+      - Current behavior: accepted by `cli/djxl.blood:99-103`; `blxl/djxl.blood` has zero uses of
+        `options.use_sjpeg`; tests assert it is accepted (`blxl/cli_tests.blood:1925-1934`); site
+        notes at `site/site.js:997-1003` and `site/site.js:1139,1153`.
+      - Blocked by: Blood `pkg/image` has only `jpeg_encode`/`jpeg_encode_420` (`blood map
+        --sig 'image.*'`), no sjpeg path.
+      - Verdict: **blocked on Blood**. Size: **S**. Priority: **P4**.
+
+- [ ] **B4. EXR output (`djxl --output_format=exr` / `.exr`).**
+      - Current behavior: rejected with the exact message `can't decode to the file extension
+        '.exr'.` (`blxl/djxl.blood:948, 967-971`; test `blxl/cli_tests.blood:1057-1076`).
+      - Blocked by: Blood `pkg/image` has no EXR encoder (`blood map --sig 'image.*'` has no exr
+        symbol); reference libjxl has `lib/extras/enc/exr.cc`.
+      - Verdict: **blocked on Blood**. Size: **M**. Priority: **P4**.
+
+- [ ] **B5. Wasm threads.**
+      - Current behavior: single-threaded wasm; `docs/CHECKLIST.md:178-191` documents that
+        `std.tasks.PoolTasks` runs inline on `wasm32-unknown-unknown`, there is no
+        `--shared-memory` build flag, and GitHub Pages sends no COOP/COEP headers;
+        `site/site.js:1211` says the same.
+      - Blocked by: Blood 0.0.23 wasm runtime (no threads / shared memory).
+      - Verdict: **blocked on Blood**. Size: **M** (once available). Priority: **P3**
+        (performance, not a codec feature).
+
+### C. External / reference-only (not blxl codec gaps)
+
+- **C1. Preview frame encoding.** The decoder supports preview decode
+  (`jxl/api/decoder.blood:905` `decode_preview_f32`) and `djxl` can write a preview for npy
+  (`blxl/djxl.blood:1232`), but libjxl's encoder does not write preview frames either:
+  `lib/jxl/encode.cc:1026` (`// TODO(lode): preview should be added here if a preview image is
+  added`) and `encode.cc:1500` (`info->have_preview = JXL_FALSE`). Not a gap vs. the reference.
+
+- **C2. `--preview_out` / `--metadata_out` are npy-only, matching libjxl.** The checklist note at
+  `docs/CHECKLIST.md:554` says `--preview_out` on png is a no-op like libjxl; verified in libjxl:
+  `WriteOptionalOutput` only writes non-empty bytes (`tools/djxl_main.cc:284-290`), and only
+  `lib/extras/enc/npy.cc:350-361` populates `metadata` and `preview_bitstream`. blxl matches
+  (`blxl/djxl.blood:1232, 1257` both require `extension == ".npy"`). The site strings
+  `"EXR + .npy-only flags not implemented yet"` (`site/site.js:1139,1153`) and the `partial`
+  statuses of `--preview_out` (`site/site.js:1030-1036`) and `--metadata_out`
+  (`site/site.js:1063-1069`) are stale wording; this is a doc discrepancy, not a codec gap.
+
+- **C3. jxltran tool limits match the reference help.** `--set-frame-types` refuses `lf`
+  conversions (`jxl/jxltran/cli_parse.blood:1164-1168`) and `--set-frame-region` refuses
+  repositioning a full-canvas frame (`jxl/jxltran/transforms.blood:569,575`) and requires the same
+  display size; the reference help itself says "LF frame conversions are not supported"
+  (`docs/reference/jxltran-help.txt:248`) and "a full-canvas frame cannot be moved"
+  (`docs/reference/jxltran-help.txt:265-266`). These are tool rewrite limits, not codec gaps.
+
+- **C4. WebP input.** `blxl/input.blood` `read_input_image` (79-89) accepts PNG/PNM/PAM/PFM/PGX/
+  GIF/JPEG/JXL only; reference libjxl `lib/extras/dec/` has no WebP decoder either. Blood
+  `pkg/image` has WebP decoders (`image.WebpFrame`), but WebP input is not a JPEG XL codec
+  feature; the 6 WebP inputs noted in the phone report fail in both native encoders.
+
+- **C5. jxl-rs has no encoder.** The Rust `jxl_cli` reference is decode-only
+  (`docs/CHECKLIST.md:63`); this is not a blxl gap.
+
+- **C6. Patches + mixed upsampling is rejected in both implementations.**
+  `jxl/headers/frame_header.blood:532-540` fails `Error.PatchesUnsupportedMixedUpsampling`; libjxl
+  fails the same case (`lib/jxl/dec_frame.cc:283-290`: "Cannot use extra channels in patches if
+  color channels are subsampled differently from extra channels").
+
+- **C7. Unknown extensions are skipped by design.** `jxl/headers/fields.blood:109-119`
+  `read_extensions` skips unknown extension payloads, called from
+  `jxl/headers/image_metadata.blood:122` and `jxl/headers/frame_header.blood:280,470`; this is
+  the spec's forward-compatibility behavior, not a missing feature.
+
+- **C8. Already-done phone-report items are not gaps.** Items 2 (modular hot path / 8-bit
+  decode), 3 (wasm RGBA VarDCT), 5 (Exif orientation), and 6 (wasm parity hardening) in the
+  Phone-images section above are marked done. Item 4's "first-frame-only" is now covered by A1-A4.
+
+- **C9. Blending from a reference frame saved before the colour transform is rejected in both
+  implementations.** `jxl/api/decoder.blood` `blend_frame_onto_canvas` fails `Error.Unsupported`
+  for `saved_before_ct` blending sources (1352-1359); libjxl's blending stage likewise fails when
+  a reference has `ib_is_in_xyb` (`lib/jxl/render_pipeline/stage_blending.cc:53-63`, flag set at
+  `lib/jxl/dec_frame.cc:888`). Patches use pre-CT reference frames in both
+  (`jxl/api/decoder.blood:510-520`, `lib/jxl/dec_patch_dictionary.cc:74-78`), and that works.
+  Not a blxl gap.
+
+### Implementation priority
+
+1. **A1 + A2** — multi-frame animation encoding and per-frame alpha/blending. Explicit user ask;
+   the decoder already supports it so round-trip tests are immediate. P0.
+2. **A3 + A4** — GIF animation input (existing Blood `pkg/image` API), then APNG animation input
+   (own PNG chunk parser). P0/P1; these feed A1.
+3. **B1** — JPEG lossless transcode / `jbrd` generation. P1 once Blood `pkg/image` exposes JPEG
+   coefficients and `pkg/brotli` exposes an encoder.
+4. **A6 + A7** — VarDCT AC strategy search and encoder entropy/compression parity. P1/P2;
+   compression quality.
+5. **A12 + A17** — extra-channel encoding types and CMS CMYK/LUT profiles. P2.
+6. **A5, A8, A9, A14, A15, A16, A19** — metadata passthrough, pre/post-compact, modular lossy
+   palette, encoder library API, streaming output-buffer callbacks, modular local transforms,
+   wasm option wiring. P2.
+7. **B2, A10, A11, A13, A18, B3, B4, B5** — brotli boxes, dots/patches, experimental cjxl
+   flags, intrinsic size, `jbrd` edge cases, sjpeg, EXR, wasm threads. P3/P4.
+
 ## Decoder (jxl-rs port, ISO/IEC 18181-1)
 
 ### Core codec — done
