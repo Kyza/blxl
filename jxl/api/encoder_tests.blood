@@ -1,0 +1,619 @@
+namespace jxl
+
+// Tests for the stateful encoder library API in `jxl/api/encoder.blood` (audit item A14).
+
+priv fn enc_rgb8(width: u64, height: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width * height * 3)
+    for y in 0..height {
+        for x in 0..width {
+            out.push(((x * 7 + y * 3) % 256).to_u8())
+            out.push(((x * 5 + y * 11) % 256).to_u8())
+            out.push(((x + y) * 9 % 256).to_u8())
+        }
+    }
+    out
+}
+
+priv fn enc_rgba8(width: u64, height: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width * height * 4)
+    for y in 0..height {
+        for x in 0..width {
+            out.push(((x * 7 + y * 3) % 256).to_u8())
+            out.push(((x * 5 + y * 11) % 256).to_u8())
+            out.push(((x + y) * 9 % 256).to_u8())
+            out.push(((200 + x * 3 + y) % 256).to_u8())
+        }
+    }
+    out
+}
+
+priv fn enc_smooth_rgb8(width: u64, height: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(width * height * 3)
+    for y in 0..height {
+        for x in 0..width {
+            out.push(((x * 255) / width).to_u8())
+            out.push(((y * 255) / height).to_u8())
+            out.push((((x + y) * 255) / (width + height)).to_u8())
+        }
+    }
+    out
+}
+
+priv fn enc_smooth_rgb_f32(width: u64, height: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(width * height * 3)
+    for y in 0..height {
+        for x in 0..width {
+            out.push(x.to_f32() / width.to_f32())
+            out.push(y.to_f32() / height.to_f32())
+            out.push((x + y).to_f32() / (width + height).to_f32())
+        }
+    }
+    out
+}
+
+priv fn enc_widen_u8(samples: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(samples.len())
+    for s in samples {
+        out.push(s.to_u32())
+    }
+    out
+}
+
+priv fn enc_f32(count: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count {
+        out.push(i.to_f32() / count.to_f32())
+    }
+    out
+}
+
+priv fn enc_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Builds basic info for the encoder tests.
+priv fn enc_basic(width: u64, height: u64, bits_per_sample: u32, has_alpha: bool, color_encoding: ColorEncoding, use_color_encoding: bool) -> EncoderBasicInfo {
+    EncoderBasicInfo { width: width, height: height, bits_per_sample: bits_per_sample, has_alpha: has_alpha, color_encoding: color_encoding, use_color_encoding: use_color_encoding }
+}
+
+/// Runs one u8 frame through the Encoder API and returns the final bytes.
+priv fn enc_run_u8(width: u64, height: u64, has_alpha: bool, samples: [u8], settings: EncoderFrameSettings) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let e: Encoder = Encoder.new()
+    e.set_basic_info(enc_basic(width, height, 8, has_alpha, ColorEncoding.default(), false))
+    e.add_frame_u8(samples, settings)?
+    e.close_input()
+    e.process_output()?
+}
+
+// ── Lifecycle and basic info ──────────────────────────────────────────────────────────────────
+
+test "encoder new has cjxl default frame settings and stores basic info" {
+    let e: Encoder = Encoder.new()
+    let s: EncoderFrameSettings = e.frame_settings()
+    assert s.distance == 1.0
+    assert !s.lossless
+    assert s.effort == 7
+    assert s.container
+    assert !s.progressive_ac && !s.qprogressive_ac && s.progressive_dc == -1
+    assert s.resampling == 1 && !s.already_downsampled
+    assert s.epf == -1 && s.gaborish == -1 && s.faster_decoding == 0
+    assert s.intensity_target == 0.0 && s.alpha_distance == 0.0
+    assert s.ec_resampling == -1 && s.upsampling_mode == -1 && s.keep_invisible == -1
+    assert s.photon_noise_iso == 0.0 && s.noise == -1 && s.ac_strategy == -1
+    assert s.group_order == -1 && s.center_x == -1 && s.center_y == -1
+    assert s.codestream_level == -1 && !s.premultiply
+    assert s.orientation == 1 && s.intrinsic_xsize == 0 && s.intrinsic_ysize == 0
+    assert !s.squeeze && s.frame_name.len() == 0 && s.extra_channel_name.len() == 0 && !s.extra_channel_black
+    assert s.modular_predictor == -1 && s.modular_palette_colors == -1 && s.modular_group_size == -1
+    assert s.modular_nb_prev_channels == -1 && s.modular_colorspace == -1
+    assert s.iterations == -1.0 && s.responsive == -1
+    let st: EncoderStats = e.stats()
+    assert st.frames == 0 && st.pixels == 0 && st.encoded_bytes == 0
+    assert st.last_effort == 0 && st.last_distance == 0.0 && st.encode_ns == 0
+    let ce: ColorEncoding = parse_color_space_description("sRGB") ?? ColorEncoding.default()
+    e.set_basic_info(enc_basic(64, 48, 8, true, ce, true))
+    let info: EncoderBasicInfo = e.basic_info()
+    assert info.width == 64 && info.height == 48 && info.bits_per_sample == 8
+    assert info.has_alpha
+    assert info.use_color_encoding
+    assert info.color_encoding.primaries is .SRGB
+    assert info.color_encoding.tf.transfer_function is .SRGB
+    e.set_icc(b"abc")
+    let icc: Vec<u8> = e.icc_profile()
+    assert icc.len() == 3 && icc[0] == 'a' && icc[1] == 'b' && icc[2] == 'c'
+    e.set_frame_settings(EncoderFrameSettings { distance: 2.5, lossless: true, effort: 9, container: false, progressive_ac: true })
+    let s2: EncoderFrameSettings = e.frame_settings()
+    assert s2.distance == 2.5 && s2.lossless && s2.effort == 9 && !s2.container && s2.progressive_ac
+    assert s2.resampling == 1 && s2.modular_predictor == -1
+}
+
+test "encoder reset clears basic info, frame, boxes, output and stats" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width: u64 = 8
+        let height: u64 = 6
+        let samples: Vec<u8> = enc_rgb8(width, height)
+        let e: Encoder = Encoder.new()
+        e.set_basic_info(enc_basic(width, height, 8, false, ColorEncoding.default(), false))
+        e.add_box(MetadataBox { box_type: "Exif", data: std.bytes.of_str("ExifData") })
+        e.collect_stats(true)
+        let settings: EncoderFrameSettings = EncoderFrameSettings { lossless: true, effort: 5, distance: 2.0 }
+        e.add_frame_u8(samples.view_of(), settings)?
+        e.close_input()
+        let out1: Vec<u8> = e.process_output()?
+        let st: EncoderStats = e.stats()
+        assert st.frames == 1
+        assert st.pixels == width * height
+        assert st.encoded_bytes == out1.len()
+        assert st.last_effort == 5
+        assert st.last_distance == 2.0
+        assert st.encode_ns > 0
+        // Repeated process_output returns the same bytes without re-encoding.
+        let out1b: Vec<u8> = e.process_output()?
+        assert enc_equal(out1.view_of(), out1b.view_of())
+        // Default (collect_stats false) leaves stats zero.
+        let e0: Encoder = Encoder.new()
+        e0.set_basic_info(enc_basic(width, height, 8, false, ColorEncoding.default(), false))
+        e0.add_box(MetadataBox { box_type: "Exif", data: std.bytes.of_str("ExifData") })
+        e0.add_frame_u8(samples.view_of(), settings)?
+        e0.close_input()
+        let out0: Vec<u8> = e0.process_output()?
+        assert enc_equal(out0.view_of(), out1.view_of())
+        assert e0.stats().frames == 0 && e0.stats().encoded_bytes == 0 && e0.stats().encode_ns == 0
+        // reset returns to the fresh Encoder.new() state.
+        e.reset()
+        let fresh: EncoderBasicInfo = e.basic_info()
+        assert fresh.width == 0 && fresh.height == 0
+        assert e.frame_settings().distance == 1.0
+        assert e.stats().frames == 0 && e.stats().encoded_bytes == 0 && e.stats().encode_ns == 0
+        let no_info: bool = try {
+            e.add_frame_u8(samples.view_of(), settings)?
+            false
+        } catch { Error.Unsupported => true, err => fail err }
+        assert no_info
+        // A second encode after reset works and reproduces the first output.
+        e.set_basic_info(enc_basic(width, height, 8, false, ColorEncoding.default(), false))
+        e.collect_stats(true)
+        e.add_frame_u8(samples.view_of(), settings)?
+        e.close_input()
+        let out2: Vec<u8> = e.process_output()?
+        // The reset cleared the queued Exif box, so out2 equals a fresh encode without boxes.
+        assert !enc_equal(out1.view_of(), out2.view_of())
+        let plain: Vec<u8> = enc_run_u8(width, height, false, samples.view_of(), settings)?
+        assert enc_equal(out2.view_of(), plain.view_of())
+        assert e.stats().frames == 1 && e.stats().encoded_bytes == out2.len()
+    }
+}
+
+// ─── Modular lossless ────────────────────────────────────────────────────────────────────────
+
+test "encoder modular lossless RGB matches free function and decodes exactly" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width: u64 = 8
+        let height: u64 = 6
+        let samples: Vec<u8> = enc_rgb8(width, height)
+        let encoded: Vec<u8> = enc_run_u8(width, height, false, samples.view_of(), EncoderFrameSettings { lossless: true })?
+        let wide: Vec<u32> = enc_widen_u8(samples.view_of())
+        let free: Vec<u8> = encode_modular_lossless_with_metadata(width, height, 3, wide.view_of(), 8, EncodeOptions { container: true, squeeze: false }, [], Vec.new())?
+        assert enc_equal(encoded.view_of(), free.view_of())
+        assert is_container(encoded.view_of())
+        let file: File = parse_jxl_file(encoded.view_of())?
+        let img: DecodedImage = decode_codestream(file.codestream.view_of())?
+        assert img.width == width && img.height == height && img.channels == 3
+        assert img.data.len() == samples.len()
+        for i in 0..samples.len() {
+            assert img.data[i] == samples[i]
+        }
+    }
+}
+
+test "encoder modular lossless RGBA matches free function and decodes exactly" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width: u64 = 7
+        let height: u64 = 5
+        let samples: Vec<u8> = enc_rgba8(width, height)
+        let encoded: Vec<u8> = enc_run_u8(width, height, true, samples.view_of(), EncoderFrameSettings { lossless: true })?
+        let wide: Vec<u32> = enc_widen_u8(samples.view_of())
+        let free: Vec<u8> = encode_modular_lossless_with_metadata(width, height, 4, wide.view_of(), 8, EncodeOptions { container: true, squeeze: false }, [], Vec.new())?
+        assert enc_equal(encoded.view_of(), free.view_of())
+        let file: File = parse_jxl_file(encoded.view_of())?
+        let img: DecodedImage = decode_codestream(file.codestream.view_of())?
+        assert img.width == width && img.height == height && img.channels == 4
+        assert img.data.len() == samples.len()
+        for i in 0..samples.len() {
+            assert img.data[i] == samples[i]
+        }
+    }
+}
+
+test "encoder modular lossless f32 retains exact samples" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width: u64 = 4
+        let height: u64 = 3
+        let samples: Vec<f32> = enc_smooth_rgb_f32(width, height)
+        let e: Encoder = Encoder.new()
+        e.set_basic_info(enc_basic(width, height, 8, false, ColorEncoding.default(), false))
+        e.add_frame_f32(samples.view_of(), EncoderFrameSettings { lossless: true })?
+        e.close_input()
+        let encoded: Vec<u8> = e.process_output()?
+        let opts: EncodeOptions = EncodeOptions { container: true, squeeze: false }
+        let free: Vec<u8> = encode_modular_lossless_float32(width, height, 3, samples.view_of(), opts, Vec.new())?
+        assert enc_equal(encoded.view_of(), free.view_of())
+        let file: File = parse_jxl_file(encoded.view_of())?
+        let img: DecodedImageF32 = decode_codestream_f32(file.codestream.view_of())?
+        assert img.width == width && img.height == height && img.channels == 3
+        assert img.data.len() == samples.len()
+        for i in 0..samples.len() {
+            assert img.data[i] == samples[i]
+        }
+    }
+}
+
+// ─── VarDCT ───────────────────────────────────────────────────────────────────────────────────
+
+test "encoder vardct srgb matches free function and decodes reasonably" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width: u64 = 32
+        let height: u64 = 24
+        let samples: Vec<u8> = enc_smooth_rgb8(width, height)
+        let encoded: Vec<u8> = enc_run_u8(width, height, false, samples.view_of(), EncoderFrameSettings { lossless: false, distance: 1.0, effort: 7 })?
+        let wide: Vec<u32> = enc_widen_u8(samples.view_of())
+        let free: Vec<u8> = encode_vardct_srgb(width, height, wide.view_of(), 8, 1.0, VardctOptions { effort: 7, container: true })?
+        assert enc_equal(encoded.view_of(), free.view_of())
+        assert is_container(encoded.view_of())
+        let file: File = parse_jxl_file(encoded.view_of())?
+        let img: DecodedImageF32 = decode_codestream_f32(file.codestream.view_of())?
+        assert img.width == width && img.height == height && img.channels == 3
+        let sum_err: f64 = 0.0
+        for i in 0..samples.len() {
+            let expected: f32 = samples[i].to_f32() / 255.0
+            let diff: f32 = (img.data[i] - expected).abs()
+            assert diff <= 0.35
+            sum_err += diff.to_f64()
+        }
+        assert sum_err / samples.len().to_f64() <= 0.05
+    }
+}
+
+test "encoder vardct f32 matches free function and decodes" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width: u64 = 16
+        let height: u64 = 12
+        let samples: Vec<f32> = enc_smooth_rgb_f32(width, height)
+        let e: Encoder = Encoder.new()
+        e.set_basic_info(enc_basic(width, height, 8, false, ColorEncoding.default(), false))
+        e.add_frame_f32(samples.view_of(), EncoderFrameSettings { lossless: false, distance: 1.0, effort: 7 })?
+        e.close_input()
+        let encoded: Vec<u8> = e.process_output()?
+        let free: Vec<u8> = encode_vardct_f32(width, height, samples.view_of(), 1.0, VardctOptions { effort: 7, container: true, bits_per_sample: 8 })?
+        assert enc_equal(encoded.view_of(), free.view_of())
+        let file: File = parse_jxl_file(encoded.view_of())?
+        let img: DecodedImageF32 = decode_codestream_f32(file.codestream.view_of())?
+        assert img.width == width && img.height == height && img.channels == 3
+        let sum_err: f64 = 0.0
+        for i in 0..samples.len() {
+            let diff: f32 = (img.data[i] - samples[i]).abs()
+            assert diff <= 0.35
+            sum_err += diff.to_f64()
+        }
+        assert sum_err / samples.len().to_f64() <= 0.05
+    }
+}
+
+// ─── Frame settings ───────────────────────────────────────────────────────────────────────────
+
+test "encoder frame settings change output as expected" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width: u64 = 64
+        let height: u64 = 48
+        let samples: Vec<u8> = enc_smooth_rgb8(width, height)
+        let low: Vec<u8> = enc_run_u8(width, height, false, samples.view_of(), EncoderFrameSettings { lossless: false, distance: 0.5 })?
+        let mid: Vec<u8> = enc_run_u8(width, height, false, samples.view_of(), EncoderFrameSettings { lossless: false, distance: 1.0 })?
+        let high: Vec<u8> = enc_run_u8(width, height, false, samples.view_of(), EncoderFrameSettings { lossless: false, distance: 2.0 })?
+        assert high.len() < mid.len() && mid.len() < low.len()
+        assert !enc_equal(low.view_of(), high.view_of())
+        let e1: Vec<u8> = enc_run_u8(width, height, false, samples.view_of(), EncoderFrameSettings { lossless: false, effort: 1, ac_strategy: 0 })?
+        let e9: Vec<u8> = enc_run_u8(width, height, false, samples.view_of(), EncoderFrameSettings { lossless: false, effort: 9, ac_strategy: 0 })?
+        assert !enc_equal(e1.view_of(), e9.view_of())
+        assert e9.len() < e1.len()
+        // container = false produces a bare codestream.
+        let bare: Vec<u8> = enc_run_u8(width, height, false, samples.view_of(), EncoderFrameSettings { lossless: false, container: false })?
+        assert !is_container(bare.view_of())
+        // codestream_level forces a container with a jxll box.
+        let level10: Vec<u8> = enc_run_u8(width, height, false, samples.view_of(), EncoderFrameSettings { lossless: false, container: false, codestream_level: 10 })?
+        assert is_container(level10.view_of())
+        let level_file: File = parse_jxl_file(level10.view_of())?
+        assert level_file.level == 10
+        // progressive_ac changes modular lossless output but keeps pixels exact.
+        let mod_plain: Vec<u8> = enc_run_u8(width, height, false, samples.view_of(), EncoderFrameSettings { lossless: true })?
+        let mod_prog: Vec<u8> = enc_run_u8(width, height, false, samples.view_of(), EncoderFrameSettings { lossless: true, progressive_ac: true })?
+        assert !enc_equal(mod_plain.view_of(), mod_prog.view_of())
+        let plain_file: File = parse_jxl_file(mod_plain.view_of())?
+        let plain_img: DecodedImage = decode_codestream(plain_file.codestream.view_of())?
+        let prog_file: File = parse_jxl_file(mod_prog.view_of())?
+        let prog_img: DecodedImage = decode_codestream(prog_file.codestream.view_of())?
+        assert plain_img.width == width && plain_img.height == height && plain_img.channels == 3
+        for i in 0..samples.len() {
+            assert prog_img.data[i] == samples[i]
+        }
+        // distance does not affect lossless modular output.
+        let mod_d2: Vec<u8> = enc_run_u8(width, height, false, samples.view_of(), EncoderFrameSettings { lossless: true, distance: 2.0 })?
+        assert enc_equal(mod_plain.view_of(), mod_d2.view_of())
+        // resampling + already_downsampled change the display size.
+        let resampled: Vec<u8> = enc_run_u8(width, height, false, samples.view_of(), EncoderFrameSettings { lossless: false, resampling: 2, already_downsampled: true })?
+        let res_file: File = parse_jxl_file(resampled.view_of())?
+        let res_img: DecodedImageF32 = decode_codestream_f32(res_file.codestream.view_of())?
+        assert res_img.width == width * 2 && res_img.height == height * 2 && res_img.channels == 3
+    }
+}
+
+// ─── Metadata ────────────────────────────────────────────────────────────────────────────────
+
+test "encoder metadata boxes land in the container for modular and vardct" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width: u64 = 8
+        let height: u64 = 6
+        let samples: Vec<u8> = enc_rgb8(width, height)
+        let exif: Vec<u8> = std.bytes.of_str("ExifPayload")
+        let xmp: Vec<u8> = std.bytes.of_str("<x:xmpmeta/>")
+        let jumbf: Vec<u8> = std.bytes.of_str("JumbfPayload")
+        // Modular path: add_metadata adds Exif, xml  and jumb boxes.
+        let e: Encoder = Encoder.new()
+        e.set_basic_info(enc_basic(width, height, 8, false, ColorEncoding.default(), false))
+        e.add_metadata(exif.view_of(), xmp.view_of(), jumbf.view_of())
+        e.add_frame_u8(samples.view_of(), EncoderFrameSettings { lossless: true })?
+        e.close_input()
+        let out: Vec<u8> = e.process_output()?
+        let file: File = parse_jxl_file(out.view_of())?
+        assert file.is_container
+        assert enc_equal(file.exif.view_of(), exif.view_of())
+        assert enc_equal(file.xmp.view_of(), xmp.view_of())
+        assert enc_equal(file.jumbf.view_of(), jumbf.view_of())
+        let boxes: Vec<MetadataBox> = Vec.new()
+        boxes.push(MetadataBox { box_type: "Exif", data: exif.clone() })
+        boxes.push(MetadataBox { box_type: "xml ", data: xmp.clone() })
+        boxes.push(MetadataBox { box_type: "jumb", data: jumbf.clone() })
+        let wide: Vec<u32> = enc_widen_u8(samples.view_of())
+        let free: Vec<u8> = encode_modular_lossless_with_metadata(width, height, 3, wide.view_of(), 8, EncodeOptions { container: true, squeeze: false }, [], boxes)?
+        assert enc_equal(out.view_of(), free.view_of())
+        // VarDCT path: metadata added with add_box is wrapped into the container too.
+        let ve: Encoder = Encoder.new()
+        ve.set_basic_info(enc_basic(width, height, 8, false, ColorEncoding.default(), false))
+        ve.add_box(MetadataBox { box_type: "Exif", data: exif.clone() })
+        ve.add_frame_u8(samples.view_of(), EncoderFrameSettings { lossless: false })?
+        ve.close_input()
+        let vout: Vec<u8> = ve.process_output()?
+        let vfile: File = parse_jxl_file(vout.view_of())?
+        assert vfile.is_container
+        assert enc_equal(vfile.exif.view_of(), exif.view_of())
+        let vimg: DecodedImageF32 = decode_codestream_f32(vfile.codestream.view_of())?
+        assert vimg.width == width && vimg.height == height && vimg.channels == 3
+    }
+}
+
+test "encoder set_icc embeds and round-trips an ICC profile" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let icc: Vec<u8> = Vec.with_capacity(140)
+        for i in 0..140u64 {
+            icc.push((i * 7 % 256).to_u8())
+        }
+        icc[0] = 0
+        icc[1] = 0
+        icc[2] = 0
+        icc[3] = 140
+        icc[128] = 0
+        icc[129] = 0
+        icc[130] = 0
+        icc[131] = 0
+        let ce: ColorEncoding = ColorEncoding.default()
+        ce.want_icc = true
+        let samples: Vec<u8> = enc_rgb8(2, 2)
+        let e: Encoder = Encoder.new()
+        e.set_basic_info(enc_basic(2, 2, 8, false, ce, true))
+        e.set_icc(icc.view_of())
+        e.add_frame_u8(samples.view_of(), EncoderFrameSettings { lossless: true })?
+        e.close_input()
+        let encoded: Vec<u8> = e.process_output()?
+        let wide: Vec<u32> = enc_widen_u8(samples.view_of())
+        let opts: EncodeOptions = EncodeOptions { container: true, squeeze: false, color_encoding: ce, use_color_encoding: true }
+        let free: Vec<u8> = encode_modular_lossless_with_metadata(2, 2, 3, wide.view_of(), 8, opts, icc.view_of(), Vec.new())?
+        assert enc_equal(encoded.view_of(), free.view_of())
+        let file: File = parse_jxl_file(encoded.view_of())?
+        let img: DecodedImageF32 = decode_codestream_f32(file.codestream.view_of())?
+        assert img.icc.len() == icc.len()
+        for i in 0..icc.len() {
+            assert img.icc[i] == icc[i]
+        }
+        assert img.width == 2 && img.height == 2 && img.channels == 3
+    }
+}
+
+// ─── Debug callback ──────────────────────────────────────────────────────────────────────────
+
+test "encoder debug callback delivers each row of u8 and f32 frames" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width: u64 = 4
+        let height: u64 = 3
+        let samples: Vec<u8> = enc_rgb8(width, height)
+        let e: Encoder = Encoder.new()
+        e.set_basic_info(enc_basic(width, height, 8, false, ColorEncoding.default(), false))
+        e.add_frame_u8(samples.view_of(), EncoderFrameSettings { lossless: true })?
+        e.close_input()
+        let rows: Vec<u64> = Vec.new()
+        let lengths: Vec<u64> = Vec.new()
+        let collected: Vec<f32> = Vec.new()
+        let out: Vec<u8> = e.process_output_with_callback(|y: u64, row: [f32]| {
+            rows.push(y)
+            lengths.push(row.len())
+            for v in row {
+                collected.push(v)
+            }
+        })?
+        assert out.len() > 0
+        assert rows.len() == height
+        for i in 0..height {
+            assert rows[i] == i
+            assert lengths[i] == width * 3
+        }
+        assert collected.len() == samples.len()
+        for i in 0..samples.len() {
+            let expected: f32 = samples[i].to_f32() / 255.0
+            assert (collected[i] - expected).abs() < 1e-6
+        }
+        // f32 frames deliver the exact input floats.
+        let fsamples: Vec<f32> = enc_f32(4 * 3 * 3)
+        let fe: Encoder = Encoder.new()
+        fe.set_basic_info(enc_basic(4, 3, 8, false, ColorEncoding.default(), false))
+        fe.add_frame_f32(fsamples.view_of(), EncoderFrameSettings { lossless: true })?
+        fe.close_input()
+        let frows: Vec<u64> = Vec.new()
+        let fcollected: Vec<f32> = Vec.new()
+        let fout: Vec<u8> = fe.process_output_with_callback(|y: u64, row: [f32]| {
+            frows.push(y)
+            for v in row {
+                fcollected.push(v)
+            }
+        })?
+        assert fout.len() > 0
+        assert frows.len() == 3
+        assert fcollected.len() == fsamples.len()
+        for i in 0..fsamples.len() {
+            assert fcollected[i] == fsamples[i]
+        }
+    }
+}
+
+test "encoder debug callback delivers RGBA rows at the channel count" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let width: u64 = 3
+        let height: u64 = 2
+        let samples: Vec<u8> = enc_rgba8(width, height)
+        let e: Encoder = Encoder.new()
+        e.set_basic_info(enc_basic(width, height, 8, true, ColorEncoding.default(), false))
+        e.add_frame_u8(samples.view_of(), EncoderFrameSettings { lossless: true })?
+        e.close_input()
+        let lengths: Vec<u64> = Vec.new()
+        let out: Vec<u8> = e.process_output_with_callback(|y: u64, row: [f32]| {
+            lengths.push(row.len())
+            let _ = y
+        })?
+        assert out.len() > 0
+        assert lengths.len() == height
+        for i in 0..height {
+            assert lengths[i] == width * 4
+        }
+    }
+}
+
+// ─── Errors ──────────────────────────────────────────────────────────────────────────────────
+
+test "encoder rejects add frame before basic info and bad shapes" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let samples: Vec<u8> = enc_rgb8(4, 4)
+        let fresh: Encoder = Encoder.new()
+        let no_info: bool = try {
+            fresh.add_frame_u8(samples.view_of(), EncoderFrameSettings { lossless: true })?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert no_info
+        let no_info_f32: bool = try {
+            fresh.add_frame_f32(enc_f32(48).view_of(), EncoderFrameSettings { lossless: true })?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert no_info_f32
+        // Non-positive dimensions.
+        let zero_w: Encoder = Encoder.new()
+        zero_w.set_basic_info(enc_basic(0, 4, 8, false, ColorEncoding.default(), false))
+        let bad_w: bool = try {
+            zero_w.add_frame_u8(samples.view_of(), EncoderFrameSettings { lossless: true })?
+            false
+        } catch { Error.InvalidImageSize => true, e => fail e }
+        assert bad_w
+        let zero_h: Encoder = Encoder.new()
+        zero_h.set_basic_info(enc_basic(4, 0, 8, false, ColorEncoding.default(), false))
+        let bad_h: bool = try {
+            zero_h.add_frame_f32(enc_f32(48).view_of(), EncoderFrameSettings { lossless: true })?
+            false
+        } catch { Error.InvalidImageSize => true, e => fail e }
+        assert bad_h
+        // Wrong sample count (needs 4 * 4 * 3 = 48).
+        let short: Vec<u8> = Vec.with_capacity(47)
+        for i in 0..47u64 {
+            short.push(i.to_u8())
+        }
+        let e: Encoder = Encoder.new()
+        e.set_basic_info(enc_basic(4, 4, 8, false, ColorEncoding.default(), false))
+        let short_u8: bool = try {
+            e.add_frame_u8(short.view_of(), EncoderFrameSettings { lossless: true })?
+            false
+        } catch { Error.Unsupported => true, err => fail err }
+        assert short_u8
+        let short_f32: bool = try {
+            e.add_frame_f32(enc_f32(47).view_of(), EncoderFrameSettings { lossless: true })?
+            false
+        } catch { Error.Unsupported => true, err => fail err }
+        assert short_f32
+        // Invalid bit depth for u8 frames.
+        let zero_bits: Encoder = Encoder.new()
+        zero_bits.set_basic_info(enc_basic(4, 4, 0, false, ColorEncoding.default(), false))
+        let bad_bits: bool = try {
+            zero_bits.add_frame_u8(samples.view_of(), EncoderFrameSettings { lossless: true })?
+            false
+        } catch { Error.InvalidBitsPerSample { .. } => true, err => fail err }
+        assert bad_bits
+        // VarDCT f32 alpha needs a positive bit depth.
+        let float_alpha: Encoder = Encoder.new()
+        float_alpha.set_basic_info(enc_basic(4, 4, 0, true, ColorEncoding.default(), false))
+        let bad_alpha: bool = try {
+            float_alpha.add_frame_f32(enc_f32(64).view_of(), EncoderFrameSettings { lossless: false })?
+            false
+        } catch { Error.Unsupported => true, err => fail err }
+        assert bad_alpha
+    }
+}
+
+test "encoder rejects process_output before close_input, with no frames, and extra frames" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let samples: Vec<u8> = enc_rgb8(4, 4)
+        let e: Encoder = Encoder.new()
+        e.set_basic_info(enc_basic(4, 4, 8, false, ColorEncoding.default(), false))
+        e.add_frame_u8(samples.view_of(), EncoderFrameSettings { lossless: true })?
+        let before_close: bool = try {
+            let _ = e.process_output()?
+            false
+        } catch { Error.Unsupported => true, err => fail err }
+        assert before_close
+        let second: bool = try {
+            e.add_frame_u8(samples.view_of(), EncoderFrameSettings { lossless: true })?
+            false
+        } catch { Error.Unsupported => true, err => fail err }
+        assert second
+        e.close_input()
+        let after_close: bool = try {
+            e.add_frame_u8(samples.view_of(), EncoderFrameSettings { lossless: true })?
+            false
+        } catch { Error.Unsupported => true, err => fail err }
+        assert after_close
+        // No frames before close_input.
+        let empty: Encoder = Encoder.new()
+        empty.set_basic_info(enc_basic(4, 4, 8, false, ColorEncoding.default(), false))
+        let no_frames_not_closed: bool = try {
+            let _ = empty.process_output()?
+            false
+        } catch { Error.Unsupported => true, err => fail err }
+        assert no_frames_not_closed
+        empty.close_input()
+        let no_frames: bool = try {
+            let _ = empty.process_output()?
+            false
+        } catch { Error.Unsupported => true, err => fail err }
+        assert no_frames
+        // The encoder with a frame still finishes successfully after the rejected calls.
+        let out: Vec<u8> = e.process_output()?
+        assert is_container(out.view_of())
+    }
+}
+
