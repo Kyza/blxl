@@ -1054,7 +1054,7 @@ test "pgx_from_image writes libjxl headers and big-endian samples" {
     assert bad.len() == 0
 }
 
-test "djxl_run writes PGX for grayscale and keeps libjxl errors for color and EXR" {
+test "djxl_run writes PGX for grayscale and EXR for color, keeping libjxl errors" {
     let gray: Vec<u8> = provide { std.sys.SystemFs } { read_test("jxl-rs/gray_alpha_lossless.jxl")? }
     let color: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient_lossy.jxl")? }
     provide { jxl.QuantBiasLive, jxl.BrotliLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
@@ -1071,9 +1071,36 @@ test "djxl_run writes PGX for grayscale and keeps libjxl errors for color and EX
         std.sys.Stdio.Capture.clear_stderr()
         assert djxl_run(["--quiet", "/color.jxl", "/color.pgx"]) == 1
         assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "SelectFormat failed\nDecompressJxlToPackedPixelFile failed\n"
+
+        // .exr output by extension and by --output_format.
         std.sys.Stdio.Capture.clear_stderr()
-        assert djxl_run(["--quiet", "/color.jxl", "/out.exr"]) == 1
-        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "can't decode to the file extension '.exr'.\n"
+        assert djxl_run(["--quiet", "/color.jxl", "/out.exr"]) == 0
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == ""
+        let exr: Vec<u8> = std.sys.Fs.read("/out.exr") ?? Vec.new()
+        assert exr.len() > 32
+        assert exr[0] == 0x76 && exr[1] == 0x2f && exr[2] == 0x31 && exr[3] == 0x01
+        assert exr[4] == 2 && exr[5] == 0 && exr[6] == 0 && exr[7] == 0
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--quiet", "--output_format=exr", "/color.jxl", "/out2.dat"]) == 0
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == ""
+        let exr2: Vec<u8> = std.sys.Fs.read("/out2.dat") ?? Vec.new()
+        assert exr2.len() == exr.len()
+        for i in 0..exr.len() { assert exr2[i] == exr[i] }
+
+        // A non-linear --color_space is ignored with the libjxl warning; the output
+        // stays identical to the forced linear RGB decode.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--quiet", "--color_space=RGB_D65_SRG_Rel_SRG", "/color.jxl", "/out3.exr"]) == 0
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == "Warning: colorspace ignored for EXR output\n"
+        let exr3: Vec<u8> = std.sys.Fs.read("/out3.exr") ?? Vec.new()
+        assert exr3.len() == exr.len()
+        for i in 0..exr.len() { assert exr3[i] == exr[i] }
+        std.sys.Stdio.Capture.clear_stderr()
+        assert djxl_run(["--quiet", "--color_space=RGB_D65_SRG_Rel_Lin", "/color.jxl", "/out4.exr"]) == 0
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "") == ""
+        let exr4: Vec<u8> = std.sys.Fs.read("/out4.exr") ?? Vec.new()
+        assert exr4.len() == exr.len()
+        for i in 0..exr.len() { assert exr4[i] == exr[i] }
     }
 }
 
