@@ -103,8 +103,93 @@ priv fn sysctl_cpu_model() -> str needs { std.sys.Process } {
     if ok && model.len > 0 { model } else { "unknown" }
 }
 
+/// Parses a Linux `cpu online` list such as `0-23` or `0-3,8`; `None` when malformed.
+fn parse_cpu_online(text: str) -> Option<u64> {
+    let trimmed: str = text.trim()
+    if trimmed.len == 0 { return .None }
+    let total: u64 = 0
+    for part in trimmed.split(",") {
+        let item: str = part.trim()
+        if item.len == 0 { continue }
+        let dash: u64 = std.text.find_byte_in(item, 0, item.len, 45u8)
+        if dash < item.len {
+            let lo: Option<u64> = parse_count(item[0..dash].clone().trim())
+            let hi: Option<u64> = parse_count(item[dash + 1..item.len].clone().trim())
+            if lo is .Some(a) && hi is .Some(b) && b >= a {
+                total += b - a + 1
+            }
+        } else if parse_count(item) is .Some(_) {
+            total += 1
+        }
+    }
+    if total > 0 { .Some(total) } else { .None }
+}
+
+/// Number of `processor` entries in /proc/cpuinfo text.
+fn count_cpuinfo_processors(text: str) -> u64 {
+    let count: u64 = 0
+    for line in text.lines() {
+        let colon: u64 = std.text.find_byte_in(line, 0, line.len, 58u8)
+        if colon >= line.len { continue }
+        let key: str = line[0..colon].clone().trim()
+        if key == "processor" { count += 1 }
+    }
+    count
+}
+
+priv fn linux_logical_cpus() -> u64 needs { std.sys.Fs } {
+    let online: Option<str> = try { .Some(std.sys.Fs.read_text("/sys/devices/system/cpu/online")?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if online is .Some(text) {
+        if parse_cpu_online(text) is .Some(n) { return n }
+    }
+    let cpuinfo: Option<str> = try { .Some(std.sys.Fs.read_text("/proc/cpuinfo")?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    match cpuinfo {
+        .Some(text) => count_cpuinfo_processors(text),
+        .None => 0,
+    }
+}
+
+priv fn sysctl_logical_cpus() -> u64 needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("sysctl")
+    std.sys.arg(mut cmd, "-n")
+    std.sys.arg(mut cmd, "hw.logicalcpu")
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => {
+        return 0
+    } }
+    let ok: bool = match out.status {
+        std.sys.Exit.Code { code } => code == 0,
+        _ => false,
+    }
+    if ok { parse_count(out.stdout.trim()) ?? 0 } else { 0 }
+}
+
+priv fn env_logical_cpus() -> u64 needs { std.sys.Env } {
+    let raw: Option<str> = std.sys.Env.var("NUMBER_OF_PROCESSORS")
+    match raw {
+        .Some(v) => parse_count(v.trim()) ?? 0,
+        .None => 0,
+    }
+}
+
+/// Logical CPU count without `std.os.Libc`: Linux sysfs/cpuinfo, macOS `sysctl`,
+/// other platforms `NUMBER_OF_PROCESSORS`; 1 when unknown.
+pub fn logical_cpu_count() -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let count: u64 = match std.os.target() {
+        .Linux => linux_logical_cpus(),
+        .MacOs => sysctl_logical_cpus(),
+        _ => env_logical_cpus(),
+    }
+    if count > 0 { count } else { 1 }
+}
+
 /// Reads the host CPU model, logical CPU count and OS for the site export.
-pub fn collect_host_info() -> HostInfo needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+pub fn collect_host_info() -> HostInfo needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let cpu_model: str = match std.os.target() {
         .Linux => linux_cpu_model(),
         .MacOs => sysctl_cpu_model(),
@@ -112,7 +197,7 @@ pub fn collect_host_info() -> HostInfo needs { std.sys.Fs, std.sys.Process, std.
     }
     HostInfo {
         cpu_model,
-        logical_cpus: std.os.cpu_count(),
+        logical_cpus: logical_cpu_count(),
         os: host_os_name(),
     }
 }
@@ -615,7 +700,7 @@ priv fn encode_file_row(rel: str, root: str, config_base: EncodeConfig, modes: [
 }
 
 /// Runs `bench --site-json OUT` and writes the complete benchmark document.
-pub fn run_site_export(options: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks, jxl.QuantBias } {
+pub fn run_site_export(options: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks, jxl.QuantBias } {
     let corpus_root: str = if options.corpus_dir.len() > 0 { expand_home(options.corpus_dir) } else { "testdata/corpus" }
     let jxl_dir: str = std.path.join(corpus_root, "jxl")
     if !is_directory(jxl_dir) {

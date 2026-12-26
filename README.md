@@ -268,6 +268,16 @@ pub fn encode_tiny(width: u64, height: u64, rgb: [f32], distance: f32) -> Vec<u8
 - `wasm-ld` for the WebAssembly build (export `BLOOD_WASM_LD`).
 - [hyperfine](https://github.com/sharkdp/hyperfine) for benchmarks. Optional reference tools (`djxl`, `cjxl`, `jxl_cli`, reference `jxltran` and `cjxl_tiny`) are resolved from default paths or `PATH` and skipped with a note when absent.
 
+### Process execution and native code
+
+`bench` starts `hyperfine` (version probe and benchmark runs), the reference binaries `djxl`, `jxl_cli`, `cjxl`, `cjxl_tiny` and `jxltran` (from fixed defaults, `PATH`, or local CLI flags), `env` to run its own corpus sweep child process, `sysctl` on macOS for host CPU info, and `bash <conformance-dir>/scripts/download_and_symlink_using_curl.sh` when the conformance corpus is missing. Arguments come only from local CLI options and constants, never from network content or untrusted text.
+
+`tools` (`jxl_tools corpus fetch` and `corpus verify`) starts `curl` for the pinned URLs in tracked `testdata/corpus.json` and `tar -xzf` on the downloaded archive, verifying the archive's SHA-256 before extraction. `jxl_tools compare` also starts `djxl` (default `djxl`, or `--djxl PATH`) to decode the reference pixels.
+
+Test code may start `/usr/sbin/djxl` when present for reference comparisons.
+
+Native boundary: `jxl/native/quant_bias.c` (dequant bias, XYB→RGB interleave, Gaborish, EPF) is compiled and statically linked for speed and precision. `jxl/package.blood` is the exact symbol allowlist and `jxl_wasm/package.blood` lists only the wasm `@export` ABI names; `allow_ffi: true` on workspace dependencies is required to reach `jxl`'s native kernels. `jxl/color/icc_encode.blood` and `tools/main.blood` use `std.crypto` only for non-security checksums of public data: the ICC profile ID (MD5) and SHA-256 verification of pinned public corpus archives. Per the scanner's own note, public-file checksums are lower risk, and we intentionally do not reimplement crypto.
+
 ### Specification
 
 - ISO/IEC 18181-1:2024 - Part 1: Core coding system

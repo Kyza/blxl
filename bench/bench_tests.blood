@@ -1176,6 +1176,23 @@ test "host metadata parses /proc/cpuinfo and renders JSON" {
     assert host_os_name() == "linux" || host_os_name() == "macos" || host_os_name() == "windows" || host_os_name() == "wasm"
 }
 
+test "logical CPU count parses online ranges and cpuinfo" {
+    assert parse_cpu_online("0-23\n") == .Some(24)
+    assert parse_cpu_online("0-3,8") == .Some(5)
+    assert parse_cpu_online("0") == .Some(1)
+    assert parse_cpu_online("") is .None
+    assert parse_cpu_online("a-b") is .None
+    assert count_cpuinfo_processors("processor : 0\n\nprocessor : 1\nmodel name : X\n") == 2
+    provide { std.sys.Host } {
+        let n: u64 = logical_cpu_count()
+        assert n >= 1
+        if host_os_name() == "linux" {
+            let online: str = std.sys.Fs.read_text("/sys/devices/system/cpu/online")?
+            if parse_cpu_online(online) is .Some(expected) { assert n == expected }
+        }
+    }
+}
+
 test "winner_of picks the fastest among every decoder and encoder row" {
     let s1: Stats = Stats { mean: 0.010, stddev: 0.001, min: 0.009, max: 0.012, median: 0.010 }
     let s2: Stats = Stats { mean: 0.020, stddev: 0.002, min: 0.018, max: 0.022, median: 0.020 }
