@@ -58,7 +58,7 @@ pub fn jxt_encode_splines_bundle_bits(spl: Splines, num_pixels: u64) -> Option<(
         let lim: u64 = num_pixels / 2u64
         if 1048576u64 < lim { 1048576u64 } else { lim }
     }
-    let n_sp: u64 = spl.splines.len()
+    let n_sp = spl.splines.len()
     if n_sp > max_control_points || n_sp + 1 > max_control_points { return .None }
 
     let order: Vec<JxtSplineTok> = Vec.new()
@@ -83,22 +83,22 @@ pub fn jxt_encode_splines_bundle_bits(spl: Splines, num_pixels: u64) -> Option<(
     if !jxt_push_spline_pack(mut order, spl.quantization_adjustment) { return .None }
     let total_cp: u64 = n_sp
     for sp in spl.splines {
-        let ncp: u64 = sp.control_points.len()
+        let ncp = sp.control_points.len()
         if ncp > max_control_points || total_cp + ncp > max_control_points { return .None }
-        total_cp = total_cp + ncp
+        total_cp += ncp
         if !jxt_push_spline_hybrid(mut order, ncp.to_u32()) { return .None }
         for cp in sp.control_points {
             if cp.dx > 2147483647 || cp.dx < -2147483648 || cp.dy > 2147483647 || cp.dy < -2147483648 { return .None }
             if !jxt_push_spline_pack(mut order, cp.dx.to_i32()) { return .None }
             if !jxt_push_spline_pack(mut order, cp.dy.to_i32()) { return .None }
         }
-        for c in 0..3u64 {
+        for row in sp.color_dct {
             for j in 0..32u64 {
-                if !jxt_push_spline_pack(mut order, sp.color_dct[c][j]) { return .None }
+                if !jxt_push_spline_pack(mut order, row[j]) { return .None }
             }
         }
-        for j in 0..32u64 {
-            if !jxt_push_spline_pack(mut order, sp.sigma_dct[j]) { return .None }
+        for value in sp.sigma_dct {
+            if !jxt_push_spline_pack(mut order, value) { return .None }
         }
     }
 
@@ -117,7 +117,7 @@ pub fn jxt_encode_splines_bundle_bits(spl: Splines, num_pixels: u64) -> Option<(
 
     let state: u32 = 0x13u32 << 16
     let tail: JxtAnsTail = JxtAnsTail.new()
-    let k: u64 = order.len()
+    let k = order.len()
     while k > 0 {
         k -= 1
         let tok: JxtSplineTok = order[k]
@@ -224,8 +224,8 @@ pub fn jxt_lf_global_ref_slots(cs: JxtParsedCodestream, frame_index: u64) -> ([u
 /// Builds the text written by `--extract-splines` (reference SplinesTextFromCodestream).
 @overflow(wrap)
 pub fn jxt_splines_text_from_codestream(cs: JxtParsedCodestream, o: JxltranOptions, original: [u8]) -> Option<str> {
-    let out: str = "# jxltran splines v1\n"
-    let any: bool = false
+    let out = "# jxltran splines v1\n"
+    let any = false
     for fi in 0..cs.frames.len() {
         if !jxt_frame_selected(o, fi) { continue }
         let fu: JxtFramedUnit = cs.frames[fi]
@@ -253,10 +253,10 @@ pub fn jxt_splines_text_from_codestream(cs: JxtParsedCodestream, o: JxltranOptio
             let cur_dx: i64 = 0
             let cur_dy: i64 = 0
             for d in sp.control_points {
-                cur_dx = cur_dx + d.dx
-                cur_dy = cur_dy + d.dy
-                ax = ax + cur_dx
-                ay = ay + cur_dy
+                cur_dx += d.dx
+                cur_dy += d.dy
+                ax += cur_dx
+                ay += cur_dy
                 out.push(" ${fmt_g(ax.to_f64(), 9)} ${fmt_g(ay.to_f64(), 9)}")
             }
             out.push("\n")
@@ -282,7 +282,7 @@ priv fn jxt_next_token(line: str, pos: u64) -> Option<(str, u64)> {
 pub fn jxt_splines_parse_text(text: str) -> Option<Vec<(u64, Splines)>> {
     let blocks: Vec<(u64, Splines)> = Vec.new()
     let cur_frame: u64 = 0
-    let have_frame: bool = false
+    let have_frame = false
     let cur: Splines = Splines.default()
     let lines: Vec<str> = text.split("\n")
     for raw in lines {
@@ -428,8 +428,8 @@ priv fn jxt_ensure_spline_edit_lf_chunk0_budget(mut fu: JxtFramedUnit) -> bool {
     if budget >= payload { return true }
     let deficit: u64 = payload - budget
     let add_bits: u64 = ((deficit + 7) / 8) * 8
-    fu.spline_edit_delta_bits = fu.spline_edit_delta_bits + add_bits.to_i64()
-    fu.body_bit_length = fu.body_bit_length + add_bits
+    fu.spline_edit_delta_bits += add_bits.to_i64()
+    fu.body_bit_length += add_bits
     let nb: i64 = fu.toc_decoded_sizes[p0].to_i64() + (add_bits / 8).to_i64()
     if nb < 0 || nb > 0xffffffff { return false }
     fu.toc_decoded_sizes[p0] = nb.to_u32()
@@ -619,7 +619,7 @@ pub fn jxt_remove_splines_on_frame(mut cs: JxtParsedCodestream, fi: u64) -> bool
 pub fn jxt_apply_clear_splines_on_frames(mut cs: JxtParsedCodestream, frame_indices: Vec<u32>) -> bool needs { std.sys.Stdio } {
     let uniq: Vec<u32> = Vec.new()
     for idx in frame_indices {
-        let seen: bool = false
+        let seen = false
         for x in uniq {
             if x == idx { seen = true }
         }

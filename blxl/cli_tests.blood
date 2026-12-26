@@ -10,11 +10,10 @@ priv fn testdata_dir() -> str needs { std.sys.Fs } {
     candidates.push("testdata")
     candidates.push("../testdata")
     candidates.push("../../testdata")
-    for i in 0..candidates.len() {
-        let candidate: str = candidates[i].clone()
+    for candidate in candidates {
         let fixtures: str = std.path.join(candidate, "jxl-rs")
         let exists: bool = try { std.sys.Fs.exists(fixtures)? } catch { std.sys.IoError { .. } => false }
-        if exists { return candidate }
+        if exists { return candidate.clone() }
     }
     ""
 }
@@ -105,7 +104,7 @@ test "djxl_run writes preview, icc and orig_icc outputs" {
         let preview_bytes: Vec<u8> = std.sys.Fs.read("/preview.npy") ?? Vec.new()
         assert preview_bytes.len() == 3150
         assert preview_bytes[0] == 0x93 && preview_bytes[1] == 'N'
-        let preview_text: str = std.text.from_utf8_lossy(preview_bytes.view_of()[10..preview_bytes.len()])
+        let preview_text: str = std.text.from_utf8_lossy(preview_bytes[10..preview_bytes.len()])
         assert preview_text.starts_with("{'descr': '<f4', 'fortran_order': False, 'shape': (1, 16, 16, 3), }")
         // A preview is only written for the npy encoder, matching libjxl.
         assert djxl_run(["--quiet", "--preview_out=/preview2.npy", "/prev.jxl", "/prev.png"]) == 0
@@ -582,7 +581,7 @@ test "cjxl_run honors VarDCT loop filter, resampling, effort and intensity_targe
 
 /// Reads a file from the reference conformance checkout, or None when it is not present.
 priv fn read_reference_conformance(rel: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let path: str = "/home/kyza/Projects/.reference/conformance/testcases/${rel}"
+    let path = "/home/kyza/Projects/.reference/conformance/testcases/${rel}"
     let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
     if !exists { return .None }
     try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
@@ -634,7 +633,7 @@ test "djxl_run --norender_spotcolors skips spot colour rendering" {
         assert nospot.len() > 0
         assert nospot.len() == with_spot.len()
         let check: u64 = if nospot.len() < 1024 { nospot.len() } else { 1024 }
-        let differs: bool = false
+        let differs = false
         for i in 0..check {
             if nospot[i] != with_spot[i] { differs = true }
         }
@@ -918,7 +917,7 @@ test "pfm_bytes_interleaved writes big-endian floats with scale 1.0" {
     let rgb: [f32; 6] = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]
     let pf: Vec<u8> = pfm_bytes_interleaved(1, 2, 3, rgb)
     assert pf.len() == 11 + 24
-    let hdr: str = std.text.from_utf8_lossy(pf.view_of()[0..11])
+    let hdr: str = std.text.from_utf8_lossy(pf[0..11])
     assert hdr == "PF\n1 2\n1.0\n"
     let expected_pixels: [u8; 24] = [
         0x40, 0x80, 0x00, 0x00, 0x40, 0xa0, 0x00, 0x00, 0x40, 0xc0, 0x00, 0x00,
@@ -932,7 +931,7 @@ test "pfm_bytes_interleaved writes big-endian floats with scale 1.0" {
     let img: jxl.DecodedImageF32 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { jxl.decode_codestream_f32(jf.codestream.view_of())? }
     let cli: Vec<u8> = pfm_bytes_interleaved(img.width, img.height, 3, extract_channels(img, 3).view_of())
     assert cli.len() == 13 + 64 * 48 * 3 * 4
-    assert std.text.from_utf8_lossy(cli.view_of()[0..13]) == "PF\n64 48\n1.0\n"
+    assert std.text.from_utf8_lossy(cli[0..13]) == "PF\n64 48\n1.0\n"
 }
 
 test "speed_stats_line matches libjxl SpeedStats formatting" {
@@ -1042,11 +1041,11 @@ test "pgx_from_image writes libjxl headers and big-endian samples" {
     }
     let out8: Vec<u8> = pgx_from_image(img, 8)
     assert out8.len() == 14 + 2
-    assert std.text.from_utf8_lossy(out8.view_of()[0..14]) == "PG ML + 8 2 1\n"
+    assert std.text.from_utf8_lossy(out8[0..14]) == "PG ML + 8 2 1\n"
     assert out8[14] == jxl.float_to_u8(0.5f32, 0, 0, 0) && out8[15] == jxl.float_to_u8(1.0f32, 1, 0, 0)
     let out16: Vec<u8> = pgx_from_image(img, 16)
     assert out16.len() == 15 + 4
-    assert std.text.from_utf8_lossy(out16.view_of()[0..15]) == "PG ML + 16 2 1\n"
+    assert std.text.from_utf8_lossy(out16[0..15]) == "PG ML + 16 2 1\n"
     assert out16[15] == 0x80 && out16[16] == 0x00
     assert out16[17] == 0xff && out16[18] == 0xff
     let bad: Vec<u8> = pgx_from_image(img, 10)
@@ -1062,7 +1061,7 @@ test "djxl_run writes PGX for grayscale and keeps libjxl errors for color and EX
         assert djxl_run(["--quiet", "/gray.jxl", "/gray.pgx"]) == 0
         let pgx: Vec<u8> = std.sys.Fs.read("/gray.pgx") ?? Vec.new()
         assert pgx.len() == 16 + 64 * 64
-        assert std.text.from_utf8_lossy(pgx.view_of()[0..16]) == "PG ML + 8 64 64\n"
+        assert std.text.from_utf8_lossy(pgx[0..16]) == "PG ML + 8 64 64\n"
         assert djxl_run(["--quiet", "--output_format=pgx", "/gray.jxl", "/gray2.pgx"]) == 0
         let pgx2: Vec<u8> = std.sys.Fs.read("/gray2.pgx") ?? Vec.new()
         assert pgx.len() == pgx2.len()
@@ -1112,7 +1111,7 @@ test "debug_command describes modular headers of multi-group streams" {
 }
 
 priv fn cli_png_chunk_types(data: [u8]) -> str {
-    let out: str = ""
+    let out = ""
     let pos: u64 = 8
     while pos + 12 <= data.len() {
         let len: u64 = (data[pos].to_u64() << 24) | (data[pos + 1].to_u64() << 16)
@@ -1199,11 +1198,11 @@ test "djxl_run --no_coalescing writes one output per layer with libjxl names" {
         }
         let f0: Vec<u8> = std.sys.Fs.read("/out.ppm-0.ppm") ?? Vec.new()
         assert f0.len() == 14155793
-        assert std.text.from_utf8_lossy(f0.view_of()[0..17]) == "P6\n2048 1152\n511\n"
+        assert std.text.from_utf8_lossy(f0[0..17]) == "P6\n2048 1152\n511\n"
         for i in 1..5 {
             let fi: Vec<u8> = std.sys.Fs.read("/out.ppm-${i}.ppm") ?? Vec.new()
             assert fi.len() == 3538960
-            assert std.text.from_utf8_lossy(fi.view_of()[0..16]) == "P6\n1024 576\n511\n"
+            assert std.text.from_utf8_lossy(fi[0..16]) == "P6\n1024 576\n511\n"
         }
     }
 }
@@ -1347,7 +1346,7 @@ test "cjxl_run preserves PNG bit depth, tRNS and metadata boxes" {
     ihdr.push_byte(0)
     ihdr.push_byte(0)
     let text: std.bytes.Bytes = std.bytes.Bytes.new()
-    let key: str = "XML:com.adobe.xmp"
+    let key = "XML:com.adobe.xmp"
     for i in 0..key.len() { text.push_byte(key.byte(i)) }
     text.push_byte(0)
     text.push_bytes(xmp)
@@ -1632,7 +1631,7 @@ test "djxl_run --display_nits tone maps HDR files" {
         assert djxl_run(["--quiet", "--display_nits=100", "/hdr.jxl", "/100.npy"]) == 0
         let tone_bytes: Vec<u8> = std.sys.Fs.read("/100.npy") ?? Vec.new()
         assert def_bytes.len() == tone_bytes.len() && def_bytes.len() > 0
-        let changed: bool = false
+        let changed = false
         for i in 0..def_bytes.len() {
             if def_bytes[i] != tone_bytes[i] { changed = true }
         }
@@ -1641,7 +1640,7 @@ test "djxl_run --display_nits tone maps HDR files" {
         assert djxl_run(["--quiet", "--color_space=RGB_D65_SRG_Per_SRG", "/hdr.jxl", "/srgb.npy"]) == 0
         let srgb_bytes: Vec<u8> = std.sys.Fs.read("/srgb.npy") ?? Vec.new()
         assert srgb_bytes.len() == def_bytes.len()
-        let srgb_changed: bool = false
+        let srgb_changed = false
         for i in 0..def_bytes.len() {
             if def_bytes[i] != srgb_bytes[i] { srgb_changed = true }
         }
@@ -1734,7 +1733,7 @@ test "cjxl_run --premultiply sets alpha_associated and validates alpha inputs" {
 test "djxl_run --allow_partial_files decodes progressive input and keeps truncation errors" {
     let grad: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient_lossless.jxl")? }
     let prog_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } {
-        let path: str = "/home/kyza/Projects/.reference/conformance/testcases/progressive/input.jxl"
+        let path = "/home/kyza/Projects/.reference/conformance/testcases/progressive/input.jxl"
         let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
         if !exists { .None } else { try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None } }
     }
@@ -1881,7 +1880,7 @@ test "djxl_run reconstructs JPEG losslessly from jbrd" {
     let gray_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } { read_corpus_jxl("conformance/grayscale_jpeg.jxl") }
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
         let pool: u64 = std.tasks.Tasks.width()
-        let banner: str = "JPEG XL decoder v0.1.0 (blxl, Blood 0.0.23)\nReconstructed to JPEG.\n"
+        let banner = "JPEG XL decoder v0.1.0 (blxl, Blood 0.0.23)\nReconstructed to JPEG.\n"
         std.sys.Fs.write("/3x3.jxl", jpeg_data) ?? ()
         std.sys.Stdio.Capture.clear_stderr()
         assert djxl_run(["/3x3.jxl", "/default.jpg"]) == 0
@@ -1971,7 +1970,7 @@ priv fn bytes_contain_seq(haystack: [u8], needle: [u8]) -> bool {
     if needle.len() == 0 { return true }
     if needle.len() > haystack.len() { return false }
     for i in 0..(haystack.len() - needle.len() + 1) {
-        let ok: bool = true
+        let ok = true
         for j in 0..needle.len() {
             if haystack[i + j] != needle[j] {
                 ok = false
@@ -2029,7 +2028,7 @@ test "djxl_run --downsampling pauses multi-section single-pass VarDCT only at ds
 
 test "djxl_run --downsampling limits progressive passes without rescaling" {
     let prog_opt: Option<Vec<u8>> = provide { std.sys.SystemFs } {
-        let path: str = "/home/kyza/Projects/.reference/conformance/testcases/progressive/input.jxl"
+        let path = "/home/kyza/Projects/.reference/conformance/testcases/progressive/input.jxl"
         let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
         if !exists { .None } else { try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None } }
     }
@@ -2298,7 +2297,7 @@ test "cjxl_run wires modular tuning, output modes, frame indexing, streaming and
         let tuning_flags: [str] = ["--modular_predictor=0", "--modular_predictor=14", "--modular_colorspace=6", "--responsive=1", "--modular_group_size=3"]
         for flag in tuning_flags {
             let f: str = flag.clone()
-            let out: str = "/t_${f.len()}.jxl"
+            let out = "/t_${f.len()}.jxl"
             assert cjxl_run(["/noise.ppm", out.clone(), "-d", "0", f, "--quiet"]) == 0
             let bytes: Vec<u8> = std.sys.Fs.read(out) ?? Vec.new()
             assert bytes_differ(base, bytes)

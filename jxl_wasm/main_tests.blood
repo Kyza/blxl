@@ -26,7 +26,7 @@ priv fn make_image(width: u64, height: u64, channels: u64) -> Vec<u8> {
 priv fn encode_ok(data: [u8], args: str) -> Vec<u8> needs { std.tasks.Tasks } {
     let args_bytes: Vec<u8> = std.bytes.of_str(args)
     let out: Vec<u8> = Vec.filled(BIG, 0u8)
-    let rc: u32 = blxl_encode_args_inner(data, args_bytes.view_of(), mut out.view_of_mut())
+    let rc: u32 = blxl_encode_args_inner(data, args_bytes.view_of(), mut out)
     assert read_u32(out.view_of(), 0) == 0
     assert read_u32(out.view_of(), 4) == rc - 16
     assert read_u32(out.view_of(), 8) == 0
@@ -37,7 +37,7 @@ priv fn encode_ok(data: [u8], args: str) -> Vec<u8> needs { std.tasks.Tasks } {
 priv fn decode_ok(data: [u8], args: str) -> Vec<u8> needs { std.tasks.Tasks } {
     let args_bytes: Vec<u8> = std.bytes.of_str(args)
     let out: Vec<u8> = Vec.filled(BIG, 0u8)
-    let rc: u32 = blxl_decode_args_inner(data, args_bytes.view_of(), mut out.view_of_mut())
+    let rc: u32 = blxl_decode_args_inner(data, args_bytes.view_of(), mut out)
     assert read_u32(out.view_of(), 0) == 0
     out.slice(0, rc.to_u64())
 }
@@ -61,8 +61,8 @@ priv fn find_testdata(rel: str) -> Option<str> needs { std.sys.Fs } {
     roots.push("testdata")
     roots.push("../testdata")
     roots.push("../../testdata")
-    for i in 0..roots.len() {
-        let path: str = std.path.join(roots[i], rel)
+    for root in roots {
+        let path: str = std.path.join(root, rel)
         let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
         if exists { return .Some(path) }
     }
@@ -72,25 +72,25 @@ priv fn find_testdata(rel: str) -> Option<str> needs { std.sys.Fs } {
 priv fn expect_encode_error(data: [u8], args: str, message: str) needs { std.tasks.Tasks } {
     let args_bytes: Vec<u8> = std.bytes.of_str(args)
     let out: Vec<u8> = Vec.filled(BIG, 0u8)
-    let rc: u32 = blxl_encode_args_inner(data, args_bytes.view_of(), mut out.view_of_mut())
+    let rc: u32 = blxl_encode_args_inner(data, args_bytes.view_of(), mut out)
     assert read_u32(out.view_of(), 0) == 3
     assert read_u32(out.view_of(), 4) == message.len().to_u32()
     assert read_u32(out.view_of(), 8) == 0
     assert read_u32(out.view_of(), 12) == 0
     assert rc.to_u64() == 16 + message.len()
-    assert std.text.from_utf8_lossy(out.view_of()[16..rc.to_u64()]) == message
+    assert std.text.from_utf8_lossy(out[16..rc.to_u64()]) == message
 }
 
 priv fn expect_decode_error(data: [u8], args: str, message: str) needs { std.tasks.Tasks } {
     let args_bytes: Vec<u8> = std.bytes.of_str(args)
     let out: Vec<u8> = Vec.filled(BIG, 0u8)
-    let rc: u32 = blxl_decode_args_inner(data, args_bytes.view_of(), mut out.view_of_mut())
+    let rc: u32 = blxl_decode_args_inner(data, args_bytes.view_of(), mut out)
     assert read_u32(out.view_of(), 0) == 3
     assert read_u32(out.view_of(), 4) == message.len().to_u32()
     assert read_u32(out.view_of(), 8) == 0
     assert read_u32(out.view_of(), 12) == 0
     assert rc.to_u64() == 16 + message.len()
-    assert std.text.from_utf8_lossy(out.view_of()[16..rc.to_u64()]) == message
+    assert std.text.from_utf8_lossy(out[16..rc.to_u64()]) == message
 }
 
 test "lossless args match the legacy encode and decode exports" {
@@ -99,26 +99,26 @@ test "lossless args match the legacy encode and decode exports" {
         let lossless_args: Vec<u8> = std.bytes.of_str("-d 0")
         let empty_args: Vec<u8> = Vec.new()
         let old_out: Vec<u8> = Vec.filled(BIG, 0u8)
-        let old_rc: u32 = encode_with_options(data.view_of(), false, -1, true, 0.0, 7, mut old_out.view_of_mut())
+        let old_rc: u32 = encode_with_options(data.view_of(), false, -1, true, 0.0, 7, mut old_out)
         assert old_rc.to_u64() > 16
         assert read_u32(old_out.view_of(), 0) == 0
         assert read_u32(old_out.view_of(), 4) == old_rc - 16
         let new_out: Vec<u8> = Vec.filled(BIG, 0u8)
-        let new_rc: u32 = blxl_encode_args_inner(data.view_of(), lossless_args.view_of(), mut new_out.view_of_mut())
+        let new_rc: u32 = blxl_encode_args_inner(data.view_of(), lossless_args.view_of(), mut new_out)
         assert new_rc == old_rc
         for i in 0..old_rc.to_u64() {
             assert old_out[i] == new_out[i]
         }
         let codestream: Vec<u8> = old_out.slice(16, old_rc.to_u64())
         let old_dec: Vec<u8> = Vec.filled(BIG, 0u8)
-        let old_dec_rc: u32 = decode_with_options(codestream.view_of(), jxl.DecodeOptions.default(), mut old_dec.view_of_mut())
+        let old_dec_rc: u32 = decode_with_options(codestream.view_of(), jxl.DecodeOptions.default(), mut old_dec)
         assert old_dec_rc.to_u64() == 16 + 16 * 16 * 3
         assert read_u32(old_dec.view_of(), 0) == 0
         assert read_u32(old_dec.view_of(), 4) == 16
         assert read_u32(old_dec.view_of(), 8) == 16
         assert read_u32(old_dec.view_of(), 12) == 3
         let new_dec: Vec<u8> = Vec.filled(BIG, 0u8)
-        let new_dec_rc: u32 = blxl_decode_args_inner(codestream.view_of(), empty_args.view_of(), mut new_dec.view_of_mut())
+        let new_dec_rc: u32 = blxl_decode_args_inner(codestream.view_of(), empty_args.view_of(), mut new_dec)
         assert new_dec_rc == old_dec_rc
         for i in 0..old_dec_rc.to_u64() {
             assert old_dec[i] == new_dec[i]
@@ -127,7 +127,7 @@ test "lossless args match the legacy encode and decode exports" {
             assert old_dec[16 + i] == data[12 + i]
         }
         // The legacy export paths are the same encode/decode calls with default options.
-        let direct_enc: Vec<u8> = jxl.encode_modular_lossless(16, 16, 3, data.view_of()[12..12 + 16 * 16 * 3])?
+        let direct_enc: Vec<u8> = jxl.encode_modular_lossless(16, 16, 3, data[12..12 + 16 * 16 * 3])?
         assert direct_enc.len() == codestream.len()
         for i in 0..direct_enc.len() {
             assert direct_enc[i] == codestream[i]
@@ -199,14 +199,14 @@ test "blxl_encode_args size probe reports the codestream length" {
         let bare: Vec<u8> = encode_ok(data.view_of(), "")
         let empty_args: Vec<u8> = Vec.new()
         let probe: Vec<u8> = Vec.filled(16, 0u8)
-        let rc: u32 = blxl_encode_args_inner(data.view_of(), empty_args.view_of(), mut probe.view_of_mut())
+        let rc: u32 = blxl_encode_args_inner(data.view_of(), empty_args.view_of(), mut probe)
         assert rc == 0
         assert read_u32(probe.view_of(), 0) == 2
         assert read_u32(probe.view_of(), 4) == bare.len().to_u32()
         assert read_u32(probe.view_of(), 8) == 0
         assert read_u32(probe.view_of(), 12) == 0
         let full: Vec<u8> = Vec.filled(16 + bare.len(), 0u8)
-        let rc2: u32 = blxl_encode_args_inner(data.view_of(), empty_args.view_of(), mut full.view_of_mut())
+        let rc2: u32 = blxl_encode_args_inner(data.view_of(), empty_args.view_of(), mut full)
         assert rc2.to_u64() == 16 + bare.len()
         assert read_u32(full.view_of(), 0) == 0
         assert read_u32(full.view_of(), 4) == bare.len().to_u32()
@@ -243,15 +243,15 @@ test "blxl_encode_args and blxl_decode_args reject non-UTF-8 argument bytes" {
         let bad: Vec<u8> = Vec.new()
         bad.push(0xff)
         let out: Vec<u8> = Vec.filled(BIG, 0u8)
-        let rc: u32 = blxl_encode_args_inner(data.view_of(), bad.view_of(), mut out.view_of_mut())
+        let rc: u32 = blxl_encode_args_inner(data.view_of(), bad.view_of(), mut out)
         assert read_u32(out.view_of(), 0) == 3
         assert rc.to_u64() == 16 + "Invalid UTF-8 in argument string.".len()
-        assert std.text.from_utf8_lossy(out.view_of()[16..rc.to_u64()]) == "Invalid UTF-8 in argument string."
+        assert std.text.from_utf8_lossy(out[16..rc.to_u64()]) == "Invalid UTF-8 in argument string."
         let dout: Vec<u8> = Vec.filled(BIG, 0u8)
-        let drc: u32 = blxl_decode_args_inner(codestream.view_of(), bad.view_of(), mut dout.view_of_mut())
+        let drc: u32 = blxl_decode_args_inner(codestream.view_of(), bad.view_of(), mut dout)
         assert read_u32(dout.view_of(), 0) == 3
         assert drc.to_u64() == 16 + "Invalid UTF-8 in argument string.".len()
-        assert std.text.from_utf8_lossy(dout.view_of()[16..drc.to_u64()]) == "Invalid UTF-8 in argument string."
+        assert std.text.from_utf8_lossy(dout[16..drc.to_u64()]) == "Invalid UTF-8 in argument string."
     }
 }
 
@@ -302,14 +302,14 @@ test "blxl_decode_args size probe reports downsampled dimensions" {
         let codestream: Vec<u8> = encode_ok(data.view_of(), "")
         let args_bytes: Vec<u8> = std.bytes.of_str("--downsampling=2")
         let probe: Vec<u8> = Vec.filled(16, 0u8)
-        let rc: u32 = blxl_decode_args_inner(codestream.view_of(), args_bytes.view_of(), mut probe.view_of_mut())
+        let rc: u32 = blxl_decode_args_inner(codestream.view_of(), args_bytes.view_of(), mut probe)
         assert rc == 0
         assert read_u32(probe.view_of(), 0) == 2
         assert read_u32(probe.view_of(), 4) == 8
         assert read_u32(probe.view_of(), 8) == 8
         assert read_u32(probe.view_of(), 12) == 3
         let full: Vec<u8> = Vec.filled(16 + 8 * 8 * 3, 0u8)
-        let rc2: u32 = blxl_decode_args_inner(codestream.view_of(), args_bytes.view_of(), mut full.view_of_mut())
+        let rc2: u32 = blxl_decode_args_inner(codestream.view_of(), args_bytes.view_of(), mut full)
         assert rc2.to_u64() == 16 + 8 * 8 * 3
         assert read_u32(full.view_of(), 0) == 0
         assert read_u32(full.view_of(), 4) == 8
@@ -329,14 +329,14 @@ test "blxl_decode_args validates, applies and ignores djxl options" {
         thread_args.push("--num_threads=1")
         thread_args.push("--num_threads=4")
         thread_args.push("--num_threads=1000")
-        for i in 0..thread_args.len() {
-            let resp: Vec<u8> = decode_ok(codestream.view_of(), thread_args[i])
+        for thread_arg in thread_args {
+            let resp: Vec<u8> = decode_ok(codestream.view_of(), thread_arg)
             assert resp.len() == base.len()
             for k in 0..base.len() {
                 assert resp[k] == base[k]
             }
         }
-        let ignored: str = "--quiet --allow_partial_files --pixels_to_jpeg --reconstruct_jpeg --use_sjpeg --no_coalescing --output_extra_channels --output_frames --alpha_blend --background=white --print_read_bytes --disable_output --num_reps=2 --bits_per_sample=16 --output_format=png --preview_out=p.npy --icc_out=i.icc --orig_icc_out=o.icc --metadata_out=m.json --jpeg_quality=80 -v"
+        let ignored = "--quiet --allow_partial_files --pixels_to_jpeg --reconstruct_jpeg --use_sjpeg --no_coalescing --output_extra_channels --output_frames --alpha_blend --background=white --print_read_bytes --disable_output --num_reps=2 --bits_per_sample=16 --output_format=png --preview_out=p.npy --icc_out=i.icc --orig_icc_out=o.icc --metadata_out=m.json --jpeg_quality=80 -v"
         let ignored_resp: Vec<u8> = decode_ok(codestream.view_of(), ignored)
         assert ignored_resp.len() == base.len()
         for i in 0..base.len() {
@@ -388,7 +388,7 @@ test "blxl_encode_args -d 0 is Modular and -d 1 is VarDCT, both decode" {
         assert read_u32(dec1.view_of(), 8) == 16
         assert read_u32(dec1.view_of(), 12) == 3
         assert dec1.len() == 16 + 16 * 16 * 3
-        assert bytes_differ(dec0.view_of()[16..dec0.len()], dec1.view_of()[16..dec1.len()])
+        assert bytes_differ(dec0[16..dec0.len()], dec1[16..dec1.len()])
     }
 }
 
@@ -461,7 +461,7 @@ test "blxl_encode_args expands grayscale input for VarDCT" {
 
 test "blxl_decode_args honors --norender_spotcolors" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
-        let path: str = "/home/kyza/Projects/.reference/conformance/testcases/spot/input.jxl"
+        let path = "/home/kyza/Projects/.reference/conformance/testcases/spot/input.jxl"
         let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
         if !exists {
             let _ = dbg("skipping wasm spot colours test: reference conformance fixture not found")
@@ -472,11 +472,11 @@ test "blxl_decode_args honors --norender_spotcolors" {
         let args_plain: Vec<u8> = std.bytes.of_str("--norender_spotcolors")
         let out_size: u64 = 16 + 600 * 400 * 6
         let rendered_out: Vec<u8> = Vec.filled(out_size, 0u8)
-        let rendered_rc: u32 = blxl_decode_args_inner(data.view_of(), args_empty.view_of(), mut rendered_out.view_of_mut())
+        let rendered_rc: u32 = blxl_decode_args_inner(data.view_of(), args_empty.view_of(), mut rendered_out)
         assert read_u32(rendered_out.view_of(), 0) == 0
         let rendered: Vec<u8> = rendered_out.slice(0, rendered_rc.to_u64())
         let plain_out: Vec<u8> = Vec.filled(out_size, 0u8)
-        let plain_rc: u32 = blxl_decode_args_inner(data.view_of(), args_plain.view_of(), mut plain_out.view_of_mut())
+        let plain_rc: u32 = blxl_decode_args_inner(data.view_of(), args_plain.view_of(), mut plain_out)
         assert read_u32(plain_out.view_of(), 0) == 0
         let plain: Vec<u8> = plain_out.slice(0, plain_rc.to_u64())
         assert rendered.len() == plain.len()
@@ -561,7 +561,7 @@ test "blxl_decode_args --display_nits tone maps HDR files" {
         let height: u64 = 1024
         let wasm_out: Vec<u8> = Vec.filled(16 + width * height * 3, 0u8)
         let args_100: Vec<u8> = std.bytes.of_str("--display_nits=100")
-        let rc: u32 = blxl_decode_args_inner(data.view_of(), args_100.view_of(), mut wasm_out.view_of_mut())
+        let rc: u32 = blxl_decode_args_inner(data.view_of(), args_100.view_of(), mut wasm_out)
         assert rc.to_u64() == 16 + width * height * 3
         assert read_u32(wasm_out.view_of(), 0) == 0
         assert read_u32(wasm_out.view_of(), 4) == width.to_u32()
@@ -584,34 +584,34 @@ test "option errors follow the size probe convention" {
         let data: Vec<u8> = make_image(4, 4, 3)
         let codestream: Vec<u8> = encode_ok(data.view_of(), "")
         let args: Vec<u8> = std.bytes.of_str("--bogus=1")
-        let message: str = "Unknown argument: --bogus=1"
+        let message = "Unknown argument: --bogus=1"
         let probe: Vec<u8> = Vec.filled(16, 0u8)
-        let rc: u32 = blxl_encode_args_inner(data.view_of(), args.view_of(), mut probe.view_of_mut())
+        let rc: u32 = blxl_encode_args_inner(data.view_of(), args.view_of(), mut probe)
         assert rc == 0
         assert read_u32(probe.view_of(), 0) == 2
         assert read_u32(probe.view_of(), 4) == message.len().to_u32()
         assert read_u32(probe.view_of(), 8) == 0
         assert read_u32(probe.view_of(), 12) == 0
         let full: Vec<u8> = Vec.filled(16 + message.len(), 0u8)
-        let rc2: u32 = blxl_encode_args_inner(data.view_of(), args.view_of(), mut full.view_of_mut())
+        let rc2: u32 = blxl_encode_args_inner(data.view_of(), args.view_of(), mut full)
         assert rc2.to_u64() == 16 + message.len()
         assert read_u32(full.view_of(), 0) == 3
         assert read_u32(full.view_of(), 4) == message.len().to_u32()
-        assert std.text.from_utf8_lossy(full.view_of()[16..rc2.to_u64()]) == message
+        assert std.text.from_utf8_lossy(full[16..rc2.to_u64()]) == message
         let dargs: Vec<u8> = std.bytes.of_str("--num_threads=-2")
-        let dmessage: str = "Invalid flag value for --num_threads: must be -1, 0 or positive."
+        let dmessage = "Invalid flag value for --num_threads: must be -1, 0 or positive."
         let dprobe: Vec<u8> = Vec.filled(16, 0u8)
-        let drc: u32 = blxl_decode_args_inner(codestream.view_of(), dargs.view_of(), mut dprobe.view_of_mut())
+        let drc: u32 = blxl_decode_args_inner(codestream.view_of(), dargs.view_of(), mut dprobe)
         assert drc == 0
         assert read_u32(dprobe.view_of(), 0) == 2
         assert read_u32(dprobe.view_of(), 4) == dmessage.len().to_u32()
         assert read_u32(dprobe.view_of(), 8) == 0
         assert read_u32(dprobe.view_of(), 12) == 0
         let dfull: Vec<u8> = Vec.filled(16 + dmessage.len(), 0u8)
-        let drc2: u32 = blxl_decode_args_inner(codestream.view_of(), dargs.view_of(), mut dfull.view_of_mut())
+        let drc2: u32 = blxl_decode_args_inner(codestream.view_of(), dargs.view_of(), mut dfull)
         assert drc2.to_u64() == 16 + dmessage.len()
         assert read_u32(dfull.view_of(), 0) == 3
         assert read_u32(dfull.view_of(), 4) == dmessage.len().to_u32()
-        assert std.text.from_utf8_lossy(dfull.view_of()[16..drc2.to_u64()]) == dmessage
+        assert std.text.from_utf8_lossy(dfull[16..drc2.to_u64()]) == dmessage
     }
 }

@@ -250,10 +250,7 @@ priv fn box_payload_offset(raw: [u8], b: BoxInfo) -> u64 {
 /// `parse_jxl_file` for decompressed metadata). None before the first BOX / BOX_COMPLETE.
 @overflow(wrap)
 pub fn Decoder.get_box_content(d: Decoder) -> Option<Vec<u8>> {
-    let b: BoxInfo = match d.current_box {
-        .Some(x) => x,
-        .None => return .None,
-    }
+    let .Some(b) = d.current_box else { return .None }
     let start: u64 = box_payload_offset(d.raw_input.view_of(), b)
     if start >= d.raw_input.len() { return .Some(Vec.new()) }
     let avail: u64 = d.raw_input.len() - start
@@ -315,7 +312,7 @@ priv fn Decoder.announce_boxes(mut d: Decoder) {
     let want_box: bool = (d.events & EVENT_BOX) != 0
     let want_complete: bool = (d.events & EVENT_BOX_COMPLETE) != 0
     if !want_box && !want_complete { return }
-    let total: u64 = d.boxes.len()
+    let total = d.boxes.len()
     if total <= d.boxes_announced { return }
     let i: u64 = total
     while i > d.boxes_announced {
@@ -533,18 +530,12 @@ pub fn Decoder.process_input(mut d: Decoder) -> DecoderStatus needs { std.tasks.
         return DecoderStatus.NeedMoreInput
     }
     d.attempted_len = d.raw_input.len()
-    match d.try_decode(false, false) {
-        .Some(img) => { return d.finish_image(img, false) },
-        .None => {},
-    }
+    if d.try_decode(false, false) is .Some(img) { return d.finish_image(img, false) }
     if !d.closed_input {
         return DecoderStatus.NeedMoreInput
     }
     if d.allow_partial {
-        match d.try_decode(true, true) {
-            .Some(img) => { return d.finish_image(img, true) },
-            .None => {},
-        }
+        if d.try_decode(true, true) is .Some(img) { return d.finish_image(img, true) }
         return DecoderStatus.Error
     }
     // Closed, complete decode failed: report the strict decoder error.
@@ -577,14 +568,11 @@ pub fn Decoder.flush_image(mut d: Decoder) -> DecoderStatus needs { std.tasks.Ta
         if d.error is .Some { return DecoderStatus.Error }
         return DecoderStatus.NeedMoreInput
     }
-    match d.try_decode(true, false) {
-        .Some(img) => {
-            d.image = .Some(img)
-            d.done = true
-            if (d.events & EVENT_FRAME_PROGRESSION) != 0 { return DecoderStatus.FrameProgression }
-            return DecoderStatus.FullImage
-        },
-        .None => {},
+    if d.try_decode(true, false) is .Some(img) {
+        d.image = .Some(img)
+        d.done = true
+        if (d.events & EVENT_FRAME_PROGRESSION) != 0 { return DecoderStatus.FrameProgression }
+        return DecoderStatus.FullImage
     }
     DecoderStatus.Error
 }

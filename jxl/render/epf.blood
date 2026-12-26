@@ -108,7 +108,7 @@ priv fn epf_apply4(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, row_m1: u64,
         weights[i] = fma32(c, inv_sigma,  1.0).max(0.0)
     }
     let w_total: f32 = 1.0
-    for i in 0..4 { w_total += weights[i] }
+    for weight in weights { w_total += weight }
     let inv_w: f32 = 1.0 / w_total
     for c in 0..channels.len() {
         if c >= src.len() { continue }
@@ -351,7 +351,7 @@ priv fn epf_step0(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, y0: u64, y1: 
                         weights[i] = std.simd.f32x8.max(std.simd.f32x8.fma(c, inv_sigma, one), zero)
                     }
                     let w_total = one
-                    for i in 0..12 { w_total = w_total + weights[i] }
+                    for weight in weights { w_total += weight }
                     let inv_w = std.simd.f32x8.div(one, w_total)
                     let neigh_rows: [u64; 12] = [row_m2, row_m1, row_m1, row_m1, row_0, row_0, row_0, row_0, row_p1, row_p1, row_p1, row_p2]
                     let neigh_cols: [i64; 12] = [0, -1, 0, 1, -2, -1, 1, 2, -1, 0, 1, 0]
@@ -410,7 +410,7 @@ priv fn epf_step0_scalar_row(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, xs
         }
 
         let w_total: f32 = 1.0
-        for i in 0..12 { w_total += weights[i] }
+        for weight in weights { w_total += weight }
         let inv_w: f32 = 1.0 / w_total
 
         for c in 0..channels.len() {
@@ -485,7 +485,7 @@ priv fn epf_step12(mut out: Vec<ImageF32>, channels: Vec<ImageF32>, y0: u64, y1:
                         weights[i] = std.simd.f32x8.max(std.simd.f32x8.fma(c, inv_sigma, one), zero)
                     }
                     let w_total = one
-                    for i in 0..4 { w_total = w_total + weights[i] }
+                    for weight in weights { w_total += weight }
                     let inv_w = std.simd.f32x8.div(one, w_total)
                     for c in 0..out.len() {
                         let cdata: [f32] = channels[c].data
@@ -542,14 +542,14 @@ priv fn epf_band_flat(channels: Vec<ImageF32>, y0: u64, y1: u64, step: u32, sm: 
 priv fn epf_stage_inplace(mut channels: Vec<ImageF32>, step: u32, sm: f32, bsm: f32, channel_scale: [f32; 3], sigma: SigmaSource) {
     let w: u64 = channels[0].width
     let h: u64 = channels[0].height
-    let nch: u64 = channels.len()
+    let nch = channels.len()
     let band_h: u64 = 64
     // EPF step 0 has a border radius of 3 rows (step 1: 2, step 2: 1).
     let hold: u64 = 3
     // Filtered output of the three rows before `y0`, held back until the next band has read
     // them as its top border.
     let pending: Vec<f32> = Vec.filled(nch * hold * w, 0.0)
-    let has_pending: bool = false
+    let has_pending = false
     let y0: u64 = 0
     while y0 < h {
         let y1: u64 = if y0 + band_h < h { y0 + band_h } else { h }
@@ -586,7 +586,7 @@ priv fn epf_stage_inplace(mut channels: Vec<ImageF32>, step: u32, sm: f32, bsm: 
 @overflow(wrap)
 pub fn epf_stage(mut channels: Vec<ImageF32>, step: u32, sigma_scale: f32, border_sad_mul: f32, channel_scale: [f32; 3], sigma: SigmaSource) -> () needs { std.tasks.Tasks } fails { Error } {
     if channels.len() != 1 && channels.len() != 3 { fail Error.InvalidChannelCount }
-    let nch: u64 = channels.len()
+    let nch = channels.len()
     let w: u64 = channels[0].width
     let h: u64 = channels[0].height
     for c in 1..nch {
@@ -608,7 +608,7 @@ pub fn epf_stage(mut channels: Vec<ImageF32>, step: u32, sigma_scale: f32, borde
         let full_bytes: u64 = w * h * nch * 4
         let batch_bands: u64 = if full_bytes <= 33554432 || workers == 0 { num_bands } else { workers }
         let pending: Vec<f32> = Vec.filled(nch * hold * w, 0.0)
-        let has_pending: bool = false
+        let has_pending = false
         let start: u64 = 0
         while start < num_bands {
             let n: u64 = if num_bands - start < batch_bands { num_bands - start } else { batch_bands }
@@ -740,7 +740,7 @@ test "epf in-place banding matches full-frame for steps 0/1/2" {
                 epf_step12(mut expected, input, 0, h, step, sm, bsm, channel_scale, sigma)
             }
             let actual: Vec<ImageF32> = Vec.with_capacity(3)
-            for c in 0..3 { actual.push(input[c].clone()) }
+            for channel in input { actual.push(channel.clone()) }
             epf_stage_inplace(mut actual, step, sm, bsm, channel_scale, sigma)
             for c in 0..3 {
                 for i in 0..w * h {
