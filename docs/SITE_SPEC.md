@@ -98,7 +98,7 @@ Warm ink-black ground, one printed crimson accent, white type (Blood-style):
 | `--muted` | `#a8a39b` | secondary labels |
 | `--subtle` | `#8a857d` | captions, metadata |
 | `--accent` | `#dc1f3a` | primary action, active tab, blxl series, section labels |
-| `--accent-ink` | `#ff7a85` | errors and partial/unsupported warnings |
+| `--accent-ink` | `#ff7a85` | errors, partial/unsupported warnings, inline links (hover `--white` + underline) |
 | `--good` | `#3fb950` | pass / ok markers and bars (borders, bars) |
 | `--good-ink` | `#7ee787` | pass / ok / within-limit text |
 | `--warn` | `#d29922` | skipped / warn markers (borders, bars) |
@@ -162,6 +162,8 @@ grain at 4% opacity; it causes no layout and no DOM mutations.
 - Type: system sans for prose; `ui-monospace` for labels, stats, code, option syntax.
   Wordmark 72 px (52 px ≤760, 42 px ≤520).
 - Focus ring: `:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }`.
+- Links: global `a { color: var(--accent-ink); text-decoration: none; }`, `a:hover { color: var(--white); text-decoration: underline; text-underline-offset: 3px; }`. `.btn` links keep their button colour (`--text`, `--white` for `.btn.primary`) and no underline on hover; `.corpus-link` stays `--accent-ink` with `--text` hover.
+- Painted-red stamp highlight (Blood's `BloodStamp`): `.stamp` is black `#0a0a0a` bold uppercase type (`padding: 0 calc(0.5ch - 0.04em) 0 0.5ch`, `letter-spacing: .04em`, `white-space: nowrap`, `isolation: isolate`) over `.stamp::before` (`position: absolute; z-index: -1; inset: -1px 0; border-radius: 2px; background: var(--accent); filter: var(--stamp-ink); transition: background-color .15s ease; pointer-events: none;`). Four SVG wear cuts (`--stamp-ink: url(#blxl-stamp-ink)`, with `-2`/`-3`/`-4` via `.stamp:nth-of-type(4n + 2/3/4)`), defined by the hidden `.stamp-defs` SVG in `index.html` (never `display: none`; `.stamp-defs { position: absolute; width: 0; height: 0; overflow: hidden; pointer-events: none; }`).
 
 ### 3.2 Layout
 
@@ -183,7 +185,9 @@ provenance → limits → footer.
 ### 4.1 Hero
 
 - Eyebrow `ISO/IEC 18181 · JPEG XL` with accent dot; wordmark `blxl`; pitch
-  `a JPEG XL codec written in Blood.`
+  `a JPEG XL codec written in Blood.` with `JPEG XL` and `Blood` wrapped in
+  `<span class="stamp">` (black uppercase type on the worn crimson stamp block; the DOM text
+  remains exactly `a JPEG XL codec written in Blood.`).
 - Badges: `pre-alpha`, `decoder: modular + VarDCT`, `encoder: modular + VarDCT`,
   `Blood 0.0.23`; caveat `VarDCT lossy: libjxl-tiny-derived; alpha uses a modular extra
   channel (wasm converter still needs -d 0 for alpha).`
@@ -1304,8 +1308,8 @@ and `Back To Top` (smooth scroll unless `prefers-reduced-motion: reduce`).
 | `site/package.blood` | Package `site`, entry `site.main`; deps `jxl` and `blxl` (`.Path`), caps/test_caps `[.Fs, .Env, .Stdio, .Scheduler]`, batches `site` (`site/main.blood`) and `tests` (`site/site_tests.blood`, `site/site_crip_tests.blood`), test_dep crip v0.6.0 (`caps: [.Fs]`). |
 | `site/main.blood` | Native Blood site generator. Reads `site/*` assets and `site/bench.json`; copies `testdata/` samples; scans `testdata/corpus/{jxl,gb82,gb82-sc}`, copies images + LICENSE into `out/corpus/<suite>/...` and emits `out/corpus.json`; decodes each sample with `jxl.parse_jxl_file` + `jxl.decode_codestream` and writes `samples/<base>.png` via `blxl.png_bytes` / `png_bytes_rgb` / `png_bytes_gray_alpha` / `png_bytes_gray`; writes `.nojekyll` and `codec.wasm`. Exits 1 with an `error: ...` stderr line on failure. |
 | `site/bench.json` | Tracked `bench --site-json` export: every benchmark number and command the page shows (see Section 4.5). |
-| `site/index.html` | HTML shell: title `blxl: JPEG XL in Blood`, description, stylesheet, module script, `<div id="app">`, hidden file input. |
-| `site/style.css` | All styling, palette, animations, full-width revealer/preview, win-cell highlight, option suite, responsive rules. |
+| `site/index.html` | HTML shell: title `blxl: JPEG XL in Blood`, description, stylesheet, module script, hidden `<svg class="stamp-defs" width="0" height="0" aria-hidden="true">` with the four `blxl-stamp-ink`/`-2`/`-3`/`-4` SVG wear filters (`feTurbulence` seed 7/19/31/43 + `feDisplacementMap`, not `display: none`), `<div id="app">`, hidden file input. |
+| `site/style.css` | All styling, palette, inline link colour, painted-red `.stamp` highlight, animations, full-width revealer/preview, win-cell highlight, option suite, responsive rules. |
 | `site/site.js` | VanJS 1.5.2 app + main-thread glue + embedded option data; fetches `./bench.json` and `./corpus.json` at runtime and renders all benchmark/chart/table/sizes/modes/conformance/corpus blocks from them. No codec call and no hardcoded benchmark numbers. |
 | `site/codec-worker.js` | Module worker: lazily loads `codec.wasm`, runs `blxl_decode_args`/`blxl_encode_args` (legacy `blxl_decode`/`blxl_encode` unchanged), measures codec time, round-trip decodes encode output after timing, transfers buffers. |
 | `site/vendor/van-1.5.2.js` | VanJS 1.5.2 (4,864 B, MIT). |
@@ -1457,10 +1461,15 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 ### 8.5 Tests (`site/site_tests.blood`)
 
 - `site shell loads the vendored VanJS module`: index.html shell, accept attribute, no
-  canvas/surface.wasm/host.js.
+  canvas/surface.wasm/host.js, and the hidden `.stamp-defs` SVG with the four
+  `blxl-stamp-ink`/`-2`/`-3`/`-4` filter ids, `feTurbulence` and `feDisplacementMap`.
 - `stylesheet uses the Blood ink palette, revealer and motion primitives`: palette tokens,
   no Catppuccin, responsive breakpoints, reduced-motion query, revealer/option/keyframe
-  classes, full-width preview rules (no `.preview-img.small`, no `max-width: 420px`, no
+  classes, global link rules (`a { color: var(--accent-ink); text-decoration: none; }`,
+  `a:hover` to `--white` with underline), `.btn:hover`/`.btn.primary:hover` keeping button
+  colours and no underline, `.stamp-defs`, `.stamp` with the four `:nth-of-type` ink
+  variants and `.stamp::before` (`background: var(--accent); filter: var(--stamp-ink);`),
+  full-width preview rules (no `.preview-img.small`, no `max-width: 420px`, no
   `max-height: 300px`, `.reveal-stage` `width: 100%`), `.data-table td.win` / `.win-mark` /
   `.corpus-link` / `.bench-unavailable`; no `.converter-top` / `.converter-left`; the
   combined card rules (`.dropzone.has-preview`, `.preview-toolbar`, `.preview-frame`,
@@ -1494,7 +1503,10 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 - `page uses VanJS state and keeps codec calls in the worker`: import, state/derive, worker
   creation/message, exact status strings, preview strings, fetches `./bench.json` and
   `./corpus.json`, `benchmark data unavailable`, `winIndex`/`winFlags`/`winCell`,
-  corpus browser ids/classes, the combined converter helpers/classes (`emptyPreview`,
+  corpus browser ids/classes, the hero pitch line
+  `p({ class: 'pitch' }, 'a ', span({ class: 'stamp' }, 'JPEG XL'), ' codec written in ', span({ class: 'stamp' }, 'Blood'), '.'),`
+  with exactly two `span({ class: 'stamp' }, ...)` stamps and the exact text tokens
+  `a `, ` codec written in `, `.`, the combined converter helpers/classes (`emptyPreview`,
   `previewCard`, `loadingCard`, `loadingLabel`, `loadingPhase`, `preview-toolbar`,
   `preview-dims`, `preview-loading`, `preview-progress`, `preview-phase`, `reading file…`,
   `decoding…`, `encoding…`, `rendering preview…`, no `converter-top`/`converter-left`),
@@ -1643,9 +1655,9 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 ### 8.6 Performance budgets
 
 - Initial load: `index.html` + `style.css` + `site.js` + `vendor/van-1.5.2.js`, then the
-  two runtime data fetches `bench.json` and `corpus.json`. Measured: `index.html` 561 B,
-  `style.css` 43,784 B, `site.js` 161,245 B, `van-1.5.2.js` 4,864 B → 209,893 B
-  (~205.0 KiB) of code; `bench.json` 118,041 B (corpus.json 268 B when `testdata/corpus`
+  two runtime data fetches `bench.json` and `corpus.json`. Measured: `index.html` 1,907 B,
+  `style.css` 48,910 B, `site.js` 182,738 B, `van-1.5.2.js` 4,864 B → 238,419 B
+  (~232.8 KiB) of code; `bench.json` 118,041 B (corpus.json 268 B when `testdata/corpus`
   is absent, 31,331 B with the full corpus) fetched at mount. `codec.wasm` is fetched only
   inside the worker on first conversion.
 - `codec.wasm` is ~2.79 MB (2,789,524 B), lazy-loaded in the worker only; no codec call on

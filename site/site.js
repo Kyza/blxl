@@ -2107,7 +2107,7 @@ function hero() {
         div({ class: 'hero-copy' },
           div({ class: 'eyebrow' }, span({ class: 'dot' }), 'ISO/IEC 18181 · JPEG XL'),
           h1({ class: 'wordmark' }, 'blxl'),
-          p({ class: 'pitch' }, 'a JPEG XL codec written in Blood.'),
+          p({ class: 'pitch' }, 'a ', span({ class: 'stamp' }, 'JPEG XL'), ' codec written in ', span({ class: 'stamp' }, 'Blood'), '.'),
           div({ class: 'badges' },
             span({ class: 'badge accent' }, 'pre-alpha'),
             span({ class: 'badge' }, 'decoder: modular + VarDCT'),
