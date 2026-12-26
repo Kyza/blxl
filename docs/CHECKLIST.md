@@ -22,14 +22,14 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-image compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-26, trunk `1d92a92` (includes A14 merge `1d92a92`, commit `697ffc0`, A13 merge `7516bde`, commit `2e8e66c`, A5 merge `dca31fb`, A19 merge `fd1a42c`, A21 merge `76d7ad1`, Immich caps/PNG merge `6a146e9` and LUT merge `fd18a82`); G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish + VarDCT per-cluster HybridUint config selection and cluster cap + native cjxl Exif orientation + wasm RGBA VarDCT alpha + modular palette-order race, palette trust, inline helpers, streamed 8-bit decode, single-pass PNG filtering and SIMD npy bytes + jixel research + multi-frame modular animation with per-frame alpha and GIF/APNG input + 16-bit APNG animation input + modular local transforms in non-global GroupHeaders + streaming decoder output-buffer statuses + LUT-based ICC profiles and CMYK Black extra channel + Brotli metadata box compression for cjxl/jxltran + VarDCT AC strategy search + JPEG/GIF metadata passthrough + intrinsic image size encoding and decoded-image exposure + stateful Encoder library API + Blood scanner fixes (LICENSE, SECURITY.md, pinned GitHub Actions, no Libc bypass, process/native docs), all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
+Last measured state (2026-12-26, trunk `32c466d` (includes B4 merge `32c466d`, commit `dbb35c5`, A14 merge `1d92a92`, commit `697ffc0`, A13 merge `7516bde`, commit `2e8e66c`, A5 merge `dca31fb`, A19 merge `fd1a42c`, A21 merge `76d7ad1`, Immich caps/PNG merge `6a146e9` and LUT merge `fd18a82`); G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish + VarDCT per-cluster HybridUint config selection and cluster cap + native cjxl Exif orientation + wasm RGBA VarDCT alpha + modular palette-order race, palette trust, inline helpers, streamed 8-bit decode, single-pass PNG filtering and SIMD npy bytes + jixel research + multi-frame modular animation with per-frame alpha and GIF/APNG input + 16-bit APNG animation input + modular local transforms in non-global GroupHeaders + streaming decoder output-buffer statuses + LUT-based ICC profiles and CMYK Black extra channel + Brotli metadata box compression for cjxl/jxltran + VarDCT AC strategy search + JPEG/GIF metadata passthrough + intrinsic image size encoding and decoded-image exposure + stateful Encoder library API + Blood scanner fixes (LICENSE, SECURITY.md, pinned GitHub Actions, no Libc bypass, process/native docs), all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=785 executed=785 passed=785 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 189 files` (`2.2% duplicated, 66 suppressed`); `bandage complexity` → `no findings in 189 files` (`8 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=789 executed=789 passed=789 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 191 files` (`2.2% duplicated, 66 suppressed`); `bandage complexity` → `no findings in 191 files` (`8 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - `blood test site/site_tests.blood` → `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0`
-- Current A/B backlog state: A5 (JPEG/GIF metadata passthrough), A6 (VarDCT AC strategy search), A13 (intrinsic image size encoding and decoded image exposure), A14 (stateful Encoder library API), A15 (streaming decoder output-buffer statuses), A16 (modular local transforms in non-global GroupHeaders), A17 (LUT-based ICC profiles and CMYK Black extra channel), A19 (wasm option forwarding), A21 (VarDCT animation) and B2 (Brotli metadata box compression for cjxl/jxltran) are done; `BLOOD_NO_VERDICT_CACHE=1 blood test` is 785/785 and `bandage` covers 189 files.
+- Current A/B backlog state: A5 (JPEG/GIF metadata passthrough), A6 (VarDCT AC strategy search), A13 (intrinsic image size encoding and decoded image exposure), A14 (stateful Encoder library API), A15 (streaming decoder output-buffer statuses), A16 (modular local transforms in non-global GroupHeaders), A17 (LUT-based ICC profiles and CMYK Black extra channel), A19 (wasm option forwarding), A21 (VarDCT animation), B2 (Brotli metadata box compression for cjxl/jxltran) and B4 (OpenEXR output) are done; `BLOOD_NO_VERDICT_CACHE=1 blood test` is 789/789 and `bandage` covers 191 files.
 - `jxl_wasm` cached ABI (`blxl_decode_args_cached`, `blxl_encode_args_cached`,
   `blxl_release_ticket`): a status-2 probe stores the computed result in a `std.hot` box keyed
   by op + input FNV-1a hash/length + exact args, and the matching retry copies it out once
@@ -779,12 +779,34 @@ rare.
         --sig 'image.*'`), no sjpeg path.
       - Verdict: **blocked on Blood**. Size: **S**. Priority: **P4**.
 
-- [ ] **B4. EXR output (`djxl --output_format=exr` / `.exr`).**
-      - Current behavior: rejected with the exact message `can't decode to the file extension
-        '.exr'.` (`blxl/djxl.blood:948, 967-971`; test `blxl/cli_tests.blood:1057-1076`).
-      - Blocked by: Blood `pkg/image` has no EXR encoder (`blood map --sig 'image.*'` has no exr
-        symbol); reference libjxl has `lib/extras/enc/exr.cc`.
-      - Verdict: **blocked on Blood**. Size: **M**. Priority: **P4**.
+- [x] **B4. EXR output (`djxl --output_format=exr` / `.exr`).**
+      - **Status: done** (commit `dbb35c5`, merged `32c466d`).
+      - Implementation: new `blxl/exr.blood` (156 lines) is a pure-Blood OpenEXR 2.0 scanline
+        writer (`exr_from_image`, `f32_to_f16`); new `blxl/exr_tests.blood` (247 lines, 4
+        tests: half conversion, RGB header/offset table/scanlines, RGBA + premultiplication,
+        unsupported channel counts/empty images). `blxl/djxl.blood` accepts `.exr` (supported
+        extensions list, `is_exr`), forces linear sRGB `RGB_D65_SRG_Rel_Lin` and prints
+        `Warning: colorspace ignored for EXR output` when `--color_space` conflicts,
+        includes `.exr` in `format_has_alpha`, and dispatches `.exr` writes to
+        `exr_from_image` (white luminance from `--display_nits` or the file's tone-mapping
+        intensity target). `blxl/cli_tests.blood` replaces the old EXR rejection test
+        (`can't decode to the file extension '.exr'.`) with success checks for `.exr`,
+        `--output_format=exr` with a non-`.exr` output name, and the colorspace warning.
+      - Output: OpenEXR 2.0 scanline, HALF channels (`B,G,R` or `A,B,G,R`), `NO_COMPRESSION`,
+        header attributes including `dataWindow`/`displayWindow`, `chromaticities` and
+        `whiteLuminance`; RGB is premultiplied when alpha is unassociated. No OpenEXR link is
+        needed.
+      - Parent verification: `exrheader` shows B/G/R 16-bit floating-point, `NO_COMPRESSION`,
+        `dataWindow`/`displayWindow`, chromaticities and `whiteLuminance` 255; `exrinfo`
+        shows 3 channels 64x48; `magick identify` reports EXR 64x48 16-bit;
+        `--color_space=RGB_D65_SRG_Rel_SRG` prints the warning and the output is
+        `cmp`-identical to default; `--output_format=exr` with a non-`.exr` output name is
+        `cmp`-identical; `--display_nits=120` sets `whiteLuminance` 120; half conversion
+        cross-checked against `numpy.float16` on 400,013 values (0 bad); EXR values match
+        linear `.npy` within HALF precision (max abs diff ~0.00045).
+      - Previously blocked by: Blood `pkg/image` has no EXR encoder (`blood map --sig 'image.*'`
+        has no exr symbol); reference libjxl has `lib/extras/enc/exr.cc`. Implemented in pure
+        Blood instead of linking OpenEXR.
 
 - [ ] **B5. Wasm threads.**
       - Current behavior: single-threaded wasm; `docs/CHECKLIST.md:178-191` documents that
@@ -808,9 +830,10 @@ removed when Blood ships the replacement:
   or a vendored JPEG coefficient parser: enables JPEG lossless transcode (`jbrd`) and rich JPEG
   metadata extraction if the pure-Blood scanner is insufficient. Blood replacement: `pkg/image`
   JPEG DCT coefficients / markers (Blood issue `#6064`).
-- **OpenEXR** (`pkg-config OpenEXR` → `3.5.5`): candidate for `djxl --output_format=exr`
-  (B4); a minimal pure-Blood EXR writer may be smaller. Blood replacement: `pkg/image` EXR
-  encoder.
+- **OpenEXR** (`pkg-config OpenEXR` → `3.5.5`): not linked. B4 was implemented as a
+  pure-Blood OpenEXR writer (`blxl/exr.blood`, commit `dbb35c5`, merged `32c466d`), so no
+  OpenEXR dependency is needed. Blood replacement: `pkg/image` EXR encoder (the pure-Blood
+  writer stays until then).
 - **sjpeg** (B3): link only if present; otherwise keep the exact accepted-but-ignored behavior.
   Blood replacement: `pkg/image` sjpeg path.
 
@@ -826,10 +849,10 @@ removed when Blood ships the replacement:
   `docs/CHECKLIST.md:554` says `--preview_out` on png is a no-op like libjxl; verified in libjxl:
   `WriteOptionalOutput` only writes non-empty bytes (`tools/djxl_main.cc:284-290`), and only
   `lib/extras/enc/npy.cc:350-361` populates `metadata` and `preview_bitstream`. blxl matches
-  (`blxl/djxl.blood:1232, 1257` both require `extension == ".npy"`). The site strings
-  `"EXR + .npy-only flags not implemented yet"` (`site/site.js:1139,1153`) and the `partial`
+  (`blxl/djxl.blood:1232, 1257` both require `extension == ".npy"`). The site string
+  `.npy-only flags not implemented yet` (`site/site.js:1136,1150`) and the `partial`
   statuses of `--preview_out` (`site/site.js:1030-1036`) and `--metadata_out`
-  (`site/site.js:1063-1069`) are stale wording; this is a doc discrepancy, not a codec gap.
+  (`site/site.js:1063-1069`) match this behavior.
 
 - **C3. jxltran tool limits match the reference help.** `--set-frame-types` refuses `lf`
   conversions (`jxl/jxltran/cli_parse.blood:1164-1168`) and `--set-frame-region` refuses
@@ -882,8 +905,9 @@ removed when Blood ships the replacement:
 6. **A8, A9, A14, A15, A16, A19** — pre/post-compact, modular lossy
    palette, encoder library API, streaming output-buffer callbacks, modular local transforms,
    wasm option wiring (A14 done, `697ffc0`, merged `1d92a92`; A19 done, `85c3eeb`, merged `fd1a42c`). P2.
-7. **B2, A10, A11, A13, A18, B3, B4, B5** — brotli boxes, dots/patches, experimental cjxl
-   flags, intrinsic size, `jbrd` edge cases, sjpeg, EXR, wasm threads. P3/P4.
+7. **B2, A10, A11, A13, A18, B3, B5** — brotli boxes, dots/patches, experimental cjxl
+   flags, intrinsic size, `jbrd` edge cases, sjpeg, wasm threads. P3/P4. (B4 EXR output is
+   done: commit `dbb35c5`, merged `32c466d`.)
 
 ## Decoder (jxl-rs port, ISO/IEC 18181-1)
 
@@ -1476,7 +1500,7 @@ removed when Blood ships the replacement:
 - [x] Title, up-front CLI parity, converter flag selectors, lossless converter default and
       GitHub issue report button: site title and README H1 are `blxl: JPEG XL in Blood`;
       hero parity card grid and README table have exactly four cards/rows (no blxl card):
-      djxl 86% parity (24/28 supported · 4 partial), cjxl 67% parity (41/61 supported ·
+      djxl 89% parity (25/28 supported · 3 partial), cjxl 67% parity (41/61 supported ·
       9 partial · 11 ignored), jxltran 100% parity (68/68 supported · 0 partial), cjxl_tiny
       100% parity (1/1 supported); `parity = fully supported options / documented reference
       options · partial options are not counted`; converter flag
@@ -1484,7 +1508,7 @@ removed when Blood ships the replacement:
       command and `Apply & Convert`; default encode command is `./cjxl photo.png photo.jxl
       -d 0`; parity FAIL shows `Report Issue on GitHub` linking to
       `https://github.com/Kyza/blxl/issues/new` with prefilled title/body. Docs:
-      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (26 site tests among 736 total).
+      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (26 site tests among 789 total).
 
 - [x] Blood static site generator (`site/main.blood` → `site/dist/`)
 - [x] Showcase page rebuilt as plain HTML/CSS/JS driven by vendored VanJS 1.5.2
@@ -1696,8 +1720,9 @@ removed when Blood ships the replacement:
       - G24 alpha_blend clamp: regression test in `blxl/cli_tests.blood`.
       - G25 verbose: `Decoded to pixels.` → `Encoding decoded image` → `Wrote output to ...`
         matches ref.
-      - G26 PGX: `grayscale.jxl` → 40,018 B byte-identical to ref (`cmp=0`); EXR message matches
-        `can't decode to the file extension '.exr'.`.
+      - G26 PGX: `grayscale.jxl` → 40,018 B byte-identical to ref (`cmp=0`); at the time
+        EXR matched `can't decode to the file extension '.exr'.` (B4 now implements EXR
+        output).
       - G28 jxltran no-op `--group_order=1`: input/ours/ref all sha256
         `ca7173c3ed6d31d04e4350175c9627d764cf9fc3e6fe259f8383287f174a13d3`.
       - G29 malformed PFM diagnostics: both print `PNM: expected signed number.` /

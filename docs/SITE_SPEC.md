@@ -251,7 +251,7 @@ Page order: hero → blocked → parity → converter → results → benchmarks
 - Hero wins strip (`heroWins()` / `#hero-wins`): `Speed Wins` (`Blood 93 / Rust 91 / C++
   0`), `Memory Wins` (`Blood 48 / Rust 136 / C++ 0`), `Binary Size` (`8.48×` plus
   `{ours B} vs {ref B} = {ours_count} vs {ref_count} binaries / {jxl_cli B} Rust jxl_cli`),
-  and `Tests` (`785/785`, `all suites · 0 failed` from `VERIFIED_TEST_COUNT`). The hero runs
+  and `Tests` (`789/789`, `all suites · 0 failed` from `VERIFIED_TEST_COUNT`). The hero runs
   the Blood `hero-stats` / `hero-wins` grid; cell sizes and spacing were increased for
   legibility.
 - Build commands live in `<details class="hero-build" open>` (`Build And Run`, 6 commands,
@@ -279,7 +279,7 @@ Page order: hero → blocked → parity → converter → results → benchmarks
   `#parity-live`, which is visually hidden (`.parity-live.sr-only`, 1×1 px clipped) with
   `aria-live="polite"` and the exact text
   `${e.key}: ${e.supported}/${e.total} supported · ${e.note}` (no duplicated counts).
-  - `djxl` 86% (`24/28`) note: `4 partial · EXR + .npy-only flags not implemented yet ·
+  - `djxl` 89% (`25/28`) note: `3 partial · .npy-only flags not implemented yet ·
     --use_sjpeg blocked on Blood pkg/image`.
   - `cjxl` 67% (`41/61`) note: `${partial} partial · ${CJXL_BLOCKED_FLAGS.length} blocked on
     Blood (pkg/image) · ${ignored - CJXL_BLOCKED_FLAGS.length} not implemented yet` → `9 partial
@@ -1000,7 +1000,7 @@ Statuses are rendered as badges in every option row and in the suite header coun
   channel) and keeps Gray/Gray+alpha input in Gray colour space; the wasm converter
   expands grayscale to RGB and encodes RGBA VarDCT alpha as a lossless modular extra channel.
 
-**djxl (28):** 24 supported, 4 partial, 0 ignored.
+**djxl (28):** 25 supported, 3 partial, 0 ignored.
 - supported: `-V/--version`, `--quiet`, `-v/--verbose`, `-h/--help`,
   `--bits_per_sample`, `--disable_output`, `--output_extra_channels`, `--output_frames`,
   `--icc_out` (writes output ICC profile, synthesized when needed), `--orig_icc_out` (writes
@@ -1027,9 +1027,14 @@ Statuses are rendered as badges in every option row and in the suite header coun
   on the corpus `jbrd` files; validates that the output is JPEG and that
   `--pixels_to_jpeg`/`--jpeg_quality` are absent, and reports
   `Error: could not decode losslessly to JPEG.` with exit 1 when reconstruction is
-  unavailable; the wasm converter ignores it).
-- partial: `--output_format` (png/apng, jpg/jpeg (lossless jbrd reconstruction when
-  present), pnm family, pgx, npy, exif/xmp/jumbf; exr rejected), `--use_sjpeg` (accepted;
+  unavailable; the wasm converter ignores it), `--output_format` (png/apng, jpg/jpeg
+  (lossless jbrd reconstruction when present), pnm family, pgx, npy, exr, exif/xmp/jumbf;
+  EXR is OpenEXR 2.0 scanline with HALF `B,G,R` or `A,B,G,R` channels, `NO_COMPRESSION`,
+  header attributes including `dataWindow`/`displayWindow`, `chromaticities` and
+  `whiteLuminance`, forced linear `RGB_D65_SRG_Rel_Lin` with
+  `Warning: colorspace ignored for EXR output` when `--color_space` conflicts, and RGB
+  premultiplied when alpha is unassociated).
+- partial: `--use_sjpeg` (accepted;
   `pkg/image` has no sjpeg path, so the normal JPEG encoder is used; the wasm converter
   ignores it), `--preview_out` (writes preview only for `.npy` output), `--metadata_out`
   (JSON for `.npy` output).
@@ -1446,7 +1451,7 @@ blood build site.serve -o ./bin/blxl-serve
   Blood</title>`, `CLI_PARITY_FIXED` (only `jxltran` and `cjxl_tiny`), `djxl`/`cjxl` counts
   computed from `CJXL_OPTIONS`/`DJXL_OPTIONS`, `parity = e.supported` and
   `parityPercent` rounding, `parityDetailLabel` partial/ignored detail strings, `parityNote`
-  trimmed one-line notes (djxl EXR/.npy + `--use_sjpeg` blocked on Blood; cjxl
+  trimmed one-line notes (djxl .npy + `--use_sjpeg` blocked on Blood; cjxl
   `4 blocked on Blood (pkg/image)` + `7 not implemented yet`; jxltran
   `all options implemented, including --brob=compress`; cjxl_tiny `100% = 1/1: only -d
   DISTANCE`), absence of the old long
@@ -1467,9 +1472,9 @@ blood build site.serve -o ./bin/blxl-serve
   body fields, `encodeURIComponent` URL construction, button id/class/text, `passed`
   gating, gauge update call sites, `ui.issueUrl.val = ''` clears, and `.report-issue` CSS.
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
-  absence of the old benchmark numbers in `site.js`, current gates (`picked=785`, `no
-  findings in 189 files`, `2.2% duplicated, 66 suppressed`, `bandage complexity → no findings
-  in 189 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
+  absence of the old benchmark numbers in `site.js`, current gates (`picked=789`, `no
+  findings in 191 files`, `2.2% duplicated, 66 suppressed`, `bandage complexity → no findings
+  in 191 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
   cjxl_tiny`), negative assertions for `picked=771`, `executed=771`, `passed=771`,
   `no findings in 187 files`, `2.2% duplicated, 65 suppressed`, `const VERIFIED_TEST_COUNT =
   771`, `picked=764`, `executed=764`, `passed=764`,
@@ -1510,10 +1515,12 @@ blood build site.serve -o ./bin/blxl-serve
   supported, `--lossless_jpeg` ignored
   (parsed/validated only), `-j`/
   `--pixels_to_jpeg` and `-q`/`--jpeg_quality` supported, `-J`/`--reconstruct_jpeg`
-  supported, `--use_sjpeg` partial, `--output_format` note `png/apng, jpg/jpeg (lossless jbrd
-  reconstruction when present), ...; exr rejected`, no `parsed; JPEG output unsupported` /
-  `parsed; JPEG reconstruction not implemented` notes, and status totals 65 supported / 13
-  partial / 11 ignored). It also asserts `statusEncoded` returns `encoded ${width} × ${height}`
+  supported, `--use_sjpeg` partial, `--output_format` supported with note
+  `png/apng, jpg/jpeg (lossless jbrd reconstruction when present), pnm family, pgx, npy,
+  exr, exif/xmp/jumbf` and EXR details in the decoder feature copy, no `exr rejected`, no
+  `parsed; JPEG output unsupported` / `parsed; JPEG reconstruction not implemented` notes,
+  and status totals 66 supported / 12 partial / 11 ignored). It also asserts `statusEncoded`
+  returns `encoded ${width} × ${height}`
   (no `lossless` suffix) and rejects the superseded gate counts (including `picked=661`,
   `picked=630`,
   `picked=649`, `picked=657`, `22 supported`, `6 partial`, `picked=627`, `no findings in 168 files`, `no
@@ -1609,11 +1616,11 @@ only local static assets are requested.
 ### Build/artifacts
 
 - A1. `blood check` → `ok: check`.
-- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=785
-  executed=785 passed=785 failed=0 skipped=0 refused=0` (includes the
+- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=789
+  executed=789 passed=789 failed=0 skipped=0 refused=0` (includes the
   site/bench tests and the merged VarDCT/parity/CMS/G18/G4/G19/G20/JPEG-output/JPEG-reconstruction tests).
-- A3. `bandage` → `no findings in 189 files` / `2.2% duplicated, 66 suppressed`;
-  `bandage complexity` → `no findings in 189 files` / `8 suppressed`;
+- A3. `bandage` → `no findings in 191 files` / `2.2% duplicated, 66 suppressed`;
+  `bandage complexity` → `no findings in 191 files` / `8 suppressed`;
   `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` →
   `ok: 0 lint findings`.
 - A4. `blood run site.main -- --codec ./bin/codec.wasm --out site/dist` creates the files
@@ -1701,8 +1708,8 @@ only local static assets are requested.
   dragenter puts `dragging` on the whole card with the accent border and dragleave removes
   it.
 - B15. Colour coding in the DOM: recorded-outcomes tokens `.tok-good` for `ok: check`,
-  `picked=785`, `executed=785`, `passed=785`, `failed=0`, `no findings in 189 files`,
-  `2.2% duplicated, 66 suppressed`, `bandage complexity → no findings in 189 files · 8
+  `picked=789`, `executed=789`, `passed=789`, `failed=0`, `no findings in 191 files`,
+  `2.2% duplicated, 66 suppressed`, `bandage complexity → no findings in 191 files · 8
   suppressed`, `ok: 0 lint findings`;
   `.tok-bad` for `conformance=fail` and `10 failed`; `.tok-warn`
   for `4 skipped`; conformance pills 10 PASS / 10 FAIL / 4 SKIP with 17 `.conf-over` and
@@ -1840,15 +1847,15 @@ only local static assets are requested.
   <https://github.com/anomalyco/blood/issues/3049>.
 - B26. Title and parity gauges: `document.title` is exactly `blxl: JPEG XL in Blood`;
   `#parity-gauges` renders exactly four `.parity-gauge` buttons (`data-tool` `djxl`, `cjxl`,
-  `jxltran`, `cjxl_tiny`, zero `blxl`): `86%` (24/28), `67%` (41/61), `100%` (68/68),
+  `jxltran`, `cjxl_tiny`, zero `blxl`): `89%` (25/28), `67%` (41/61), `100%` (68/68),
   `100%` (1/1), each with a one-line `.gauge-note`: djxl
-  `4 partial · EXR + .npy-only flags not implemented yet · --use_sjpeg blocked on Blood pkg/image`;
+  `3 partial · .npy-only flags not implemented yet · --use_sjpeg blocked on Blood pkg/image`;
   cjxl `9 partial · 4 blocked on Blood (pkg/image) · 7 not implemented yet`;
   jxltran `all options implemented, including --brob=compress`; cjxl_tiny
   `100% = 1/1: only -d DISTANCE (0 = lossless, >0 VarDCT tiny)`. The old long cjxl paragraph
   is absent. Clicking a gauge updates `#parity-live`, which is `.parity-live.sr-only` (1×1 px,
   clipped) and reads `${e.key}: ${e.supported}/${e.total} supported · ${e.note}` (e.g.
-  `djxl: 24/28 supported · 4 partial · EXR + .npy-only flags not implemented yet ·
+  `djxl: 25/28 supported · 3 partial · .npy-only flags not implemented yet ·
   --use_sjpeg blocked on Blood pkg/image` then
   `cjxl: 41/61 supported · 9 partial · 4 blocked on Blood (pkg/image) · 7 not
   implemented yet`). README has the same four-row table with short Details cells and the
@@ -1895,7 +1902,7 @@ only local static assets are requested.
   `-d DISTANCE`, `target_arch`).
 - B31. Animated bars and numbers: `MOTION_MS = 180`; `animateText`, `animateBars`,
   `animateNumbers`, `animateRings`, `animateMotion`, `animateAfterUpdate` exist; on band
-  reveal parity `86%` reads intermediate values before settling to `86%`; on a benchmark
+  reveal parity `89%` reads intermediate values before settling to `89%`; on a benchmark
   tab switch bar widths read intermediate widths before the final width; converter stats
   read intermediate values before the final `159 B` / `468 B` sample values; with
   `prefers-reduced-motion: reduce` (`data-motion="reduced"`) final values are immediate and
