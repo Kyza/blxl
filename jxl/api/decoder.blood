@@ -1309,6 +1309,9 @@ priv fn limit_frame_passes(spans: Vec<SectionSpan>, fh: FrameHeader, limit: u32)
 @overflow(wrap)
 pub fn decode_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32), downsampling_shift: u64) -> FramePlanes needs { std.tasks.Tasks, QuantBias } fails { Error } {
     if fh.encoding is .Modular {
+        if fh.restoration_filter.epf_iters > 0 {
+            return decode_modular_frame_planes_native(data, file, fh, spans, reference_frames, lf_frames, frame_counters, downsampling_shift)?
+        }
         return decode_modular_frame_planes(data, file, fh, spans, reference_frames, lf_frames, frame_counters, downsampling_shift)?
     }
     if spans.len() == 0 || !spans[0].present { fail Error.SectionTooShort }
@@ -1901,6 +1904,102 @@ priv fn render_modular_planes_shifted(mut img: ModularImage, file: FileHeader, f
     FramePlanes { color, extra }
 }
 
+/// Native-EPF modular frame path. Leaves the existing modular pipeline and its call graph
+/// untouched so Release shard placement of the modular entropy hot path does not move.
+@overflow(wrap)
+priv fn decode_modular_frame_planes_native(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32), downsampling_shift: u64) -> FramePlanes needs { std.tasks.Tasks, QuantBias } fails { Error } {
+
+    // bandage-ignore-next-line code-duplication -- native-EPF modular mirror of decode_modular_frame_planes
+    if spans.len() == 0 || !spans[0].present { fail Error.SectionTooShort }
+    let s0: [u8] = data[spans[0].start..spans[0].start + spans[0].len]
+    let br: BitReader = BitReader.new(s0)
+    let additional: u64 = additional_feature_shift(fh, file.image_metadata, downsampling_shift)
+    let feat: FrameFeatures = read_frame_features(mut br, fh, reference_frames.clone(), additional)?
+    if feat.has_splines {
+        feat.splines.initialize_draw_cache(fh.width.to_u64(), fh.height.to_u64(), ColorCorrelationParams.default(), DrawCacheOptions { high_precision: true, level5_limits: true, feature_shift: additional })?
+    }
+
+    let lf_quant: LfQuantFactors = read_lf_quant_factors(mut br)?
+
+    let is_gray: bool = !fh.do_ycbcr && !file.image_metadata.xyb_encoded && file.image_metadata.color_encoding.color_space is .Gray
+    let color_channels: u64 = if is_gray { 1 } else { 3 }
+
+    let global_tree: Option<Tree> = if br.read(1)? == 1 {
+        let channels: u64 = color_channels + file.image_metadata.extra_channel_info.len()
+        let area: u64 = fh.width.to_u64() * fh.height.to_u64()
+        let lim: u64 = 1024 + area * channels / 16
+        let size_limit: u64 = if lim < (1u64 << 22) { lim } else { 1u64 << 22 }
+        let lz77: Vec<u32> = Vec.new()
+        .Some(read_tree(mut br, size_limit, true, mut lz77)?)
+    } else {
+        .None
+    }
+
+    let img: ModularImage = read_modular_image(mut br, fh, file.image_metadata, color_channels)?
+    build_modular_image(mut img)?
+    decode_modular_section0(mut img, global_tree, mut br)?
+    if !img.section0_only {
+        if spans.len() == 1 { fail Error.Unsupported }
+        decode_modular_sections(mut img, data, fh, spans, global_tree)?
+    }
+    finish_modular_image(mut img)
+    // bandage-ignore-next-line code-duplication -- native-EPF modular mirror of render_modular_planes_shifted
+    let metadata: ImageMetadata = file.image_metadata
+    let color_channels: u64 = img.num_color_channels
+    let additional: u64 = additional_feature_shift(fh, metadata, downsampling_shift)
+    let intermediate: u64 = intermediate_shift_for_frame(fh, metadata, downsampling_shift)
+    release_non_output_buffers(mut img)
+
+    let color: Vec<ImageF32> = Vec.new()
+    for c in 0..color_channels {
+        let bid: u64 = img.output_buffers[c]
+        if additional > 0 {
+            img.buffers[bid].data = box_downsample_i32(img.buffers[bid].data, img.buffers[bid].width, img.buffers[bid].height, additional)
+            img.buffers[bid].width = shrc(img.buffers[bid].width, additional)
+            img.buffers[bid].height = shrc(img.buffers[bid].height, additional)
+        }
+        let plane: ImageF32 = ImageF32.new(img.buffers[bid].width, img.buffers[bid].height)
+        if metadata.xyb_encoded {
+            for i in 0..img.buffers[bid].data.len() { plane.data[i] = img.buffers[bid].data[i].to_f32() }
+        } else {
+            fill_modular_plane(mut plane, img.buffers[bid].data.view_of(), metadata.bit_depth)
+        }
+        // The integer channel is no longer needed; release it before allocating the next plane.
+        img.buffers[bid].data = Vec.new()
+        color.push(plane)
+    }
+    if metadata.xyb_encoded {
+        // jxl-rs ConvertModularXYBToF32Stage: modular order is [Y, X, B], output is [X, Y, B].
+        if color.len() != 3 { fail Error.InvalidChannelCount }
+        let w: u64 = color[0].width
+        let h: u64 = color[0].height
+        let out: Vec<ImageF32> = Vec.with_capacity(3)
+        for _ in 0..3 { out.push(ImageF32.new(w, h)) }
+        let qf: [f32; 3] = lf_quant.quant_factors
+        for i in 0..(w * h) {
+            let vy: f32 = color[0].data[i]
+            let vx: f32 = color[1].data[i]
+            let vb: f32 = color[2].data[i]
+            out[0].data[i] = vx * qf[0]
+            out[1].data[i] = vy * qf[1]
+            out[2].data[i] = (vb + vy) * qf[2]
+        }
+        color = out
+    }
+
+    let extra: Vec<ImageF32> = modular_extra_planes(mut img, metadata, fh, intermediate)
+    // Release every remaining modular channel (transform inputs and unused slots).
+    for k in 0..img.buffers.len() {
+        if img.buffers[k].data.len() > 0 { img.buffers[k].data = Vec.new() }
+    }
+
+    let sigma: SigmaSource = sigma_source_for_modular(fh)
+    let ccp: ColorCorrelationParams = ColorCorrelationParams.default()
+    run_frame_pipeline_filters_native(mut color, mut extra, file, fh, sigma, feat.noise, FramePipelineOptions { has_noise: feat.has_noise, has_splines: feat.has_splines, has_patches: feat.has_patches, downsampling_shift, pre_downsampled_color: true, pre_downsampled_extra: true }, mut feat.splines, ccp, frame_counters, feat.patches, reference_frames)?
+    FramePlanes { color, extra }
+}
+
+
 /// Finishes a modular image and converts its extra output channels to float planes, applying
 /// integer-space downsampling when the frame is decoded at reduced resolution.
 pub fn modular_to_extra_planes(mut img: ModularImage, metadata: ImageMetadata, fh: FrameHeader, downsampling_shift: u64) -> Vec<ImageF32> {
@@ -2042,7 +2141,7 @@ pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, 
 
     // ── Render ────────────────────────────────────────────────────────────────────────────────
     let sigma: SigmaSource = sigma_source_for_vardct(fh, quant_params, hf_meta.raw_quant_map, hf_meta.transform_map, hf_meta.epf_map)?
-    run_frame_pipeline_filters(mut pixels, mut extra, file, fh, sigma, feat.noise, FramePipelineOptions { has_noise: feat.has_noise, has_splines: feat.has_splines, has_patches: feat.has_patches, downsampling_shift, pre_downsampled_extra: true }, mut feat.splines, color_correlation, frame_counters, feat.patches, reference_frames)?
+    run_frame_pipeline_filters_native(mut pixels, mut extra, file, fh, sigma, feat.noise, FramePipelineOptions { has_noise: feat.has_noise, has_splines: feat.has_splines, has_patches: feat.has_patches, downsampling_shift, pre_downsampled_extra: true }, mut feat.splines, color_correlation, frame_counters, feat.patches, reference_frames)?
     FramePlanes { color: pixels, extra }
 }
 
@@ -2388,6 +2487,6 @@ pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader,
 
     // ── Render ────────────────────────────────────────────────────────────────────────────────
     let sigma: SigmaSource = sigma_source_for_vardct(fh, quant_params, hf_meta.raw_quant_map, hf_meta.transform_map, hf_meta.epf_map)?
-    run_frame_pipeline_filters(mut pixels, mut extra, file, fh, sigma, feat.noise, FramePipelineOptions { has_noise: feat.has_noise, has_splines: feat.has_splines, has_patches: feat.has_patches, downsampling_shift, pre_downsampled_extra: true }, mut feat.splines, color_correlation, frame_counters, feat.patches, reference_frames)?
+    run_frame_pipeline_filters_native(mut pixels, mut extra, file, fh, sigma, feat.noise, FramePipelineOptions { has_noise: feat.has_noise, has_splines: feat.has_splines, has_patches: feat.has_patches, downsampling_shift, pre_downsampled_extra: true }, mut feat.splines, color_correlation, frame_counters, feat.patches, reference_frames)?
     FramePlanes { color: pixels, extra }
 }

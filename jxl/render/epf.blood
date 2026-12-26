@@ -521,18 +521,97 @@ priv fn blit_epf_region(mut plane: [f32], bands: [Vec<ImageF32>], c: u64, w: u64
     })
 }
 
-/// Serial in-place EPF: filters bands of rows into small temporary planes and copies them back,
-/// keeping the last two output rows pending so the next band still reads original border rows.
+priv fn epf_stage_dims(channels: [ImageF32]) -> (u64, u64, u64) fails { Error } {
+    if channels.len() != 1 && channels.len() != 3 { fail Error.InvalidChannelCount }
+    let nch = channels.len()
+    let w: u64 = channels[0].width
+    let h: u64 = channels[0].height
+    for c in 1..nch {
+        if channels[c].width != w || channels[c].height != h { fail Error.ChannelSizeMismatch }
+    }
+    (nch, w, h)
+}
+
+/// Applies one EPF stage (`step` 0, 1 or 2) to 1 or 3 colour channels in place.
+/// Border radius is 3 - step.
 @overflow(wrap)
-priv fn epf_stage_inplace(mut channels: Vec<ImageF32>, step: u32, sm: f32, bsm: f32, channel_scale: [f32; 3], sigma: SigmaSource) {
+pub fn epf_stage(mut channels: Vec<ImageF32>, step: u32, sigma_scale: f32, border_sad_mul: f32, channel_scale: [f32; 3], sigma: SigmaSource) -> () fails { Error } {
+    let (nch, w, h) = epf_stage_dims(channels)?
+    if w == 0 || h == 0 { return }
+
+    let sm: f32 = sigma_scale * 1.65
+    let bsm: f32 = sm * border_sad_mul
+
+    // Fallback without QuantBias: full-frame output through the Blood kernels.
+    let out: Vec<ImageF32> = Vec.with_capacity(nch)
+    for _ in 0..nch { out.push(ImageF32.new(w, h)) }
+    if step == 0 {
+        epf_step0(mut out, channels, 0, h, sm, bsm, channel_scale, sigma)
+    } else {
+        epf_step12(mut out, channels, 0, h, step, sm, bsm, channel_scale, sigma)
+    }
+    channels = out
+}
+
+/// Applies the EPF stages for a frame in order: EPF0 (iters >= 3), EPF1 (iters >= 1), EPF2 (iters >= 2).
+pub fn apply_epf(mut channels: Vec<ImageF32>, fh: FrameHeader, sigma: SigmaSource) -> () fails { Error } {
+    let rf: RestorationFilter = fh.restoration_filter
+    if rf.epf_iters >= 3 {
+        epf_stage(mut channels, 0, rf.epf_pass0_sigma_scale, rf.epf_border_sad_mul, rf.epf_channel_scale, sigma)?
+    }
+    if rf.epf_iters >= 1 {
+        epf_stage(mut channels, 1, 1.0, rf.epf_border_sad_mul, rf.epf_channel_scale, sigma)?
+    }
+    if rf.epf_iters >= 2 {
+        epf_stage(mut channels, 2, rf.epf_pass2_sigma_scale, rf.epf_border_sad_mul, rf.epf_channel_scale, sigma)?
+    }
+}
+
+/// Native EPF band kernel: filters rows `y0..y1` of `src` into `out` (band-local rows).
+priv fn epf_band_native(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, y0: u64, y1: u64, step: u32, sm: f32, bsm: f32, channel_scale: [f32; 3], sigma: SigmaSource) needs { QuantBias } {
+    let nch: i32 = channels.len().to_i32()
+    let single: bool = src.len() == 1
+    let w: u64 = src[0].width
+    let h: u64 = src[0].height
+    let sw: u64 = sigma.image.width
+    let sh: u64 = sigma.image.height
+    let s0: [f32] = src[0].data
+    let s1: [f32] = if single { s0 } else { src[1].data }
+    let s2: [f32] = if single { s0 } else { src[2].data }
+    let empty1: [f32; 0] = []
+    let empty2: [f32; 0] = []
+    let is_var: i32 = if sigma.is_variable { 1 } else { 0 }
+    if single {
+        let c0: ImageF32 = std.mem.replace(mut channels[0], ImageF32.new(0, 0))
+        QuantBias.epf_band(s0, s1, s2, mut c0.data, mut empty1, mut empty2, sigma.image.data, sigma.constant, is_var, sw, sh, y0, y1, w, h, step.to_i32(), nch, channel_scale[0], channel_scale[1], channel_scale[2], sm, bsm)
+        channels[0] = c0
+    } else {
+        let c0: ImageF32 = std.mem.replace(mut channels[0], ImageF32.new(0, 0))
+        let c1: ImageF32 = std.mem.replace(mut channels[1], ImageF32.new(0, 0))
+        let c2: ImageF32 = std.mem.replace(mut channels[2], ImageF32.new(0, 0))
+        QuantBias.epf_band(s0, s1, s2, mut c0.data, mut c1.data, mut c2.data, sigma.image.data, sigma.constant, is_var, sw, sh, y0, y1, w, h, step.to_i32(), nch, channel_scale[0], channel_scale[1], channel_scale[2], sm, bsm)
+        channels[0] = c0
+        channels[1] = c1
+        channels[2] = c2
+    }
+}
+
+priv fn epf_step0_native(mut channels: Vec<ImageF32>, src: Vec<ImageF32>, y0: u64, y1: u64, sm: f32, bsm: f32, channel_scale: [f32; 3], sigma: SigmaSource) needs { QuantBias } {
+    epf_band_native(mut channels, src, y0, y1, 0, sm, bsm, channel_scale, sigma)
+}
+
+priv fn epf_step12_native(mut out: Vec<ImageF32>, channels: Vec<ImageF32>, y0: u64, y1: u64, step: u32, sm: f32, bsm: f32, channel_scale: [f32; 3], sigma: SigmaSource) needs { QuantBias } {
+    epf_band_native(mut out, channels, y0, y1, step, sm, bsm, channel_scale, sigma)
+}
+
+/// Native serial in-place EPF, used by [[epf_stage_native]] for tall frames.
+@overflow(wrap)
+priv fn epf_stage_inplace_native(mut channels: Vec<ImageF32>, step: u32, sm: f32, bsm: f32, channel_scale: [f32; 3], sigma: SigmaSource) needs { QuantBias } {
     let w: u64 = channels[0].width
     let h: u64 = channels[0].height
     let nch = channels.len()
     let band_h: u64 = 64
-    // EPF step 0 has a border radius of 3 rows (step 1: 2, step 2: 1).
     let hold: u64 = 3
-    // Filtered output of the three rows before `y0`, held back until the next band has read
-    // them as its top border.
     let pending: Vec<f32> = Vec.filled(nch * hold * w, 0.0)
     let has_pending = false
     let band_out: Vec<ImageF32> = Vec.with_capacity(nch)
@@ -541,9 +620,9 @@ priv fn epf_stage_inplace(mut channels: Vec<ImageF32>, step: u32, sm: f32, bsm: 
     while y0 < h {
         let y1: u64 = if y0 + band_h < h { y0 + band_h } else { h }
         if step == 0 {
-            epf_step0(mut band_out, channels, y0, y1, sm, bsm, channel_scale, sigma)
+            epf_step0_native(mut band_out, channels, y0, y1, sm, bsm, channel_scale, sigma)
         } else {
-            epf_step12(mut band_out, channels, y0, y1, step, sm, bsm, channel_scale, sigma)
+            epf_step12_native(mut band_out, channels, y0, y1, step, sm, bsm, channel_scale, sigma)
         }
         if has_pending {
             for c in 0..nch {
@@ -566,17 +645,10 @@ priv fn epf_stage_inplace(mut channels: Vec<ImageF32>, step: u32, sm: f32, bsm: 
     }
 }
 
-/// Applies one EPF stage (`step` 0, 1 or 2) to 1 or 3 colour channels in place.
-/// Border radius is 3 - step.
+/// Applies one EPF stage through the native band kernel.
 @overflow(wrap)
-pub fn epf_stage(mut channels: Vec<ImageF32>, step: u32, sigma_scale: f32, border_sad_mul: f32, channel_scale: [f32; 3], sigma: SigmaSource) -> () needs { std.tasks.Tasks } fails { Error } {
-    if channels.len() != 1 && channels.len() != 3 { fail Error.InvalidChannelCount }
-    let nch = channels.len()
-    let w: u64 = channels[0].width
-    let h: u64 = channels[0].height
-    for c in 1..nch {
-        if channels[c].width != w || channels[c].height != h { fail Error.ChannelSizeMismatch }
-    }
+priv fn epf_stage_native(mut channels: Vec<ImageF32>, step: u32, sigma_scale: f32, border_sad_mul: f32, channel_scale: [f32; 3], sigma: SigmaSource) -> () needs { std.tasks.Tasks, QuantBias } fails { Error } {
+    let (nch, w, h) = epf_stage_dims(channels)?
     if w == 0 || h == 0 { return }
 
     let sm: f32 = sigma_scale * 1.65
@@ -589,7 +661,6 @@ pub fn epf_stage(mut channels: Vec<ImageF32>, step: u32, sigma_scale: f32, borde
         let band_h: u64 = if bh < 8 { 8 } else if bh > 32 { 32 } else { bh }
         let hold: u64 = 3
         let num_bands: u64 = (h + band_h - 1) / band_h
-        // Small frames fit comfortably in one batch; only large full-frame planes need batching.
         let full_bytes: u64 = w * h * nch * 4
         let batch_bands: u64 = if full_bytes <= 33554432 || workers == 0 { num_bands } else { workers }
         let pending: Vec<f32> = Vec.filled(nch * hold * w, 0.0)
@@ -603,16 +674,15 @@ pub fn epf_stage(mut channels: Vec<ImageF32>, step: u32, sigma_scale: f32, borde
             std.tasks.par_for_chunks_mut<Vec<ImageF32>>(mut bands_pool, 1u64, |b: u64, mut slot: [Vec<ImageF32>]| {
                 let band_id: u64 = start + b
                 if band_id >= num_bands { return }
-                // Allocate each band on its worker for the first batch, then reuse the slot.
                 if slot[0].len() == 0 {
                     for _ in 0..nch { slot[0].push(ImageF32.new(w, band_h)) }
                 }
                 let y0: u64 = band_id * band_h
                 let y1: u64 = if y0 + band_h < h { y0 + band_h } else { h }
                 if step == 0 {
-                    epf_step0(mut slot[0], channels, y0, y1, sm, bsm, channel_scale, sigma)
+                    epf_step0_native(mut slot[0], channels, y0, y1, sm, bsm, channel_scale, sigma)
                 } else {
-                    epf_step12(mut slot[0], channels, y0, y1, step, sm, bsm, channel_scale, sigma)
+                    epf_step12_native(mut slot[0], channels, y0, y1, step, sm, bsm, channel_scale, sigma)
                 }
             })
             let row_start: u64 = start * band_h
@@ -646,33 +716,31 @@ pub fn epf_stage(mut channels: Vec<ImageF32>, step: u32, sigma_scale: f32, borde
         return
     }
 
-    // All reads see the unfiltered input; writes go to fresh planes that replace it,
-    // avoiding a full-frame clone per stage.
     if h > 64 {
-        epf_stage_inplace(mut channels, step, sm, bsm, channel_scale, sigma)
+        epf_stage_inplace_native(mut channels, step, sm, bsm, channel_scale, sigma)
         return
     }
     let out: Vec<ImageF32> = Vec.with_capacity(nch)
     for _ in 0..nch { out.push(ImageF32.new(w, h)) }
     if step == 0 {
-        epf_step0(mut out, channels, 0, h, sm, bsm, channel_scale, sigma)
+        epf_step0_native(mut out, channels, 0, h, sm, bsm, channel_scale, sigma)
     } else {
-        epf_step12(mut out, channels, 0, h, step, sm, bsm, channel_scale, sigma)
+        epf_step12_native(mut out, channels, 0, h, step, sm, bsm, channel_scale, sigma)
     }
     channels = out
 }
 
-/// Applies the EPF stages for a frame in order: EPF0 (iters >= 3), EPF1 (iters >= 1), EPF2 (iters >= 2).
-pub fn apply_epf(mut channels: Vec<ImageF32>, fh: FrameHeader, sigma: SigmaSource) -> () needs { std.tasks.Tasks } fails { Error } {
+/// Applies the EPF stages for a frame through the native band kernel.
+priv fn apply_epf_native(mut channels: Vec<ImageF32>, fh: FrameHeader, sigma: SigmaSource) -> () needs { std.tasks.Tasks, QuantBias } fails { Error } {
     let rf: RestorationFilter = fh.restoration_filter
     if rf.epf_iters >= 3 {
-        epf_stage(mut channels, 0, rf.epf_pass0_sigma_scale, rf.epf_border_sad_mul, rf.epf_channel_scale, sigma)?
+        epf_stage_native(mut channels, 0, rf.epf_pass0_sigma_scale, rf.epf_border_sad_mul, rf.epf_channel_scale, sigma)?
     }
     if rf.epf_iters >= 1 {
-        epf_stage(mut channels, 1, 1.0, rf.epf_border_sad_mul, rf.epf_channel_scale, sigma)?
+        epf_stage_native(mut channels, 1, 1.0, rf.epf_border_sad_mul, rf.epf_channel_scale, sigma)?
     }
     if rf.epf_iters >= 2 {
-        epf_stage(mut channels, 2, rf.epf_pass2_sigma_scale, rf.epf_border_sad_mul, rf.epf_channel_scale, sigma)?
+        epf_stage_native(mut channels, 2, rf.epf_pass2_sigma_scale, rf.epf_border_sad_mul, rf.epf_channel_scale, sigma)?
     }
 }
 
@@ -706,6 +774,16 @@ test "epf step 0 simd matches scalar across widths" {
                 if actual[c].data[i].to_bits() != expected[c].data[i].to_bits() { return false }
             }
         }
+        let native: Vec<ImageF32> = Vec.with_capacity(3)
+        for _ in 0..3 { native.push(ImageF32.new(w, h)) }
+        provide { QuantBiasLive } {
+            epf_step0_native(mut native, input, 0, h, sm, bsm, channel_scale, sigma)
+        }
+        for c in 0..3 {
+            for i in 0..w * h {
+                if native[c].data[i].to_bits() != expected[c].data[i].to_bits() { return false }
+            }
+        }
         true
     }
 }
@@ -728,19 +806,21 @@ test "epf in-place banding matches full-frame for steps 0/1/2" {
         let sm: f32 = 1.65
         let bsm: f32 = sm * 0.6666667
         for step in [0u32, 1u32, 2u32] {
-            let expected: Vec<ImageF32> = Vec.with_capacity(3)
-            for _ in 0..3 { expected.push(ImageF32.new(w, h)) }
-            if step == 0 {
-                epf_step0(mut expected, input, 0, h, sm, bsm, channel_scale, sigma)
-            } else {
-                epf_step12(mut expected, input, 0, h, step, sm, bsm, channel_scale, sigma)
+            let native_expected: Vec<ImageF32> = Vec.with_capacity(3)
+            for _ in 0..3 { native_expected.push(ImageF32.new(w, h)) }
+            let native_actual: Vec<ImageF32> = Vec.with_capacity(3)
+            for channel in input { native_actual.push(channel.clone()) }
+            provide { QuantBiasLive } {
+                if step == 0 {
+                    epf_step0_native(mut native_expected, input, 0, h, sm, bsm, channel_scale, sigma)
+                } else {
+                    epf_step12_native(mut native_expected, input, 0, h, step, sm, bsm, channel_scale, sigma)
+                }
+                epf_stage_inplace_native(mut native_actual, step, sm, bsm, channel_scale, sigma)
             }
-            let actual: Vec<ImageF32> = Vec.with_capacity(3)
-            for channel in input { actual.push(channel.clone()) }
-            epf_stage_inplace(mut actual, step, sm, bsm, channel_scale, sigma)
             for c in 0..3 {
                 for i in 0..w * h {
-                    if actual[c].data[i].to_bits() != expected[c].data[i].to_bits() { return false }
+                    if native_actual[c].data[i].to_bits() != native_expected[c].data[i].to_bits() { return false }
                 }
             }
         }
@@ -810,4 +890,25 @@ test "epf stages match libjxl order" {
     assert step2_out[1].data[48] == -0.06471480429172516
     assert step2_out[2].data[70] == 0.14440962672233582
     assert step2_out[2].data[159] == -0.06257852911949158
+
+    let n0: Vec<ImageF32> = Vec.with_capacity(3)
+    let n1: Vec<ImageF32> = Vec.with_capacity(3)
+    let n2: Vec<ImageF32> = Vec.with_capacity(3)
+    for _ in 0..3 {
+        n0.push(ImageF32.new(w, h))
+        n1.push(ImageF32.new(w, h))
+        n2.push(ImageF32.new(w, h))
+    }
+    provide { QuantBiasLive } {
+        epf_step0_native(mut n0, src, 0, h, sm, bsm, cs, sigma)
+        epf_step12_native(mut n1, src, 0, h, 1, sm, bsm, cs, sigma)
+        epf_step12_native(mut n2, src, 0, h, 2, sm, bsm, cs, sigma)
+    }
+    for c in 0..3 {
+        for i in 0..w * h {
+            assert n0[c].data[i].to_bits() == step0_out[c].data[i].to_bits()
+            assert n1[c].data[i].to_bits() == step1_out[c].data[i].to_bits()
+            assert n2[c].data[i].to_bits() == step2_out[c].data[i].to_bits()
+        }
+    }
 }
