@@ -1,0 +1,232 @@
+namespace jxl
+
+// Tests for ImageMetadata have_intrinsic_size encoding in the modular and VarDCT encoders
+// and its exposure on the decoded image structs.
+
+priv fn intrinsic_test_srgb(width: u64, height: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(width * height * 3)
+    let denom: u64 = if width + height > 2 { width + height - 2 } else { 1 }
+    for y in 0..height {
+        for x in 0..width {
+            let r: u64 = if width > 1 { x * 255 / (width - 1) } else { 127 }
+            let g: u64 = if height > 1 { y * 255 / (height - 1) } else { 63 }
+            let b: u64 = (x + y) * 255 / denom
+            out.push(r.to_u32())
+            out.push(g.to_u32())
+            out.push(b.to_u32())
+        }
+    }
+    out
+}
+
+priv fn intrinsic_options(x: u64, y: u64) -> EncodeOptions {
+    EncodeOptions { container: false, squeeze: false, intrinsic_xsize: x, intrinsic_ysize: y }
+}
+
+priv fn vardct_intrinsic_options(x: u64, y: u64) -> VardctOptions {
+    VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true, intrinsic_xsize: x, intrinsic_ysize: y }
+}
+
+test "modular encoder writes intrinsic size and decoder exposes it" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let samples: Vec<u32> = intrinsic_test_srgb(16, 12)
+        let encoded: Vec<u8> = encode_modular_lossless_with_metadata(16, 12, 3, samples.view_of(), 8, intrinsic_options(10, 20), [], Vec.new())?
+        let br: BitReader = BitReader.new(encoded.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        assert file.image_metadata.have_intrinsic_size
+        assert file.image_metadata.intrinsic_size.xsize == 10
+        assert file.image_metadata.intrinsic_size.ysize == 20
+        let img: DecodedImage = decode_codestream(encoded.view_of())?
+        assert img.width == 16 && img.height == 12
+        assert img.intrinsic_width == 10 && img.intrinsic_height == 20
+        let img16: DecodedImage16 = decode_codestream16(encoded.view_of())?
+        assert img16.width == 16 && img16.height == 12
+        assert img16.intrinsic_width == 10 && img16.intrinsic_height == 20
+        let imgf: DecodedImageF32 = decode_codestream_f32(encoded.view_of())?
+        assert imgf.width == 16 && imgf.height == 12
+        assert imgf.intrinsic_width == 10 && imgf.intrinsic_height == 20
+    }
+}
+
+test "vardct encoder writes intrinsic size and decoder exposes it" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let samples: Vec<u32> = intrinsic_test_srgb(16, 12)
+        let encoded: Vec<u8> = encode_vardct_srgb(16, 12, samples.view_of(), 8, 1.0, vardct_intrinsic_options(10, 20))?
+        let br: BitReader = BitReader.new(encoded.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        assert file.image_metadata.have_intrinsic_size
+        assert file.image_metadata.intrinsic_size.xsize == 10
+        assert file.image_metadata.intrinsic_size.ysize == 20
+        let img: DecodedImage = decode_codestream(encoded.view_of())?
+        assert img.width == 16 && img.height == 12
+        assert img.intrinsic_width == 10 && img.intrinsic_height == 20
+        let img16: DecodedImage16 = decode_codestream16(encoded.view_of())?
+        assert img16.width == 16 && img16.height == 12
+        assert img16.intrinsic_width == 10 && img16.intrinsic_height == 20
+        let imgf: DecodedImageF32 = decode_codestream_f32(encoded.view_of())?
+        assert imgf.width == 16 && imgf.height == 12
+        assert imgf.intrinsic_width == 10 && imgf.intrinsic_height == 20
+    }
+}
+
+test "default and display-sized intrinsic options write no intrinsic size" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let samples: Vec<u32> = intrinsic_test_srgb(16, 12)
+        let mod_default: Vec<u8> = encode_modular_lossless_with_metadata(16, 12, 3, samples.view_of(), 8, intrinsic_options(0, 0), [], Vec.new())?
+        let mbr: BitReader = BitReader.new(mod_default.view_of())
+        let mfile: FileHeader = read_file_header(mut mbr)?
+        assert !mfile.image_metadata.have_intrinsic_size
+        assert mfile.image_metadata.intrinsic_size.xsize == 0 && mfile.image_metadata.intrinsic_size.ysize == 0
+        let mimg: DecodedImageF32 = decode_codestream_f32(mod_default.view_of())?
+        assert mimg.intrinsic_width == 0 && mimg.intrinsic_height == 0
+        let mod_same: Vec<u8> = encode_modular_lossless_with_metadata(16, 12, 3, samples.view_of(), 8, intrinsic_options(16, 12), [], Vec.new())?
+        let msbr: BitReader = BitReader.new(mod_same.view_of())
+        let msfile: FileHeader = read_file_header(mut msbr)?
+        assert !msfile.image_metadata.have_intrinsic_size
+        assert mod_same.len() == mod_default.len()
+        for i in 0..mod_default.len() { assert mod_same[i] == mod_default[i] }
+        let vd_default: Vec<u8> = encode_vardct_srgb(16, 12, samples.view_of(), 8, 1.0, vardct_intrinsic_options(0, 0))?
+        let vbr: BitReader = BitReader.new(vd_default.view_of())
+        let vfile: FileHeader = read_file_header(mut vbr)?
+        assert !vfile.image_metadata.have_intrinsic_size
+        let vimg: DecodedImageF32 = decode_codestream_f32(vd_default.view_of())?
+        assert vimg.intrinsic_width == 0 && vimg.intrinsic_height == 0
+        let vd_same: Vec<u8> = encode_vardct_srgb(16, 12, samples.view_of(), 8, 1.0, vardct_intrinsic_options(16, 12))?
+        let vsbr: BitReader = BitReader.new(vd_same.view_of())
+        let vsfile: FileHeader = read_file_header(mut vsbr)?
+        assert !vsfile.image_metadata.have_intrinsic_size
+        assert vd_same.len() == vd_default.len()
+        for i in 0..vd_default.len() { assert vd_same[i] == vd_default[i] }
+        assert std.enc.hex_str(std.crypto.sha256(mod_default.view_of())) == "2b2cd96a79595306abc5895b6c036bc1ba7b37c745dfdd603330e1efc24d6956"
+        assert std.enc.hex_str(std.crypto.sha256(vd_default.view_of())) == "5fa3c1a395a879d3499c66864d016358d4c677c74bc8578975dfe18b83f7c334"
+    }
+}
+
+test "modular float32 encoder writes intrinsic size" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let data: Vec<f32> = Vec.with_capacity(16 * 12 * 3)
+        for i in 0..16u64 * 12u64 * 3u64 { data.push((i % 256).to_f32() / 255.0) }
+        let encoded: Vec<u8> = encode_modular_lossless_float32(16, 12, 3, data.view_of(), intrinsic_options(10, 20), Vec.new())?
+        let br: BitReader = BitReader.new(encoded.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        assert file.image_metadata.have_intrinsic_size
+        assert file.image_metadata.intrinsic_size.xsize == 10
+        assert file.image_metadata.intrinsic_size.ysize == 20
+        let img: DecodedImageF32 = decode_codestream_f32(encoded.view_of())?
+        assert img.width == 16 && img.height == 12
+        assert img.intrinsic_width == 10 && img.intrinsic_height == 20
+    }
+}
+
+test "intrinsic size validates both dimensions, 2^30 limit and 2^40 product limit" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let samples: Vec<u32> = intrinsic_test_srgb(16, 12)
+        let mod_one_zero: bool = try {
+            let _ = encode_modular_lossless_with_metadata(16, 12, 3, samples.view_of(), 8, intrinsic_options(10, 0), [], Vec.new())?
+            false
+        } catch { Error.InvalidImageSize => true, e => fail e }
+        assert mod_one_zero
+        let mod_zero_one: bool = try {
+            let _ = encode_modular_lossless_with_metadata(16, 12, 3, samples.view_of(), 8, intrinsic_options(0, 20), [], Vec.new())?
+            false
+        } catch { Error.InvalidImageSize => true, e => fail e }
+        assert mod_zero_one
+        let mod_dim: bool = try {
+            let _ = encode_modular_lossless_with_metadata(16, 12, 3, samples.view_of(), 8, intrinsic_options((1u64 << 30) + 1, 1), [], Vec.new())?
+            false
+        } catch { Error.ImageDimensionTooLarge => true, e => fail e }
+        assert mod_dim
+        let mod_product: bool = try {
+            let _ = encode_modular_lossless_with_metadata(16, 12, 3, samples.view_of(), 8, intrinsic_options((1u64 << 20) + 1, 1u64 << 20), [], Vec.new())?
+            false
+        } catch { Error.ImageDimensionTooLarge => true, e => fail e }
+        assert mod_product
+        let vd_one_zero: bool = try {
+            let _ = encode_vardct_srgb(16, 12, samples.view_of(), 8, 1.0, vardct_intrinsic_options(10, 0))?
+            false
+        } catch { Error.InvalidImageSize => true, e => fail e }
+        assert vd_one_zero
+        let vd_zero_one: bool = try {
+            let _ = encode_vardct_srgb(16, 12, samples.view_of(), 8, 1.0, vardct_intrinsic_options(0, 20))?
+            false
+        } catch { Error.InvalidImageSize => true, e => fail e }
+        assert vd_zero_one
+        let vd_dim: bool = try {
+            let _ = encode_vardct_srgb(16, 12, samples.view_of(), 8, 1.0, vardct_intrinsic_options(1, (1u64 << 30) + 1))?
+            false
+        } catch { Error.ImageDimensionTooLarge => true, e => fail e }
+        assert vd_dim
+        let vd_product: bool = try {
+            let _ = encode_vardct_srgb(16, 12, samples.view_of(), 8, 1.0, vardct_intrinsic_options((1u64 << 20) + 1, 1u64 << 20))?
+            false
+        } catch { Error.ImageDimensionTooLarge => true, e => fail e }
+        assert vd_product
+        // Boundary values that satisfy the SizeHeader limits are accepted.
+        let max_dim: Vec<u8> = encode_modular_lossless_with_metadata(16, 12, 3, samples.view_of(), 8, intrinsic_options(1u64 << 30, 1), [], Vec.new())?
+        let mdbr: BitReader = BitReader.new(max_dim.view_of())
+        let mdfile: FileHeader = read_file_header(mut mdbr)?
+        assert mdfile.image_metadata.have_intrinsic_size
+        assert mdfile.image_metadata.intrinsic_size.xsize == (1u32 << 30)
+        assert mdfile.image_metadata.intrinsic_size.ysize == 1
+        let max_product: Vec<u8> = encode_vardct_srgb(16, 12, samples.view_of(), 8, 1.0, vardct_intrinsic_options(1u64 << 20, 1u64 << 20))?
+        let mpbr: BitReader = BitReader.new(max_product.view_of())
+        let mpfile: FileHeader = read_file_header(mut mpbr)?
+        assert mpfile.image_metadata.have_intrinsic_size
+        assert mpfile.image_metadata.intrinsic_size.xsize == (1u32 << 20)
+        assert mpfile.image_metadata.intrinsic_size.ysize == (1u32 << 20)
+    }
+}
+
+test "varDCT animation writes intrinsic size on frame 0 and decodes it" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 16
+        let h: u64 = 12
+        let f0: Vec<u32> = intrinsic_test_srgb(w, h)
+        let f1: Vec<u32> = intrinsic_test_srgb(w, h)
+        let frames: Vec<VardctAnimationFrame> = Vec.with_capacity(2)
+        frames.push(VardctAnimationFrame { rgb: f0, duration: 5, name: Vec.new() })
+        frames.push(VardctAnimationFrame { rgb: f1, duration: 12, name: Vec.new() })
+        let options: VardctOptions = VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true,
+            intrinsic_xsize: 10, intrinsic_ysize: 20,
+        }
+        let encoded: Vec<u8> = encode_vardct_animation_srgb(w, h, frames, 8, 1.0, 3, options)?
+        let br: BitReader = BitReader.new(encoded.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        assert file.image_metadata.have_animation
+        assert file.image_metadata.have_intrinsic_size
+        assert file.image_metadata.intrinsic_size.xsize == 10
+        assert file.image_metadata.intrinsic_size.ysize == 20
+        let decoded: Vec<DecodedImageF32> = decode_codestream_frames_f32(encoded.view_of(), DecodeOptions.default())?
+        assert decoded.len() == 2
+        for fi in 0..2u64 {
+            assert decoded[fi].width == w && decoded[fi].height == h
+            assert decoded[fi].intrinsic_width == 10 && decoded[fi].intrinsic_height == 20
+        }
+        let all: DecodedImageF32 = decode_codestream_f32(encoded.view_of())?
+        assert all.num_frames == 2
+        assert all.intrinsic_width == 10 && all.intrinsic_height == 20
+    }
+}
+
+test "modular animation writes intrinsic size on frame 0 and decodes it" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 4
+        let h: u64 = 3
+        let f0: Vec<u32> = intrinsic_test_srgb(w, h)
+        let f1: Vec<u32> = intrinsic_test_srgb(w, h)
+        let frames: Vec<AnimationFrame> = Vec.with_capacity(2)
+        frames.push(AnimationFrame { samples: f0, duration: 5, name: Vec.new() })
+        frames.push(AnimationFrame { samples: f1, duration: 12, name: Vec.new() })
+        let encoded: Vec<u8> = encode_modular_animation(w, h, 3, frames, 8, 2, intrinsic_options(10, 20), [], Vec.new())?
+        let br: BitReader = BitReader.new(encoded.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        assert file.image_metadata.have_animation
+        assert file.image_metadata.have_intrinsic_size
+        assert file.image_metadata.intrinsic_size.xsize == 10
+        assert file.image_metadata.intrinsic_size.ysize == 20
+        let all: DecodedImageF32 = decode_codestream_f32(encoded.view_of())?
+        assert all.num_frames == 2
+        assert all.intrinsic_width == 10 && all.intrinsic_height == 20
+    }
+}
