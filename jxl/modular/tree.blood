@@ -748,7 +748,8 @@ pub fn walk_bitset(t: PrunedTree, properties: [i32; 256]) -> TreeNode requires t
         return t.bs_leaves[trailing_zeros_u64(m0)]
     }
     if buckets == 2 {
-        for i in 0..8u64 {
+        let k = t.fast_props.len()
+        for i in 0..k {
             let pv: i32 = properties[t.bs_props[i].to_u64()]
             let interval: u64 = t.bs_luts[i * 2048 + bitset_lut_index(pv)].to_u64()
             let slot: u64 = (i * 256 + interval) * 2
@@ -758,7 +759,8 @@ pub fn walk_bitset(t: PrunedTree, properties: [i32; 256]) -> TreeNode requires t
         if m0 != 0 { return t.bs_leaves[trailing_zeros_u64(m0)] }
         return t.bs_leaves[64 + trailing_zeros_u64(m1)]
     }
-    for i in 0..8u64 {
+    let k = t.fast_props.len()
+    for i in 0..k {
         let pv: i32 = properties[t.bs_props[i].to_u64()]
         let interval: u64 = t.bs_luts[i * 2048 + bitset_lut_index(pv)].to_u64()
         let slot: u64 = (i * 256 + interval) * buckets
@@ -786,12 +788,10 @@ pub fn predict_pruned(t: PrunedTree, data: PredictionData, mut wp_state: Weighte
         let clamped: u64 = if idx_raw < 0 { 0 } else if idx_raw > 2047 { 2047 } else { idx_raw.to_u64() }
         return PredictionResult { guess: pred, multiplier: 1u32, context: t.fast_lut[clamped] }
     }
-    if mode == 4u64 {
-        let prop_val: i32 = data.left.wrapping_add(data.top).wrapping_sub(data.topleft)
-        let idx_raw: i64 = prop_val.to_i64() + 1024
-        let clamped: u64 = if idx_raw < 0 { 0 } else if idx_raw > 2047 { 2047 } else { idx_raw.to_u64() }
-        let pred: i64 = Predictor.Gradient.predict_one(data, 0)
-        return PredictionResult { guess: pred, multiplier: 1u32, context: t.fast_lut[clamped] }
+    if mode == 5u64 {
+        wp_pred = compute_properties(data, mut wp_state, needs_wp, x, y, references, num_ref_props, mut property_buffer)
+        let leaf: TreeNode = walk_bitset(t, property_buffer)
+        return leaf_prediction(leaf, data, wp_pred)
     }
     if mode == 2u64 {
         wp_pred = compute_properties(data, mut wp_state, needs_wp, x, y, references, num_ref_props, mut property_buffer)
@@ -802,10 +802,12 @@ pub fn predict_pruned(t: PrunedTree, data: PredictionData, mut wp_state: Weighte
         }
         return leaf_prediction(leaf, data, wp_pred)
     }
-    if mode == 5u64 {
-        wp_pred = compute_properties(data, mut wp_state, needs_wp, x, y, references, num_ref_props, mut property_buffer)
-        let leaf: TreeNode = walk_bitset(t, property_buffer)
-        return leaf_prediction(leaf, data, wp_pred)
+    if mode == 4u64 {
+        let prop_val: i32 = data.left.wrapping_add(data.top).wrapping_sub(data.topleft)
+        let idx_raw: i64 = prop_val.to_i64() + 1024
+        let clamped: u64 = if idx_raw < 0 { 0 } else if idx_raw > 2047 { 2047 } else { idx_raw.to_u64() }
+        let pred: i64 = Predictor.Gradient.predict_one(data, 0)
+        return PredictionResult { guess: pred, multiplier: 1u32, context: t.fast_lut[clamped] }
     }
     if mode == 0u64 {
         if needs_wp {

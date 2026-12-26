@@ -141,6 +141,22 @@ test "decode 8-bit streamed xyb matches float path" {
     }
 }
 
+test "streamed f32 rows match full decode" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let data: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("gradient_lossless.jxl"))?
+        let info: StreamRowsInfo = stream_rows_info(data.view_of())?
+        assert info.streamable
+        let img: DecodedImageF32 = decode_codestream_f32(data.view_of())?
+        assert info.width == img.width && info.height == img.height && info.channels == img.channels
+        let got: Vec<f32> = Vec.new()
+        decode_codestream_f32_rows(data.view_of(), |_y: u64, chunk: [f32]| {
+            for v in chunk { got.push(v) }
+        })?
+        assert got.len() == img.data.len()
+        for i in 0..img.data.len() { assert got[i] == img.data[i] }
+    }
+}
+
 test "decode default_squeeze_1xh matches jxl-rs golden floats" {
     provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
         let data: Vec<u8> = std.sys.Fs.read("/home/kyza/Projects/.reference/jxl-rs/jxl/resources/test/default_squeeze_1xh.jxl")?

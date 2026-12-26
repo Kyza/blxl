@@ -195,6 +195,7 @@ pub struct WeightedPredictorState {
     pub prediction: [i64; 4],
     pub pred: i64,
     pub buffers: Vec<WpRowEntry>,
+    pub xsize: u64,
     pub w: [u8; 4],
     pub p1c: u8,
     pub p2c: u8,
@@ -216,6 +217,7 @@ pub fn WeightedPredictorState.new(h: WeightedHeader, xsize: u64) -> WeightedPred
         prediction: [0, 0, 0, 0],
         pred: 0,
         buffers,
+        xsize,
         w: [h.w0.to_u8(), h.w1.to_u8(), h.w2.to_u8(), h.w3.to_u8()],
         p1c: h.p1c.to_u8(),
         p2c: h.p2c.to_u8(),
@@ -234,7 +236,7 @@ pub fn WeightedPredictorState.entry(s: WeightedPredictorState, x: u64, slot: u64
 @overflow(wrap)
 pub fn WeightedPredictorState.predict_and_property(mut s: WeightedPredictorState, x0: u64, y0: u64, data: PredictionData) -> (i64, i32) {
     let x: u64 = x0 & 0x7fff_ffff_ffff_ffff
-    let xsize: u64 = s.buffers.len() / 2 - 1
+    let xsize: u64 = s.xsize
     let cur_row: u64 = (y0 & 1) ^ 1
     let prev_row: u64 = y0 & 1
 
@@ -247,20 +249,15 @@ pub fn WeightedPredictorState.predict_and_property(mut s: WeightedPredictorState
     let te_ne_i32: i32 = 0
 
     if x >= 1 && x + 1 < xsize {
-        let e_nw2: WpRowEntry = s.buffers[(x - 1) * 2 + prev_row]
         let e_n2: WpRowEntry = s.buffers[x * 2 + prev_row]
         let e_ne2: WpRowEntry = s.buffers[(x + 1) * 2 + prev_row]
-        let e_n3: WpRowEntry = s.buffers[(x + 2) * 2 + prev_row]
-        let e_w2: WpRowEntry = s.buffers[x * 2 + cur_row]
-        for i in 0..4 {
-            err_nw[i] = e_nw2.pred_errors[i]
-            err_n[i] = e_n2.pred_errors[i]
-            err_ne[i] = e_ne2.pred_errors[i]
-        }
-        te_w_i32 = e_w2.error
+        err_nw = s.buffers[(x - 1) * 2 + prev_row].pred_errors
+        err_n = e_n2.pred_errors
+        err_ne = e_ne2.pred_errors
+        te_w_i32 = s.buffers[x * 2 + cur_row].error
         te_nw_i32 = e_n2.error
         te_n_i32 = e_ne2.error
-        te_ne_i32 = e_n3.error
+        te_ne_i32 = s.buffers[(x + 2) * 2 + prev_row].error
     } else {
         let pos_ne: u64 = if x + 1 < xsize - 1 { x + 1 } else { xsize - 1 }
         let pos_nw: u64 = x.saturating_sub(1)

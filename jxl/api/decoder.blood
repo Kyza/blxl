@@ -1028,6 +1028,238 @@ pub fn decode_codestream_f32_xyb_rows(data: [u8], sink: |u64, [f32]| -> ()) -> (
     }
 }
 
+/// Summary of whether a codestream's output can be streamed row by row.
+@derive(Copy)
+pub struct StreamRowsInfo {
+    pub streamable: bool,
+    pub width: u64,
+    pub height: u64,
+    pub channels: u64,
+}
+
+/// True when the single visible frame `fh` can be rendered row by row without materializing
+/// the full interleaved float image.
+priv fn can_stream_frame(file: FileHeader, fh: FrameHeader) -> bool {
+    let metadata: ImageMetadata = file.image_metadata
+    if !fh.is_last || !fh.is_visible() || fh.lf_level != 0 { return false }
+    if fh.needs_blending() { return false }
+    if fh.can_be_referenced && !fh.save_before_ct { return false }
+    if !(metadata.orientation is .Identity) { return false }
+    true
+}
+
+/// Reports whether `decode_codestream_f32_rows` can stream this codestream's output: exactly
+/// one visible frame, which is the last frame, in identity orientation without blending.
+/// Leading non-visible frames (reference/LF frames) are decoded before streaming starts.
+@overflow(wrap)
+pub fn stream_rows_info(data: [u8]) -> StreamRowsInfo fails { Error } {
+    let br: BitReader = BitReader.new(data)
+    // bandage-ignore-next-line code-duplication -- file header bootstrap mirrors read_first_frame_header
+    let file: FileHeader = read_file_header(mut br)?
+    if file.image_metadata.color_encoding.want_icc {
+        let _ = decode_icc_profile(mut br, true)?
+        br.jump_to_byte_boundary()?
+    }
+    let _ = skip_preview_frame(data, file, mut br, false)?
+    let out_ce: ColorEncoding = output_color_encoding(file)
+    let color_channels: u64 = if out_ce.color_space is .Gray { 1 } else { 3 }
+    let channels: u64 = color_channels + file.image_metadata.extra_channel_info.len()
+    let visible_count: u64 = 0
+    let ok = true
+    let width: u64 = 0
+    let height: u64 = 0
+    while true {
+        let ctx: FrameHeaderContext = frame_header_context(file, false)
+        let fh: FrameHeader = read_frame_header(mut br, ctx)?
+        postprocess_frame_header(mut fh, ctx)
+        let spans: Vec<SectionSpan> = read_frame_sections(data, mut br, fh)?
+        let total: u64 = total_section_bytes(spans)
+        br.skip_bits(total * 8)?
+        if fh.is_visible() {
+            visible_count += 1
+            let (w, h) = fh.size_upsampled()
+            width = w
+            height = h
+            ok = visible_count == 1 && can_stream_frame(file, fh)
+        }
+        if fh.is_last { break }
+    }
+    StreamRowsInfo { streamable: ok && visible_count == 1 && width > 0 && height > 0, width, height, channels }
+}
+
+/// Interleaves `rows` rows of the colour/extra planes starting at `row0` into `dst`
+/// (`rows * width * out_channels` floats), identity orientation.
+@overflow(wrap)
+priv fn stream_interleave_rows(mut dst: [f32], color: Vec<ImageF32>, extra: Vec<ImageF32>, row0: u64, rows: u64, color_channels: u64) -> () needs { std.tasks.Tasks } {
+    if rows == 0 || color.len() == 0 { return }
+    let w: u64 = color[0].width
+    if w == 0 { return }
+    let ec_count: u64 = extra.len()
+    let out_channels: u64 = color_channels + ec_count
+    let row_len: u64 = w * out_channels
+    if color_channels == 3 && ec_count == 0 {
+        let c0: [f32] = color[0].data
+        let c1: [f32] = color[1].data
+        let c2: [f32] = color[2].data
+        if rows > 1 && rows * row_len >= PARALLEL_MIN_SAMPLES && std.tasks.Tasks.width() > 1 {
+            std.tasks.par_for_chunks_mut<f32>(mut dst, row_len, |ly: u64, mut row: [f32]| {
+                interleave_rgb_row(mut row, c0, c1, c2, (row0 + ly) * w, w)
+            })
+        } else {
+            for ly in 0..rows {
+                let off: u64 = ly * row_len
+                interleave_rgb_row(mut dst[off..off + row_len], c0, c1, c2, (row0 + ly) * w, w)
+            }
+        }
+        return
+    }
+    if color_channels == 3 && ec_count == 1 {
+        let c0: [f32] = color[0].data
+        let c1: [f32] = color[1].data
+        let c2: [f32] = color[2].data
+        let a: [f32] = extra[0].data
+        if rows > 1 && rows * row_len >= PARALLEL_MIN_SAMPLES && std.tasks.Tasks.width() > 1 {
+            std.tasks.par_for_chunks_mut<f32>(mut dst, row_len, |ly: u64, mut row: [f32]| {
+                interleave_rgba_row(mut row, c0, c1, c2, a, (row0 + ly) * w, w)
+            })
+        } else {
+            for ly in 0..rows {
+                let off: u64 = ly * row_len
+                interleave_rgba_row(mut dst[off..off + row_len], c0, c1, c2, a, (row0 + ly) * w, w)
+            }
+        }
+        return
+    }
+    for ly in 0..rows {
+        let src_base: u64 = (row0 + ly) * w
+        let dst_base: u64 = ly * row_len
+        for x in 0..w {
+            let src_idx: u64 = src_base + x
+            let d: u64 = dst_base + x * out_channels
+            for c in 0..color_channels { dst[d + c] = color[c].data[src_idx] }
+            for e in 0..ec_count { dst[d + color_channels + e] = extra[e].data[src_idx] }
+        }
+    }
+}
+
+/// Interleaves and emits the planes of a streamable final frame through `sink(row0, rows)`.
+@overflow(wrap)
+priv fn stream_frame_planes(file: FileHeader, fh: FrameHeader, mut planes: FramePlanes, sink: |u64, [f32]| -> ()) -> () needs { std.tasks.Tasks } fails { Error } {
+    let metadata: ImageMetadata = file.image_metadata
+    let out_ce: ColorEncoding = output_color_encoding(file)
+    let info: OutputColorInfo = output_color_info_for(file, out_ce, false, 0.0)?
+    let w: u64 = planes.color[0].width
+    let h: u64 = planes.color[0].height
+    if w == 0 || h == 0 { return }
+
+    // Fused XYB + interleave path (same as `finish_frame`'s fused case), row-banded.
+    if metadata.xyb_encoded && planes.color.len() == 3 && planes.extra.len() == 0
+        && !(metadata.color_encoding.color_space is .Gray) && !(out_ce.color_space is .Gray) {
+        // bandage-ignore-next-line code-duplication -- row banding mirrors decode_codestream_f32_xyb_rows
+        let max_rows: u64 = 1048576 / (w * 3)
+        let chunk_rows: u64 = if max_rows < 1 { 1 } else if max_rows > h { h } else { max_rows }
+        let chunk: Vec<f32> = Vec.filled(chunk_rows * w * 3, 0.0)
+        let y: u64 = 0
+        while y < h {
+            let rows: u64 = if h - y < chunk_rows { h - y } else { chunk_rows }
+            let n: u64 = rows * w * 3
+            let dst: [f32] = chunk.view_of_mut()
+            xyb_interleave_rows(mut dst[0..n], planes.color, info, y, rows)
+            sink(y, chunk[0..n])
+            y += rows
+        }
+        return
+    }
+
+    apply_color_transform(mut planes.color, file, fh, info, CmsTransform.default())?
+    let color_channels: u64 = if out_ce.color_space is .Gray { 1 } else { 3 }
+    if planes.color.len() < color_channels { planes.color = ensure_three_color_owned(move planes.color) }
+    if planes.color.len() < color_channels { fail Error.InvalidChannelCount }
+    apply_spot_colors(mut planes.color, planes.extra, metadata)?
+    for c in 0..color_channels {
+        if planes.color[c].width != w || planes.color[c].height != h { fail Error.ChannelSizeMismatch }
+    }
+    for e in planes.extra {
+        if e.width != w || e.height != h { fail Error.ChannelSizeMismatch }
+    }
+    let out_channels: u64 = color_channels + planes.extra.len()
+    let row_len: u64 = w * out_channels
+    let max_rows: u64 = 1048576 / row_len
+    let chunk_rows: u64 = if max_rows < 1 { 1 } else if max_rows > h { h } else { max_rows }
+    let chunk: Vec<f32> = Vec.filled(chunk_rows * row_len, 0.0)
+    let y: u64 = 0
+    while y < h {
+        let rows: u64 = if h - y < chunk_rows { h - y } else { chunk_rows }
+        let n: u64 = rows * row_len
+        let dst: [f32] = chunk.view_of_mut()
+        stream_interleave_rows(mut dst[0..n], planes.color, planes.extra, y, rows, color_channels)
+        sink(y, chunk[0..n])
+        y += rows
+    }
+}
+
+/// Decodes a codestream and sinks its final visible frame as interleaved f32 rows
+/// (`sink(row0, rows)`), without materializing the full interleaved image. Matches
+/// `decode_codestream_f32` bit for bit; the caller must have checked `stream_rows_info`.
+@overflow(wrap)
+pub fn decode_codestream_f32_rows(data: [u8], sink: |u64, [f32]| -> ()) -> () needs { std.tasks.Tasks } fails { Error } {
+    let br: BitReader = BitReader.new(data)
+    let file: FileHeader = read_file_header(mut br)?
+    if file.image_metadata.color_encoding.want_icc {
+        let _ = decode_icc_profile(mut br, true)?
+        br.jump_to_byte_boundary()?
+    }
+    let frame_counters: (u32, u32) = (0, 0)
+    if file.image_metadata.have_preview {
+        if skip_preview_frame(data, file, mut br, false)? { frame_counters = (frame_counters.0 + 1, 0) } else { frame_counters = (frame_counters.0, frame_counters.1 + 1) }
+    }
+    let refs: Vec<ReferenceFrame> = Vec.with_capacity(4)
+    for _ in 0..4 { refs.push(ReferenceFrame.none()) }
+    let lf_frames: Vec<Vec<ImageF32>> = Vec.with_capacity(4)
+    for _ in 0..4 { lf_frames.push(Vec.new()) }
+    let st: DecodeState = DecodeState {
+        refs,
+        lf_frames,
+        // bandage-ignore-next-line code-duplication -- decode state mirrors decode_codestream_f32_from_start
+        data: Vec.new(),
+        num_frames: 0,
+        width: 0,
+        height: 0,
+        channels: 0,
+        frames: Vec.with_capacity(1),
+        downsampling_shift: 0,
+        render_spotcolors: true,
+        coalescing: true,
+        keep_orientation: false,
+        color: DecodeColorSettings.default(),
+    }
+    let counters: (u32, u32) = frame_counters
+    while true {
+        let ctx: FrameHeaderContext = frame_header_context(file, false)
+        let fh: FrameHeader = read_frame_header(mut br, ctx)?
+        postprocess_frame_header(mut fh, ctx)
+        let spans: Vec<SectionSpan> = read_frame_sections(data, mut br, fh)?
+        if !all_sections_present(spans) { fail Error.SectionTooShort }
+        let cur_counters: (u32, u32) = if fh.is_visible() { (counters.0 + 1, 0) } else { (counters.0, counters.1 + 1) }
+        counters = cur_counters
+        let pf_refs: Vec<ReferenceFrameInfo> = if fh.has_patches() { patch_reference_infos(st.refs) } else { Vec.new() }
+        let planes: FramePlanes = decode_frame_planes(data, file, fh, spans, pf_refs, st.lf_frames, cur_counters, 0)?
+        if fh.is_last && !fh.needs_blending() {
+            for reference_frame in mut st.refs { reference_frame = ReferenceFrame.none() }
+            for lf_frame in mut st.lf_frames { lf_frame = Vec.new() }
+        }
+        if fh.is_last && fh.is_visible() && can_stream_frame(file, fh) {
+            stream_frame_planes(file, fh, mut planes, sink)?
+            return
+        }
+        finish_frame(file, fh, mut planes, mut st)?
+        let total: u64 = total_section_bytes(spans)
+        br.skip_bits(total * 8)?
+        if fh.is_last { break }
+    }
+    fail Error.Unsupported
+}
+
 /// Image-out callback decode entry point (Blood's form of libjxl's
 /// `JxlDecoderSetImageOutCallback`): decodes `data` with `options` and calls
 /// `sink(row_index, row)` for every output row, where `row` is that row's interleaved
@@ -1581,6 +1813,22 @@ priv fn modular_extra_plane(mut img: ModularImage, bid: u64, ec_shift: u64, inte
     plane
 }
 
+/// Releases every modular channel buffer that is not an output channel (transform inputs that
+/// are no longer needed after `finish_modular_image`), lowering peak memory before the integer
+/// to float conversion allocates output planes.
+@overflow(wrap)
+pub fn release_non_output_buffers(mut img: ModularImage) {
+    for k in 0..img.buffers.len() {
+        let keep: bool = false
+        for o in img.output_buffers {
+            if o == k { keep = true }
+        }
+        if !keep && img.buffers[k].data.len() > 0 {
+            img.buffers[k].data = Vec.new()
+        }
+    }
+}
+
 /// Converts the decoded modular output channels to frame planes, applying the filter pipeline.
 pub fn render_modular_planes(mut img: ModularImage, file: FileHeader, fh: FrameHeader, mut feat: FrameFeatures, reference_frames: Vec<ReferenceFrameInfo>, frame_counters: (u32, u32), lf_quant: LfQuantFactors) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
     render_modular_planes_shifted(mut img, file, fh, mut feat, reference_frames, frame_counters, lf_quant, 0)?
@@ -1593,6 +1841,7 @@ priv fn render_modular_planes_shifted(mut img: ModularImage, file: FileHeader, f
     let color_channels: u64 = img.num_color_channels
     let additional: u64 = additional_feature_shift(fh, metadata, downsampling_shift)
     let intermediate: u64 = intermediate_shift_for_frame(fh, metadata, downsampling_shift)
+    release_non_output_buffers(mut img)
 
     let color: Vec<ImageF32> = Vec.new()
     for c in 0..color_channels {
@@ -1647,6 +1896,7 @@ priv fn render_modular_planes_shifted(mut img: ModularImage, file: FileHeader, f
 /// integer-space downsampling when the frame is decoded at reduced resolution.
 pub fn modular_to_extra_planes(mut img: ModularImage, metadata: ImageMetadata, fh: FrameHeader, downsampling_shift: u64) -> Vec<ImageF32> {
     finish_modular_image(mut img)
+    release_non_output_buffers(mut img)
     let intermediate: u64 = intermediate_shift_for_frame(fh, metadata, downsampling_shift)
     modular_extra_planes(mut img, metadata, fh, intermediate)
 }

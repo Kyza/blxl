@@ -392,9 +392,30 @@ pub fn AnsReader.init(mut br: BitReader) -> AnsReader fails { Error } {
 @inline(always)
 @overflow(wrap)
 pub fn AnsReader.read(mut r: AnsReader, codes: AnsCodes, mut br: BitReader, ctx: u64) -> u32 fails { Error } {
-    let pair: (u32, u32) = codes.read(mut br, r.state, ctx)?
-    r.state = pair.1
-    pair.0
+    let state: u32 = r.state
+    let idx: u32 = state & 0xfff
+    let i: u64 = (idx >> codes.log_bucket_size).to_u64()
+    let pos: u32 = idx & codes.bucket_mask
+    let bidx: u64 = (ctx << codes.log_alpha_size) | i
+    if bidx >= codes.buckets.len() { fail Error.InvalidAnsHistogram }
+    let bucket: Bucket = codes.buckets[bidx]
+    // bandage-ignore-next-line code-duplication -- inlined copy of AnsCodes.read avoids a call per symbol
+    let alias_symbol: u32 = bucket.alias_symbol.to_u32()
+    let alias_cutoff: u32 = bucket.alias_cutoff.to_u32()
+    let dist: u32 = bucket.dist.to_u32()
+    let map_to_alias: u32 = if pos >= alias_cutoff { 1 } else { 0 }
+    let offset: u32 = bucket.alias_offset.to_u32() * map_to_alias
+    let dist_xor: u32 = bucket.alias_dist_xor.to_u32() * map_to_alias
+    let dist: u32 = dist ^ dist_xor
+    let symbol: u32 = (alias_symbol * map_to_alias) | (i.to_u32() * (1 - map_to_alias))
+    let offset: u32 = offset + pos
+    let next_state: u32 = (state >> LOG_SUM_PROBS) * dist + offset
+    let select_appended: u32 = if next_state < (1 << 16) { 1u32 } else { 0u32 }
+    let appended_state: u32 = (next_state << 16) | br.peek(16).to_u32()
+    let new_state: u32 = (appended_state * select_appended) | (next_state * (1 - select_appended))
+    br.consume_optimistic(16 * select_appended)
+    r.state = new_state
+    symbol
 }
 
 pub fn AnsReader.check_final_state(r: AnsReader) -> () fails { Error } {
