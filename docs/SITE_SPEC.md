@@ -251,7 +251,7 @@ Page order: hero → blocked → parity → converter → results → benchmarks
 - Hero wins strip (`heroWins()` / `#hero-wins`): `Speed Wins` (`Blood 93 / Rust 91 / C++
   0`), `Memory Wins` (`Blood 48 / Rust 136 / C++ 0`), `Binary Size` (`8.48×` plus
   `{ours B} vs {ref B} = {ours_count} vs {ref_count} binaries / {jxl_cli B} Rust jxl_cli`),
-  and `Tests` (`707/707`, `all suites · 0 failed` from `VERIFIED_TEST_COUNT`). The hero runs
+  and `Tests` (`719/719`, `all suites · 0 failed` from `VERIFIED_TEST_COUNT`). The hero runs
   the Blood `hero-stats` / `hero-wins` grid; cell sizes and spacing were increased for
   legibility.
 - Build commands live in `<details class="hero-build" open>` (`Build And Run`, 6 commands,
@@ -1462,7 +1462,7 @@ blood build site.serve -o ./bin/blxl-serve
   body fields, `encodeURIComponent` URL construction, button id/class/text, `passed`
   gating, gauge update call sites, `ui.issueUrl.val = ''` clears, and `.report-issue` CSS.
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
-  absence of the old benchmark numbers in `site.js`, current gates (`picked=707`, `no
+  absence of the old benchmark numbers in `site.js`, current gates (`picked=719`, `no
   findings in 181 files`, `2.1% duplicated, 61 suppressed`, `bandage complexity → no findings
   in 181 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
   cjxl_tiny`), negative assertions for `picked=670` and `no findings in 175 files`,
@@ -1596,8 +1596,8 @@ only local static assets are requested.
 ### Build/artifacts
 
 - A1. `blood check` → `ok: check`.
-- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=707
-  executed=707 passed=707 failed=0 skipped=0 refused=0` (includes the
+- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=719
+  executed=719 passed=719 failed=0 skipped=0 refused=0` (includes the
   site/bench tests and the merged VarDCT/parity/CMS/G18/G4/G19/G20/JPEG-output/JPEG-reconstruction tests).
 - A3. `bandage` → `no findings in 181 files` / `2.1% duplicated, 61 suppressed`;
   `bandage complexity` → `no findings in 181 files` / `8 suppressed`;
@@ -1688,7 +1688,7 @@ only local static assets are requested.
   dragenter puts `dragging` on the whole card with the accent border and dragleave removes
   it.
 - B15. Colour coding in the DOM: recorded-outcomes tokens `.tok-good` for `ok: check`,
-  `picked=707`, `executed=707`, `passed=707`, `failed=0`, `no findings in 181 files`,
+  `picked=719`, `executed=719`, `passed=719`, `failed=0`, `no findings in 181 files`,
   `2.1% duplicated, 61 suppressed`, `bandage complexity → no findings in 181 files · 8
   suppressed`, `ok: 0 lint findings`;
   `.tok-bad` for `conformance=fail` and `10 failed`; `.tok-warn`

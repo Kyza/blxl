@@ -23,10 +23,10 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-image compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-26, trunk `1721cca`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish + VarDCT per-cluster HybridUint config selection and cluster cap + native cjxl Exif orientation + wasm RGBA VarDCT alpha + modular palette-order race, palette trust, inline helpers, streamed 8-bit decode, single-pass PNG filtering and SIMD npy bytes + jixel research, all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
+Last measured state (2026-12-26, trunk `958d81c`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish + VarDCT per-cluster HybridUint config selection and cluster cap + native cjxl Exif orientation + wasm RGBA VarDCT alpha + modular palette-order race, palette trust, inline helpers, streamed 8-bit decode, single-pass PNG filtering and SIMD npy bytes + jixel research + multi-frame modular animation with per-frame alpha and GIF/APNG input + 16-bit APNG animation input + Blood scanner fixes (LICENSE, SECURITY.md, pinned GitHub Actions, no Libc bypass, process/native docs), all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=707 executed=707 passed=707 failed=0 skipped=0 refused=0`
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=719 executed=719 passed=719 failed=0 skipped=0 refused=0`
 - `bandage` → `no findings in 181 files` (`2.1% duplicated, 61 suppressed`); `bandage complexity` → `no findings in 181 files` (`8 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - `blood test site/site_tests.blood` → `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0`
@@ -1192,7 +1192,7 @@ removed when Blood ships the replacement:
       `b6129a8`, generated `2026-12-26T08:23:34.378852374Z` (164,875 B), with host metadata
       (`host: { cpu_model: "Intel(R) Core(TM) Ultra 9 290HX Plus", logical_cpus: 24, os:
       "linux" }`);
-      current gates on trunk `1721cca` are 707 tests, `bandage` no findings in 181 files
+      current gates on trunk `958d81c` are 719 tests, `bandage` no findings in 181 files
       (`2.1% duplicated, 61 suppressed`), `bandage complexity` 8 suppressed and 0 lint
       findings (host metadata `host: { cpu_model, logical_cpus, os }` was added in `64788a7`,
       merged `5fb793a`); decode winners `jxl_cli` 15 / `blxl` 5 / `djxl` 0, corpus winners
@@ -1339,7 +1339,7 @@ removed when Blood ships the replacement:
       command and `Apply & Convert`; default encode command is `./cjxl photo.png photo.jxl
       -d 0`; parity FAIL shows `Report Issue on GitHub` linking to
       `https://github.com/Kyza/blxl/issues/new` with prefilled title/body. Docs:
-      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (26 site tests among 707 total).
+      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (26 site tests among 719 total).
 
 - [x] Blood static site generator (`site/main.blood` → `site/dist/`)
 - [x] Showcase page rebuilt as plain HTML/CSS/JS driven by vendored VanJS 1.5.2
@@ -2065,6 +2065,22 @@ tasks); `blood test`'s 30 s default timeout per test applies, so use `target`, `
       `bandage complexity` no findings; `blood lint` 0 findings; encoder output byte-identical
       (35-PNG total 9,358,455 B).
 - [x] Docs updated (`README.md`, `docs/PORT_MAP.md`, this checklist) — decode/encode benchmark tables refreshed to trunk `603789b`/`2795f0d` numbers
+
+### Blood scanner fixes (2026-12-26)
+
+- [x] Merged `ba054f1` (merge `958d81c`). Before: `69/100 (D)`, `Gate: Needs review`,
+      53 findings (2 high, 30 medium, 21 low). After: `88/100 (B)`, `Gate: Clear`,
+      39 findings (0 high, 20 medium, 19 low).
+- Fixed: 2 false-positive `HARDCODED_SECRET` (renamed the `site.js` option field `token`
+      to `sample`), 5 unpinned GitHub Actions, 5 `LIBC_BYPASS` (removed `std.os.Libc` /
+      `std.os.cpu_count`, added `logical_cpu_count()` reading `/sys/devices/system/cpu/online`,
+      `/proc/cpuinfo` or macOS `sysctl`), added root `LICENSE` (BSD-3-Clause) and
+      `SECURITY.md`, and documented process execution and native boundaries in `README.md`.
+- Remaining medium findings are inherent: `PROCESS_EXEC` 8, `FFI_DEP` 7, `FFI_SELF` 2,
+      `UNAUDITED_CRYPTO_USE` 3 (`jxl/color/icc_encode.blood:909`,
+      `tools/main.blood:437,511` — `std.crypto` is used only for non-security checksums of
+      public data and is intentionally not reimplemented). Low findings are test-code crypto
+      and encoded fixtures.
 
 ## GitHub issues
 
