@@ -22,14 +22,14 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-image compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-26, trunk `7516bde` (includes A13 merge `7516bde`, commit `2e8e66c`, A5 merge `dca31fb`, A19 merge `fd1a42c`, A21 merge `76d7ad1`, Immich caps/PNG merge `6a146e9` and LUT merge `fd18a82`); G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish + VarDCT per-cluster HybridUint config selection and cluster cap + native cjxl Exif orientation + wasm RGBA VarDCT alpha + modular palette-order race, palette trust, inline helpers, streamed 8-bit decode, single-pass PNG filtering and SIMD npy bytes + jixel research + multi-frame modular animation with per-frame alpha and GIF/APNG input + 16-bit APNG animation input + modular local transforms in non-global GroupHeaders + streaming decoder output-buffer statuses + LUT-based ICC profiles and CMYK Black extra channel + Brotli metadata box compression for cjxl/jxltran + VarDCT AC strategy search + JPEG/GIF metadata passthrough + intrinsic image size encoding and decoded-image exposure + Blood scanner fixes (LICENSE, SECURITY.md, pinned GitHub Actions, no Libc bypass, process/native docs), all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
+Last measured state (2026-12-26, trunk `1d92a92` (includes A14 merge `1d92a92`, commit `697ffc0`, A13 merge `7516bde`, commit `2e8e66c`, A5 merge `dca31fb`, A19 merge `fd1a42c`, A21 merge `76d7ad1`, Immich caps/PNG merge `6a146e9` and LUT merge `fd18a82`); G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish + VarDCT per-cluster HybridUint config selection and cluster cap + native cjxl Exif orientation + wasm RGBA VarDCT alpha + modular palette-order race, palette trust, inline helpers, streamed 8-bit decode, single-pass PNG filtering and SIMD npy bytes + jixel research + multi-frame modular animation with per-frame alpha and GIF/APNG input + 16-bit APNG animation input + modular local transforms in non-global GroupHeaders + streaming decoder output-buffer statuses + LUT-based ICC profiles and CMYK Black extra channel + Brotli metadata box compression for cjxl/jxltran + VarDCT AC strategy search + JPEG/GIF metadata passthrough + intrinsic image size encoding and decoded-image exposure + stateful Encoder library API + Blood scanner fixes (LICENSE, SECURITY.md, pinned GitHub Actions, no Libc bypass, process/native docs), all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=771 executed=771 passed=771 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 187 files` (`2.2% duplicated, 65 suppressed`); `bandage complexity` → `no findings in 187 files` (`8 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=785 executed=785 passed=785 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 189 files` (`2.2% duplicated, 66 suppressed`); `bandage complexity` → `no findings in 189 files` (`8 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - `blood test site/site_tests.blood` → `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0`
-- Current A/B backlog state: A5 (JPEG/GIF metadata passthrough), A6 (VarDCT AC strategy search), A13 (intrinsic image size encoding and decoded image exposure), A15 (streaming decoder output-buffer statuses), A16 (modular local transforms in non-global GroupHeaders), A17 (LUT-based ICC profiles and CMYK Black extra channel), A19 (wasm option forwarding), A21 (VarDCT animation) and B2 (Brotli metadata box compression for cjxl/jxltran) are done; `BLOOD_NO_VERDICT_CACHE=1 blood test` is 771/771 and `bandage` covers 187 files.
+- Current A/B backlog state: A5 (JPEG/GIF metadata passthrough), A6 (VarDCT AC strategy search), A13 (intrinsic image size encoding and decoded image exposure), A14 (stateful Encoder library API), A15 (streaming decoder output-buffer statuses), A16 (modular local transforms in non-global GroupHeaders), A17 (LUT-based ICC profiles and CMYK Black extra channel), A19 (wasm option forwarding), A21 (VarDCT animation) and B2 (Brotli metadata box compression for cjxl/jxltran) are done; `BLOOD_NO_VERDICT_CACHE=1 blood test` is 785/785 and `bandage` covers 189 files.
 - `jxl_wasm` cached ABI (`blxl_decode_args_cached`, `blxl_encode_args_cached`,
   `blxl_release_ticket`): a status-2 probe stores the computed result in a `std.hot` box keyed
   by op + input FNV-1a hash/length + exact args, and the matching retry copies it out once
@@ -534,7 +534,7 @@ rare.
         `2b2cd96a79595306abc5895b6c036bc1ba7b37c745dfdd603330e1efc24d6956`, VarDCT
         `5fa3c1a395a879d3499c66864d016358d4c677c74bc8578975dfe18b83f7c334`).
 
-- [ ] **A14. Encoder library API: frame settings object, debug image, stats, encoder object.**
+- [x] **A14. Encoder library API: frame settings object, debug image, stats, encoder object.**
       - Current behavior: only free functions in `jxl/encode/{modular,vardct}.blood`; `jxl/api/`
         has `box.blood`, `decoder.blood`, `streaming.blood` and no encoder module. There is no
         `JxlEncoderFrameSettings`, `JxlEncoderCollectStats`,
@@ -544,6 +544,21 @@ rare.
         debug/stats, JPEG transcode"); reference `lib/include/jxl/encode.h:460-1641`.
       - Blood: implementable in blxl.
       - Size/priority: **M–L**, **P2**.
+      - **Status: done** (commit `697ffc0`, merged `1d92a92`): new `jxl/api/encoder.blood`
+        (557 lines) plus `jxl/api/encoder_tests.blood` (14 tests). API: `EncoderBasicInfo` with
+        `set_basic_info`/`basic_info`; `EncoderFrameSettings` defaults distance 1.0 / lossless
+        false / effort 7 / container true; `Encoder.new`, `set_icc`, `set_frame_settings`,
+        `frame_settings`, `add_box`, `add_metadata`, `icc_profile`, `collect_stats`, `stats`,
+        `add_frame_u8`, `add_frame_f32`, `close_input`, `process_output`,
+        `process_output_with_callback` and `reset`; `EncoderStats` fields frames, pixels,
+        encoded_bytes, last_effort, last_distance, encode_ns. Dispatch: u8 lossless →
+        `encode_modular_lossless_with_metadata`, f32 lossless →
+        `encode_modular_lossless_float32`, u8 lossy → `encode_vardct_srgb`, f32 lossy →
+        `encode_vardct_f32`. The row callback is supplied through
+        `process_output_with_callback` because Blood closures cannot be stored in structs.
+        Single-frame RGB/RGBA limitation is documented in the module header (animation and
+        grayscale remain free functions). Parent verification: 785/785 gates, `bandage` 189
+        files 2.2% 66 suppressed, lint 0, site tests 26/26.
 
 - [x] **A15. Streaming decoder output-buffer statuses/callbacks not emitted.**
       - Current behavior: `jxl/api/streaming.blood` `DecoderStatus` (60-76) has no
@@ -866,7 +881,7 @@ removed when Blood ships the replacement:
 5. **A12 + A17** — extra-channel encoding types and CMS CMYK/LUT profiles. P2.
 6. **A8, A9, A14, A15, A16, A19** — pre/post-compact, modular lossy
    palette, encoder library API, streaming output-buffer callbacks, modular local transforms,
-   wasm option wiring (A19 done, `85c3eeb`, merged `fd1a42c`). P2.
+   wasm option wiring (A14 done, `697ffc0`, merged `1d92a92`; A19 done, `85c3eeb`, merged `fd1a42c`). P2.
 7. **B2, A10, A11, A13, A18, B3, B4, B5** — brotli boxes, dots/patches, experimental cjxl
    flags, intrinsic size, `jbrd` edge cases, sjpeg, EXR, wasm threads. P3/P4.
 
@@ -1435,8 +1450,8 @@ removed when Blood ships the replacement:
       in `dd88045` (commit `4624330` / `sa-1-6deb7bfe`): `VardctOptions` gains `epf`,
       `gaborish`, `faster_decoding`, `resampling`, `already_downsampled`, `alpha`,
       `alpha_associated` and `intensity_target`, plus progressive AC/DC and center-first group
-      order (`jxl/encode/progressive.blood`). Remaining G20 surface: frame settings object,
-      debug/stats, JPEG transcode.
+      order (`jxl/encode/progressive.blood`). Remaining G20 surface: JPEG transcode (frame
+      settings object and stats delivered by A14 in `jxl/api/encoder.blood`).
 - [x] Library API parity — decoder options (downsampling, colour profile, keep
       orientation, 16-bit output, per-frame output), incremental/streaming decoder API
       (`Decoder` events `EVENT_BASIC_INFO`, `EVENT_COLOR_ENCODING`, `EVENT_PREVIEW_IMAGE`,

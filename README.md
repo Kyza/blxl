@@ -245,6 +245,7 @@ pub fn encode_tiny(width: u64, height: u64, rgb: [f32], distance: f32) -> Vec<u8
 - `jxl.decode_codestream_f32_with_options(data, jxl.DecodeOptions { ... })` covers `unpremultiply_alpha`, `num_threads` and `downsampling_shift`.
 - `jxl.encode_modular_lossless(width, height, channels, samples)` encodes interleaved 8-bit samples. `encode_modular_lossless_samples` takes `[u32]` samples plus `bits_per_sample` (1 to 16); `encode_modular_lossless_container`, `encode_modular_lossless_options` and `encode_modular_lossless_with_boxes` cover containers, squeeze and ICC/Exif/XMP metadata boxes.
 - `jxl.encode_tiny_f32(width, height, rgb, distance)` encodes linear sRGB float samples as a VarDCT codestream.
+- `jxl.Encoder` (`jxl/api/encoder.blood`) is the stateful library API: `Encoder.new()` with `EncoderBasicInfo` (`set_basic_info`/`basic_info`), per-frame `EncoderFrameSettings` (defaults `distance = 1.0`, `lossless = false`, `effort = 7`, `container = true`), metadata boxes (`add_box`/`add_metadata`), stats (`collect_stats`/`stats`), `add_frame_u8`/`add_frame_f32`, `close_input`, `process_output` and `process_output_with_callback` (row callback), and `reset`. It encodes single-frame RGB/RGBA through the modular lossless or VarDCT sRGB/f32 paths.
 - `jxl.wrap_jxl_container(codestream)` wraps a bare codestream in an ISOBMFF container.
 
 ## Accuracy and status
