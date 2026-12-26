@@ -693,10 +693,10 @@ rare.
 
 ### Implementation priority
 
-1. **A1 + A2** — multi-frame animation encoding and per-frame alpha/blending. Explicit user ask;
-   the decoder already supports it so round-trip tests are immediate. P0.
-2. **A3 + A4** — GIF animation input (existing Blood `pkg/image` API), then APNG animation input
-   (own PNG chunk parser). P0/P1; these feed A1.
+1. **A1 + A2 + A21** — multi-frame animation encoding, per-frame alpha/blending, and VarDCT/lossy
+   animation. A1/A2 modular lossless done (`4dafb8f`/`fce44de`); A21 explicitly requested.
+2. **A3 + A4 + A22** — GIF animation input (done, `4dafb8f`), APNG animation input (done for
+   1/2/4/8-bit, `4dafb8f`), and 16-bit APNG animation input (A22 dispatched).
 3. **B1** — JPEG lossless transcode / `jbrd` generation. P1 once Blood `pkg/image` exposes JPEG
    coefficients and `pkg/brotli` exposes an encoder.
 4. **A6 + A7** — VarDCT AC strategy search and encoder entropy/compression parity. P1/P2;
