@@ -22,14 +22,14 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-image compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-26, trunk `2677687` (includes A18 merge `2677687`, commit `280f18f`, B4 merge `32c466d`, commit `dbb35c5`, A14 merge `1d92a92`, commit `697ffc0`, A13 merge `7516bde`, commit `2e8e66c`, A5 merge `dca31fb`, A19 merge `fd1a42c`, A21 merge `76d7ad1`, Immich caps/PNG merge `6a146e9` and LUT merge `fd18a82`); G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish + VarDCT per-cluster HybridUint config selection and cluster cap + native cjxl Exif orientation + wasm RGBA VarDCT alpha + modular palette-order race, palette trust, inline helpers, streamed 8-bit decode, single-pass PNG filtering and SIMD npy bytes + jixel research + multi-frame modular animation with per-frame alpha and GIF/APNG input + 16-bit APNG animation input + modular local transforms in non-global GroupHeaders + streaming decoder output-buffer statuses + LUT-based ICC profiles and CMYK Black extra channel + Brotli metadata box compression for cjxl/jxltran + VarDCT AC strategy search + JPEG/GIF metadata passthrough + intrinsic image size encoding and decoded-image exposure + stateful Encoder library API + Blood scanner fixes (LICENSE, SECURITY.md, pinned GitHub Actions, no Libc bypass, process/native docs), all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
+Last measured state (2026-12-26, trunk `4529bbe` (791/791 tests; includes A18 merge `2677687`, commit `280f18f`, B4 merge `32c466d`, commit `dbb35c5`, A14 merge `1d92a92`, commit `697ffc0`, A13 merge `7516bde`, commit `2e8e66c`, A5 merge `dca31fb`, A19 merge `fd1a42c`, A21 merge `76d7ad1`, Immich caps/PNG merge `6a146e9`, LUT merge `fd18a82` and lossless encode hotspot optimization merge `4529bbe`, commit `42adca3`); G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish + VarDCT per-cluster HybridUint config selection and cluster cap + native cjxl Exif orientation + wasm RGBA VarDCT alpha + modular palette-order race, palette trust, inline helpers, streamed 8-bit decode, single-pass PNG filtering and SIMD npy bytes + jixel research + multi-frame modular animation with per-frame alpha and GIF/APNG input + 16-bit APNG animation input + modular local transforms in non-global GroupHeaders + streaming decoder output-buffer statuses + LUT-based ICC profiles and CMYK Black extra channel + Brotli metadata box compression for cjxl/jxltran + VarDCT AC strategy search + JPEG/GIF metadata passthrough + intrinsic image size encoding and decoded-image exposure + stateful Encoder library API + Blood scanner fixes (LICENSE, SECURITY.md, pinned GitHub Actions, no Libc bypass, process/native docs), all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=790 executed=790 passed=790 failed=0 skipped=0 refused=0`
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=791 executed=791 passed=791 failed=0 skipped=0 refused=0`
 - `bandage` → `no findings in 191 files` (`2.2% duplicated, 66 suppressed`); `bandage complexity` → `no findings in 191 files` (`8 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - `blood test site/site_tests.blood` → `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0`
-- Current A/B backlog state: A5 (JPEG/GIF metadata passthrough), A6 (VarDCT AC strategy search), A13 (intrinsic image size encoding and decoded image exposure), A14 (stateful Encoder library API), A15 (streaming decoder output-buffer statuses), A16 (modular local transforms in non-global GroupHeaders), A17 (LUT-based ICC profiles and CMYK Black extra channel), A18 (`jbrd` JPEG reconstruction at post-upsampling frame size), A19 (wasm option forwarding), A21 (VarDCT animation), B2 (Brotli metadata box compression for cjxl/jxltran) and B4 (OpenEXR output) are done; remaining: A7, A8, A9, A10, A11, A12, A20, B1, B3, B5. `BLOOD_NO_VERDICT_CACHE=1 blood test` is 790/790 and `bandage` covers 191 files.
+- Current A/B backlog state: A5 (JPEG/GIF metadata passthrough), A6 (VarDCT AC strategy search), A13 (intrinsic image size encoding and decoded image exposure), A14 (stateful Encoder library API), A15 (streaming decoder output-buffer statuses), A16 (modular local transforms in non-global GroupHeaders), A17 (LUT-based ICC profiles and CMYK Black extra channel), A18 (`jbrd` JPEG reconstruction at post-upsampling frame size), A19 (wasm option forwarding), A21 (VarDCT animation), B2 (Brotli metadata box compression for cjxl/jxltran) and B4 (OpenEXR output) are done; remaining: A7, A8, A9, A10, A11, A12, A20, B1, B3, B5. `BLOOD_NO_VERDICT_CACHE=1 blood test` is 791/791 and `bandage` covers 191 files.
 - `jxl_wasm` cached ABI (`blxl_decode_args_cached`, `blxl_encode_args_cached`,
   `blxl_release_ticket`): a status-2 probe stores the computed result in a `std.hot` box keyed
   by op + input FNV-1a hash/length + exact args, and the matching retry copies it out once
@@ -222,6 +222,47 @@ paths or UUIDs are recorded.
   orientation-1 JPEG with `-d 1 -j 0`, output byte-identical 3,826,636 B). The EXIF
   orientation finding was already superseded by trunk Track A orientation work.
 - Privacy: no private paths or UUIDs recorded.
+
+### Lossless modular encode hotspot optimization (2026-12-26)
+
+- Commit `42adca3` (branch `sa-0-6cc7f092`) merged as `4529bbe`; files
+  `jxl/encode/modular.blood`, `jxl/modular/predict.blood`,
+  `jxl/encode/encode_tests.blood`; +1 test (790 → 791).
+- Target: Immich profile hotspots on a 12.5 MP lossless encode: `choose_leaf_job`
+  10.6% / 26.2% incl., `frontier_candidate_costs` 10.0%,
+  `WeightedPredictorState.predict_and_property` 8.5%, `context_property_by_index`
+  8.0%, `walk_class_tree` 6.7% / 14.7% incl.
+- What changed: inlined `forward_rct`, `reference_diff`, `count_leaf_token`,
+  `wp_prediction_or_zero`; `choose_leaf_job` hoisted lengths, precomputed the
+  candidate→prediction index, used an `i32` prediction table and moved the WP update off
+  the candidate-loop tail; `frontier_candidate_costs` iterates only active tokens in
+  ascending order (bit-identical float order) with a fixed-size `below` array;
+  `build_leaf_codecs` fuses tokenization for the four standard HybridUint candidates
+  (new differential unit test); `fill_transformed_row` / `estimated_planes_cost_streaming`
+  hoist row bases, specialize RGB, split the x=0/y=0 edges and remove redundant histogram
+  bounds checks; token-histogram buffers go 256 → 128 bins where only `ans_token` tokens
+  (≤127) are stored (`build_leaf_codecs` keeps 256 because config `(4,1,2)` can emit
+  tokens ≥128); `WeightedPredictorState` adds `black_box()` to the four error sums and
+  moves `update_errors` earlier in `exact_predictor_with_cache`.
+- Measured (synthetic 12.5 MP `4096x3072` PPM, `-d 0 --num_threads=1`, pinned CPU 4, 5
+  alternating runs): baseline `6921981` wall median 5.0105 s → 4.5643 s (-8.9%), CPU
+  median 4.9811 → 4.5417 s (-8.8%), median RSS 792,320 → 803,236 KB (+1.4%),
+  instructions 95,189,251,xxx → 86,654,664,xxx (-9.0%), cycles 23,753,305,726 →
+  21,625,208,611 (-9.0%), output SHA-256
+  `22954ea24d9ce7fecbdfed4b778dc7bd53b22c9446baa25ca4c02b63e6653166` unchanged; `djxl`
+  round-trip `cmp` original PPM exit 0. Parent re-verification on merged trunk `4529bbe`
+  (3 alternating runs): wall median 5.0139 → 4.5927 s (-8.4%), CPU median 4.9883 →
+  4.5681 s, RSS 792,276 → 796,732 KB, output SHA-256 identical, `djxl` round-trip `cmp`
+  exact.
+- Not improved: `WeightedPredictorState.predict_and_property` still ~9.7% of samples
+  (only `black_box` landed); `walk_class_tree` / `context_property_by_index` unchanged
+  (alternative shapes regressed cycles/instructions); property-major
+  `frontier_candidate_costs` was slower; sample dedup `std.Map.get_view` still ~5% (a
+  custom open-addressed table regressed and was reverted); `plan_ans_stream_configs`
+  reciprocal division did not reduce instructions (outside the allowlist, reverted); RSS
+  +1.4%.
+- Note: this is speed only with byte-identical output; A7's remaining compression features
+  (LZ77, MA-tree leaf offsets, weighted-predictor presets, etc.) are still open.
 
 ## Unimplemented JXL features audit (2026-12-26)
 
@@ -449,6 +490,9 @@ rare.
         `site/site.js:1192-1207`.
       - Blood: implementable in blxl.
       - Size/priority: **M–L** per sub-feature, **P2**.
+      - **Note:** the speed half was improved by `42adca3` (merged `4529bbe`), but the
+        compression/entropy items (LZ77, learned MA-tree leaf offsets, weighted predictor
+        presets, etc.) remain open.
 
 - [ ] **A8. `cjxl --pre-compact` / `--post-compact` (global / per-group channel palette).**
       - Current behavior: parsed and validated only (`cli/cjxl.blood:99-100`, parsing 382-385,
@@ -1531,7 +1575,7 @@ removed when Blood ships the replacement:
       command and `Apply & Convert`; default encode command is `./cjxl photo.png photo.jxl
       -d 0`; parity FAIL shows `Report Issue on GitHub` linking to
       `https://github.com/Kyza/blxl/issues/new` with prefilled title/body. Docs:
-      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (26 site tests among 790 total).
+      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (26 site tests among 791 total).
 
 - [x] Blood static site generator (`site/main.blood` → `site/dist/`)
 - [x] Showcase page rebuilt as plain HTML/CSS/JS driven by vendored VanJS 1.5.2
