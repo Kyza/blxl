@@ -199,19 +199,31 @@ provenance → limits → footer.
   benchmark modes. Each chip has its tool colour and a `title`
   with the role; the names are always visible text (never colour alone). The row wraps and
   stays inside the viewport at 1280×900, 900×1200 and 420×900.
-- CLI feature parity strip (`#hero-parity`, `.hero-parity`), directly after the hero tool
-  chips and before the benchmark wins row: one item per JPEG XL CLI tool showing
-  `<tool> <N>% parity` and `<supported+partial>/<total> · <N>% fully supported`:
-  `blxl 100% parity 9/9 · 100% fully supported`,
-  `djxl 100% parity 28/28 · 86% fully supported`,
-  `cjxl 75% parity 46/61 · 61% fully supported`,
-  `jxltran 100% parity 68/68 · 99% fully supported` (detail
+- CLI feature parity card grid (`#hero-parity`, `.hero-parity`), directly after the hero
+  tool chips and before the benchmark wins row: exactly four cards, one per drop-in CLI tool
+  with a reference counterpart (`djxl`, `cjxl`, `jxltran`, `cjxl_tiny`). There is no `blxl`
+  parity card: `blxl` stays in `.hero-tools` as the project's own combined CLI and is
+  intentionally not compared. Each card shows `<tool> <N>% parity` and
+  `<supported>/<total> supported` plus partial/ignored as secondary detail:
+  `djxl 86% parity 24/28 supported · 4 partial`,
+  `cjxl 61% parity 37/61 supported · 9 partial · 15 ignored`,
+  `jxltran 99% parity 67/68 supported · 1 partial` (detail
   `--brob=compress blocked on Blood pkg/brotli encoder, all other options implemented`) and
-  `cjxl_tiny 100% parity 1/1 · 100% fully supported`. It carries the note
-  `parity = supported + partial options / documented reference options · full details and
-  statuses are in the option suites below`. `cjxl` and `djxl` are computed live from
-  `CJXL_OPTIONS` / `DJXL_OPTIONS` via `parityCounts` / `parityPercent`; the other three
-  come from `CLI_PARITY_FIXED` with source comments.
+  `cjxl_tiny 100% parity 1/1 supported`. Parity is the fully supported percentage only:
+  `parity = supported`, `parityPct = parityPercent(supported, total)` (`round(supported /
+  total * 100)`); partial and ignored options are rendered with `parityDetailLabel()` and
+  explicitly do not count. It carries the note
+  `parity = fully supported options / documented reference options · partial options are not
+  counted · full details and statuses are in the option suites below`. `cjxl` and `djxl` are
+  computed live from `CJXL_OPTIONS` / `DJXL_OPTIONS` via `parityCounts` / `parityPercent`;
+  `jxltran` and `cjxl_tiny` come from `CLI_PARITY_FIXED` with source comments.
+  `.hero-parity` is a CSS
+  grid: `grid-template-columns: repeat(4, minmax(0, 1fr))` on desktop, 2 columns at
+  ≤999px and 1 column at ≤520px. Each `.hero-parity-item` is a flex-column card with
+  `border-radius: var(--radius-md)` (6px, not a pill), `background: var(--surface)`,
+  `border: 1px solid var(--border)`, a `3px` left accent in `var(--tool-color)`, padding,
+  and keeps `role="listitem"`, `data-tool`, `data-parity` and `data-fully-supported` inside
+  the `role="list"` container.
 - Wins row (`#hero-wins`, `.hero-stats.hero-wins`), directly below the accuracy/conformance
   tiles: three tiles computed at runtime from `./bench.json` (never hardcoded; `…` while it
   loads, `benchmark data unavailable` when the fetch fails):
@@ -604,12 +616,12 @@ reusable two-way comparison built with plain DOM + CSS (no library):
 - Recorded outcomes (`statusPanel('recorded outcomes', GATES_OUTCOMES)` — exact strings
   kept, tokens wrapped in `.tok.tok-good` / `.tok.tok-bad` / `.tok.tok-warn`):
   - `blood check → ok: check` (`ok: check` good/green)
-  - `blood test → picked=667 executed=667 passed=667 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
-    (`picked=667`, `executed=667`, `passed=667`, `failed=0` good/green; a non-zero
-    `failed=` is bad/red). Full output: `ok listed=0 picked=667 executed=667 passed=667
+  - `blood test → picked=668 executed=668 passed=668 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
+    (`picked=668`, `executed=668`, `passed=668`, `failed=0` good/green; a non-zero
+    `failed=` is bad/red). Full output: `ok listed=0 picked=668 executed=668 passed=668
     failed=0 skipped=0 refused=0`.
-  - `bandage → no findings in 175 files · 1.8% duplicated, 54 suppressed` (good/green) —
-    current full output: `no findings in 175 files` / `1.8% duplicated, 54 suppressed`;
+  - `bandage → no findings in 175 files · 1.7% duplicated, 54 suppressed` (good/green) —
+    current full output: `no findings in 175 files` / `1.7% duplicated, 54 suppressed`;
   - `bandage complexity → no findings in 175 files · 8 suppressed` (good/green) — current
     full output: `no findings in 175 files` / `8 suppressed`
   - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings`
@@ -1499,10 +1511,12 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 - `every cjxl and djxl help option is present in the site option data`: the option
   completeness contract in Section 5.1 (50 cjxl + 28 djxl captured lines; 89 records).
 - `site title and CLI parity percentages are up front`: exact `<title>blxl: JPEG XL in
-  Blood</title>`, the `CLI_PARITY_FIXED` counts and detail strings, `cjxl`/`djxl` counts
-  computed from `CJXL_OPTIONS`/`DJXL_OPTIONS`, `parityPercent` rounding, the rendered
-  parity/detail template strings, `heroToolChips(), heroParityStrip(),` placement, hero
-  parity CSS classes, and the README title/parity table/order before `Blocked on Blood`.
+  Blood</title>`, `CLI_PARITY_FIXED` (only `jxltran` and `cjxl_tiny`), `djxl`/`cjxl` counts
+  computed from `CJXL_OPTIONS`/`DJXL_OPTIONS`, `parity = e.supported` and
+  `parityPercent` rounding, `parityDetailLabel` partial/ignored detail strings, the
+  definition note, `heroToolChips(), heroParityStrip(),` placement, 4-card grid CSS
+  (`repeat(4, minmax(0, 1fr))`, `6px` radius, no `100% parity` for djxl or `75%` for cjxl),
+  no `blxl` parity card, and the README title/parity table/order before `Blocked on Blood`.
 - `converter flag selectors cover the wasm-applied flags`: default encode/decode commands,
   the exact `WASM_ENCODE_FLAGS` / `WASM_DECODE_FLAGS` lists, all eleven control ids and
   defaults, command-builder tokens, distance/quality mutual exclusion, debounced auto-rerun,
@@ -1511,8 +1525,8 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   body fields, `encodeURIComponent` URL construction, button id/class/text, `passed`
   gating, gauge update call sites, `ui.issueUrl.val = ''` clears, and `.report-issue` CSS.
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
-  absence of the old benchmark numbers in `site.js`, current gates (`picked=667`, `no
-  findings in 175 files`, `1.8% duplicated, 54 suppressed`, `bandage complexity → no findings
+  absence of the old benchmark numbers in `site.js`, current gates (`picked=668`, `no
+  findings in 175 files`, `1.7% duplicated, 54 suppressed`, `bandage complexity → no findings
   in 175 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
   cjxl_tiny`), `--num_threads is honored by djxl and cjxl`, and sa-4 features. It also
   asserts the upfront `blockedBand()` (`blocked`/`BLOCKED ON BLOOD`, mounted between
@@ -1609,10 +1623,10 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 ### Build/artifacts
 
 - A1. `blood check` → `ok: check`.
-- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=667
-  executed=667 passed=667 failed=0 skipped=0 refused=0` (includes the
+- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=668
+  executed=668 passed=668 failed=0 skipped=0 refused=0` (includes the
   site/bench tests and the merged VarDCT/parity/CMS/G18/G4/G19/G20/JPEG-output/JPEG-reconstruction tests).
-- A3. `bandage` → `no findings in 175 files` / `1.8% duplicated, 54 suppressed`;
+- A3. `bandage` → `no findings in 175 files` / `1.7% duplicated, 54 suppressed`;
   `bandage complexity` → `no findings in 175 files` / `8 suppressed`;
   `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` →
   `ok: 0 lint findings`.
@@ -1694,8 +1708,8 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   dragenter puts `dragging` on the whole card with the accent border and dragleave removes
   it.
 - B15. Colour coding in the DOM: recorded-outcomes tokens `.tok-good` for `ok: check`,
-  `picked=667`, `executed=667`, `passed=667`, `failed=0`, `no findings in 175 files`,
-  `1.8% duplicated, 54 suppressed`, `bandage complexity → no findings in 175 files · 8
+  `picked=668`, `executed=668`, `passed=668`, `failed=0`, `no findings in 175 files`,
+  `1.7% duplicated, 54 suppressed`, `bandage complexity → no findings in 175 files · 8
   suppressed`, `ok: 0 lint findings`;
   `.tok-bad` for `conformance=fail` and `10 failed`; `.tok-warn`
   for `4 skipped`; conformance pills 10 PASS / 10 FAIL / 4 SKIP with 17 `.conf-over` and
@@ -1805,13 +1819,18 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   <https://github.com/anomalyco/blood/issues/3049> and
   <https://github.com/anomalyco/blood/issues/6064>.
 - B26. Title and up-front parity: `document.title` is exactly `blxl: JPEG XL in Blood`;
-  `#hero-parity` sits after `.hero-tools` and before `#hero-wins`, and renders
-  `blxl 100% parity 9/9 · 100% fully supported`,
-  `djxl 100% parity 28/28 · 86% fully supported`,
-  `cjxl 75% parity 46/61 · 61% fully supported`,
-  `jxltran 100% parity 68/68 · 99% fully supported` and
-  `cjxl_tiny 100% parity 1/1 · 100% fully supported`; README starts with
-  `# blxl: JPEG XL in Blood` and has the same five-row table before `Blocked on Blood`.
+  `#hero-parity` sits after `.hero-tools` and before `#hero-wins`, and renders exactly four
+  cards with `data-tool` values `djxl`, `cjxl`, `jxltran`, `cjxl_tiny` and zero `blxl`
+  items: `djxl 86% parity 24/28 supported · 4 partial`,
+  `cjxl 61% parity 37/61 supported · 9 partial · 15 ignored`,
+  `jxltran 99% parity 67/68 supported · 1 partial` and
+  `cjxl_tiny 100% parity 1/1 supported`. Computed style: `.hero-parity` is a
+  grid with four columns on desktop (`repeat(4, minmax(0, 1fr))`), `.hero-parity-item`
+  `border-radius` is `6px` (`var(--radius-md)`), not `999px`, with `background:
+  var(--surface)`, `border: 1px solid var(--border)` and a `3px` tool-colour left accent.
+  README starts with `# blxl: JPEG XL in Blood` and has the same four-row table before
+  `Blocked on Blood`, plus the note that `blxl` is the project's own combined CLI and is
+  intentionally not compared.
 - B27. Converter flag selectors: `#converter-flags` renders inside `#converter` before
   `#dropzone`; the default commands are `./cjxl photo.png photo.jxl -d 0` and
   `./djxl in.jxl out.png`; the eleven controls `#flag-distance`, `#flag-quality`,

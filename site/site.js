@@ -1101,46 +1101,51 @@ const DJXL_OPTIONS = [
   },
 ]
 
-// Documented reference option counts for the CLI tools whose option data is not embedded
-// in this file. Fixed counts and their sources:
-// - blxl: 9 documented commands/subcommands (info, decode, debug, version, help, djxl, cjxl, jxltran, cjxl_tiny)
+// Documented reference option counts for the drop-in CLI tools whose option data is not
+// embedded in this file (blxl is our own combined CLI and is intentionally not compared):
 // - jxltran: 68 documented options; 1 partial (--brob=compress blocked on Blood pkg/brotli encoder)
 // - cjxl_tiny: 1 documented option (-d)
 const CLI_PARITY_FIXED = {
-  blxl: { supported: 9, partial: 0, total: 9, detail: '9/9 documented commands/subcommands: info, decode, debug, version, help, djxl, cjxl, jxltran, cjxl_tiny' },
-  jxltran: { supported: 67, partial: 1, total: 68, detail: '--brob=compress blocked on Blood pkg/brotli encoder, all other options implemented' },
-  cjxl_tiny: { supported: 1, partial: 0, total: 1, detail: '1/1 documented option: -d' },
+  jxltran: { supported: 67, partial: 1, ignored: 0, total: 68, detail: '--brob=compress blocked on Blood pkg/brotli encoder, all other options implemented' },
+  cjxl_tiny: { supported: 1, partial: 0, ignored: 0, total: 1, detail: '1/1 documented option: -d' },
 }
 
 function parityCounts(options) {
   const supported = options.filter((o) => o.status === 'supported').length
   const partial = options.filter((o) => o.status === 'partial').length
-  return { supported, partial, total: options.length }
+  const ignored = options.filter((o) => o.status === 'ignored').length
+  return { supported, partial, ignored, total: options.length }
 }
 
 function parityPercent(value, total) {
   return total > 0 ? Math.round((value / total) * 100) : 0
 }
 
-// Parity = (supported + partial) / documented reference options; fully supported = supported / total.
+// Parity = fully supported / documented reference options. Partial and ignored options are
+// shown as secondary detail but do not count as parity.
 // cjxl and djxl come from CJXL_OPTIONS / DJXL_OPTIONS so they never drift from the option suites.
 function cliParityEntries() {
   const raw = [
-    { key: 'blxl', ...CLI_PARITY_FIXED.blxl },
     { key: 'djxl', ...parityCounts(DJXL_OPTIONS) },
     { key: 'cjxl', ...parityCounts(CJXL_OPTIONS) },
     { key: 'jxltran', ...CLI_PARITY_FIXED.jxltran },
     { key: 'cjxl_tiny', ...CLI_PARITY_FIXED.cjxl_tiny },
   ]
   return raw.map((e) => {
-    const parity = e.supported + e.partial
+    const parity = e.supported
     return {
       ...e,
       parity,
       parityPct: parityPercent(parity, e.total),
-      fullyPct: parityPercent(e.supported, e.total),
     }
   })
+}
+
+function parityDetailLabel(e) {
+  const parts = [`${e.supported}/${e.total} supported`]
+  if (e.partial > 0) parts.push(`${e.partial} partial`)
+  if (e.ignored > 0) parts.push(`${e.ignored} ignored`)
+  return parts.join(' · ')
 }
 
 const DECODER_FEATURES = [
@@ -1190,8 +1195,8 @@ const ROADMAP = [
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=667 executed=667 passed=667 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
-  'bandage → no findings in 175 files · 1.8% duplicated, 54 suppressed',
+  'blood test → picked=668 executed=668 passed=668 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'bandage → no findings in 175 files · 1.7% duplicated, 54 suppressed',
   'bandage complexity → no findings in 175 files · 8 suppressed',
   'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',
 ]
@@ -1988,10 +1993,10 @@ function heroParityStrip() {
     },
       span({ class: 'hero-parity-tool' }, e.key),
       span({ class: 'hero-parity-pct' }, `${e.parityPct}% parity`),
-      span({ class: 'hero-parity-detail' }, `${e.parity}/${e.total} · ${e.fullyPct}% fully supported`),
+      span({ class: 'hero-parity-detail' }, parityDetailLabel(e)),
       e.detail ? span({ class: 'hero-parity-note-item' }, e.detail) : '',
     )),
-    span({ class: 'hero-parity-note' }, 'parity = supported + partial options / documented reference options · full details and statuses are in the option suites below'),
+    span({ class: 'hero-parity-note' }, 'parity = fully supported options / documented reference options · partial options are not counted · full details and statuses are in the option suites below'),
   )
 }
 
