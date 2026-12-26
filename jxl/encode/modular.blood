@@ -190,6 +190,12 @@ priv fn mod_u32_at(values: [u32], idx: u64) -> u32 {
 
 @overflow(wrap)
 @inline(always)
+priv fn mod_u16_at(values: [u16], idx: u64) -> u16 {
+    if idx < values.len() { values[idx] } else { 0 }
+}
+
+@overflow(wrap)
+@inline(always)
 priv fn mod_u8_at(values: [u8], idx: u64) -> u8 {
     if idx < values.len() { values[idx] } else { 0 }
 }
@@ -202,6 +208,16 @@ priv fn mod_set_i32(mut values: Vec<i32>, idx: u64, v: i32) {
 
 /// Token counter width for the (4, 2, 0) HybridUint config (max token 127).
 priv const MAX_TOKEN_COUNT: u64 = 128
+
+/// Extra bits carried by HybridUint tokens 0..127 (config (4, 2, 0)).
+priv const TOKEN_EXTRA_BITS: [u8; 128] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 3, 3, 3, 3,
+    4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 9, 9, 9, 9,
+    10, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15,
+    16, 16, 16, 16, 17, 17, 17, 17, 18, 18, 18, 18, 19, 19, 19, 19, 20, 20, 20, 20, 21, 21, 21, 21,
+    22, 22, 22, 22, 23, 23, 23, 23, 24, 24, 24, 24, 25, 25, 25, 25, 26, 26, 26, 26, 27, 27, 27, 27,
+    28, 28, 28, 28, 29, 29, 29, 29,
+]
 
 /// Minimum samples on each side of a context split.
 priv const MIN_SPLIT_SAMPLES: u64 = 64
@@ -351,9 +367,10 @@ pub struct ClassPlan {
     pub predictor: u32,
     pub candidates: Vec<u32>,
     pub candidate_uu: Vec<Vec<u8>>,
+    pub sample_cache: SampleCache,
     pub leaf_predictors: Vec<u32>,
     pub uu: Vec<u32>,
-    pub leaf_stream: Vec<u32>,
+    pub leaf_stream: Vec<u16>,
     pub wp_props: Vec<i32>,
     pub ref_props: Vec<i32>,
     pub tree: ClassTree,
@@ -1123,39 +1140,66 @@ priv fn write_group_header_short(mut w: BitWriter) {
     w.write(0, 2) // no local transforms
 }
 
+/// Precomputed integer `log2` values up to `LOG2_TABLE_SIZE - 1`.
+priv const LOG2_TABLE_SIZE: u64 = 65536
+
+@inline(always)
+@overflow(wrap)
+priv fn log2_count(c: u64, table: [f64]) -> f64 {
+    if c < table.len() { table[c] } else { c.to_f64().log2() }
+}
+
+@overflow(wrap)
+priv fn build_log2_table() -> Vec<f64> {
+    let t: Vec<f64> = Vec.with_capacity(LOG2_TABLE_SIZE)
+    t.push(0.0)
+    for i in 1..LOG2_TABLE_SIZE { t.push(i.to_f64().log2()) }
+    t
+}
+
 /// Entropy cost in bits of a HybridUint token histogram, including the extra bits each
 /// token carries, derived from the counts alone.
-@overflow(wrap)
 pub fn token_counts_cost(counts: [u32]) -> f64 {
+    token_counts_cost_tabled(counts, [])
+}
+
+/// `token_counts_cost` using a precomputed table of integer `log2` values.
+@overflow(wrap)
+priv fn token_counts_cost_tabled(counts: [u32], log2_table: [f64]) -> f64 {
     let total: u64 = 0
     for c in counts { total += c.to_u64() }
     if total == 0 { return 0.0 }
-    let log_total: f64 = total.to_f64().log2()
+    let log_total: f64 = log2_count(total, log2_table)
     let bits: f64 = 0.0
     for t in 0..counts.len() {
         let c: u64 = counts[t].to_u64()
         if c > 0 {
-            bits += c.to_f64() * (log_total - c.to_f64().log2() + ans_token_extra_bits(t.to_u32()).to_f64())
+            bits += c.to_f64() * (log_total - log2_count(c, log2_table) + ans_token_extra_bits(t.to_u32()).to_f64())
         }
     }
     bits
 }
 
 /// Entropy cost in bits of `total - below` without allocating the difference vector.
-@overflow(wrap)
 priv fn token_counts_diff_cost(total: [u32], below: [u32]) -> f64 {
+    token_counts_diff_cost_tabled(total, below, [])
+}
+
+/// `token_counts_diff_cost` using a precomputed table of integer `log2` values.
+@overflow(wrap)
+priv fn token_counts_diff_cost_tabled(total: [u32], below: [u32], log2_table: [f64]) -> f64 {
     let sum: u64 = 0
     for t in 0..total.len() {
         let d: u32 = total[t] - below[t]
         sum += d.to_u64()
     }
     if sum == 0 { return 0.0 }
-    let log_total: f64 = sum.to_f64().log2()
+    let log_total: f64 = log2_count(sum, log2_table)
     let bits: f64 = 0.0
     for t in 0..total.len() {
         let d: u64 = (total[t] - below[t]).to_u64()
         if d > 0 {
-            bits += d.to_f64() * (log_total - d.to_f64().log2() + ans_token_extra_bits(t.to_u32()).to_f64())
+            bits += d.to_f64() * (log_total - log2_count(d, log2_table) + ans_token_extra_bits(t.to_u32()).to_f64())
         }
     }
     bits
@@ -1571,7 +1615,8 @@ priv struct SectionPlan {
 /// Built section: the token stream in decoder order.
 priv struct BuiltSection {
     pub kind: u64,
-    pub stream: AnsTokenStream,
+    pub uu: Vec<u32>,
+    pub leaves: Vec<u16>,
 }
 
 /// Channel slots of a section, mirroring `modular_section_channel_ids` in
@@ -1696,62 +1741,6 @@ pub fn zero_token_counts() -> Vec<u32> {
     let counts: Vec<u32> = Vec.with_capacity(256)
     for _ in 0..256 { counts.push(0) }
     counts
-}
-
-/// Counts one residual's HybridUint token into `counts` and adds its extra bits to
-/// `extra_bits`.
-@overflow(wrap)
-priv fn count_token(mut counts: Vec<u32>, uu: u32, extra_bits: u64) -> u64 {
-    let token: u32 = ans_token(uu)
-    let ti: u64 = token.to_u64()
-    if ti < counts.len() {
-        let old: u32 = counts[ti]
-        counts[ti] = old + 1
-    }
-    extra_bits + ans_token_extra_bits(token).to_u64()
-}
-
-/// Walks one job's pixels (every `step` pixels in x and y), accumulating HybridUint token
-/// counts and extra bit totals into `counts`. Prediction matches `decode_modular_channel`
-/// (tile-local restart and a per-tile weighted predictor state).
-@overflow(wrap)
-priv fn job_residual_counts(job: TileJob, planes: [ModularChannel], predictor: Predictor, mut counts: Vec<u32>, step: u64) -> u64 {
-    if job.slot >= planes.len() { return 0 }
-    let plane_w: u64 = planes[job.slot].width
-    let data: [i32] = planes[job.slot].data.view_of()
-    let extra_bits: u64 = 0
-    if predictor is .Weighted {
-        let wp: WeightedPredictorState = WeightedPredictorState.new(WeightedHeader.default(), job.tw)
-        let y: u64 = 0
-        while y < job.th {
-            let x: u64 = 0
-            while x < job.tw {
-                let pd: PredictionData = region_prediction_data(data, plane_w, job.ox, job.oy, job.tw, x, y)
-                let (pred, _prop) = wp.predict_and_property(x, y, pd)
-                let sample: i32 = mod_i32_at(data, (job.oy + y) * plane_w + job.ox + x)
-                wp.update_errors(sample, x, y)
-                let uu: u32 = residual_u((sample.to_i64() - pred).to_i32())
-                extra_bits = count_token(mut counts, uu, extra_bits)
-                x += step
-            }
-            y += step
-        }
-        return extra_bits
-    }
-    let y: u64 = 0
-    while y < job.th {
-        let x: u64 = 0
-        while x < job.tw {
-            let pd: PredictionData = region_prediction_data(data, plane_w, job.ox, job.oy, job.tw, x, y)
-            let pred: i64 = predictor.predict_one(pd, 0)
-            let sample: i32 = mod_i32_at(data, (job.oy + y) * plane_w + job.ox + x)
-            let uu: u32 = residual_u((sample.to_i64() - pred).to_i32())
-            extra_bits = count_token(mut counts, uu, extra_bits)
-            x += step
-        }
-        y += step
-    }
-    extra_bits
 }
 
 /// Gradient-difference of a reference channel at tile-local (x, y) within the tile
@@ -1896,6 +1885,27 @@ priv fn extra_bits_from_counts(flat_counts: [u32], hist_len: u64, nhist: u64) ->
     extras
 }
 
+/// Picks the lowest-cost candidate from per-candidate 256-bin token counts.
+@overflow(wrap)
+priv fn best_candidate_from_counts(candidates: [u32], flat_counts: [u32], hist_len: u64) -> (u32, f64) {
+    let n: u64 = candidates.len()
+    if n == 0 { return (5, 0.0) }
+    let extra_all: Vec<u64> = extra_bits_from_counts(flat_counts, hist_len, n)
+    let best_pred: u32 = candidates[0]
+    let best_cost: f64 = 0.0
+    let first = true
+    for k in 0..n {
+        let base: u64 = k * hist_len
+        let cost: f64 = entropy_cost_bits(flat_counts[base..base + hist_len], extra_all[k])
+        if first || cost < best_cost {
+            first = false
+            best_cost = cost
+            best_pred = candidates[k]
+        }
+    }
+    (best_pred, best_cost)
+}
+
 /// Picks the predictor (from `candidates`) with the lowest estimated entropy cost over
 /// `jobs`, returning (predictor id, cost in bits). All candidates are evaluated in a
 /// single pass over the pixels (every `step` pixels in x and y).
@@ -1955,21 +1965,91 @@ priv fn best_predictor_for_jobs_with_tokens(jobs: [TileJob], planes: [ModularCha
             y += step
         }
     }
-    let flat_counts: [u32] = counts_all.view_of()
-    let extra_all: Vec<u64> = extra_bits_from_counts(flat_counts, hist_len, n)
-    let best_pred: u32 = candidates[0]
-    let best_cost: f64 = 0.0
-    let first = true
-    for k in 0..n {
-        let base: u64 = k * hist_len
-        let cost: f64 = entropy_cost_bits(flat_counts[base..base + hist_len], extra_all[k])
-        if first || cost < best_cost {
-            first = false
-            best_cost = cost
-            best_pred = candidates[k]
-        }
-    }
+    let (best_pred, best_cost) = best_candidate_from_counts(candidates, counts_all.view_of(), hist_len)
     (best_pred, best_cost, token_streams)
+}
+
+/// Adaptive dedup cutoff shared by the two sample-cache builders.
+@inline(always)
+@overflow(wrap)
+priv fn dedup_after_sample(dedup: bool, num_weights: u64, raw_seen: u64) -> bool {
+    if dedup && raw_seen == DEDUP_PROBE_SAMPLES && num_weights * 100 >= raw_seen * 95 { false } else { dedup }
+}
+
+/// Exact pass over every pixel that ranks `candidates` and simultaneously builds the
+/// weighted, deduplicated sample cache used by context tree learning. Sampling matches
+/// `build_sample_cache`: every row, every `step`-th column.
+@overflow(wrap)
+priv fn exact_predictor_with_cache(jobs: [TileJob], planes: [ModularChannel], candidates: [u32], wp_props: [i32], ref_props: [i32], step: u64, allow_wp: bool) -> (u32, f64, SampleCache) {
+    let n: u64 = candidates.len()
+    let hist_len: u64 = 256
+    let counts_all: Vec<u32> = Vec.filled(n * hist_len, 0)
+    let preds: Vec<Predictor> = Vec.with_capacity(n)
+    let has_wp = false
+    for candidate in candidates {
+        let pr: Predictor = predictor_from_u32(candidate) ?? Predictor.Gradient
+        if pr is .Weighted { has_wp = true }
+        preds.push(pr)
+    }
+    let nprop: u64 = CONTEXT_PROPERTIES.len()
+    // bandage-ignore-next-line code-duplication -- same sample-cache buffers as build_sample_cache
+    let bins: Vec<u8> = Vec.new()
+    let tokens: Vec<u8> = Vec.new()
+    let weights: Vec<u32> = Vec.new()
+    let table: Map<u64, u32> = Map.new()
+    let sb: Vec<u8> = Vec.filled(nprop, 0)
+    let st: Vec<u8> = Vec.filled(n, 0)
+    let dedup = true
+    let raw_seen: u64 = 0
+    let has_wp_props: bool = wp_props.len() > 0
+    let has_ref_props: bool = ref_props.len() > 0
+    let sample_mask: u64 = if step <= 1 { 0 } else { step - 1 }
+    let base_offset: u64 = 0
+    for job in jobs {
+        if job.slot >= planes.len() { continue }
+        let plane_w: u64 = planes[job.slot].width
+        let data: [i32] = planes[job.slot].data.view_of()
+        let wp: WeightedPredictorState = WeightedPredictorState.new(WeightedHeader.default(), job.tw)
+        for y in 0..job.th {
+            let plane_row: u64 = (job.oy + y) * plane_w + job.ox
+            let layout_row: u64 = base_offset + y * job.tw
+            for x in 0..job.tw {
+                let pd: PredictionData = region_prediction_data(data, plane_w, job.ox, job.oy, job.tw, x, y)
+                let sample: i32 = data[plane_row + x]
+                let wp_pred: i64 = wp_prediction_or_zero(mut wp, has_wp, x, y, pd)
+                let sample_here: bool = step <= 1 || (x & sample_mask) == 0
+                for k in 0..n {
+                    let pred_v: i64 = preds[k].predict_one(pd, wp_pred)
+                    let uu: u32 = residual_u((sample.to_i64() - pred_v).to_i32())
+                    let token: u64 = ans_token(uu).to_u64()
+                    let cat: u64 = k * hist_len + token
+                    if cat < counts_all.len() {
+                        let old: u32 = counts_all[cat]
+                        counts_all[cat] = old + 1
+                    }
+                    if sample_here { st[k] = token.to_u8() }
+                }
+                if has_wp { wp.update_errors(sample, x, y) }
+                if sample_here {
+                    let at: u64 = layout_row + x
+                    let wp_prop: i32 = if has_wp_props && at < wp_props.len() { wp_props[at] } else { 0 }
+                    let ri: u64 = at * 2
+                    let ref0: i32 = if has_ref_props && ri + 1 < ref_props.len() { ref_props[ri] } else { 0 }
+                    let ref1: i32 = if has_ref_props && ri + 1 < ref_props.len() { ref_props[ri + 1] } else { 0 }
+                    fill_sample_bins(pd, wp_prop, ref0, ref1, allow_wp, mut sb)
+                    let h: u64 = hash_sample(sb.view_of(), st.view_of())
+                    raw_seen += 1
+                    record_sample(mut bins, mut tokens, mut weights, mut table, sb.view_of(), st.view_of(), h, dedup)
+                    dedup = dedup_after_sample(dedup, weights.len(), raw_seen)
+                }
+            }
+        }
+        base_offset += job.tw * job.th
+    }
+    let num_samples: u64 = weights.len()
+    let cache: SampleCache = SampleCache { bins, tokens, weights, num_samples, num_candidates: n }
+    let (best_pred, best_cost) = best_candidate_from_counts(candidates, counts_all.view_of(), hist_len)
+    (best_pred, best_cost, cache)
 }
 
 /// Index of `property` in CONTEXT_PROPERTIES.
@@ -2013,6 +2093,10 @@ priv struct SampleCache {
     pub weights: Vec<u32>,
     pub num_samples: u64,
     pub num_candidates: u64,
+}
+
+priv fn empty_sample_cache() -> SampleCache {
+    SampleCache { bins: Vec.new(), tokens: Vec.new(), weights: Vec.new(), num_samples: 0, num_candidates: 0 }
 }
 
 /// Weighted predictor value for a pixel, or 0 when weighted prediction is not evaluated.
@@ -2138,9 +2222,7 @@ priv fn build_sample_cache(jobs: [TileJob], planes: [ModularChannel], token_cand
                 let h: u64 = hash_sample(sb.view_of(), st.view_of())
                 raw_seen += 1
                 record_sample(mut bins, mut tokens, mut weights, mut table, sb.view_of(), st.view_of(), h, dedup)
-                if dedup && raw_seen == DEDUP_PROBE_SAMPLES && weights.len() * 100 >= raw_seen * 95 {
-                    dedup = false
-                }
+                dedup = dedup_after_sample(dedup, weights.len(), raw_seen)
             }
         }
         base_offset += job.tw * job.th
@@ -2151,12 +2233,12 @@ priv fn build_sample_cache(jobs: [TileJob], planes: [ModularChannel], token_cand
 
 /// Lowest base token cost among candidate predictors.
 @overflow(wrap)
-priv fn min_candidate_base_cost(totals: [u32], nc: u64) -> f64 {
+priv fn min_candidate_base_cost(totals: [u32], nc: u64, log2_table: [f64]) -> f64 {
     let base_cost: f64 = 0.0
     let first_base = true
     for k in 0..nc {
         let base: u64 = k * MAX_TOKEN_COUNT
-        let c: f64 = token_counts_cost(totals[base..base + MAX_TOKEN_COUNT])
+        let c: f64 = token_counts_cost_tabled(totals[base..base + MAX_TOKEN_COUNT], log2_table)
         if first_base || c < base_cost {
             first_base = false
             base_cost = c
@@ -2165,12 +2247,84 @@ priv fn min_candidate_base_cost(totals: [u32], nc: u64) -> f64 {
     base_cost
 }
 
-/// Best split for one frontier node over its matching sample subset. Accumulates one
-/// property at a time into a `num_candidates * CONTEXT_BINS * MAX_TOKEN_COUNT` scratch
-/// buffer so the working set stays cache-resident and concurrent frontier nodes do not
-/// each hold a full all-properties table.
+/// Computes the best split cost for every (property, threshold) of one candidate
+/// predictor `k`. Returns `1e300` for thresholds that do not split off enough weight.
 @overflow(wrap)
-priv fn frontier_split_samples(cache: SampleCache, subset: [u32]) -> SplitChoice {
+priv fn frontier_candidate_costs(cache: SampleCache, subset: [u32], k: u64, totals: [u32], total_weight: u64, log2_table: [f64]) -> Vec<f64> {
+    let nc: u64 = cache.num_candidates
+    let nprop = CONTEXT_PROPERTIES.len()
+    let pstride: u64 = CONTEXT_BINS * MAX_TOKEN_COUNT
+    let nthresholds = CONTEXT_THRESHOLDS.len()
+    let wts: [u32] = cache.weights.view_of()
+    let bin_values: [u8] = cache.bins.view_of()
+    let toks: [u8] = cache.tokens.view_of()
+    let bins: Vec<u32> = Vec.filled(nprop * pstride, 0)
+    for idx in subset {
+        let s: u64 = idx.to_u64()
+        let boff: u64 = s * nprop
+        let token: u64 = toks[s * nc + k].to_u64()
+        let wt: u32 = wts[s]
+        for pi in 0..nprop {
+            let b: u64 = bin_values[boff + pi].to_u64()
+            let at: u64 = pi * pstride + b * MAX_TOKEN_COUNT + token
+            let old: u32 = bins[at]
+            bins[at] = old + wt
+        }
+    }
+    let out: Vec<f64> = Vec.with_capacity(nprop * nthresholds)
+    let tbase: u64 = k * MAX_TOKEN_COUNT
+    for pi in 0..nprop {
+        let below: Vec<u32> = Vec.filled(MAX_TOKEN_COUNT, 0)
+        let right_total: u64 = 0
+        for kt in 0..nthresholds {
+            let base: u64 = pi * pstride + kt * MAX_TOKEN_COUNT
+            let added: u64 = 0
+            for t in 0..MAX_TOKEN_COUNT {
+                let v: u32 = bins[base + t]
+                if v > 0 {
+                    below[t] += v
+                    added += v.to_u64()
+                }
+            }
+            right_total += added
+            if right_total == 0 {
+                out.push(1.0e300)
+                continue
+            }
+            let left_total: u64 = total_weight - right_total
+            if right_total < MIN_SPLIT_SAMPLES || left_total < MIN_SPLIT_SAMPLES {
+                out.push(1.0e300)
+                continue
+            }
+            let log_r: f64 = log2_count(right_total, log2_table)
+            let log_l: f64 = log2_count(left_total, log2_table)
+            let rc: f64 = 0.0
+            let lc: f64 = 0.0
+            for t in 0..MAX_TOKEN_COUNT {
+                let c: u64 = below[t].to_u64()
+                let ex: f64 = if t < TOKEN_EXTRA_BITS.len() { TOKEN_EXTRA_BITS[t].to_f64() } else { ans_token_extra_bits(t.to_u32()).to_f64() }
+                if c > 0 {
+                    rc += c.to_f64() * (log_r - log2_count(c, log2_table) + ex)
+                }
+                let d: u64 = (totals[tbase + t] - below[t]).to_u64()
+                if d > 0 {
+                    lc += d.to_f64() * (log_l - log2_count(d, log2_table) + ex)
+                }
+            }
+            out.push(rc + lc)
+        }
+    }
+    out
+}
+
+/// Best split for one frontier node over its matching sample subset. Accumulates one
+/// candidate's properties at a time into a `CONTEXT_PROPERTIES * CONTEXT_BINS *
+/// MAX_TOKEN_COUNT` scratch buffer so the working set stays cache-resident. When
+/// `parallel` is set and the subset is large, candidates are evaluated across
+/// `std.tasks` workers; the per-threshold minimum reduction and the final tie-breaking
+/// order are unchanged.
+@overflow(wrap)
+priv fn frontier_split_samples(cache: SampleCache, subset: [u32], parallel: bool, log2_table: [f64]) -> SplitChoice needs { std.tasks.Tasks } {
     let nc: u64 = cache.num_candidates
     let nprop = CONTEXT_PROPERTIES.len()
     let n = subset.len()
@@ -2183,9 +2337,7 @@ priv fn frontier_split_samples(cache: SampleCache, subset: [u32]) -> SplitChoice
     if total_weight < 2 * MIN_SPLIT_SAMPLES {
         return SplitChoice { found: false, prop: 0, val: 0, gain: 0.0 }
     }
-    let pstride: u64 = CONTEXT_BINS * MAX_TOKEN_COUNT
     let nthresholds = CONTEXT_THRESHOLDS.len()
-    let bin_values: [u8] = cache.bins.view_of()
     let toks: [u8] = cache.tokens.view_of()
     // Total token counts per candidate decide the base cost.
     let totals: Vec<u32> = Vec.filled(nc * MAX_TOKEN_COUNT, 0)
@@ -2200,44 +2352,28 @@ priv fn frontier_split_samples(cache: SampleCache, subset: [u32]) -> SplitChoice
             totals[at] = old + wt
         }
     }
-    let base_cost: f64 = min_candidate_base_cost(totals.view_of(), nc)
-    // One candidate's property table at a time: num_props * CONTEXT_BINS * MAX_TOKEN_COUNT
-    // counters (a third of the all-candidate table), reducing concurrent frontier memory.
+    let base_cost: f64 = min_candidate_base_cost(totals.view_of(), nc, log2_table)
     let best_sums: Vec<f64> = Vec.filled(nprop * nthresholds, 1.0e300)
-    for k in 0..nc {
-        let bins: Vec<u32> = Vec.filled(nprop * pstride, 0)
-        for idx in subset {
-            let s: u64 = idx.to_u64()
-            let boff: u64 = s * nprop
-            let token: u64 = toks[s * nc + k].to_u64()
-            let wt: u32 = wts[s]
-            for pi in 0..nprop {
-                let b: u64 = bin_values[boff + pi].to_u64()
-                let at: u64 = pi * pstride + b * MAX_TOKEN_COUNT + token
-                let old: u32 = bins[at]
-                bins[at] = old + wt
+    if parallel && n >= 1024 && nc > 1 {
+        let ids: Vec<u64> = Vec.with_capacity(nc)
+        for k in 0..nc { ids.push(k) }
+        let tview: [u32] = totals.view_of()
+        let results: Vec<Vec<f64>> = std.tasks.par_map_dynamic<u64, Vec<f64>>(ids.view_of(), 1u64, |k: u64| -> Vec<f64> {
+            frontier_candidate_costs(cache, subset, k, tview, total_weight, log2_table)
+        })
+        for res in results {
+            for i in 0..res.len() {
+                if i < best_sums.len() && res[i] < best_sums[i] {
+                    best_sums[i] = res[i]
+                }
             }
         }
-        let tbase: u64 = k * MAX_TOKEN_COUNT
-        for pi in 0..nprop {
-            let below: Vec<u32> = Vec.filled(MAX_TOKEN_COUNT, 0)
-            for kt in 0..nthresholds {
-                let base: u64 = pi * pstride + kt * MAX_TOKEN_COUNT
-                for t in 0..MAX_TOKEN_COUNT {
-                    let v: u32 = bins[base + t]
-                    if v > 0 { below[t] += v }
-                }
-                let right_total: u64 = 0
-                for t in 0..MAX_TOKEN_COUNT { right_total += below[t].to_u64() }
-                if right_total == 0 { continue }
-                let left_total: u64 = 0
-                for t in 0..MAX_TOKEN_COUNT { left_total += (totals[tbase + t] - below[t]).to_u64() }
-                if right_total < MIN_SPLIT_SAMPLES || left_total < MIN_SPLIT_SAMPLES { continue }
-                let rc: f64 = token_counts_cost(below.view_of())
-                let lc: f64 = token_counts_diff_cost(totals[tbase..tbase + MAX_TOKEN_COUNT], below.view_of())
-                let idx2: u64 = pi * nthresholds + kt
-                if rc + lc < best_sums[idx2] {
-                    best_sums[idx2] = rc + lc
+    } else {
+        for k in 0..nc {
+            let res: Vec<f64> = frontier_candidate_costs(cache, subset, k, totals.view_of(), total_weight, log2_table)
+            for i in 0..res.len() {
+                if i < best_sums.len() && res[i] < best_sums[i] {
+                    best_sums[i] = res[i]
                 }
             }
         }
@@ -2331,7 +2467,7 @@ pub fn best_split_from_bins_multi(bins: [u32], num_candidates: u64) -> (bool, u8
             totals[k * MAX_TOKEN_COUNT + t] = v
         }
     }
-    let base_cost: f64 = min_candidate_base_cost(totals.view_of(), nc)
+    let base_cost: f64 = min_candidate_base_cost(totals.view_of(), nc, [])
     let best_gain: f64 = 0.0
     let best_prop: u8 = 0
     let best_val: i32 = 0
@@ -2385,16 +2521,49 @@ pub fn best_split_from_bins_multi(bins: [u32], num_candidates: u64) -> (bool, u8
     (found, best_prop, best_val, best_gain)
 }
 
-/// Coarse entropy cost of predictor candidate `ENCODER_PREDICTORS[k]` over `jobs`.
+/// Coarse token counts and extra-bit totals of all predictor candidates over one job.
+priv struct CoarseCounts {
+    pub counts: Vec<u32>,
+    pub extra: Vec<u64>,
+}
+
+/// One job's coarse (every COARSE_STEP pixels) token counts for every ENCODER_PREDICTORS
+/// candidate, sharing one pass over the pixels and one weighted-predictor state.
 @overflow(wrap)
-priv fn predictor_coarse_cost(jobs: [TileJob], planes: [ModularChannel], k: u64) -> f64 {
-    let pred: Predictor = predictor_from_u32(ENCODER_PREDICTORS[k]) ?? Predictor.Gradient
-    let counts: Vec<u32> = zero_token_counts()
-    let extra: u64 = 0
-    for job in jobs {
-        extra += job_residual_counts(job, planes, pred, mut counts, COARSE_STEP)
+priv fn coarse_counts_for_job(job: TileJob, planes: [ModularChannel], preds: [Predictor]) -> CoarseCounts {
+    let n: u64 = preds.len()
+    let counts: Vec<u32> = Vec.filled(n * 256, 0)
+    let extra: Vec<u64> = Vec.filled(n, 0)
+    if job.slot >= planes.len() {
+        return CoarseCounts { counts, extra }
     }
-    entropy_cost_bits(counts.view_of(), extra)
+    let plane_w: u64 = planes[job.slot].width
+    let data: [i32] = planes[job.slot].data.view_of()
+    let wp: WeightedPredictorState = WeightedPredictorState.new(WeightedHeader.default(), job.tw)
+    let y: u64 = 0
+    while y < job.th {
+        let x: u64 = 0
+        while x < job.tw {
+            let pd: PredictionData = region_prediction_data(data, plane_w, job.ox, job.oy, job.tw, x, y)
+            let sample: i32 = mod_i32_at(data, (job.oy + y) * plane_w + job.ox + x)
+            let (wp_pred, _prop) = wp.predict_and_property(x, y, pd)
+            for k in 0..n {
+                let pred_v: i64 = preds[k].predict_one(pd, wp_pred)
+                let uu: u32 = residual_u((sample.to_i64() - pred_v).to_i32())
+                let token: u64 = ans_token(uu).to_u64()
+                let at: u64 = k * 256 + token
+                if at < counts.len() {
+                    let old: u32 = counts[at]
+                    counts[at] = old + 1
+                }
+                extra[k] += ans_token_extra_bits(token.to_u32()).to_u64()
+            }
+            wp.update_errors(sample, x, y)
+            x += COARSE_STEP
+        }
+        y += COARSE_STEP
+    }
+    CoarseCounts { counts, extra }
 }
 
 /// One frontier node's split decision.
@@ -2418,7 +2587,7 @@ pub fn build_class_tree(jobs: [TileJob], planes: [ModularChannel], uu_candidates
         }
         token_candidates.push(toks)
     }
-    build_class_tree_with(jobs, planes, token_candidates.view_of(), wp_props, ref_props, max_depth, false, 0)
+    build_class_tree_with(jobs, planes, token_candidates.view_of(), wp_props, ref_props, max_depth, false, 0, empty_sample_cache(), false)
 }
 
 /// `build_class_tree`, optionally evaluating a frontier level's nodes across `std.tasks`
@@ -2426,7 +2595,7 @@ pub fn build_class_tree(jobs: [TileJob], planes: [ModularChannel], uu_candidates
 /// Each frontier node only visits the sample subset matching its path, using the cached
 /// property bins and tokens.
 @overflow(wrap)
-priv fn build_class_tree_with(jobs: [TileJob], planes: [ModularChannel], token_candidates: [Vec<u8>], wp_props: [i32], ref_props: [i32], max_depth: u64, parallel: bool, sample_step: u64) -> ClassTree needs { std.tasks.Tasks } {
+priv fn build_class_tree_with(jobs: [TileJob], planes: [ModularChannel], token_candidates: [Vec<u8>], wp_props: [i32], ref_props: [i32], max_depth: u64, parallel: bool, sample_step: u64, prebuilt_cache: SampleCache, has_prebuilt_cache: bool) -> ClassTree needs { std.tasks.Tasks } {
     let total_samples: u64 = class_sample_count(jobs)
     let step: u64 = if sample_step > 0 { sample_step } else if total_samples >= 4000000 { 4 } else if total_samples >= 1000000 { 2 } else { 1 }
     // The weighted predictor property makes the decoder run its weighted predictor for
@@ -2439,7 +2608,8 @@ priv fn build_class_tree_with(jobs: [TileJob], planes: [ModularChannel], token_c
         ids.push(0)
         return ClassTree { nodes, leaf_ids: ids }
     }
-    let cache: SampleCache = build_sample_cache(jobs, planes, token_candidates, wp_props, ref_props, step, allow_wp)
+    let cache: SampleCache = if has_prebuilt_cache { prebuilt_cache } else { build_sample_cache(jobs, planes, token_candidates, wp_props, ref_props, step, allow_wp) }
+    let log2_table: Vec<f64> = build_log2_table()
     let frontier_idx: Vec<u64> = Vec.new()
     frontier_idx.push(0)
     let frontier_subsets: Vec<Vec<u32>> = Vec.new()
@@ -2462,7 +2632,7 @@ priv fn build_class_tree_with(jobs: [TileJob], planes: [ModularChannel], token_c
                     let gi: u64 = start + fi
                     if gi < frontier_subsets.len() {
                         let subset: [u32] = frontier_subsets[gi].view_of()
-                        frontier_split_samples(cache, subset)
+                        frontier_split_samples(cache, subset, parallel, log2_table.view_of())
                     } else {
                         SplitChoice { found: false, prop: 0, val: 0, gain: 0.0 }
                     }
@@ -2474,7 +2644,7 @@ priv fn build_class_tree_with(jobs: [TileJob], planes: [ModularChannel], token_c
             for fi in 0..frontier_idx.len() {
                 if fi < frontier_subsets.len() {
                     let subset: [u32] = frontier_subsets[fi].view_of()
-                    choices.push(frontier_split_samples(cache, subset))
+                    choices.push(frontier_split_samples(cache, subset, parallel, log2_table.view_of()))
                 } else {
                     choices.push(SplitChoice { found: false, prop: 0, val: 0, gain: 0.0 })
                 }
@@ -2610,12 +2780,9 @@ priv fn fill_transformed_row(mut dst: Vec<i32>, samples: [u32], width: u64, chan
 /// materializing full planes. Only two transformed rows are live at once.
 @overflow(wrap)
 priv fn estimated_planes_cost_streaming(samples: [u32], width: u64, height: u64, channels: u64, use_rct: bool, rct_type: u32) -> Vec<f64> {
-    let n = LAYOUT_PREDICTORS.len()
+    // Fixed to LAYOUT_PREDICTORS = [1 (West), 4 (Select), 5 (Gradient)].
+    let n: u64 = 3
     let hist_len: u64 = 256
-    let preds: Vec<Predictor> = Vec.with_capacity(n)
-    for candidate in LAYOUT_PREDICTORS {
-        preds.push(predictor_from_u32(candidate) ?? Predictor.Gradient)
-    }
     let counts_all: Vec<u32> = Vec.filled(channels * n * hist_len, 0)
     let cur: Vec<i32> = Vec.filled(channels * width, 0)
     let prev: Vec<i32> = Vec.filled(channels * width, 0)
@@ -2630,27 +2797,39 @@ priv fn estimated_planes_cost_streaming(samples: [u32], width: u64, height: u64,
         let x: u64 = 0
         while x < width {
             for pi in 0..channels {
-                let rbase: u64 = pi * width
+                let idx: u64 = pi * width + x
                 let left: i32 = if x > 0 {
-                    cur[rbase + x - 1]
+                    cur[idx - 1]
                 } else if y > 0 {
-                    prev[rbase]
+                    prev[idx]
                 } else {
                     0
                 }
-                let top: i32 = if y > 0 { prev[rbase + x] } else { left }
-                let topleft: i32 = if x > 0 && y > 0 { prev[rbase + x - 1] } else { left }
-                let pd: PredictionData = PredictionData { left, top, toptop: top, topleft, topright: top, leftleft: left, toprightright: top }
-                let sample: i32 = cur[rbase + x]
-                for k in 0..n {
-                    let pred_v: i64 = preds[k].predict_one(pd, 0)
-                    let uu: u32 = residual_u((sample.to_i64() - pred_v).to_i32())
-                    let token: u64 = ans_token(uu).to_u64()
-                    let at: u64 = (pi * n + k) * hist_len + token
-                    if at < counts_all.len() {
-                        let old: u32 = counts_all[at]
-                        counts_all[at] = old + 1
-                    }
+                let top: i32 = if y > 0 { prev[idx] } else { left }
+                let topleft: i32 = if x > 0 && y > 0 { prev[idx - 1] } else { left }
+                let sample: i32 = cur[idx]
+                let l64: i64 = left.to_i64()
+                let t64: i64 = top.to_i64()
+                let tl64: i64 = topleft.to_i64()
+                let s64: i64 = sample.to_i64()
+                let base: u64 = (pi * n) * hist_len
+                let tok0: u64 = ans_token(residual_u((s64 - l64).to_i32())).to_u64()
+                let at0: u64 = base + tok0
+                if at0 < counts_all.len() {
+                    let old: u32 = counts_all[at0]
+                    counts_all[at0] = old + 1
+                }
+                let tok1: u64 = ans_token(residual_u((s64 - predict_select(l64, t64, tl64)).to_i32())).to_u64()
+                let at1: u64 = base + hist_len + tok1
+                if at1 < counts_all.len() {
+                    let old: u32 = counts_all[at1]
+                    counts_all[at1] = old + 1
+                }
+                let tok2: u64 = ans_token(residual_u((s64 - clamped_gradient(l64, t64, tl64)).to_i32())).to_u64()
+                let at2: u64 = base + 2 * hist_len + tok2
+                if at2 < counts_all.len() {
+                    let old: u32 = counts_all[at2]
+                    counts_all[at2] = old + 1
                 }
             }
             x += ESTIMATE_STEP
@@ -2844,19 +3023,45 @@ priv fn class_sample_count(jobs: [TileJob]) -> u64 {
 /// Picks a class's predictor: ranks all ENCODER_PREDICTORS on a 1/16 sample, then
 /// evaluates the best three on every pixel. Also returns the three candidates.
 @overflow(wrap)
-priv fn best_predictor_for_class(jobs: [TileJob], planes: [ModularChannel], parallel: bool) -> (u32, f64, Vec<u32>, Vec<Vec<u8>>) needs { std.tasks.Tasks } {
-    let coarse: Vec<f64> = if parallel && ENCODER_PREDICTORS.len() > 1 {
-        let ids: Vec<u64> = Vec.with_capacity(ENCODER_PREDICTORS.len())
-        for k in 0..ENCODER_PREDICTORS.len() { ids.push(k) }
-        std.tasks.par_map_dynamic<u64, f64>(ids.view_of(), 1u64, |k: u64| -> f64 {
-            predictor_coarse_cost(jobs, planes, k)
+priv fn best_predictor_for_class(jobs: [TileJob], planes: [ModularChannel], parallel: bool, sample_step: u64, wp_props: [i32], ref_props: [i32]) -> (u32, f64, Vec<u32>, SampleCache) needs { std.tasks.Tasks } {
+    let npred: u64 = ENCODER_PREDICTORS.len()
+    let preds: Vec<Predictor> = Vec.with_capacity(npred)
+    for candidate in ENCODER_PREDICTORS {
+        preds.push(predictor_from_u32(candidate) ?? Predictor.Gradient)
+    }
+    let coarse_results: Vec<CoarseCounts> = if parallel && jobs.len() > 1 {
+        let ids: Vec<u64> = Vec.with_capacity(jobs.len())
+        for k in 0..jobs.len() { ids.push(k) }
+        let pview: [Predictor] = preds.view_of()
+        std.tasks.par_map_dynamic<u64, CoarseCounts>(ids.view_of(), 1u64, |ji: u64| -> CoarseCounts {
+            if ji < jobs.len() {
+                coarse_counts_for_job(jobs[ji], planes, pview)
+            } else {
+                CoarseCounts { counts: Vec.filled(npred * 256, 0), extra: Vec.filled(npred, 0) }
+            }
         })
     } else {
-        let tmp: Vec<f64> = Vec.with_capacity(ENCODER_PREDICTORS.len())
-        for k in 0..ENCODER_PREDICTORS.len() {
-            tmp.push(predictor_coarse_cost(jobs, planes, k))
+        let tmp: Vec<CoarseCounts> = Vec.with_capacity(jobs.len())
+        for job in jobs {
+            tmp.push(coarse_counts_for_job(job, planes, preds.view_of()))
         }
         tmp
+    }
+    let coarse: Vec<f64> = Vec.with_capacity(npred)
+    for k in 0..npred {
+        let counts: Vec<u32> = Vec.filled(256, 0)
+        let extra: u64 = 0
+        for res in coarse_results {
+            for t in 0..256 {
+                let at: u64 = k * 256 + t
+                if at < res.counts.len() {
+                    let v: u32 = res.counts[at]
+                    if v > 0 { counts[t] += v }
+                }
+            }
+            if k < res.extra.len() { extra += res.extra[k] }
+        }
+        coarse.push(entropy_cost_bits(counts.view_of(), extra))
     }
     let shortlist: Vec<u32> = Vec.with_capacity(3)
     let used: Vec<bool> = Vec.filled(ENCODER_PREDICTORS.len(), false)
@@ -2876,8 +3081,11 @@ priv fn best_predictor_for_class(jobs: [TileJob], planes: [ModularChannel], para
         if best_k < used.len() { used[best_k] = true }
         if best_k < ENCODER_PREDICTORS.len() { shortlist.push(ENCODER_PREDICTORS[best_k]) }
     }
-    let (pred, cost, tokens) = best_predictor_for_jobs_with_tokens(jobs, planes, shortlist.view_of(), 1, true)
-    (pred, cost, shortlist, tokens)
+    let total_samples: u64 = class_sample_count(jobs)
+    let step: u64 = if sample_step > 0 { sample_step } else if total_samples >= 4000000 { 4 } else if total_samples >= 1000000 { 2 } else { 1 }
+    let allow_wp: bool = total_samples < 1000000
+    let (pred, cost, cache) = exact_predictor_with_cache(jobs, planes, shortlist.view_of(), wp_props, ref_props, step, allow_wp)
+    (pred, cost, shortlist, cache)
 }
 
 /// Predictor and residuals of one channel class.
@@ -2885,45 +3093,22 @@ priv struct ClassResiduals {
     pub predictor: u32,
     pub candidates: Vec<u32>,
     pub candidate_uu: Vec<Vec<u8>>,
+    pub sample_cache: SampleCache,
     pub wp_props: Vec<i32>,
     pub ref_props: Vec<i32>,
 }
 
 /// Chooses one class's predictor and computes its residual stream.
 @overflow(wrap)
-priv fn class_residuals(ci: u64, classes: [ClassPlan], planes: [ModularChannel], parallel: bool, forced_predictor: i64, nb_prev_channels: i64) -> ClassResiduals needs { std.tasks.Tasks } {
+priv fn class_residuals(ci: u64, classes: [ClassPlan], planes: [ModularChannel], parallel: bool, forced_predictor: i64, nb_prev_channels: i64, sample_step: u64) -> ClassResiduals needs { std.tasks.Tasks } {
     if ci >= classes.len() {
-        return ClassResiduals { predictor: 5, candidates: Vec.new(), candidate_uu: Vec.new(), wp_props: Vec.new(), ref_props: Vec.new() }
+        return ClassResiduals { predictor: 5, candidates: Vec.new(), candidate_uu: Vec.new(), sample_cache: empty_sample_cache(), wp_props: Vec.new(), ref_props: Vec.new() }
     }
     let jobs: Vec<TileJob> = classes[ci].jobs.clone()
     if jobs.len() == 0 {
-        return ClassResiduals { predictor: 5, candidates: Vec.new(), candidate_uu: Vec.new(), wp_props: Vec.new(), ref_props: Vec.new() }
+        return ClassResiduals { predictor: 5, candidates: Vec.new(), candidate_uu: Vec.new(), sample_cache: empty_sample_cache(), wp_props: Vec.new(), ref_props: Vec.new() }
     }
-    let pred: u32 = 5
-    let shortlist: Vec<u32> = Vec.with_capacity(3)
-    let candidate_uu: Vec<Vec<u8>> = Vec.new()
     let total: u64 = class_sample_count(jobs.view_of())
-    if forced_predictor >= 0 && forced_predictor <= 13 {
-        pred = forced_predictor.to_u32()
-        shortlist.push(pred)
-        let pred_v: Predictor = predictor_from_u32(pred) ?? Predictor.Gradient
-        let toks: Vec<u8> = Vec.with_capacity(total)
-        for job in jobs {
-            job_residual_tokens(job, planes, pred_v, mut toks)
-        }
-        candidate_uu.push(toks)
-    } else if forced_predictor == 14 {
-        shortlist.push(5)
-        shortlist.push(6)
-        let (best, _c, toks) = best_predictor_for_jobs_with_tokens(jobs.view_of(), planes, shortlist.view_of(), 1, true)
-        pred = best
-        candidate_uu = toks
-    } else {
-        let (best, _cost, list, toks) = best_predictor_for_class(jobs.view_of(), planes, parallel)
-        pred = best
-        for p in list { shortlist.push(p) }
-        candidate_uu = toks
-    }
     let wp_props: Vec<i32> = if total < 1000000 { Vec.with_capacity(total) } else { Vec.new() }
     if total < 1000000 {
         for job in jobs {
@@ -2946,76 +3131,197 @@ priv fn class_residuals(ci: u64, classes: [ClassPlan], planes: [ModularChannel],
             job_ref_props(jobs[ji], planes, prev0, prev1, mut ref_props)
         }
     }
-    ClassResiduals { predictor: pred, candidates: shortlist, candidate_uu, wp_props, ref_props }
+    let pred: u32 = 5
+    let shortlist: Vec<u32> = Vec.with_capacity(3)
+    let candidate_uu: Vec<Vec<u8>> = Vec.new()
+    let cache: SampleCache = empty_sample_cache()
+    if forced_predictor >= 0 && forced_predictor <= 13 {
+        pred = forced_predictor.to_u32()
+        shortlist.push(pred)
+        let pred_v: Predictor = predictor_from_u32(pred) ?? Predictor.Gradient
+        let toks: Vec<u8> = Vec.with_capacity(total)
+        for job in jobs {
+            job_residual_tokens(job, planes, pred_v, mut toks)
+        }
+        candidate_uu.push(toks)
+    } else if forced_predictor == 14 {
+        shortlist.push(5)
+        shortlist.push(6)
+        let (best, _c, toks) = best_predictor_for_jobs_with_tokens(jobs.view_of(), planes, shortlist.view_of(), 1, true)
+        pred = best
+        candidate_uu = toks
+    } else {
+        let (best, _cost, list, built_cache) = best_predictor_for_class(jobs.view_of(), planes, parallel, sample_step, wp_props.view_of(), ref_props.view_of())
+        pred = best
+        for p in list { shortlist.push(p) }
+        cache = built_cache
+    }
+    ClassResiduals { predictor: pred, candidates: shortlist, candidate_uu, sample_cache: cache, wp_props, ref_props }
 }
-
 /// Returns (residual, global leaf id) for one pixel of a class.
 @overflow(wrap)
 priv fn pixel_class_token(classes: [ClassPlan], cid: u64, row_off: u64, x: u64) -> (u32, u64) {
     if cid >= classes.len() { return (0, 0) }
     let at: u64 = row_off + x
-    (mod_u32_at(classes[cid].uu.view_of(), at), mod_u32_at(classes[cid].leaf_stream.view_of(), at).to_u64())
+    (mod_u32_at(classes[cid].uu.view_of(), at), mod_u16_at(classes[cid].leaf_stream.view_of(), at).to_u64())
+}
+
+/// Processes one job of a class for `choose_leaf_predictors`, appending its per-pixel
+/// leaves to `leaves` and its per-(leaf, candidate, token) counts to `counts`.
+/// All 14 predictor predictions are computed in one straight-line block per pixel (the
+/// default candidate list is all of them) and indexed by `candidate_ids`.
+@overflow(wrap)
+priv fn choose_leaf_job(job: TileJob, planes: [ModularChannel], tree: ClassTree, candidate_ids: [u32], nc: u64, token_table: [u8], wp_props: [i32], ref_props: [i32], has_wp_props: bool, has_ref_props: bool, has_wp: bool, base_offset: u64, mut leaves: Vec<u16>, mut counts: Vec<u32>) {
+    if job.slot >= planes.len() { return }
+    let plane_w: u64 = planes[job.slot].width
+    let data: [i32] = planes[job.slot].data.view_of()
+    let wp: WeightedPredictorState = WeightedPredictorState.new(WeightedHeader.default(), job.tw)
+    let hist_len: u64 = 256
+    for y in 0..job.th {
+        let row_off: u64 = base_offset + y * job.tw
+        let plane_row: u64 = (job.oy + y) * plane_w + job.ox
+        for x in 0..job.tw {
+            let pd: PredictionData = region_prediction_data(data, plane_w, job.ox, job.oy, job.tw, x, y)
+            let at: u64 = row_off + x
+            let wp_prop: i32 = if has_wp_props && at < wp_props.len() { wp_props[at] } else { 0 }
+            let ref0: i32 = if has_ref_props && at * 2 + 1 < ref_props.len() { ref_props[at * 2] } else { 0 }
+            let ref1: i32 = if has_ref_props && at * 2 + 1 < ref_props.len() { ref_props[at * 2 + 1] } else { 0 }
+            let local: u64 = walk_class_tree(tree, pd, wp_prop, ref0, ref1)
+            leaves.push(local.to_u16())
+            let sample: i32 = data[plane_row + x]
+            let wp_pred: i64 = wp_prediction_or_zero(mut wp, has_wp, x, y, pd)
+            let l64: i64 = pd.left.to_i64()
+            let t64: i64 = pd.top.to_i64()
+            let tl64: i64 = pd.topleft.to_i64()
+            let pvals: [i64; 14] = [
+                0i64,
+                l64,
+                t64,
+                (l64 + t64) / 2,
+                predict_select(l64, t64, tl64),
+                clamped_gradient(l64, t64, tl64),
+                wp_pred,
+                pd.topright.to_i64(),
+                tl64,
+                pd.leftleft.to_i64(),
+                (l64 + tl64) / 2,
+                (t64 + tl64) / 2,
+                (t64 + pd.topright.to_i64()) / 2,
+                (6 * t64 - 2 * pd.toptop.to_i64() + 7 * l64 + pd.leftleft.to_i64() + pd.toprightright.to_i64() + 3 * pd.topright.to_i64() + 8) / 16,
+            ]
+            let s64: i64 = sample.to_i64()
+            let hbase: u64 = local * nc * hist_len
+            for k in 0..nc {
+                let pid: u32 = candidate_ids[k]
+                let pred_v: i64 = if pid < 14u32 { pvals[pid.to_u64()] } else { 0 }
+                let uu: u32 = residual_u((s64 - pred_v).to_i32())
+                let token: u64 = if uu.to_u64() < token_table.len() {
+                    token_table[uu.to_u64()].to_u64()
+                } else {
+                    ans_token(uu).to_u64()
+                }
+                let cat: u64 = hbase + k * hist_len + token
+                let old: u32 = counts[cat]
+                counts[cat] = old + 1
+            }
+            if has_wp { wp.update_errors(sample, x, y) }
+        }
+    }
 }
 
 /// Chooses the best predictor for every leaf of a class tree from `candidates` by
 /// accumulating HybridUint token counts per (leaf, candidate) over every pixel. Also fills
-/// `leaf_stream` with each pixel's local leaf index.
+/// `leaf_stream` with each pixel's local leaf index. Returns (leaf_predictors, leaf_stream).
+/// When `parallel` is set, job ranges are processed across `std.tasks` workers with
+/// per-worker integer counts reduced by exact integer addition and leaves written in
+/// job order, so the result is identical to the serial pass.
 @overflow(wrap)
-priv fn choose_leaf_predictors(jobs: [TileJob], planes: [ModularChannel], tree: ClassTree, candidates_in: [u32], wp_props: [i32], ref_props: [i32], allow_wp: bool, mut leaf_stream: Vec<u32>) -> Vec<u32> {
+priv fn choose_leaf_predictors(jobs: [TileJob], planes: [ModularChannel], tree: ClassTree, candidates_in: [u32], wp_props: [i32], ref_props: [i32], allow_wp: bool, parallel: bool) -> (Vec<u32>, Vec<u16>) needs { std.tasks.Tasks } {
     let candidates: Vec<u32> = Vec.with_capacity(candidates_in.len())
     for p in candidates_in {
         if allow_wp || p != 6u32 { candidates.push(p) }
     }
     let nleaves = tree.leaf_ids.len()
     let nc = candidates.len()
+    let valid_total: u64 = 0
+    for job in jobs {
+        if job.slot < planes.len() { valid_total += job.tw * job.th }
+    }
     if nleaves == 0 || nc == 0 {
-        let total: u64 = class_sample_count(jobs)
-        for _ in 0..total { leaf_stream.push(0) }
-        return Vec.filled(nleaves, 5)
+        return (Vec.filled(nleaves, 5), Vec.filled(valid_total, 0u16))
     }
     let hist_len: u64 = 256
     let nhist: u64 = nleaves * nc
     let counts: Vec<u32> = Vec.filled(nhist * hist_len, 0)
-    let preds: Vec<Predictor> = Vec.with_capacity(nc)
     let has_wp = false
     for candidate in candidates {
-        let pr: Predictor = predictor_from_u32(candidate) ?? Predictor.Gradient
-        if pr is .Weighted { has_wp = true }
-        preds.push(pr)
+        if candidate == 6u32 { has_wp = true }
     }
+    let token_table: Vec<u8> = Vec.with_capacity(8192)
+    for i in 0..8192u32 { token_table.push(ans_token(i).to_u8()) }
     let has_wp_props: bool = wp_props.len() > 0
     let has_ref_props: bool = ref_props.len() > 0
-    let base_offset: u64 = 0
-    for job in jobs {
-        if job.slot >= planes.len() { continue }
-        let plane_w: u64 = planes[job.slot].width
-        let data: [i32] = planes[job.slot].data.view_of()
-        let wp: WeightedPredictorState = WeightedPredictorState.new(WeightedHeader.default(), job.tw)
-        for y in 0..job.th {
-            let row_off: u64 = base_offset + y * job.tw
-            for x in 0..job.tw {
-                let pd: PredictionData = region_prediction_data(data, plane_w, job.ox, job.oy, job.tw, x, y)
-                let at: u64 = row_off + x
-                let wp_prop: i32 = if has_wp_props { wp_props[at] } else { 0 }
-                let ref0: i32 = if has_ref_props { ref_props[at * 2] } else { 0 }
-                let ref1: i32 = if has_ref_props { ref_props[at * 2 + 1] } else { 0 }
-                let local: u64 = walk_class_tree(tree, pd, wp_prop, ref0, ref1)
-                leaf_stream.push(local.to_u32())
-                let sample: i32 = data[(job.oy + y) * plane_w + job.ox + x]
-                let wp_pred: i64 = wp_prediction_or_zero(mut wp, has_wp, x, y, pd)
-                let hbase: u64 = local * nc * hist_len
-                for k in 0..preds.len() {
-                    let pred_v: i64 = preds[k].predict_one(pd, wp_pred)
-                    let uu: u32 = residual_u((sample.to_i64() - pred_v).to_i32())
-                    let token: u64 = ans_token(uu).to_u64()
-                    let at: u64 = hbase + k * hist_len + token
-                    let old: u32 = counts[at]
-                    counts[at] = old + 1
-                }
-                if has_wp { wp.update_errors(sample, x, y) }
+    let workers: u64 = if parallel { std.tasks.Tasks.width() } else { 1 }
+    let counts_bytes: u64 = nhist * hist_len * 4
+    let mem_budget: u64 = 4194304
+    let by_mem: u64 = if counts_bytes == 0 { workers } else { mem_budget / counts_bytes }
+    let max_tasks: u64 = if by_mem < 1 { 1 } else { by_mem }
+    let tasks: u64 = if max_tasks < workers { max_tasks } else { workers }
+    let job_tasks: u64 = if tasks < jobs.len() { tasks } else { jobs.len() }
+    let ntasks: u64 = if parallel && jobs.len() > 1 && valid_total >= 65536 { job_tasks } else { 1 }
+    let leaf_stream: Vec<u16> = if ntasks >= 2 {
+        let shared_leaves: std.sync.Shared<std.sync.Mutex<Vec<u16>>> = std.sync.Shared.new_mutex(Vec.filled(valid_total, 0u16))
+        let ids: Vec<u64> = Vec.with_capacity(ntasks)
+        for i in 0..ntasks { ids.push(i) }
+        let njobs: u64 = jobs.len()
+        let results: Vec<Vec<u32>> = std.tasks.par_map_dynamic<u64, Vec<u32>>(ids.view_of(), 1u64, |ti: u64| -> Vec<u32> {
+            let start: u64 = ti * njobs / ntasks
+            let end: u64 = (ti + 1) * njobs / ntasks
+            let base_offset: u64 = 0
+            for ji in 0..start {
+                if jobs[ji].slot < planes.len() { base_offset += jobs[ji].tw * jobs[ji].th }
+            }
+            let local_counts: Vec<u32> = Vec.filled(nhist * hist_len, 0)
+            for ji in start..end {
+                let job: TileJob = jobs[ji]
+                if job.slot >= planes.len() { continue }
+                let job_total: u64 = job.tw * job.th
+                let job_leaves: Vec<u16> = Vec.with_capacity(job_total)
+                choose_leaf_job(job, planes, tree, candidates.view_of(), nc, token_table.view_of(), wp_props, ref_props, has_wp_props, has_ref_props, has_wp, base_offset, mut job_leaves, mut local_counts)
+                let off: u64 = base_offset
+                std.sync.Shared.with_mutex(shared_leaves, |mut dst: Vec<u16>| {
+                    for j in 0..job_leaves.len() {
+                        let at: u64 = off + j
+                        if at < dst.len() { dst[at] = job_leaves[j] }
+                    }
+                })
+                base_offset += job_total
+            }
+            local_counts
+        })
+        for res in results {
+            let limit: u64 = if res.len() < counts.len() { res.len() } else { counts.len() }
+            for i in 0..limit {
+                let old: u32 = counts[i]
+                counts[i] = old + res[i]
             }
         }
-        base_offset += job.tw * job.th
+        match std.sync.Shared.try_unwrap_mutex(move shared_leaves) {
+            .Ok(v) => v,
+            .Err(s) => {
+                std.sync.Shared.release_mutex(move s)
+                Vec.filled(valid_total, 0u16)
+            },
+        }
+    } else {
+        let leaves: Vec<u16> = Vec.with_capacity(valid_total)
+        let base_offset: u64 = 0
+        for job in jobs {
+            if job.slot >= planes.len() { continue }
+            choose_leaf_job(job, planes, tree, candidates.view_of(), nc, token_table.view_of(), wp_props, ref_props, has_wp_props, has_ref_props, has_wp, base_offset, mut leaves, mut counts)
+            base_offset += job.tw * job.th
+        }
+        leaves
     }
     let flat_counts: [u32] = counts.view_of()
     let extras: Vec<u64> = extra_bits_from_counts(flat_counts, hist_len, nhist)
@@ -3041,12 +3347,12 @@ priv fn choose_leaf_predictors(jobs: [TileJob], planes: [ModularChannel], tree: 
         }
         out.push(candidates[best_k])
     }
-    out
+    (out, leaf_stream)
 }
 
 /// Recomputes a class's residual stream using the predictor selected for each leaf.
 @overflow(wrap)
-priv fn recompute_uu_with_leaves(jobs: [TileJob], planes: [ModularChannel], leaf_predictors: [u32], leaf_stream: [u32]) -> Vec<u32> {
+priv fn recompute_uu_with_leaves(jobs: [TileJob], planes: [ModularChannel], leaf_predictors: [u32], leaf_stream: [u16]) -> Vec<u32> {
     let total: u64 = class_sample_count(jobs)
     let uu: Vec<u32> = Vec.with_capacity(total)
     let has_wp = false
@@ -3067,7 +3373,7 @@ priv fn recompute_uu_with_leaves(jobs: [TileJob], planes: [ModularChannel], leaf
             let row_off: u64 = base_offset + y * job.tw
             for x in 0..job.tw {
                 let pd: PredictionData = region_prediction_data(data, plane_w, job.ox, job.oy, job.tw, x, y)
-                let local: u64 = mod_u32_at(leaf_stream, row_off + x).to_u64()
+                let local: u64 = mod_u16_at(leaf_stream, row_off + x).to_u64()
                 let pred_v: Predictor = leaf_preds[local]
                 let wp_pred: i64 = wp_prediction_or_zero(mut wp, has_wp, x, y, pd)
                 let sample: i32 = data[(job.oy + y) * plane_w + job.ox + x]
@@ -3083,18 +3389,17 @@ priv fn recompute_uu_with_leaves(jobs: [TileJob], planes: [ModularChannel], leaf
 /// Predictor per leaf, leaf of every pixel and final residual stream of one class.
 priv struct LeafWork {
     pub leaf_predictors: Vec<u32>,
-    pub leaf_stream: Vec<u32>,
+    pub leaf_stream: Vec<u16>,
     pub uu: Vec<u32>,
 }
 
 /// Chooses one predictor per context leaf of class `ci` and recomputes its residuals.
 @overflow(wrap)
-priv fn class_leaf_residuals(ci: u64, classes: [ClassPlan], planes: [ModularChannel], forced_predictor: i64) -> LeafWork {
+priv fn class_leaf_residuals(ci: u64, classes: [ClassPlan], planes: [ModularChannel], forced_predictor: i64, parallel: bool) -> LeafWork needs { std.tasks.Tasks } {
     if ci >= classes.len() {
         return LeafWork { leaf_predictors: Vec.new(), leaf_stream: Vec.new(), uu: Vec.new() }
     }
     let samples: u64 = class_sample_count(classes[ci].jobs.view_of())
-    let leaf_stream: Vec<u32> = Vec.with_capacity(samples)
     let candidates: Vec<u32> = if forced_predictor >= 0 && forced_predictor <= 13 {
         let only: Vec<u32> = Vec.with_capacity(1)
         only.push(forced_predictor.to_u32())
@@ -3110,7 +3415,7 @@ priv fn class_leaf_residuals(ci: u64, classes: [ClassPlan], planes: [ModularChan
         all
     }
     let allow_wp: bool = samples < 1000000 || forced_predictor == 6
-    let leaf_predictors: Vec<u32> = choose_leaf_predictors(classes[ci].jobs.view_of(), planes, classes[ci].tree, candidates.view_of(), classes[ci].wp_props.view_of(), classes[ci].ref_props.view_of(), allow_wp, mut leaf_stream)
+    let (leaf_predictors, leaf_stream) = choose_leaf_predictors(classes[ci].jobs.view_of(), planes, classes[ci].tree, candidates.view_of(), classes[ci].wp_props.view_of(), classes[ci].ref_props.view_of(), allow_wp, parallel)
     let uu: Vec<u32> = recompute_uu_with_leaves(classes[ci].jobs.view_of(), planes, leaf_predictors.view_of(), leaf_stream.view_of())
     LeafWork { leaf_predictors, leaf_stream, uu }
 }
@@ -3123,6 +3428,15 @@ priv fn build_classes(sections: [SectionPlan], planes: [ModularChannel], counts:
     let forced_predictor: i64 = tuning.predictor
     let nb_prev_channels: i64 = tuning.nb_prev_channels
     let iterations: f64 = tuning.iterations
+    let sample_step: u64 = if iterations >= 50.0 {
+        1
+    } else if iterations >= 10.0 {
+        2
+    } else if iterations > 0.0 {
+        4
+    } else {
+        0
+    }
     let classes: Vec<ClassPlan> = Vec.with_capacity(num_classes)
     for ci in 0..num_classes {
         let jobs: Vec<TileJob> = Vec.new()
@@ -3133,7 +3447,7 @@ priv fn build_classes(sections: [SectionPlan], planes: [ModularChannel], counts:
             }
         }
         let empty_tree: ClassTree = ClassTree { nodes: Vec.new(), leaf_ids: Vec.new() }
-        classes.push(ClassPlan { kind: class_kind(counts, ci), pos: class_pos(counts, ci), jobs, predictor: 5, candidates: Vec.new(), candidate_uu: Vec.new(), leaf_predictors: Vec.new(), uu: Vec.new(), leaf_stream: Vec.new(), wp_props: Vec.new(), ref_props: Vec.new(), tree: empty_tree })
+        classes.push(ClassPlan { kind: class_kind(counts, ci), pos: class_pos(counts, ci), jobs, predictor: 5, candidates: Vec.new(), candidate_uu: Vec.new(), sample_cache: empty_sample_cache(), leaf_predictors: Vec.new(), uu: Vec.new(), leaf_stream: Vec.new(), wp_props: Vec.new(), ref_props: Vec.new(), tree: empty_tree })
     }
     // Choose a predictor per class and compute the class residuals once.
     let nclasses = classes.len()
@@ -3142,9 +3456,9 @@ priv fn build_classes(sections: [SectionPlan], planes: [ModularChannel], counts:
         for ci in 0..nclasses { ids.push(ci) }
         let results: Vec<ClassResiduals> = std.tasks.par_map_dynamic<u64, ClassResiduals>(ids.view_of(), 1u64, |ci: u64| -> ClassResiduals {
             if ci < classes.len() {
-                class_residuals(ci, classes.view_of(), planes, parallel, forced_predictor, nb_prev_channels)
+                class_residuals(ci, classes.view_of(), planes, parallel, forced_predictor, nb_prev_channels, sample_step)
             } else {
-                ClassResiduals { predictor: 5, candidates: Vec.new(), candidate_uu: Vec.new(), wp_props: Vec.new(), ref_props: Vec.new() }
+                ClassResiduals { predictor: 5, candidates: Vec.new(), candidate_uu: Vec.new(), sample_cache: empty_sample_cache(), wp_props: Vec.new(), ref_props: Vec.new() }
             }
         })
         for ci in 0..nclasses {
@@ -3152,16 +3466,18 @@ priv fn build_classes(sections: [SectionPlan], planes: [ModularChannel], counts:
                 classes[ci].predictor = results[ci].predictor
                 classes[ci].candidates = std.mem.replace(mut results[ci].candidates, Vec.new())
                 classes[ci].candidate_uu = std.mem.replace(mut results[ci].candidate_uu, Vec.new())
+                classes[ci].sample_cache = std.mem.replace(mut results[ci].sample_cache, empty_sample_cache())
                 classes[ci].wp_props = std.mem.replace(mut results[ci].wp_props, Vec.new())
                 classes[ci].ref_props = std.mem.replace(mut results[ci].ref_props, Vec.new())
             }
         }
     } else {
         for ci in 0..nclasses {
-            let r: ClassResiduals = class_residuals(ci, classes.view_of(), planes, parallel, forced_predictor, nb_prev_channels)
+            let r: ClassResiduals = class_residuals(ci, classes.view_of(), planes, parallel, forced_predictor, nb_prev_channels, sample_step)
             classes[ci].predictor = r.predictor
             classes[ci].candidates = r.candidates
             classes[ci].candidate_uu = r.candidate_uu
+            classes[ci].sample_cache = std.mem.replace(mut r.sample_cache, empty_sample_cache())
             classes[ci].wp_props = r.wp_props
             classes[ci].ref_props = r.ref_props
         }
@@ -3199,21 +3515,12 @@ priv fn build_classes(sections: [SectionPlan], planes: [ModularChannel], counts:
         depths.push(effective_depth)
         remaining -= extra
     }
-    let sample_step: u64 = if iterations >= 50.0 {
-        1
-    } else if iterations >= 10.0 {
-        2
-    } else if iterations > 0.0 {
-        4
-    } else {
-        0
-    }
     if parallel && nclasses > 1 {
         let ids: Vec<u64> = Vec.with_capacity(nclasses)
         for ci in 0..nclasses { ids.push(ci) }
         let trees: Vec<ClassTree> = std.tasks.par_map_dynamic<u64, ClassTree>(ids.view_of(), 1u64, |ci: u64| -> ClassTree {
             if ci < classes.len() && ci < depths.len() {
-                build_class_tree_with(classes[ci].jobs.view_of(), planes, classes[ci].candidate_uu.view_of(), classes[ci].wp_props.view_of(), classes[ci].ref_props.view_of(), depths[ci], parallel, sample_step)
+                build_class_tree_with(classes[ci].jobs.view_of(), planes, classes[ci].candidate_uu.view_of(), classes[ci].wp_props.view_of(), classes[ci].ref_props.view_of(), depths[ci], parallel, sample_step, classes[ci].sample_cache, classes[ci].sample_cache.num_samples > 0)
             } else {
                 ClassTree { nodes: Vec.new(), leaf_ids: Vec.new() }
             }
@@ -3228,19 +3535,20 @@ priv fn build_classes(sections: [SectionPlan], planes: [ModularChannel], counts:
     } else {
         for ci in 0..nclasses {
             let depth: u64 = if ci < depths.len() { depths[ci] } else { 0 }
-            classes[ci].tree = build_class_tree_with(classes[ci].jobs.view_of(), planes, classes[ci].candidate_uu.view_of(), classes[ci].wp_props.view_of(), classes[ci].ref_props.view_of(), depth, parallel, sample_step)
+            classes[ci].tree = build_class_tree_with(classes[ci].jobs.view_of(), planes, classes[ci].candidate_uu.view_of(), classes[ci].wp_props.view_of(), classes[ci].ref_props.view_of(), depth, parallel, sample_step, classes[ci].sample_cache, classes[ci].sample_cache.num_samples > 0)
         }
     }
-    // The candidate residual streams are only needed while learning the tree.
+    // The candidate residual streams and sample caches are only needed while learning the tree.
     for ci in 0..nclasses {
         classes[ci].candidate_uu = Vec.new()
+        classes[ci].sample_cache = empty_sample_cache()
     }
     // Choose one predictor per context leaf and recompute the residuals under it.
     if parallel && nclasses > 1 {
         let ids: Vec<u64> = Vec.with_capacity(nclasses)
         for ci in 0..nclasses { ids.push(ci) }
         let works: Vec<LeafWork> = std.tasks.par_map_dynamic<u64, LeafWork>(ids.view_of(), 1u64, |ci: u64| -> LeafWork {
-            class_leaf_residuals(ci, classes.view_of(), planes, forced_predictor)
+            class_leaf_residuals(ci, classes.view_of(), planes, forced_predictor, parallel)
         })
         for ci in 0..nclasses {
             if ci < works.len() {
@@ -3251,7 +3559,7 @@ priv fn build_classes(sections: [SectionPlan], planes: [ModularChannel], counts:
         }
     } else {
         for ci in 0..nclasses {
-            let w: LeafWork = class_leaf_residuals(ci, classes.view_of(), planes, forced_predictor)
+            let w: LeafWork = class_leaf_residuals(ci, classes.view_of(), planes, forced_predictor, parallel)
             classes[ci].leaf_predictors = w.leaf_predictors
             classes[ci].leaf_stream = w.leaf_stream
             classes[ci].uu = w.uu
@@ -3262,6 +3570,17 @@ priv fn build_classes(sections: [SectionPlan], planes: [ModularChannel], counts:
         classes[ci].ref_props = Vec.new()
     }
     classes
+}
+
+/// Counts one token into the leaf's 256-bin histogram.
+@overflow(wrap)
+priv fn count_leaf_token(mut leaf_counts: Vec<Vec<u32>>, leaf: u64, token: u32) {
+    if leaf < leaf_counts.len() {
+        if token.to_u64() < leaf_counts[leaf].len() {
+            let old: u32 = leaf_counts[leaf][token.to_u64()]
+            leaf_counts[leaf][token.to_u64()] = old + 1
+        }
+    }
 }
 
 /// One row band of one section job's token stream.
@@ -3276,7 +3595,7 @@ priv struct TokenBand {
 /// Tokens and context leaves of one band, in row-major order.
 priv struct BandTokens {
     pub uu: Vec<u32>,
-    pub leaves: Vec<u32>,
+    pub leaves: Vec<u16>,
 }
 
 /// Walks one band's pixels, collecting its unsigned residuals and context leaves.
@@ -3286,13 +3605,34 @@ priv fn compute_band_tokens(band: TokenBand, classes: [ClassPlan]) -> BandTokens
     let cid: u64 = job.class_id
     let total: u64 = (band.y_end - band.y_start) * job.tw
     let uu: Vec<u32> = Vec.with_capacity(total)
-    let leaves: Vec<u32> = Vec.with_capacity(total)
-    for y in band.y_start..band.y_end {
-        let row_off: u64 = band.uu_offset + y * job.tw
-        for x in 0..job.tw {
-            let (uu_v, leaf) = pixel_class_token(classes, cid, row_off, x)
-            uu.push(uu_v)
-            leaves.push(leaf.to_u32())
+    let leaves: Vec<u16> = Vec.with_capacity(total)
+    if cid >= classes.len() {
+        for _ in 0..total {
+            uu.push(0)
+            leaves.push(0)
+        }
+        return BandTokens { uu, leaves }
+    }
+    let class_uu: [u32] = classes[cid].uu.view_of()
+    let class_leaves: [u16] = classes[cid].leaf_stream.view_of()
+    let end_at: u64 = band.uu_offset + band.y_end * job.tw
+    if end_at <= class_uu.len() && end_at <= class_leaves.len() {
+        for y in band.y_start..band.y_end {
+            let row_off: u64 = band.uu_offset + y * job.tw
+            for x in 0..job.tw {
+                let at: u64 = row_off + x
+                uu.push(class_uu[at])
+                leaves.push(class_leaves[at])
+            }
+        }
+    } else {
+        for y in band.y_start..band.y_end {
+            let row_off: u64 = band.uu_offset + y * job.tw
+            for x in 0..job.tw {
+                let at: u64 = row_off + x
+                uu.push(mod_u32_at(class_uu, at))
+                leaves.push(mod_u16_at(class_leaves, at))
+            }
         }
     }
     BandTokens { uu, leaves }
@@ -3302,11 +3642,16 @@ priv fn compute_band_tokens(band: TokenBand, classes: [ClassPlan]) -> BandTokens
 @overflow(wrap)
 priv fn append_band_tokens(mut built: Vec<BuiltSection>, mut leaf_counts: Vec<Vec<u32>>, section: u64, res: BandTokens) {
     if section >= built.len() { return }
-    for i in 0..res.uu.len() {
-        let uu_v: u32 = mod_u32_at(res.uu.view_of(), i)
-        let leaf: u32 = mod_u32_at(res.leaves.view_of(), i)
-        built[section].stream.uu.push(uu_v)
-        built[section].stream.leaves.push(leaf)
+    let dst_uu: Vec<u32> = std.mem.replace(mut built[section].uu, Vec.new())
+    let dst_leaves: Vec<u16> = std.mem.replace(mut built[section].leaves, Vec.new())
+    let uu_src: [u32] = res.uu.view_of()
+    let lv_src: [u16] = res.leaves.view_of()
+    let n: u64 = if uu_src.len() < lv_src.len() { uu_src.len() } else { lv_src.len() }
+    for i in 0..n {
+        let uu_v: u32 = uu_src[i]
+        let leaf: u16 = lv_src[i]
+        dst_uu.push(uu_v)
+        dst_leaves.push(leaf)
         let li: u64 = leaf.to_u64()
         let token: u64 = ans_token(uu_v).to_u64()
         if li < leaf_counts.len() {
@@ -3316,6 +3661,8 @@ priv fn append_band_tokens(mut built: Vec<BuiltSection>, mut leaf_counts: Vec<Ve
             }
         }
     }
+    built[section].uu = dst_uu
+    built[section].leaves = dst_leaves
 }
 
 /// Generates the residual token stream of every section (with its context leaf per
@@ -3335,29 +3682,48 @@ priv fn build_section_tokens(sections: [SectionPlan], classes: [ClassPlan], para
             let total: u64 = 0
             for job in jobs { total += job.tw * job.th }
             let uu: Vec<u32> = Vec.with_capacity(total)
-            let leaves: Vec<u32> = Vec.with_capacity(total)
+            let leaves: Vec<u16> = Vec.with_capacity(total)
             for job in jobs {
                 let cid: u64 = job.class_id
                 let base_offset: u64 = if cid < class_uu_offset.len() { class_uu_offset[cid] } else { 0 }
-                for y in 0..job.th {
-                    let row_off: u64 = base_offset + y * job.tw
-                    for x in 0..job.tw {
-                        let (uu_v, leaf) = pixel_class_token(classes, cid, row_off, x)
-                        let token: u32 = ans_token(uu_v)
-                        let li: u64 = leaf
-                        if li < leaf_counts.len() {
-                            if token.to_u64() < leaf_counts[li].len() {
-                                let old: u32 = leaf_counts[li][token.to_u64()]
-                                leaf_counts[li][token.to_u64()] = old + 1
+                if cid >= classes.len() {
+                    for _ in 0..(job.tw * job.th) {
+                        uu.push(0)
+                        leaves.push(0)
+                    }
+                } else {
+                    let class_uu: [u32] = classes[cid].uu.view_of()
+                    let class_leaves: [u16] = classes[cid].leaf_stream.view_of()
+                    let end_at: u64 = base_offset + job.th * job.tw
+                    if end_at <= class_uu.len() && end_at <= class_leaves.len() {
+                        for y in 0..job.th {
+                            let row_off: u64 = base_offset + y * job.tw
+                            for x in 0..job.tw {
+                                let at: u64 = row_off + x
+                                let uu_v: u32 = class_uu[at]
+                                let leaf: u16 = class_leaves[at]
+                                let token: u32 = ans_token(uu_v)
+                                count_leaf_token(mut leaf_counts, leaf.to_u64(), token)
+                                uu.push(uu_v)
+                                leaves.push(leaf)
                             }
                         }
-                        uu.push(uu_v)
-                        leaves.push(leaf.to_u32())
+                    } else {
+                        for y in 0..job.th {
+                            let row_off: u64 = base_offset + y * job.tw
+                            for x in 0..job.tw {
+                                let (uu_v, leaf) = pixel_class_token(classes, cid, row_off, x)
+                                let token: u32 = ans_token(uu_v)
+                                count_leaf_token(mut leaf_counts, leaf, token)
+                                uu.push(uu_v)
+                                leaves.push(leaf.to_u16())
+                            }
+                        }
                     }
                 }
                 if cid < class_uu_offset.len() { class_uu_offset[cid] = base_offset + job.tw * job.th }
             }
-            serial_built.push(BuiltSection { kind: section.kind, stream: AnsTokenStream { uu, leaves } })
+            serial_built.push(BuiltSection { kind: section.kind, uu, leaves })
         }
         return (serial_built, leaf_counts)
     }
@@ -3365,7 +3731,7 @@ priv fn build_section_tokens(sections: [SectionPlan], classes: [ClassPlan], para
     for si in 0..sections.len() {
         let total: u64 = 0
         for job in sections[si].jobs { total += job.tw * job.th }
-        built.push(BuiltSection { kind: sections[si].kind, stream: AnsTokenStream { uu: Vec.with_capacity(total), leaves: Vec.with_capacity(total) } })
+        built.push(BuiltSection { kind: sections[si].kind, uu: Vec.with_capacity(total), leaves: Vec.with_capacity(total) })
     }
     // Split every job into row bands in the original section/job/row order. The per-class
     // running offset mirrors the serial loop's `class_uu_offset`.
@@ -3430,24 +3796,22 @@ priv fn build_leaf_codecs(leaf_counts: [Vec<u32>], built: [BuiltSection], parall
     }
     let cands: Vec<HybridUintConfig> = hybrid_uint_candidates()
     let ncand = cands.len()
-    let cfg_counts: Vec<Vec<u32>> = Vec.with_capacity(ncand * num_clusters)
-    for _ in 0..(ncand * num_clusters) { cfg_counts.push(zero_token_counts()) }
+    let cfg_counts: Vec<u32> = Vec.filled(ncand * num_clusters * 256, 0)
     let cfg_extra: Vec<u64> = Vec.filled(ncand * num_clusters, 0)
     for section in built {
-        let uu_vals: [u32] = section.stream.uu.view_of()
-        let leaves: [u32] = section.stream.leaves.view_of()
+        let uu_vals: [u32] = section.uu.view_of()
+        let leaves: [u16] = section.leaves.view_of()
         for i in 0..uu_vals.len() {
-            let leaf: u64 = mod_u32_at(leaves, i).to_u64()
-            let cl: u64 = mod_u8_at(leaf_map, leaf).to_u64()
-            let uu_v: u32 = mod_u32_at(uu_vals, i)
-            for c in 0..cands.len() {
+            let leaf: u64 = if i < leaves.len() { leaves[i].to_u64() } else { 0 }
+            let cl: u64 = if leaf < leaf_map.len() { leaf_map[leaf].to_u64() } else { 0 }
+            let uu_v: u32 = uu_vals[i]
+            for c in 0..ncand {
                 let (token, nbits, _bits) = hybrid_encode(cands[c], uu_v)
                 let idx: u64 = c * num_clusters + cl
-                if idx < cfg_counts.len() {
-                    if token.to_u64() < cfg_counts[idx].len() {
-                        let old: u32 = cfg_counts[idx][token.to_u64()]
-                        cfg_counts[idx][token.to_u64()] = old + 1
-                    }
+                let at: u64 = idx * 256 + token.to_u64()
+                if at < cfg_counts.len() {
+                    let old: u32 = cfg_counts[at]
+                    cfg_counts[at] = old + 1
                 }
                 if idx < cfg_extra.len() { cfg_extra[idx] += nbits.to_u64() }
             }
@@ -3461,8 +3825,9 @@ priv fn build_leaf_codecs(leaf_counts: [Vec<u32>], built: [BuiltSection], parall
         let first = true
         for c in 0..cands.len() {
             let idx: u64 = c * num_clusters + cl
-            if idx < cfg_counts.len() && idx < cfg_extra.len() {
-                let cost: f64 = entropy_cost_bits(cfg_counts[idx].view_of(), cfg_extra[idx])
+            let base: u64 = idx * 256
+            if idx < cfg_extra.len() && base + 256 <= cfg_counts.len() {
+                let cost: f64 = entropy_cost_bits(cfg_counts[base..base + 256], cfg_extra[idx])
                     + hybrid_config_signal_bits(cands[c])
                 if first || cost < best_cost {
                     first = false
@@ -3473,8 +3838,11 @@ priv fn build_leaf_codecs(leaf_counts: [Vec<u32>], built: [BuiltSection], parall
         }
         if best_c < cands.len() { chosen_configs.push(cands[best_c]) }
         let bidx: u64 = best_c * num_clusters + cl
-        if bidx < cfg_counts.len() {
-            cluster_counts.push(cfg_counts[bidx].clone())
+        let bbase: u64 = bidx * 256
+        if bbase + 256 <= cfg_counts.len() {
+            let cc: Vec<u32> = Vec.with_capacity(256)
+            for t in 0..256 { cc.push(cfg_counts[bbase + t]) }
+            cluster_counts.push(cc)
         } else {
             cluster_counts.push(zero_token_counts())
         }
@@ -3528,7 +3896,7 @@ priv fn write_section_prologue(mut w: BitWriter, channels: u64, layout: Layout, 
 /// Builds one group section's bytes: empty when the group has no channels, otherwise
 /// a local GroupHeader followed by the section's ANS stream.
 priv fn build_group_section_bytes(built: BuiltSection, configs: [HybridUintConfig], codecs: [AnsCodec]) -> Vec<u8> {
-    if built.stream.uu.len() == 0 {
+    if built.uu.len() == 0 {
         return Vec.new()
     }
     let w: BitWriter = BitWriter.new()
@@ -3541,8 +3909,11 @@ priv fn build_group_section_bytes(built: BuiltSection, configs: [HybridUintConfi
 /// ANS state: jxl-oxide 0.12.6 calls Decoder::begin() even when no channels are decoded, and
 /// for an ANS code that reads 32 bits (0x130000 is both its initial and final state).
 priv fn write_section_symbols(mut w: BitWriter, configs: [HybridUintConfig], codecs: [AnsCodec], section: BuiltSection) {
-    let plan: AnsStreamPlan = plan_ans_stream_configs(codecs, configs, section.stream)
-    write_ans_symbols_configs(mut w, plan, configs, section.stream)
+    let leaves32: Vec<u32> = Vec.with_capacity(section.leaves.len())
+    for leaf in section.leaves { leaves32.push(leaf.to_u32()) }
+    let stream: AnsTokenStream = AnsTokenStream { uu: section.uu.clone(), leaves: leaves32 }
+    let plan: AnsStreamPlan = plan_ans_stream_configs(codecs, configs, stream)
+    write_ans_symbols_configs(mut w, plan, configs, stream)
 }
 
 /// Number of LF groups for a modular frame (matches `FrameHeader.size_lf_groups`, where
@@ -3651,7 +4022,7 @@ priv fn encode_codestream_with_layout(width: u64, height: u64, channels: u64, sa
         for i in 0..n {
             let local: u64 = classes[ci].leaf_stream[i].to_u64()
             let global: u64 = classes[ci].tree.leaf_ids[local]
-            classes[ci].leaf_stream[i] = global.to_u32()
+            classes[ci].leaf_stream[i] = global.to_u16()
         }
     }
     let (built, leaf_counts) = build_section_tokens(sections.view_of(), classes.view_of(), parallel)
@@ -3666,9 +4037,9 @@ priv fn encode_codestream_with_layout(width: u64, height: u64, channels: u64, sa
     }
     let (cluster_map, configs, dists, codecs) = build_leaf_codecs(leaf_counts.view_of(), built.view_of(), parallel)
     for si in 0..built.len() {
-        for i in 0..built[si].stream.leaves.len() {
-            let old_leaf: u64 = built[si].stream.leaves[i].to_u64()
-            built[si].stream.leaves[i] = cluster_map[old_leaf].to_u32()
+        for i in 0..built[si].leaves.len() {
+            let old_leaf: u64 = built[si].leaves[i].to_u64()
+            built[si].leaves[i] = cluster_map[old_leaf].to_u16()
         }
     }
     // Predictor per global leaf = predictor of its class.
