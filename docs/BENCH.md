@@ -212,6 +212,13 @@ encode non-null: {'blxl': 4, 'cjxl': 4}
 sizes binaries: ['blxl', 'djxl', 'cjxl', 'jxltran', 'cjxl_tiny', 'codec.wasm', 'ref djxl', 'ref cjxl', 'ref jxltran', 'ref cjxl_tiny', 'jxl_cli']
 ```
 
+Current tracked export: 117,826 B, generated `2026-12-26T01:16:00.244182311Z` by
+`/home/kyza/Projects/blxl/bin/bench --site-json site/bench.json --runs 20 --warmup 3 --threads both`
+(runs 20, warmup 3, threads `1` and `max`). Decode winners across the 20 featured rows:
+`jxl_cli` 16, `blxl` 4, `djxl` 0. Corpus winners across the 184 rows: `jxl_cli` 123,
+`blxl` 58, `djxl` 3. Size totals: ours 6 binaries 15,405,048 B vs references 4 binaries
+1,866,328 B = 8.25x.
+
 
 ## One-command suite: `--all`
 
