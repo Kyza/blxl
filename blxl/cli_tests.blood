@@ -2643,3 +2643,58 @@ test "cjxl_run encodes animated APNG with -d 0 and rejects default lossy" {
         assert frames_out[1].data[7] > 0.99
     }
 }
+
+test "cjxl_run encodes 16-bit animated APNG as multi-frame JXL" {
+    let f0: Vec<u8> = Vec.new()
+    let f1: Vec<u8> = Vec.new()
+    for i in 0..8u64 {
+        f0.push_bytes([0xff, 0xff, 0, 0, 0, 0, 0xff, 0xff])
+        f1.push_bytes([0, 0, 0xff, 0xff, 0, 0])
+        if i % 2 == 0 {
+            f1.push_bytes([0, 0])
+        } else {
+            f1.push_bytes([0xff, 0xff])
+        }
+    }
+    let frames: Vec<PngFrame> = Vec.new()
+    frames.push(PngFrame { width: 4, height: 2, pixels: f0, delay_num: 5, delay_den: 100 })
+    frames.push(PngFrame { width: 4, height: 2, pixels: f1, delay_num: 12, delay_den: 100 })
+    let apng: Vec<u8> = png_encode_animated(frames, 16, 6, .Some(jxl.ColorEncoding.default()), [], 255.0f32, [], [], 3)
+    provide { jxl.QuantBiasLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/anim16.png", apng) ?? ()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/anim16.png", "/apng16_default.jxl"]) == 1
+        let err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("Animated input requires lossless modular encoding")
+        assert !(std.sys.Fs.exists("/apng16_default.jxl") ?? false)
+        assert cjxl_run(["-d", "0", "/anim16.png", "/apng16.jxl"]) == 0
+        let encoded: Vec<u8> = std.sys.Fs.read("/apng16.jxl") ?? Vec.new()
+        let jf: jxl.File = jxl.parse_jxl_file(encoded.view_of())?
+        let br: jxl.BitReader = jxl.BitReader.new(jf.codestream.view_of())
+        let file: jxl.FileHeader = jxl.read_file_header(mut br)?
+        assert file.image_metadata.have_animation
+        assert file.image_metadata.animation.num_loops == 3
+        assert file.image_metadata.extra_channel_info.len() == 1
+        assert file.image_metadata.extra_channel_info[0].ec_type is .Alpha
+        let frames_out: Vec<jxl.DecodedImageF32> = jxl.decode_codestream_frames_f32(jf.codestream.view_of(), jxl.DecodeOptions.default())?
+        assert frames_out.len() == 2
+        let durations: [u32; 2] = [5u32, 12u32]
+        for fi in 0..2u64 {
+            let img: jxl.DecodedImageF32 = frames_out[fi]
+            assert img.width == 4 && img.height == 2 && img.channels == 4
+            assert img.bit_depth == 16
+            assert img.frames.len() == 1
+            assert img.frames[0].duration == durations[fi]
+        }
+        let d0: jxl.DecodedImageF32 = frames_out[0]
+        assert (d0.data[0] * 65535.0 - 65535.0).abs() < 0.5
+        assert d0.data[1] * 65535.0 < 0.5 && d0.data[2] * 65535.0 < 0.5
+        assert (d0.data[3] * 65535.0 - 65535.0).abs() < 0.5
+        let d1: jxl.DecodedImageF32 = frames_out[1]
+        assert d1.data[0] * 65535.0 < 0.5
+        assert (d1.data[1] * 65535.0 - 65535.0).abs() < 0.5
+        assert d1.data[2] * 65535.0 < 0.5
+        assert d1.data[3] * 65535.0 < 0.5 // pixel 0 transparent
+        assert (d1.data[7] * 65535.0 - 65535.0).abs() < 0.5 // pixel 1 opaque
+    }
+}

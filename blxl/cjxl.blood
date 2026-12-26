@@ -516,7 +516,7 @@ priv fn cjxl_run_animation(img: InputImage, options: blxl_cli.CjxlOptions) -> u8
     let height: u64 = img.height
     let channels: u64 = img.channels
     let bits: u32 = img.bits
-    if channels < 1 || channels > 4 || bits != 8 {
+    if channels < 1 || channels > 4 || (bits != 8 && bits != 16) {
         std.sys.Stdio.eprintln("Error: unsupported animated input format.")
         return 1
     }
@@ -529,9 +529,14 @@ priv fn cjxl_run_animation(img: InputImage, options: blxl_cli.CjxlOptions) -> u8
     let num_frames: u64 = img.animation_frames.len()
     let frames: Vec<jxl.AnimationFrame> = Vec.with_capacity(num_frames)
     for i in 0..num_frames {
-        let src: [u8] = img.animation_frames[i].samples.view_of()
-        let wide: Vec<u32> = Vec.with_capacity(src.len())
-        for s in src { wide.push(s.to_u32()) }
+        let wide: Vec<u32> = if bits > 8 {
+            img.animation_frames[i].samples16.clone()
+        } else {
+            let src: [u8] = img.animation_frames[i].samples.view_of()
+            let converted: Vec<u32> = Vec.with_capacity(src.len())
+            for s in src { converted.push(s.to_u32()) }
+            converted
+        }
         let ms: u32 = img.animation_frames[i].duration_ms
         let ticks: u32 = if ms < 10 { 1 } else { (ms + 5) / 10 }
         frames.push(jxl.AnimationFrame { samples: wide, duration: ticks, name: Vec.new() })

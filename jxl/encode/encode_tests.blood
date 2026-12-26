@@ -2319,3 +2319,47 @@ test "modular animation encodes multiple frames with per-frame alpha and duratio
         assert samples_match_data(single[0].data.view_of(), src0.view_of(), 8)
     }
 }
+
+test "modular animation encodes 16-bit frames losslessly" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let f0: Vec<u32> = Vec.with_capacity(24)
+        let f1: Vec<u32> = Vec.with_capacity(24)
+        for y in 0..2u64 {
+            for x in 0..3u64 {
+                f0.push(65535)
+                f0.push(0)
+                f0.push(0)
+                f0.push(65535)
+                f1.push((x * 10000).to_u32())
+                f1.push((y * 20000).to_u32())
+                f1.push(65535)
+                f1.push(if (x + y) % 2 == 0 { 0u32 } else { 32768u32 })
+            }
+        }
+        let src0: Vec<u32> = f0.clone()
+        let src1: Vec<u32> = f1.clone()
+        let frames: Vec<AnimationFrame> = Vec.with_capacity(2)
+        frames.push(AnimationFrame { samples: f0, duration: 5, name: Vec.new() })
+        frames.push(AnimationFrame { samples: f1, duration: 12, name: Vec.new() })
+        let options: EncodeOptions = EncodeOptions { container: false, squeeze: false }
+        let encoded: Vec<u8> = encode_modular_animation(3, 2, 4, frames, 16, 2, options, [], Vec.new())?
+        let br: BitReader = BitReader.new(encoded.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        assert file.image_metadata.have_animation
+        assert file.image_metadata.animation.num_loops == 2
+        assert file.image_metadata.extra_channel_info.len() == 1
+        assert file.image_metadata.extra_channel_info[0].ec_type is .Alpha
+        let decoded: Vec<DecodedImageF32> = decode_codestream_frames_f32(encoded.view_of(), DecodeOptions.default())?
+        assert decoded.len() == 2
+        let durations: [u32; 2] = [5u32, 12u32]
+        for fi in 0..2u64 {
+            let img: DecodedImageF32 = decoded[fi]
+            assert img.width == 3 && img.height == 2 && img.channels == 4
+            assert img.bit_depth == 16
+            assert img.frames.len() == 1
+            assert img.frames[0].duration == durations[fi]
+            let src: [u32] = if fi == 0 { src0.view_of() } else { src1.view_of() }
+            assert samples_match_data(img.data.view_of(), src, 16)
+        }
+    }
+}
