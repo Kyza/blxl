@@ -1,0 +1,114 @@
+namespace blxl
+
+// Exif Orientation parser tests for JPEG input (`blxl/input.blood`).
+
+/// Builds an APP1 `Exif\0\0` segment carrying `orientation` as tag 0x0112 (SHORT count 1).
+@overflow(wrap)
+priv fn exif_test_app1(orientation: u32, big_endian: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let tiff_len: u64 = 8 + 2 + 12 + 4
+    let seg_len: u64 = 2 + 6 + tiff_len
+    out.push(0xff)
+    out.push(0xe1)
+    out.push(((seg_len >> 8) & 0xff).to_u8())
+    out.push((seg_len & 0xff).to_u8())
+    out.push_bytes([0x45, 0x78, 0x69, 0x66, 0x00, 0x00])
+    if big_endian {
+        out.push_bytes([0x4d, 0x4d, 0x00, 0x2a, 0x00, 0x00, 0x00, 0x08])
+        out.push_bytes([0x00, 0x01])
+        out.push_bytes([0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, orientation.to_u8(), 0x00, 0x00])
+        out.push_bytes([0x00, 0x00, 0x00, 0x00])
+    } else {
+        out.push_bytes([0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00])
+        out.push_bytes([0x01, 0x00])
+        out.push_bytes([0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, orientation.to_u8(), 0x00, 0x00, 0x00])
+        out.push_bytes([0x00, 0x00, 0x00, 0x00])
+    }
+    out
+}
+
+/// Builds a JPEG marker stream with an optional XMP APP1 segment before the Exif APP1.
+@overflow(wrap)
+priv fn exif_test_jpeg(orientation: u32, big_endian: bool, with_xmp: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    out.push(0xff)
+    out.push(0xd8)
+    if with_xmp {
+        let xmp: [u8] = [0x68, 0x74, 0x74, 0x70, 0x3a, 0x2f, 0x2f, 0x6e, 0x73, 0x2e, 0x61, 0x64, 0x6f, 0x62, 0x65, 0x2f, 0x78, 0x61, 0x70, 0x2f, 0x31, 0x2e, 0x30, 0x2f]
+        let xmp_len: u64 = xmp.len() + 2
+        out.push(0xff)
+        out.push(0xe1)
+        out.push(((xmp_len >> 8) & 0xff).to_u8())
+        out.push((xmp_len & 0xff).to_u8())
+        out.push_bytes(xmp)
+    }
+    out.push_bytes(exif_test_app1(orientation, big_endian))
+    out.push(0xff)
+    out.push(0xd9)
+    out
+}
+
+test "jpeg_exif_orientation reads all eight orientations in II and MM byte orders" {
+    for big_endian in [false, true] {
+        for orientation in 1..9u32 {
+            let jpeg: Vec<u8> = exif_test_jpeg(orientation, big_endian, orientation % 2 == 1)
+            assert jpeg_exif_orientation(jpeg.view_of()) == orientation
+        }
+    }
+}
+
+test "jpeg_exif_orientation defaults to 1 for absent or malformed Exif" {
+    let empty: Vec<u8> = Vec.new()
+    assert jpeg_exif_orientation(empty.view_of()) == 1
+    let not_jpeg: Vec<u8> = [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
+    assert jpeg_exif_orientation(not_jpeg.view_of()) == 1
+    // SOI + APP0 JFIF + EOI: no APP1.
+    let jfif: Vec<u8> = [0xffu8, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xd9]
+    assert jpeg_exif_orientation(jfif.view_of()) == 1
+    // Exif APP1 whose segment length runs past the buffer.
+    let truncated: Vec<u8> = [0xffu8, 0xd8, 0xff, 0xe1, 0x00, 0x20, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00]
+    assert jpeg_exif_orientation(truncated.view_of()) == 1
+    // Exif APP1 with a bad TIFF byte-order/magic header.
+    let bad_tiff: Vec<u8> = [0xffu8, 0xd8, 0xff, 0xe1, 0x00, 0x1a, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0x58, 0x58, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x01, 0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xd9]
+    assert jpeg_exif_orientation(bad_tiff.view_of()) == 1
+    // Out-of-range tag values (0 and 9) are ignored.
+    assert jpeg_exif_orientation(exif_test_jpeg(0, false, false).view_of()) == 1
+    assert jpeg_exif_orientation(exif_test_jpeg(9, true, false).view_of()) == 1
+    // Wrong TIFF type (LONG instead of SHORT) or count (2) is ignored.
+    let wrong_type: Vec<u8> = [0xffu8, 0xd8, 0xff, 0xe1, 0x00, 0x1a, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x12, 0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xd9]
+    assert jpeg_exif_orientation(wrong_type.view_of()) == 1
+    let wrong_count: Vec<u8> = [0xffu8, 0xd8, 0xff, 0xe1, 0x00, 0x1a, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x12, 0x01, 0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xd9]
+    assert jpeg_exif_orientation(wrong_count.view_of()) == 1
+}
+
+test "jpeg_exif_orientation scans past malformed and non-Exif APP1 segments" {
+    // A malformed Exif APP1 (bad TIFF magic) followed by a valid Exif APP1 (orientation 6).
+    let combined: Vec<u8> = Vec.new()
+    combined.push(0xff)
+    combined.push(0xd8)
+    combined.push_bytes([0xff, 0xe1, 0x00, 0x0c, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0x58, 0x58, 0x00, 0x00])
+    let good: Vec<u8> = exif_test_jpeg(6, false, false)
+    for i in 2..good.len() { combined.push(good[i]) }
+    assert jpeg_exif_orientation(combined.view_of()) == 6
+}
+
+test "read_jpeg sets orientation from Exif and other inputs keep 1" {
+    let rgba: Vec<u8> = Vec.new()
+    rgba.push_bytes([255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255])
+    let jpeg: Vec<u8> = try {
+        image.jpeg_encode(image.Image { w: 2u32, h: 2u32, pixels: rgba.clone() }, 90)?
+    } catch { _ => fail jxl.Error.InvalidBox }
+    let plain: InputImage = read_jpeg(jpeg.view_of())?
+    assert plain.orientation == 1
+    let with_exif: Vec<u8> = Vec.with_capacity(jpeg.len() + 40)
+    with_exif.push(0xff)
+    with_exif.push(0xd8)
+    with_exif.push_bytes(exif_test_app1(6, false))
+    for i in 2..jpeg.len() { with_exif.push(jpeg[i]) }
+    let rotated: InputImage = read_jpeg(with_exif.view_of())?
+    assert rotated.orientation == 6
+    assert rotated.width == 2 && rotated.height == 2
+    let png: Vec<u8> = png_bytes(2, 2, rgba.view_of())
+    let pimg: InputImage = read_png(png.view_of())?
+    assert pimg.orientation == 1
+}
