@@ -2335,6 +2335,15 @@ priv fn vardct_srgb_to_linear(v: f32) -> f32 {
     }
 }
 
+/// 8-bit sRGB -> linear lookup table; avoids one pow() per sample on the hot encode path.
+priv fn vardct_srgb_lut() -> Vec<f32> {
+    let lut: Vec<f32> = Vec.with_capacity(256)
+    for i in 0..256u64 {
+        lut.push(vardct_srgb_to_linear(i.to_f32() / 255.0f32))
+    }
+    lut
+}
+
 /// Writes the ImageMetadata for an XYB-encoded VarDCT frame. `bits_per_sample == 0`
 /// writes libjxl-tiny's 32-bit float / linear encoding; integer depths write sRGB or
 /// linear transfer function according to `srgb` unless `use_color_encoding` supplies an
@@ -3032,12 +3041,23 @@ priv fn vardct_srgb_to_linear_samples(width: u64, height: u64, rgb: [u32], bits_
     let maxval: u64 = (1u64 << bits_per_sample) - 1
     let maxval_f: f32 = maxval.to_f32()
     let linear: Vec<f32> = Vec.with_capacity(needed)
-    for i in 0..needed {
-        if rgb[i].to_u64() > maxval {
-            fail Error.IntegerTooLarge
+    if bits_per_sample == 8 {
+        let lut: Vec<f32> = vardct_srgb_lut()
+        for i in 0..needed {
+            let sample: u64 = rgb[i].to_u64()
+            if sample > maxval {
+                fail Error.IntegerTooLarge
+            }
+            linear.push(lut[sample])
         }
-        let v: f32 = rgb[i].to_f32() / maxval_f
-        linear.push(vardct_srgb_to_linear(v))
+    } else {
+        for i in 0..needed {
+            if rgb[i].to_u64() > maxval {
+                fail Error.IntegerTooLarge
+            }
+            let v: f32 = rgb[i].to_f32() / maxval_f
+            linear.push(vardct_srgb_to_linear(v))
+        }
     }
     linear
 }

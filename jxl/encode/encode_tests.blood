@@ -1267,6 +1267,24 @@ test "vardct and modular encoders write a custom intensity target" {
     }
 }
 
+test "vardct 8-bit srgb lut matches explicit linearization" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let samples: Vec<u32> = vardct_smooth_srgb(16, 12, 8)
+        let linear: Vec<f32> = Vec.with_capacity(samples.len())
+        for s in samples {
+            let v: f32 = s.to_f32() / 255.0f32
+            linear.push(vardct_srgb_to_linear(v))
+        }
+        let opts: VardctOptions = VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true }
+        let a: Vec<u8> = encode_vardct_srgb(16, 12, samples.view_of(), 8, 1.0, opts)?
+        let b: Vec<u8> = encode_vardct_f32(16, 12, linear.view_of(), 1.0, opts)?
+        assert a.len() == b.len()
+        for i in 0..a.len() {
+            assert a[i] == b[i]
+        }
+    }
+}
+
 test "vardct encoder wraps containers and writes 16-bit metadata" {
     provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let samples: Vec<u32> = vardct_smooth_srgb(64, 48, 8)
