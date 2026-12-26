@@ -1,0 +1,76 @@
+namespace jxl
+
+// Tests for the native Brotli compression shim (`jxl/native/brotli_shim.c`) and the
+// `brob` metadata box wrappers in `jxl/encode/brotli.blood`.
+
+priv fn compress_ok(data: [u8], effort: i64) -> Vec<u8> needs { Brotli } {
+    let c: Option<Vec<u8>> = brotli_compress(data, effort)
+    assert c is .Some
+    c ?? Vec.new()
+}
+
+test "brotli_compress round-trips through the pure-Blood decoder" {
+    provide { BrotliLive } {
+        let data: Vec<u8> = Vec.new()
+        for i in 0..1000u64 {
+            data.push((i % 17).to_u8())
+        }
+        for effort in [0i64, 1, 4, 9, 11] {
+            let c: Vec<u8> = compress_ok(data.view_of(), effort)
+            assert c.len() < data.len()
+            let d: Vec<u8> = brotli.decompress(c.view_of(), brotli.DEFAULT_MAX_OUT)?
+            assert d.len() == data.len()
+            for i in 0..data.len() {
+                assert d[i] == data[i]
+            }
+        }
+        // libjxl encode.cc: `(brotli_effort >= 0 ? brotli_effort : 4)`.
+        let neg: Vec<u8> = compress_ok(data.view_of(), -1)
+        let four: Vec<u8> = compress_ok(data.view_of(), 4)
+        assert neg.len() == four.len()
+        for i in 0..neg.len() {
+            assert neg[i] == four[i]
+        }
+        // Empty input: streaming (libjxl) and one-shot (reference jxltran) both decompress.
+        let empty_stream: Vec<u8> = compress_ok([], 11)
+        assert empty_stream.len() == 1
+        let empty_out: Vec<u8> = brotli.decompress(empty_stream.view_of(), brotli.DEFAULT_MAX_OUT)?
+        assert empty_out.len() == 0
+        let empty_oneshot_opt: Option<Vec<u8>> = brotli_compress_oneshot([], 11)
+        assert empty_oneshot_opt is .Some
+        let empty_oneshot: Vec<u8> = empty_oneshot_opt ?? Vec.new()
+        assert empty_oneshot.len() == 1 && empty_oneshot[0] == 0x06
+    }
+}
+
+test "brotli_wrap_metadata_boxes produces brob boxes readable by the box parser" {
+    provide { BrotliLive } {
+        let exif_payload: Vec<u8> = [0u8, 0, 0, 0, 'I', 'I', 42, 0, 8, 0, 0, 0, 0, 0, 0, 0]
+        let xmp_payload: Vec<u8> = std.bytes.of_str("<x:xmpmeta>x</x:xmpmeta>")
+        let boxes: Vec<MetadataBox> = Vec.new()
+        boxes.push(MetadataBox { box_type: "Exif", data: exif_payload.clone() })
+        boxes.push(MetadataBox { box_type: "xml ", data: xmp_payload.clone() })
+        let wrapped_opt: Option<Vec<MetadataBox>> = brotli_wrap_metadata_boxes(boxes, 9)
+        assert wrapped_opt is .Some
+        let wrapped: Vec<MetadataBox> = wrapped_opt ?? Vec.new()
+        assert wrapped.len() == 2
+        assert wrapped[0].box_type == "brob" && wrapped[1].box_type == "brob"
+        assert wrapped[0].data[0] == 'E' && wrapped[0].data[1] == 'x' && wrapped[0].data[2] == 'i' && wrapped[0].data[3] == 'f'
+        assert wrapped[1].data[0] == 'x' && wrapped[1].data[1] == 'm' && wrapped[1].data[2] == 'l' && wrapped[1].data[3] == ' '
+        let file_bytes: Vec<u8> = wrap_jxl_container_with_boxes([0xff, 0x0a], wrapped)
+        let file: File = parse_jxl_file(file_bytes.view_of())?
+        assert file.exif.len() == exif_payload.len()
+        for i in 0..exif_payload.len() {
+            assert file.exif[i] == exif_payload[i]
+        }
+        assert file.xmp.len() == xmp_payload.len()
+        for i in 0..xmp_payload.len() {
+            assert file.xmp[i] == xmp_payload[i]
+        }
+        let brob_count: u64 = 0
+        for b in file.boxes {
+            if b.type_name() == "brob" { brob_count += 1 }
+        }
+        assert brob_count == 2
+    }
+}

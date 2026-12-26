@@ -65,7 +65,7 @@ priv fn bytes_copy(data: [u8]) -> Vec<u8> {
 }
 
 /// Runs jxltran_run over MemFs + Stdio.Capture. Caller provides MemFs and Stdio.Capture.
-priv fn run_cli(in_bytes: [u8], argv: [str], files: Vec<(str, Vec<u8>)>) -> CliResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Stdio.CaptureControl } {
+priv fn run_cli(in_bytes: [u8], argv: [str], files: Vec<(str, Vec<u8>)>) -> CliResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Stdio.CaptureControl, Brotli } {
     std.sys.Fs.write("/in.jxl", bytes_copy(in_bytes)) ?? ()
     for f in files {
         let p: str = f.0
@@ -89,19 +89,19 @@ priv fn no_files() -> Vec<(str, Vec<u8>)> {
     v
 }
 
-priv fn run_case(in_bytes: [u8], extra: Vec<str>) -> CliResult {
+priv fn run_case(in_bytes: [u8], extra: Vec<str>) -> CliResult needs { Brotli } {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
         run_cli(in_bytes, cli_args(extra).view_of(), no_files())
     }
 }
 
-priv fn run_case_files(in_bytes: [u8], extra: Vec<str>, files: Vec<(str, Vec<u8>)>) -> CliResult {
+priv fn run_case_files(in_bytes: [u8], extra: Vec<str>, files: Vec<(str, Vec<u8>)>) -> CliResult needs { Brotli } {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
         run_cli(in_bytes, cli_args(extra).view_of(), files)
     }
 }
 
-priv fn run_inspect(in_bytes: [u8], args: Vec<str>) -> CliResult {
+priv fn run_inspect(in_bytes: [u8], args: Vec<str>) -> CliResult needs { Brotli } {
     let argv: Vec<str> = Vec.new()
     argv.push("/in.jxl")
     for a in args { argv.push(a.clone()) }
@@ -125,7 +125,7 @@ priv fn tcase(name: str, input: str, expected: str, expects_undo: bool, args: Ve
 // ── Codestream round-trip ───────────────────────────────────────────────────────────────────────
 
 test "codestream round-trip is byte-identical" {
-    provide { std.sys.SystemFs, std.sys.Stdio.Null } {
+    provide { BrotliLive, std.sys.SystemFs, std.sys.Stdio.Null } {
         let files: Vec<str> = Vec.new()
         files.push(fixture_path("testdata/gradient_lossless.jxl"))
         files.push(fixture_path("testdata/gradient_lossy.jxl"))
@@ -158,7 +158,7 @@ test "codestream round-trip is byte-identical" {
 // ── --info / --info-structure ─────────────────────────────────────────────────────────────────
 
 test "--info matches the reference on container, bare, oriented, alpha and permuted files" {
-    provide { std.sys.SystemFs } {
+    provide { BrotliLive, std.sys.SystemFs } {
         let cases: Vec<(str, str)> = Vec.new()
         cases.push(("testdata/gradient_lossless.jxl", "54108409193408a08b87ccf09f78a6b3283687d00440a7ae8a91622309c19aa6"))
         cases.push(("testdata/gradient_lossy.jxl", "e2dc13fc2151d7ef1299d2ed1a51a9668527a19d4963b0abd2a99f3088758c29"))
@@ -183,7 +183,7 @@ test "--info matches the reference on container, bare, oriented, alpha and permu
     }
 
 test "--info on gradient_lossless prints the exact reference lines" {
-    provide { std.sys.SystemFs } {
+    provide { BrotliLive, std.sys.SystemFs } {
         let data: Vec<u8> = read_fixture("testdata/gradient_lossless.jxl")?
         let args: Vec<str> = Vec.new()
         args.push("--info")
@@ -196,7 +196,7 @@ test "--info on gradient_lossless prints the exact reference lines" {
     }
 
 test "--info-structure matches the reference JSON" {
-    provide { std.sys.SystemFs } {
+    provide { BrotliLive, std.sys.SystemFs } {
         let cases: Vec<(str, str)> = Vec.new()
         cases.push(("testdata/gradient_lossless.jxl", "56d386cb5cada8d4da271a4a1c08f353d01e4f08ca6909a6b2def1a7490e9895"))
         cases.push(("testdata/jxl-rs/named_frame_test.jxl", "c6a158d2d6d913ed6eb01a5ace127e913357a811a58ecf1b8e207caef87ee6b9"))
@@ -213,7 +213,7 @@ test "--info-structure matches the reference JSON" {
     }
 
 test "--info on an animated file prints every frame_region and matches the reference" {
-    provide { std.sys.SystemFs } {
+    provide { BrotliLive, std.sys.SystemFs } {
         let path: str = ref_path("animation_icos4d/input.jxl")
         if !std.sys.Fs.exists(path)? { return }
         let data: Vec<u8> = std.sys.Fs.read(path)?
@@ -235,7 +235,7 @@ test "--info on an animated file prints every frame_region and matches the refer
 // ── Transform parity (exact output bytes, sha256 from the reference binary) ────────────────────
 
 test "container, box and metadata transforms match the reference bytes" {
-    provide { std.sys.SystemFs } {
+    provide { BrotliLive, std.sys.SystemFs } {
         let cases: Vec<TransformCase> = Vec.new()
         cases.push(tcase("container=no", "testdata/jxl-rs/named_frame_test.jxl", "630c7139f7326a13cd8fefe7f9ba2c5860b1a72076b0c16086f5ada3667f4d9b", false, ["--container=no"]))
         cases.push(tcase("container=yes", "testdata/gradient_lossless.jxl", "8215fcd11c7205d4aece8595b6d1e1056119b2b389181d8b0ad73339471511f1", false, ["--container=yes"]))
@@ -268,7 +268,7 @@ test "container, box and metadata transforms match the reference bytes" {
     }
 
 test "orientation, crop, frame and filter transforms match the reference bytes" {
-    provide { std.sys.SystemFs } {
+    provide { BrotliLive, std.sys.SystemFs } {
         let cases: Vec<TransformCase> = Vec.new()
         cases.push(tcase("orientation=6", "testdata/gradient_lossy.jxl", "b1ac33362512ecf6245e8715c51050b52c073ab881ccae242c8f600a10bd7d84", true, ["--set-orientation=6"]))
         cases.push(tcase("orientation=180", "testdata/jxl-rs/orientation2_flip_horizontal.jxl", "afb4079648e84c57d9283c08599e15af803c41e8b30c3df0424c0a099b943573", true, ["--set-orientation=180"]))
@@ -312,7 +312,7 @@ test "orientation, crop, frame and filter transforms match the reference bytes" 
     }
 
 test "group order rewrites match the reference bytes" {
-    provide { std.sys.SystemFs } {
+    provide { BrotliLive, std.sys.SystemFs } {
         let cases: Vec<TransformCase> = Vec.new()
         cases.push(tcase("group_order=1", "testdata/jxl-rs/has_permutation.jxl", "8535268e3c78254947e49d17924c2458514d0ff5c3c973c4db888c88372493ef", false, ["--group_order=1"]))
         cases.push(tcase("group_order=0", "testdata/jxl-rs/has_permutation.jxl", "cef66fefdf43290a17762d866a538cb2f8a4962154127bbc5e9ce6676f2669a7", false, ["--group_order=0"]))
@@ -335,7 +335,7 @@ test "group order rewrites match the reference bytes" {
 
 // ── Error cases ───────────────────────────────────────────────────────────────────────────────
 
-priv fn assert_error(in_bytes: [u8], args: Vec<str>, expected_prefix: str) {
+priv fn assert_error(in_bytes: [u8], args: Vec<str>, expected_prefix: str) needs { Brotli } {
     let r: CliResult = run_inspect(in_bytes, args)
     if r.code != 1 || !r.stderr.starts_with(expected_prefix) {
         let _ = dbg("error case ${args}: code=${r.code} stderr=${r.stderr}")
@@ -347,7 +347,7 @@ priv fn assert_error(in_bytes: [u8], args: Vec<str>, expected_prefix: str) {
 }
 
 test "error cases print the reference message and exit 1 without writing OUTPUT" {
-    provide { std.sys.SystemFs } {
+    provide { BrotliLive, std.sys.SystemFs } {
         let data: Vec<u8> = read_fixture("testdata/gradient_lossless.jxl")?
         {
             let a: Vec<str> = Vec.new()
@@ -412,7 +412,7 @@ test "error cases print the reference message and exit 1 without writing OUTPUT"
     }
 
 test "--help prints the full reference help text" {
-    provide { std.sys.SystemFs } {
+    provide { BrotliLive, std.sys.SystemFs } {
         let data: Vec<u8> = read_fixture("testdata/gradient_lossless.jxl")?
         let a: Vec<str> = Vec.new()
         a.push("--help")
@@ -457,7 +457,7 @@ priv fn make_jxlp_container(cs: [u8]) -> Vec<u8> {
 }
 
 test "jxlp sort, merge and keep match the reference bytes" {
-    provide { std.sys.SystemFs } {
+    provide { BrotliLive, std.sys.SystemFs } {
         let cs: Vec<u8> = read_fixture("testdata/gradient_lossy.jxl")?
         let jxlp: Vec<u8> = make_jxlp_container(cs.view_of())
         assert is_container(jxlp.view_of())
@@ -511,14 +511,14 @@ test "jxlp sort, merge and keep match the reference bytes" {
 
 // ── Chained metadata edits and extraction ────────────────────────────────────────────────────
 
-priv fn run_on_mem(input_bytes: [u8], argv: Vec<str>, files: Vec<(str, Vec<u8>)>) -> CliResult {
+priv fn run_on_mem(input_bytes: [u8], argv: Vec<str>, files: Vec<(str, Vec<u8>)>) -> CliResult needs { Brotli } {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
         run_cli(input_bytes, argv.view_of(), files)
     }
 }
 
 test "metadata set, strip, box-order and extract work together and match the reference" {
-    provide { std.sys.SystemFs } {
+    provide { BrotliLive, std.sys.SystemFs } {
         let data: Vec<u8> = read_fixture("testdata/gradient_lossless.jxl")?
         let exif: Vec<u8> = std.bytes.of_str("Exif\x00\x00MM\x00*\x00\x00\x00\x08\x00\x00")
         let xmp: Vec<u8> = std.bytes.of_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>")
@@ -538,7 +538,7 @@ test "metadata set, strip, box-order and extract work together and match the ref
         assert r1.code == 0
         assert r1.out_hash == "e9027d4c8c02f63bc819321c9c44630da7f71305fdc812c9d0c5e13977d3fefd"
         // Produce the same container again and read its bytes back through MemFs.
-        let container: Vec<u8> = provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        let container: Vec<u8> = provide { BrotliLive, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
             std.sys.Fs.write("/c.jxl", bytes_copy(data.view_of())) ?? ()
             std.sys.Fs.write("/exif.bin", bytes_copy(exif.view_of())) ?? ()
             std.sys.Fs.write("/xmp.bin", bytes_copy(xmp.view_of())) ?? ()
@@ -570,7 +570,7 @@ test "metadata set, strip, box-order and extract work together and match the ref
         }
         // Step 3: extract each metadata box from the container.
         {
-            let ex: Vec<u8> = provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+            let ex: Vec<u8> = provide { BrotliLive, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
                 std.sys.Fs.write("/c.jxl", bytes_copy(container.view_of())) ?? ()
                 let a: Vec<str> = Vec.new()
                 a.push("/c.jxl")
@@ -583,7 +583,7 @@ test "metadata set, strip, box-order and extract work together and match the ref
             for i in 0..exif.len() { assert ex[i] == exif[i] }
         }
         {
-            let got: Vec<u8> = provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+            let got: Vec<u8> = provide { BrotliLive, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
                 std.sys.Fs.write("/c.jxl", bytes_copy(container.view_of())) ?? ()
                 let a: Vec<str> = Vec.new()
                 a.push("/c.jxl")
@@ -596,7 +596,7 @@ test "metadata set, strip, box-order and extract work together and match the ref
             for i in 0..xmp.len() { assert got[i] == xmp[i] }
         }
         {
-            let got: Vec<u8> = provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+            let got: Vec<u8> = provide { BrotliLive, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
                 std.sys.Fs.write("/c.jxl", bytes_copy(container.view_of())) ?? ()
                 let a: Vec<str> = Vec.new()
                 a.push("/c.jxl")
@@ -611,10 +611,68 @@ test "metadata set, strip, box-order and extract work together and match the ref
     }
 }
 
+test "--brob=compress wraps metadata boxes like the reference and decompresses back" {
+    let data: Vec<u8> = provide { std.sys.SystemFs } { read_fixture("testdata/gradient_lossless.jxl")? }
+    let exif: Vec<u8> = std.bytes.of_str("Exif\x00\x00MM\x00*\x00\x00\x00\x08\x00\x00")
+    let xmp: Vec<u8> = std.bytes.of_str("<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/>")
+    let jumbf: Vec<u8> = std.bytes.of_str("\x00\x00\x00\x10jumb\x00\x00\x00\x08\x00\x00\x00\x00")
+    provide { BrotliLive, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+        std.sys.Fs.write("/in.jxl", data) ?? ()
+        std.sys.Fs.write("/exif.bin", exif) ?? ()
+        std.sys.Fs.write("/xmp.bin", xmp) ?? ()
+        std.sys.Fs.write("/jumbf.bin", jumbf) ?? ()
+        assert jxltran_run(["/in.jxl", "/meta.jxl", "--set-exif=/exif.bin", "--set-xmp=/xmp.bin", "--set-jumbf=/jumbf.bin"]) == 0
+        let meta: Vec<u8> = std.sys.Fs.read("/meta.jxl") ?? Vec.new()
+        assert sha256_hex(meta.view_of()) == "e9027d4c8c02f63bc819321c9c44630da7f71305fdc812c9d0c5e13977d3fefd"
+
+        assert jxltran_run(["/meta.jxl", "/all.jxl", "--brob=compress"]) == 0
+        let all: Vec<u8> = std.sys.Fs.read("/all.jxl") ?? Vec.new()
+        assert sha256_hex(all.view_of()) == "459f9f51d4bfb2b93eda444136649e66f723e0fd4f61eacd1a75b10fbb8023ef"
+        let bf_all: BoxFile = parse_box_file(all.view_of())?
+        assert bf_all.boxes.len() == 6
+        assert box_type_str(bf_all.boxes[2].box_type) == "brob"
+        assert box_type_str(bf_all.boxes[3].box_type) == "brob"
+        assert box_type_str(bf_all.boxes[4].box_type) == "brob"
+        assert bf_all.boxes[2].payload[0] == 'E' && bf_all.boxes[2].payload[1] == 'x' && bf_all.boxes[2].payload[2] == 'i' && bf_all.boxes[2].payload[3] == 'f'
+        assert bf_all.boxes[3].payload[0] == 'x' && bf_all.boxes[3].payload[1] == 'm' && bf_all.boxes[3].payload[2] == 'l' && bf_all.boxes[3].payload[3] == ' '
+        assert bf_all.boxes[4].payload[0] == 'j' && bf_all.boxes[4].payload[1] == 'u' && bf_all.boxes[4].payload[2] == 'm' && bf_all.boxes[4].payload[3] == 'b'
+
+        // --brob=decompress restores the original container bytes.
+        assert jxltran_run(["/all.jxl", "/back.jxl", "--brob=decompress"]) == 0
+        let back: Vec<u8> = std.sys.Fs.read("/back.jxl") ?? Vec.new()
+        assert sha256_hex(back.view_of()) == "e9027d4c8c02f63bc819321c9c44630da7f71305fdc812c9d0c5e13977d3fefd"
+
+        // Selective --brob=compress:TYPE[,...] compresses only the listed types.
+        assert jxltran_run(["/meta.jxl", "/exif.jxl", "--brob=compress:exif"]) == 0
+        let only_exif: Vec<u8> = std.sys.Fs.read("/exif.jxl") ?? Vec.new()
+        assert sha256_hex(only_exif.view_of()) == "a09842471c5e767e45d8d854a911f0cce6f57bdfd9fdd6c1fc30fcb1bfc19470"
+        let bf_exif: BoxFile = parse_box_file(only_exif.view_of())?
+        assert box_type_str(bf_exif.boxes[2].box_type) == "brob"
+        assert box_type_str(bf_exif.boxes[3].box_type) == "xml "
+        assert box_type_str(bf_exif.boxes[4].box_type) == "jumb"
+
+        assert jxltran_run(["/meta.jxl", "/xmp.jxl", "--brob=compress:xmp"]) == 0
+        let only_xmp: Vec<u8> = std.sys.Fs.read("/xmp.jxl") ?? Vec.new()
+        assert sha256_hex(only_xmp.view_of()) == "575d730ee7b5751f5d4306a89654a7dd47055e6879f49887ad1e6fb734854a27"
+        let bf_xmp: BoxFile = parse_box_file(only_xmp.view_of())?
+        assert box_type_str(bf_xmp.boxes[2].box_type) == "Exif"
+        assert box_type_str(bf_xmp.boxes[3].box_type) == "brob"
+        assert box_type_str(bf_xmp.boxes[4].box_type) == "jumb"
+
+        assert jxltran_run(["/meta.jxl", "/exif_xmp.jxl", "--brob=compress:exif,xmp"]) == 0
+        let exif_xmp: Vec<u8> = std.sys.Fs.read("/exif_xmp.jxl") ?? Vec.new()
+        assert sha256_hex(exif_xmp.view_of()) == "7d575e96956cd0c338c43b2ab2a9d7310e5d2f111901cc68d958023e7465aab0"
+        let bf_exif_xmp: BoxFile = parse_box_file(exif_xmp.view_of())?
+        assert box_type_str(bf_exif_xmp.boxes[2].box_type) == "brob"
+        assert box_type_str(bf_exif_xmp.boxes[3].box_type) == "brob"
+        assert box_type_str(bf_exif_xmp.boxes[4].box_type) == "jumb"
+    }
+}
+
 // ── Conformance testcases (skipped when the external corpus is absent) ───────────────────────
 
 test "conformance animation edits match the reference bytes" {
-    provide { std.sys.SystemFs } {
+    provide { BrotliLive, std.sys.SystemFs } {
     let anim_opt: Option<Vec<u8>> = ref_fixture_opt("animation_icos4d/input.jxl")?
     if anim_opt is .None { return }
     let anim: Vec<u8> = anim_opt ?? Vec.new()
@@ -658,7 +716,7 @@ test "conformance animation edits match the reference bytes" {
 }
 
 test "conformance spot, alpha, bench and progressive edits match the reference bytes" {
-    provide { std.sys.SystemFs } {
+    provide { BrotliLive, std.sys.SystemFs } {
     let spot_opt: Option<Vec<u8>> = ref_fixture_opt("spot/input.jxl")?
     if spot_opt is .None { return }
     let spot: Vec<u8> = spot_opt ?? Vec.new()
@@ -708,11 +766,11 @@ test "conformance spot, alpha, bench and progressive edits match the reference b
 }
 
 test "--extract-icc writes the embedded ICC profile and unsupported options fail clearly" {
-    provide { std.sys.SystemFs } {
+    provide { BrotliLive, std.sys.SystemFs } {
         let bench_opt: Option<Vec<u8>> = ref_fixture_opt("bench_oriented_brg/input.jxl")?
         if bench_opt is .Some(b) {
             let bench: Vec<u8> = bench_opt ?? Vec.new()
-            let got: Vec<u8> = provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
+            let got: Vec<u8> = provide { BrotliLive, std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
                 std.sys.Fs.write("/in.jxl", bytes_copy(bench.view_of())) ?? ()
                 let a: Vec<str> = Vec.new()
                 a.push("/in.jxl")
@@ -734,13 +792,15 @@ test "--extract-icc writes the embedded ICC profile and unsupported options fail
             assert r.out_hash == "bc947abbacb9792bac82eb50b13a4f727c76f86ee50a33fe0ef782dda3cfb948"
         }
         {
+            // No metadata boxes: --brob=compress keeps the file byte-identical.
             let container_data: Vec<u8> = read_fixture("testdata/jxl-rs/named_frame_test.jxl")?
             let a: Vec<str> = Vec.new()
             a.push("--brob=compress")
             let r: CliResult = run_case(container_data.view_of(), a)
-            assert r.code == 1
-            assert r.stderr == "jxltran: brotli compression is not available in this build; --brob=compress is not supported\n"
-            assert !r.out_exists
+            assert r.code == 0
+            assert r.stderr == ""
+            assert r.out_exists
+            assert r.out_hash == "7df442b0a8fa55db080744772f7345eb44261bf645a39d167fd41549c49cfe72"
         }
         {
             let a: Vec<str> = Vec.new()
@@ -761,7 +821,7 @@ test "--extract-icc writes the embedded ICC profile and unsupported options fail
     }
 }
 test "append-jxl and append-dummy-tail merge codestreams like the reference" {
-    provide { std.sys.SystemFs } {
+    provide { BrotliLive, std.sys.SystemFs } {
         let g: Vec<u8> = read_fixture("testdata/gradient_lossless.jxl")?
         let gl: Vec<u8> = read_fixture("testdata/gradient_lossy.jxl")?
         let nf: Vec<u8> = read_fixture("testdata/jxl-rs/named_frame_test.jxl")?
@@ -822,7 +882,7 @@ priv fn args_of(items: [str]) -> Vec<str> {
     v
 }
 
-priv fn extract_splines_text(in_bytes: [u8]) -> (u8, str) fails { std.sys.IoError, std.Malformed } {
+priv fn extract_splines_text(in_bytes: [u8]) -> (u8, str) needs { Brotli } fails { std.sys.IoError, std.Malformed } {
     provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test } {
         std.sys.Fs.write("/in.jxl", bytes_copy(in_bytes)) ?? ()
         let argv: Vec<str> = Vec.new()
@@ -840,7 +900,7 @@ priv fn file_exists_opt(path: str) -> bool needs { std.sys.Fs } {
 }
 
 test "opsin adjustments match the reference bytes and reject bad values" {
-    provide { std.sys.SystemFs } {
+    provide { BrotliLive, std.sys.SystemFs } {
         let g: Vec<u8> = read_fixture("testdata/gradient_lossy.jxl")?
         let cases: Vec<TransformCase> = Vec.new()
         cases.push(tcase("exposure", "x", "24d03edf61f41c5b72681dc14a093bfff970455bf81bf63feb3908b6f5ca3861", true, ["--opsin-exposure=1"]))
@@ -898,7 +958,7 @@ test "opsin adjustments match the reference bytes and reject bad values" {
 }
 
 test "photon noise iso and weights match reference bytes with reversible undo" {
-    provide { std.sys.SystemFs } {
+    provide { BrotliLive, std.sys.SystemFs } {
         let g: Vec<u8> = read_fixture("testdata/gradient_lossy.jxl")?
         {
             let r: CliResult = run_case(g.view_of(), args_of(["--set-photon-noise-iso=400"]))
@@ -955,7 +1015,7 @@ test "photon noise iso and weights match reference bytes with reversible undo" {
 }
 
 test "LF-global and spline edits match the reference bytes and undo lines" {
-    provide { std.sys.SystemFs } {
+    provide { BrotliLive, std.sys.SystemFs } {
         let g: Vec<u8> = read_fixture("testdata/gradient_lossy.jxl")?
         let gl: Vec<u8> = read_fixture("testdata/gradient_lossless.jxl")?
         let splines_path: str = fixture_path("testdata/corpus/jxl/features/splines.jxl")
@@ -1062,7 +1122,7 @@ test "LF-global and spline edits match the reference bytes and undo lines" {
 }
 
 test "set-frame-types, check_reversible and verbose trace match the reference" {
-    provide { std.sys.SystemFs } {
+    provide { BrotliLive, std.sys.SystemFs } {
         let g: Vec<u8> = read_fixture("testdata/gradient_lossy.jxl")?
         {
             let r: CliResult = run_case(g.view_of(), args_of(["--set-frame-types=0:skip_prog"]))
@@ -1127,7 +1187,7 @@ test "set-frame-types, check_reversible and verbose trace match the reference" {
 }
 
 test "single-group no-op group_order copies the input verbatim and matches the reference trace" {
-    provide { std.sys.SystemFs } {
+    provide { BrotliLive, std.sys.SystemFs } {
         let data: Vec<u8> = read_fixture("testdata/jxl-rs/lz77_copy_at_start.jxl")?
         let in_hash: str = sha256_hex(data.view_of())
         assert in_hash == "ca7173c3ed6d31d04e4350175c9627d764cf9fc3e6fe259f8383287f174a13d3"
