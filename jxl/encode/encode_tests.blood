@@ -1218,19 +1218,20 @@ test "vardct encoder effort adds CfL and adaptive quantization" {
     provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let samples: Vec<u32> = vardct_smooth_srgb(64, 48, 8)
         let e1: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
-            effort: 1, container: false, bits_per_sample: 8, srgb: true,
+            effort: 1, container: false, bits_per_sample: 8, srgb: true, ac_strategy: 0,
         })?
         let e5: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
-            effort: 5, container: false, bits_per_sample: 8, srgb: true,
+            effort: 5, container: false, bits_per_sample: 8, srgb: true, ac_strategy: 0,
         })?
         let e7: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
-            effort: 7, container: false, bits_per_sample: 8, srgb: true,
+            effort: 7, container: false, bits_per_sample: 8, srgb: true, ac_strategy: 0,
         })?
         let e9: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
-            effort: 9, container: false, bits_per_sample: 8, srgb: true,
+            effort: 9, container: false, bits_per_sample: 8, srgb: true, ac_strategy: 0,
         })?
         // Effort 5 adds CfL and effort 7 adds adaptive quantization; higher efforts use a
-        // finer base quant field.
+        // finer base quant field. AC strategy search is disabled here so the assertions
+        // isolate the CfL/AQ gating (the search is covered by its own tests).
         assert e5.len() < e1.len()
         assert e7.len() < e5.len()
         assert e9.len() < e7.len()
@@ -1950,8 +1951,21 @@ test "vardct encoder writes progressive DC LF frames" {
         assert f1[1].passes.num_passes == 1
         assert f1[1].is_last
         let img1: DecodedImageF32 = decode_codestream_f32(dc1.view_of())?
-        assert max_abs_diff(base_img, img1) < 0.1
+        // The LF frame stores the DC image in the fixed LF precision, so the DC-only
+        // reconstruction is approximate. Multi-block AC strategies (default from effort 5)
+        // refine the reconstruction and the residual rounding is slightly larger than for
+        // DCT8-only; libjxl's own progressive_dc differs from its base by ~0.08 here too.
+        assert max_abs_diff(base_img, img1) < 0.15
         assert dc1.len() != base.len()
+        let base8: Vec<u8> = encode_vardct_srgb(width, height, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true, ac_strategy: 0,
+        })?
+        let dc1_8: Vec<u8> = encode_vardct_srgb(width, height, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true, progressive_dc: 1, ac_strategy: 0,
+        })?
+        let img8: DecodedImageF32 = decode_codestream_f32(dc1_8.view_of())?
+        let base8_img: DecodedImageF32 = decode_codestream_f32(base8.view_of())?
+        assert max_abs_diff(base8_img, img8) < 0.1
         let dc2: Vec<u8> = encode_vardct_srgb(width, height, samples.view_of(), 8, 1.0, VardctOptions {
             effort: 7, container: false, bits_per_sample: 8, srgb: true, progressive_dc: 2,
         })?

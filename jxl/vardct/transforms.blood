@@ -1365,6 +1365,91 @@ pub fn transform_to_pixels(transform_type: HfTransformType, mut lf: [f32], mut t
     }
 }
 
+// ===== Forward transforms (encoder) =====
+
+/// Forward 2D scaled DCT of the block whose top-left pixel is `(px0, py0)` in `pixels`
+/// (row-major with `pixels_stride`), written to `coefficients` in the library coefficient
+/// layout: `covered_blocks_x(type) * covered_blocks_y(type) * 64` values, row-major with
+/// `min(covered_blocks_x, covered_blocks_y) * 8` rows and
+/// `max(covered_blocks_x, covered_blocks_y) * 8` columns (rows are horizontal frequencies
+/// unless the transform is wider than tall, in which case rows are vertical frequencies).
+/// Port of libjxl `ComputeScaledDCT` (lib/jxl/enc_transforms-inl.h).
+@overflow(wrap)
+pub fn dct2d_from_pixels(transform_type: HfTransformType, pixels: [f32], pixels_stride: u64, px0: u64, py0: u64, mut coefficients: [f32]) -> () {
+    let cx: u64 = covered_blocks_x(transform_type).to_u64()
+    let cy: u64 = covered_blocks_y(transform_type).to_u64()
+    let w: u64 = cx * BLOCK_DIM
+    let h: u64 = cy * BLOCK_DIM
+    let tmp: [f32; 1024] = [0.0; 1024]
+    for y in 0..h {
+        for x in 0..w {
+            tmp[y * w + x] = pixels[(py0 + y) * pixels_stride + px0 + x]
+        }
+    }
+    for c in 0..w {
+        dct_1d_libjxl(mut tmp, c, w, h)
+    }
+    for r in 0..h {
+        dct_1d_libjxl(mut tmp, r * w, 1, w)
+    }
+    if cx > cy {
+        for i in 0..h * w {
+            coefficients[i] = tmp[i]
+        }
+    } else {
+        for vf in 0..h {
+            for hf in 0..w {
+                coefficients[hf * h + vf] = tmp[vf * w + hf]
+            }
+        }
+    }
+}
+
+/// Resample scale for a block-count dimension: 1 block (8 pixels) has scale 1.
+priv fn resample_scale_blocks(n: u64, k: u64) -> f32 {
+    if n <= 1 { 1.0 } else { resample_scale(n, k) }
+}
+
+/// DC values at 8x8 block resolution for a transform's lowest-frequency coefficients.
+/// Reads `coefficients` (the output of `dct2d_from_pixels`) and writes the
+/// `covered_blocks_x * covered_blocks_y` DC values in block row-major order into `dc`.
+/// Inverse of the `reinterpreting_dct2d` step in `transform_to_pixels`
+/// (libjxl `DCFromLowestFrequencies`).
+@overflow(wrap)
+pub fn dc_from_lowest_frequencies(transform_type: HfTransformType, coefficients: [f32], mut dc: [f32]) -> () {
+    let cx: u64 = covered_blocks_x(transform_type).to_u64()
+    let cy: u64 = covered_blocks_y(transform_type).to_u64()
+    if cx == 1 && cy == 1 {
+        dc[0] = coefficients[0]
+        return
+    }
+    let w: u64 = cx * BLOCK_DIM
+    let h: u64 = cy * BLOCK_DIM
+    let tmp: [f32; 64] = [0.0; 64]
+    for vf in 0..cy {
+        for hf in 0..cx {
+            let idx: u64 = if cx > cy { vf * w + hf } else { hf * h + vf }
+            let scale: f32 = resample_scale_blocks(cx, hf) * resample_scale_blocks(cy, vf)
+            tmp[vf * cx + hf] = coefficients[idx] / scale
+        }
+    }
+    let scratch_a: [f32; 256] = [0.0; 256]
+    let scratch_b: [f32; 256] = [0.0; 256]
+    if cy > 1 {
+        for c in 0..cx {
+            idct_1d_libjxl(mut tmp, c, cx, cy, mut scratch_a, mut scratch_b)
+        }
+    }
+    if cx > 1 {
+        for r in 0..cy {
+            idct_1d_libjxl(mut tmp, r * cx, 1, cx, mut scratch_a, mut scratch_b)
+        }
+    }
+    for i in 0..cx * cy {
+        dc[i] = tmp[i]
+    }
+}
+
 test "idct2d square simd matches scalar" {
     verify.property(name: "idct2d_square_simd_matches_scalar", seed: 0x4944_4354u64, trials: 16u64) { mut t =>
         let pick: u32 = t.draw<u32>() % 5

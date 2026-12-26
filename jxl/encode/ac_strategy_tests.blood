@@ -1,0 +1,348 @@
+namespace jxl
+
+// Tests for the VarDCT AC strategy search: transform selection by image content,
+// end-to-end encode/decode of every supported AC strategy (DCT8, DCT16x16, DCT32x32,
+// DCT16x8, DCT8x16, DCT32x16, DCT16x32) and the DCT8-only fallback.
+
+priv const AC_TEST_SIZE: u64 = 256
+priv const AC_TEST_BLOCKS: u64 = 32
+
+/// Strategy ids (JPEG XL transform ids) the encoder supports in a strategy map; the
+/// search currently selects 0, 4, 5, 6, 7, 10 and 11 (8 and 9 are supported end to end
+/// but not selected, mirroring libjxl's merge heuristic).
+priv const AC_SUPPORTED: [u64; 9] = [0, 4, 5, 6, 7, 8, 9, 10, 11]
+
+/// Synthetic 256x256 8-bit sRGB patterns that favor particular AC strategies:
+/// 0 smooth gradient (DCT32x32), 1 horizontal 16px bands (DCT16x32),
+/// 2 vertical 16px bands (DCT32x16), 3 16x16 checkerboard (DCT16x16),
+/// 4 8x16 checkerboard (DCT16x8), 5 16x8 checkerboard (DCT8x16),
+/// 6 8x8 checkerboard (DCT8), 7 1x1 checkerboard, 8 pseudo-random noise.
+priv fn ac_synth_srgb(kind: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(AC_TEST_SIZE * AC_TEST_SIZE * 3)
+    for y in 0..AC_TEST_SIZE {
+        for x in 0..AC_TEST_SIZE {
+            let v: u64 = if kind == 0 {
+                (x + y) * 255 / (AC_TEST_SIZE + AC_TEST_SIZE - 2)
+            } else if kind == 1 {
+                if (y / 16) % 2 == 0 { 20 } else { 235 }
+            } else if kind == 2 {
+                if (x / 16) % 2 == 0 { 20 } else { 235 }
+            } else if kind == 3 {
+                if ((x / 16) + (y / 16)) % 2 == 0 { 20 } else { 235 }
+            } else if kind == 4 {
+                if ((x / 8) + (y / 16)) % 2 == 0 { 20 } else { 235 }
+            } else if kind == 5 {
+                if ((x / 16) + (y / 8)) % 2 == 0 { 20 } else { 235 }
+            } else if kind == 6 {
+                if ((x / 8) + (y / 8)) % 2 == 0 { 20 } else { 235 }
+            } else if kind == 7 {
+                if (x + y) % 2 == 0 { 20 } else { 235 }
+            } else {
+                (x * 73 + y * 151 + ((x * y) % 97) * 13) % 256
+            }
+            out.push(v.to_u32())
+            out.push(v.to_u32())
+            out.push(v.to_u32())
+        }
+    }
+    out
+}
+
+/// The same pattern as linear RGB scaled to [0, 1], ready for `tiny_make_stripe`.
+priv fn ac_synth_linear(kind: u64) -> Vec<f32> {
+    let srgb: Vec<u32> = ac_synth_srgb(kind)
+    let out: Vec<f32> = Vec.with_capacity(srgb.len())
+    for i in 0..srgb.len() {
+        out.push(vardct_srgb_to_linear(srgb[i].to_f32() / 255.0))
+    }
+    out
+}
+
+/// Minimal encoder configuration for exercising `tiny_select_ac_strategies` directly
+/// (one 256x256 group, no AQ/CfL/gaborish, base quant field 7, distance 1.0).
+priv fn ac_test_config() -> TinyConfig {
+    let (qm, dqm) = tiny_build_quant_tables(true)
+    TinyConfig {
+        width: AC_TEST_SIZE,
+        height: AC_TEST_SIZE,
+        src_w: AC_TEST_SIZE,
+        src_h: AC_TEST_SIZE,
+        blocks_x: AC_TEST_BLOCKS,
+        blocks_y: AC_TEST_BLOCKS,
+        groups_x: 1,
+        groups_y: 1,
+        dcg_x: 1,
+        quant_field: 7,
+        resampling: 1,
+        inverse_gaborish: false,
+        use_aq: false,
+        use_cfl: false,
+        intensity_mul: 1.0,
+        dist: tiny_distance_params(1.0),
+        use_ac_strategy: true,
+        qm_tables: qm,
+        dqm_tables: dqm,
+    }
+}
+
+/// Checks that a strategy map tiles `sbw` x `sbh` blocks exactly once: every first
+/// block carries a supported strategy, its covered rectangle fits in the map, and the
+/// first-block flag is set only at the top-left of the rectangle.
+priv fn ac_map_is_valid(strat: [u8], sbw: u64, sbh: u64) -> bool {
+    let cover: Vec<u64> = Vec.filled(sbw * sbh, 0)
+    for by in 0..sbh {
+        for bx in 0..sbw {
+            let byte: u8 = strat[by * sbw + bx]
+            let sid: u64 = (byte >> 1).to_u64()
+            let supported: bool = false
+            for s in AC_SUPPORTED {
+                if s == sid { supported = true }
+            }
+            if !supported { return false }
+            if (byte & 1) == 0 { continue }
+            let ttype: HfTransformType = tiny_strategy_transform(sid)
+            let cx: u64 = covered_blocks_x(ttype).to_u64()
+            let cy: u64 = covered_blocks_y(ttype).to_u64()
+            if bx + cx > sbw || by + cy > sbh { return false }
+            for iy in 0..cy {
+                for ix in 0..cx {
+                    cover[(by + iy) * sbw + bx + ix] += 1
+                }
+            }
+        }
+    }
+    for i in 0..cover.len() {
+        if cover[i] != 1 { return false }
+    }
+    true
+}
+
+/// Number of first blocks per strategy id in a strategy map.
+priv fn ac_strategy_counts(strat: [u8]) -> [u64; 27] {
+    let counts: [u64; 27] = [0; 27]
+    for i in 0..strat.len() {
+        if (strat[i] & 1) != 0 {
+            counts[(strat[i] >> 1).to_u64()] += 1
+        }
+    }
+    counts
+}
+
+priv fn ac_covered_blocks(counts: [u64; 27]) -> u64 {
+    let total: u64 = 0
+    for i in 0..27u64 {
+        if counts[i] == 0 { continue }
+        let ttype: HfTransformType = tiny_strategy_transform(i)
+        total += counts[i] * covered_blocks_x(ttype).to_u64() * covered_blocks_y(ttype).to_u64()
+    }
+    total
+}
+
+test "vardct AC strategy search picks transforms by content" {
+    let cfg: TinyConfig = ac_test_config()
+    let qf: Vec<u8> = Vec.filled(AC_TEST_BLOCKS * AC_TEST_BLOCKS, 7u8)
+    let zeros: Vec<i32> = Vec.filled(4, 0i32)
+    let expected: [u64; 7] = [5, 11, 10, 4, 6, 7, 0]
+    for kind in 0..7u64 {
+        let rgb: Vec<f32> = ac_synth_linear(kind)
+        let stripe: TinyStripe = tiny_make_stripe(rgb.view_of(), AC_TEST_SIZE, AC_TEST_SIZE, AC_TEST_SIZE, AC_TEST_SIZE, 0, 0, AC_TEST_SIZE, AC_TEST_SIZE, 1, false, 1.0)
+        let strat: Vec<u8> = tiny_select_ac_strategies(cfg, stripe, AC_TEST_BLOCKS, AC_TEST_BLOCKS, qf.view_of(), zeros.view_of(), zeros.view_of())
+        assert strat.len() == AC_TEST_BLOCKS * AC_TEST_BLOCKS
+        assert ac_map_is_valid(strat.view_of(), AC_TEST_BLOCKS, AC_TEST_BLOCKS)
+        let counts: [u64; 27] = ac_strategy_counts(strat.view_of())
+        assert ac_covered_blocks(counts) == AC_TEST_BLOCKS * AC_TEST_BLOCKS
+        assert counts[expected[kind]] > 0
+        if kind == 0 { assert counts[5] == 64 }
+        if kind == 1 { assert counts[11] == 128 }
+        if kind == 2 { assert counts[10] == 128 }
+        if kind == 3 { assert counts[4] == 256 }
+        if kind == 4 { assert counts[6] == 512 }
+        if kind == 5 { assert counts[7] == 512 }
+        if kind == 6 { assert counts[0] == 1024 }
+    }
+    // Noise and the 1x1 checkerboard keep valid maps too.
+    for kind in 7..9u64 {
+        let rgb: Vec<f32> = ac_synth_linear(kind)
+        let stripe: TinyStripe = tiny_make_stripe(rgb.view_of(), AC_TEST_SIZE, AC_TEST_SIZE, AC_TEST_SIZE, AC_TEST_SIZE, 0, 0, AC_TEST_SIZE, AC_TEST_SIZE, 1, false, 1.0)
+        let strat: Vec<u8> = tiny_select_ac_strategies(cfg, stripe, AC_TEST_BLOCKS, AC_TEST_BLOCKS, qf.view_of(), zeros.view_of(), zeros.view_of())
+        assert ac_map_is_valid(strat.view_of(), AC_TEST_BLOCKS, AC_TEST_BLOCKS)
+    }
+}
+
+/// Full VarDCT encode of one synthetic pattern at effort 7 with and without AC strategy
+/// search, returning `(search_bytes, dct8_bytes, search_mae, dct8_mae)`.
+@derive(Copy)
+priv struct AcCompare {
+    search_bytes: u64,
+    dct8_bytes: u64,
+    max_diff: f32,
+    search_mae: f64,
+    dct8_mae: f64,
+}
+
+priv fn ac_compare(kind: u64) -> AcCompare needs { std.tasks.Tasks, QuantBias } fails { Error } {
+    let samples: Vec<u32> = ac_synth_srgb(kind)
+    let search: Vec<u8> = encode_vardct_srgb(AC_TEST_SIZE, AC_TEST_SIZE, samples.view_of(), 8, 1.0, VardctOptions {
+        effort: 7, container: false, bits_per_sample: 8, srgb: true,
+    })?
+    let dct8: Vec<u8> = encode_vardct_srgb(AC_TEST_SIZE, AC_TEST_SIZE, samples.view_of(), 8, 1.0, VardctOptions {
+        effort: 7, container: false, bits_per_sample: 8, srgb: true, ac_strategy: 0,
+    })?
+    let search_img: DecodedImageF32 = decode_codestream_f32(search.view_of())?
+    let dct8_img: DecodedImageF32 = decode_codestream_f32(dct8.view_of())?
+    assert search_img.width == AC_TEST_SIZE && search_img.height == AC_TEST_SIZE
+    assert search_img.channels == 3 && search_img.data.len() == samples.len()
+    assert dct8_img.width == AC_TEST_SIZE && dct8_img.height == AC_TEST_SIZE
+    let max_diff: f32 = 0.0
+    let search_mae: f64 = 0.0
+    let dct8_mae: f64 = 0.0
+    for i in 0..samples.len() {
+        let d: f32 = (search_img.data[i] - dct8_img.data[i]).abs()
+        if d > max_diff { max_diff = d }
+        let expected: f32 = samples[i].to_f32() / 255.0
+        search_mae += (search_img.data[i] - expected).abs().to_f64()
+        dct8_mae += (dct8_img.data[i] - expected).abs().to_f64()
+    }
+    AcCompare {
+        search_bytes: search.len(),
+        dct8_bytes: dct8.len(),
+        max_diff: max_diff,
+        search_mae: search_mae / samples.len().to_f64(),
+        dct8_mae: dct8_mae / samples.len().to_f64(),
+    }
+}
+
+test "vardct encoder compresses with every supported AC strategy" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Kinds 0..5 exercise DCT32x32, DCT16x32, DCT32x16 and the 16x16/16x8/8x16
+        // checkerboards end to end.
+        for kind in 0..6u64 {
+            let r: AcCompare = ac_compare(kind)?
+            // Lossy re-encoding with different transforms: decoded pixels stay close to
+            // the DCT8-only decode and quality is not worse than the DCT8-only encode.
+            assert r.max_diff < 0.15
+            assert r.search_mae <= r.dct8_mae
+            assert r.search_bytes < r.dct8_bytes
+        }
+        // 8x8 checkerboard: mostly DCT8 with a few 2-block merges; must not regress much.
+        let r6: AcCompare = ac_compare(6)?
+        assert r6.max_diff < 0.15
+        assert r6.search_bytes <= r6.dct8_bytes + r6.dct8_bytes / 10
+        // 1x1 checkerboard (worst case for the heuristic): still decodes and stays bounded.
+        let r7: AcCompare = ac_compare(7)?
+        assert r7.max_diff < 0.2
+        assert r7.search_bytes <= r7.dct8_bytes + r7.dct8_bytes / 5
+        // Effort 4 defaults to DCT8; the explicit ac_strategy: 0 fallback is byte-identical.
+        let samples: Vec<u32> = ac_synth_srgb(0)
+        let dflt: Vec<u8> = encode_vardct_srgb(AC_TEST_SIZE, AC_TEST_SIZE, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 4, container: false, bits_per_sample: 8, srgb: true,
+        })?
+        let dct8: Vec<u8> = encode_vardct_srgb(AC_TEST_SIZE, AC_TEST_SIZE, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 4, container: false, bits_per_sample: 8, srgb: true, ac_strategy: 0,
+        })?
+        assert dflt.len() == dct8.len()
+        for i in 0..dflt.len() { assert dflt[i] == dct8[i] }
+    }
+}
+
+test "vardct AC strategy search covers every strategy across the synthetic set" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // The effort-7 encoder path (AQ + CfL + gaborish) must actually select each of
+        // DCT16x16, DCT32x32, DCT16x8, DCT8x16, DCT32x16, DCT16x32.
+        let (qm, dqm) = tiny_build_quant_tables(true)
+        let cfg: TinyConfig = TinyConfig {
+            width: AC_TEST_SIZE,
+            height: AC_TEST_SIZE,
+            src_w: AC_TEST_SIZE,
+            src_h: AC_TEST_SIZE,
+            blocks_x: AC_TEST_BLOCKS,
+            blocks_y: AC_TEST_BLOCKS,
+            groups_x: 1,
+            groups_y: 1,
+            dcg_x: 1,
+            quant_field: 6,
+            resampling: 1,
+            inverse_gaborish: true,
+            use_aq: true,
+            use_cfl: true,
+            intensity_mul: 1.0,
+            dist: tiny_distance_params(1.0),
+            use_ac_strategy: true,
+            qm_tables: qm,
+            dqm_tables: dqm,
+        }
+        let seen: [bool; 27] = [false; 27]
+        for kind in 0..6u64 {
+            let rgb: Vec<f32> = ac_synth_linear(kind)
+            let res: TinyGroupResult = tiny_encode_ac_group(cfg, rgb.view_of(), 0, 0, ProgressiveSpec.default())
+            assert ac_map_is_valid(res.ac_strategy.view_of(), AC_TEST_BLOCKS, AC_TEST_BLOCKS)
+            let counts: [u64; 27] = ac_strategy_counts(res.ac_strategy.view_of())
+            for i in 0..27u64 {
+                if counts[i] != 0 { seen[i] = true }
+            }
+        }
+        assert seen[0]
+        assert seen[4]
+        assert seen[5]
+        assert seen[6]
+        assert seen[7]
+        assert seen[10]
+        assert seen[11]
+    }
+}
+
+test "vardct AC strategy search handles multiple and partial groups" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // 512x300: 2x2 groups, the bottom row of groups is 44 pixels (6 blocks) tall.
+        let width: u64 = 512
+        let height: u64 = 300
+        let samples: Vec<u32> = Vec.with_capacity(width * height * 3)
+        for y in 0..height {
+            for x in 0..width {
+                let v: u64 = if ((x / 16) + (y / 16)) % 2 == 0 { 20 } else { 235 }
+                samples.push(v.to_u32())
+                samples.push(v.to_u32())
+                samples.push(v.to_u32())
+            }
+        }
+        let encoded: Vec<u8> = encode_vardct_srgb(width, height, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true,
+        })?
+        let dct8: Vec<u8> = encode_vardct_srgb(width, height, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true, ac_strategy: 0,
+        })?
+        let img: DecodedImageF32 = decode_codestream_f32(encoded.view_of())?
+        assert img.width == width && img.height == height && img.channels == 3
+        assert encoded.len() < dct8.len()
+    }
+}
+
+test "vardct AC strategy option validates and overrides effort" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let samples: Vec<u32> = ac_synth_srgb(0)
+        let bad_hi: bool = try {
+            let _ = encode_vardct_srgb(AC_TEST_SIZE, AC_TEST_SIZE, samples.view_of(), 8, 1.0, VardctOptions {
+                effort: 7, container: false, bits_per_sample: 8, srgb: true, ac_strategy: 2,
+            })?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert bad_hi
+        let bad_lo: bool = try {
+            let _ = encode_vardct_srgb(AC_TEST_SIZE, AC_TEST_SIZE, samples.view_of(), 8, 1.0, VardctOptions {
+                effort: 7, container: false, bits_per_sample: 8, srgb: true, ac_strategy: -2,
+            })?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert bad_lo
+        // Explicit ac_strategy: 1 enables the search at an effort that defaults to DCT8.
+        let forced: Vec<u8> = encode_vardct_srgb(AC_TEST_SIZE, AC_TEST_SIZE, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 1, container: false, bits_per_sample: 8, srgb: true, ac_strategy: 1,
+        })?
+        let dct8: Vec<u8> = encode_vardct_srgb(AC_TEST_SIZE, AC_TEST_SIZE, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 1, container: false, bits_per_sample: 8, srgb: true, ac_strategy: 0,
+        })?
+        assert forced.len() < dct8.len()
+        let img: DecodedImageF32 = decode_codestream_f32(forced.view_of())?
+        assert img.width == AC_TEST_SIZE && img.height == AC_TEST_SIZE && img.channels == 3
+    }
+}
