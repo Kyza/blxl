@@ -7,6 +7,15 @@ namespace jxl_wasm
 //   blxl_decode_args(data, args, out)   decode with a djxl-style CLI argument string
 //   blxl_encode(data, out)              encode with default options
 //   blxl_encode_args(data, args, out)   encode with a cjxl-style CLI argument string
+//   blxl_decode_args_cached(data, args, ticket, out)
+//   blxl_encode_args_cached(data, args, ticket, out)
+//       Same result as the *_args exports, but a status-2 probe keeps the computed
+//       result in wasm memory (opaque 8-byte `ticket`, zeroed by the caller) so the
+//       matching retry copies it out without rerunning the codec. The cached entry is
+//       keyed by op + input hash/length + exact args bytes and is consumed once; a
+//       mismatched retry discards it and runs the codec normally.
+//   blxl_release_ticket(ticket)          discard any cached result a ticket holds and
+//                                          zero the ticket
 //
 // Output layout (every export, all u32 fields little-endian):
 //   u32 status    0 = ok, 1 = codec error, 2 = output buffer too small,
@@ -22,7 +31,8 @@ namespace jxl_wasm
 //
 // Size probe: calling with `out` shorter than the needed 16 + payload writes status 2 and the
 // required sizes in the header fields (width/height/channels for decode; width for encode and for
-// a status-3 error message), then returns 0. Call again with a large enough buffer.
+// a status-3 error message), then returns 0. Call again with a large enough buffer. The plain
+// exports recompute on that retry; the *_cached exports return the stored probe result.
 //
 // `args` is the UTF-8 bytes of a CLI command line, for example
 // `./cjxl photo.png photo.jxl -d 0 --container=1` or
@@ -68,8 +78,39 @@ priv const STATUS_OK: u32 = 0
 priv const STATUS_CODEC_ERROR: u32 = 1
 priv const STATUS_TOO_SMALL: u32 = 2
 priv const STATUS_CLI_ERROR: u32 = 3
+// Internal only: "write nothing and return 0" (encode input shorter than 12 bytes).
+priv const STATUS_NONE: u32 = 4
+
+priv const OP_DECODE: u8 = 1
+priv const OP_ENCODE: u8 = 2
+priv const TICKET_BYTES: u64 = 8
 
 priv const VARDCT_ALPHA_ERROR: str = "VarDCT encoding does not support alpha channels; use --modular=1 or -d 0 to encode with modular lossless instead."
+
+/// A finished codec result, before it is written into the caller's output slice.
+/// `field0..2` are the ABI header words (width/height/channels for decode, codestream length
+/// for encode, message length for CLI errors); `payload` is the bytes after the 16-byte header.
+priv struct CodecResult {
+    status: u32
+    field0: u32
+    field1: u32
+    field2: u32
+    payload: Vec<u8>
+}
+
+priv fn codec_error_result() -> CodecResult {
+    CodecResult { status: STATUS_CODEC_ERROR, field0: 0, field1: 0, field2: 0, payload: Vec.new() }
+}
+
+priv fn cli_error_result(message: str) -> CodecResult {
+    CodecResult {
+        status: STATUS_CLI_ERROR,
+        field0: message.len().to_u32(),
+        field1: 0,
+        field2: 0,
+        payload: std.bytes.of_str(message),
+    }
+}
 
 priv fn write_u32(mut out: [u8], at: u64, v: u32) {
     out[at] = (v & 255).to_u8()
@@ -91,61 +132,60 @@ priv fn args_text(args: [u8]) -> Option<str> {
     }
 }
 
-/// Writes a status-3 CLI/option error message, or the status-2 size probe when it does not fit.
-priv fn write_cli_error(mut out: [u8], message: str) -> u32 {
-    if out.len() < 16 { return 0 }
-    let message_bytes: Vec<u8> = std.bytes.of_str(message)
-    let len = message_bytes.len()
-    let need: u64 = 16 + len
-    if out.len() < need {
-        write_u32(mut out, 0, STATUS_TOO_SMALL)
-        write_u32(mut out, 4, len.to_u32())
-        write_u32(mut out, 8, 0)
-        write_u32(mut out, 12, 0)
+/// Writes a finished result into `out`: the full 16-byte header + payload when it fits,
+/// otherwise the status-2 size probe header (the result's own header fields, with status 2).
+/// A codec error writes status 1 and no payload, matching the original ABI.
+priv fn write_codec_result(mut out: [u8], r: CodecResult) -> u32 {
+    if out.len < 16 { return 0 }
+    if r.status == STATUS_NONE { return 0 }
+    if r.status == STATUS_CODEC_ERROR {
+        write_u32(mut out, 0, STATUS_CODEC_ERROR)
         return 0
     }
-    write_u32(mut out, 0, STATUS_CLI_ERROR)
-    write_u32(mut out, 4, len.to_u32())
-    write_u32(mut out, 8, 0)
-    write_u32(mut out, 12, 0)
-    for i in 0..len {
-        out[16 + i] = message_bytes[i]
+    let need: u64 = 16 + r.payload.len()
+    if out.len < need {
+        write_u32(mut out, 0, STATUS_TOO_SMALL)
+        write_u32(mut out, 4, r.field0)
+        write_u32(mut out, 8, r.field1)
+        write_u32(mut out, 12, r.field2)
+        return 0
+    }
+    write_u32(mut out, 0, r.status)
+    write_u32(mut out, 4, r.field0)
+    write_u32(mut out, 8, r.field1)
+    write_u32(mut out, 12, r.field2)
+    for i in 0..r.payload.len() {
+        out[16 + i] = r.payload[i]
     }
     need.to_u32()
 }
 
-/// Decodes with explicit `DecodeOptions` and returns 8-bit interleaved samples.
-priv fn decode_with_options(data: [u8], options: jxl.DecodeOptions, mut out: [u8]) -> u32 needs { std.tasks.Tasks, jxl.QuantBias } {
-    if out.len() < 16 { return 0 }
+/// Decodes with explicit `DecodeOptions` and returns 8-bit interleaved samples as a result.
+priv fn decode_result(data: [u8], options: jxl.DecodeOptions) -> CodecResult needs { std.tasks.Tasks, jxl.QuantBias } {
     let jf: jxl.File = try { jxl.parse_jxl_file(data)? } catch { e => {
         provide { std.Log.Null } { std.Log.error(jxl.Error.message(e)) }
-        write_u32(mut out, 0, STATUS_CODEC_ERROR)
-        return 0
+        return codec_error_result()
     } }
     let img: jxl.DecodedImage = try {
         let decoded: jxl.DecodedImageF32 = jxl.decode_codestream_f32_with_options(jf.codestream.view_of(), options)?
         jxl.decoded_f32_to_u8(decoded)
     } catch { e => {
         provide { std.Log.Null } { std.Log.error(jxl.Error.message(e)) }
-        write_u32(mut out, 0, STATUS_CODEC_ERROR)
-        return 0
+        return codec_error_result()
     } }
-    let need: u64 = 16 + img.data.len()
-    if out.len() < need {
-        write_u32(mut out, 0, STATUS_TOO_SMALL)
-        write_u32(mut out, 4, img.width.to_u32())
-        write_u32(mut out, 8, img.height.to_u32())
-        write_u32(mut out, 12, img.channels.to_u32())
-        return 0
+    CodecResult {
+        status: STATUS_OK,
+        field0: img.width.to_u32(),
+        field1: img.height.to_u32(),
+        field2: img.channels.to_u32(),
+        payload: img.data,
     }
-    write_u32(mut out, 0, STATUS_OK)
-    write_u32(mut out, 4, img.width.to_u32())
-    write_u32(mut out, 8, img.height.to_u32())
-    write_u32(mut out, 12, img.channels.to_u32())
-    for i in 0..img.data.len() {
-        out[16 + i] = img.data[i]
-    }
-    need.to_u32()
+}
+
+/// Decodes with explicit `DecodeOptions` and returns 8-bit interleaved samples.
+priv fn decode_with_options(data: [u8], options: jxl.DecodeOptions, mut out: [u8]) -> u32 needs { std.tasks.Tasks, jxl.QuantBias } {
+    if out.len < 16 { return 0 }
+    write_codec_result(mut out, decode_result(data, options))
 }
 
 /// Encodes already-parsed samples as modular lossless (`lossless`) or VarDCT (grayscale expanded
@@ -182,23 +222,15 @@ priv fn encode_samples(width: u64, height: u64, channels: u64, samples: [u32], l
 /// Encodes raw interleaved 8-bit samples from `data` (u32 width, u32 height, u32 channels,
 /// then samples), as modular lossless or VarDCT, optionally wrapped in the ISOBMFF container and
 /// optionally under a `--num_threads` worker limit.
-priv fn encode_with_options(data: [u8], use_container: bool, num_threads: i64, lossless: bool, distance: f32, effort: u64, mut out: [u8]) -> u32 needs { std.tasks.Tasks } {
-    if data.len() < 12 || out.len() < 16 { return 0 }
+priv fn encode_result(data: [u8], use_container: bool, num_threads: i64, lossless: bool, distance: f32, effort: u64) -> CodecResult needs { std.tasks.Tasks } {
+    if data.len < 12 { return CodecResult { status: STATUS_NONE, field0: 0, field1: 0, field2: 0, payload: Vec.new() } }
     let width: u64 = read_u32(data, 0).to_u64()
     let height: u64 = read_u32(data, 4).to_u64()
     let channels: u64 = read_u32(data, 8).to_u64()
     let expected: u64 = width * height * channels
-    if data.len() < 12 + expected {
-        write_u32(mut out, 0, STATUS_CODEC_ERROR)
-        return 0
-    }
-    if channels != 1 && channels != 3 && channels != 4 {
-        write_u32(mut out, 0, STATUS_CODEC_ERROR)
-        return 0
-    }
-    if !lossless && channels == 4 {
-        return write_cli_error(mut out, VARDCT_ALPHA_ERROR)
-    }
+    if data.len < 12 + expected { return codec_error_result() }
+    if channels != 1 && channels != 3 && channels != 4 { return codec_error_result() }
+    if !lossless && channels == 4 { return cli_error_result(VARDCT_ALPHA_ERROR) }
     let samples: Vec<u32> = Vec.with_capacity(expected)
     for i in 0..expected {
         samples.push(data[12 + i].to_u32())
@@ -214,25 +246,21 @@ priv fn encode_with_options(data: [u8], use_container: bool, num_threads: i64, l
         }
     } catch { e => {
         provide { std.Log.Null } { std.Log.error(jxl.Error.message(e)) }
-        write_u32(mut out, 0, STATUS_CODEC_ERROR)
-        return 0
+        return codec_error_result()
     } }
-    let need: u64 = 16 + encoded.len()
-    if out.len() < need {
-        write_u32(mut out, 0, STATUS_TOO_SMALL)
-        write_u32(mut out, 4, encoded.len().to_u32())
-        write_u32(mut out, 8, 0)
-        write_u32(mut out, 12, 0)
-        return 0
+    CodecResult {
+        status: STATUS_OK,
+        field0: encoded.len().to_u32(),
+        field1: 0,
+        field2: 0,
+        payload: encoded,
     }
-    write_u32(mut out, 0, STATUS_OK)
-    write_u32(mut out, 4, encoded.len().to_u32())
-    write_u32(mut out, 8, 0)
-    write_u32(mut out, 12, 0)
-    for i in 0..encoded.len() {
-        out[16 + i] = encoded[i]
-    }
-    need.to_u32()
+}
+
+/// Encodes raw interleaved 8-bit samples from `data` into `out`.
+priv fn encode_with_options(data: [u8], use_container: bool, num_threads: i64, lossless: bool, distance: f32, effort: u64, mut out: [u8]) -> u32 needs { std.tasks.Tasks } {
+    if data.len < 12 || out.len < 16 { return 0 }
+    write_codec_result(mut out, encode_result(data, use_container, num_threads, lossless, distance, effort))
 }
 
 /// Decodes a JPEG XL file (bare codestream or container) to interleaved 8-bit samples.
@@ -252,21 +280,25 @@ pub fn blxl_decode_args(data: [u8], args: [u8], mut out: [u8]) -> u32 {
 }
 
 priv fn blxl_decode_args_inner(data: [u8], args: [u8], mut out: [u8]) -> u32 needs { std.tasks.Tasks, jxl.QuantBias } {
-    if out.len() < 16 { return 0 }
+    if out.len < 16 { return 0 }
+    write_codec_result(mut out, decode_args_result(data, args))
+}
+
+priv fn decode_args_result(data: [u8], args: [u8]) -> CodecResult needs { std.tasks.Tasks, jxl.QuantBias } {
     let .Some(text) = args_text(args) else {
-        return write_cli_error(mut out, "Invalid UTF-8 in argument string.")
+        return cli_error_result("Invalid UTF-8 in argument string.")
     }
     let cli_options: blxl_cli.DjxlOptions = blxl_cli.DjxlOptions.default()
     if blxl_cli.djxl_args_from_command_line(text, mut cli_options) is .Some(message) {
-        return write_cli_error(mut out, message)
+        return cli_error_result(message)
     }
     if blxl_cli.validate_num_threads(cli_options.num_threads) is .Some(message) {
-        return write_cli_error(mut out, message)
+        return cli_error_result(message)
     }
     let use_output_color: bool = cli_options.color_space.len() > 0
     let output_color: jxl.ColorEncoding = if use_output_color {
         let .Some(c) = jxl.parse_color_space_description(cli_options.color_space) else {
-            return write_cli_error(mut out, "Failed to parse color space ${cli_options.color_space}.")
+            return cli_error_result("Failed to parse color space ${cli_options.color_space}.")
         }
         c
     } else {
@@ -280,7 +312,7 @@ priv fn blxl_decode_args_inner(data: [u8], args: [u8], mut out: [u8]) -> u32 nee
         use_output_color,
         desired_intensity_target: if cli_options.display_nits > 0.0 { cli_options.display_nits.to_f32() } else { 0.0f32 },
     }
-    decode_with_options(data, options, mut out)
+    decode_result(data, options)
 }
 
 /// Maps djxl's `--downsampling` value to the decoder's output downsampling shift:
@@ -310,32 +342,142 @@ pub fn blxl_encode_args(data: [u8], args: [u8], mut out: [u8]) -> u32 {
 }
 
 priv fn blxl_encode_args_inner(data: [u8], args: [u8], mut out: [u8]) -> u32 needs { std.tasks.Tasks } {
-    if out.len() < 16 { return 0 }
+    if out.len < 16 { return 0 }
+    write_codec_result(mut out, encode_args_result(data, args))
+}
+
+priv fn encode_args_result(data: [u8], args: [u8]) -> CodecResult needs { std.tasks.Tasks } {
     let .Some(text) = args_text(args) else {
-        return write_cli_error(mut out, "Invalid UTF-8 in argument string.")
+        return cli_error_result("Invalid UTF-8 in argument string.")
     }
     let options: blxl_cli.CjxlOptions = blxl_cli.CjxlOptions.default()
     if blxl_cli.cjxl_args_from_command_line(text, mut options) is .Some(message) {
-        return write_cli_error(mut out, message)
+        return cli_error_result(message)
     }
     // The wasm showcase takes raw pixel data (never JPEG input), like the native cjxl
     // which clears the JPEG-transcode default when the input is not a JPEG.
     options.lossless_jpeg = 0
     if blxl_cli.validate_num_threads(options.num_threads) is .Some(message) {
-        return write_cli_error(mut out, message)
+        return cli_error_result(message)
     }
     if blxl_cli.validate_cjxl_effort(options.effort, options.allow_expert_options) is .Some(message) {
-        return write_cli_error(mut out, message)
+        return cli_error_result(message)
     }
     if blxl_cli.resolve_cjxl_distance(mut options, false) is .Some(message) {
-        return write_cli_error(mut out, message)
+        return cli_error_result(message)
     }
     if blxl_cli.validate_cjxl_distance(options.distance) is .Some(message) {
-        return write_cli_error(mut out, message)
+        return cli_error_result(message)
     }
     let use_container: bool = options.container == 1
     let lossless: bool = options.distance == 0.0 || options.modular == 1
-    encode_with_options(data, use_container, options.num_threads, lossless, options.distance.to_f32(), options.effort, mut out)
+    encode_result(data, use_container, options.num_threads, lossless, options.distance.to_f32(), options.effort)
+}
+
+/// One preserved status-2 probe result. The ticket handed to the caller is the `std.hot` box
+/// handle holding it; the key fields make a retry with a different op, input or args recompute.
+priv struct ProbeEntry {
+    op: u8
+    input_hash: u64
+    input_len: u64
+    args: Vec<u8>
+    result: CodecResult
+}
+
+priv fn ticket_handle(ticket: [u8]) -> u64 {
+    if ticket.len < TICKET_BYTES { return 0u64 }
+    read_u32(ticket, 0).to_u64() | (read_u32(ticket, 4).to_u64() << 32u64)
+}
+
+priv fn set_ticket_handle(mut ticket: [u8], handle: u64) {
+    if ticket.len < TICKET_BYTES { return }
+    write_u32(mut ticket, 0, (handle & 0xffff_ffffu64).to_u32())
+    write_u32(mut ticket, 4, (handle >> 32u64).to_u32())
+}
+
+priv fn args_equal(stored: [u8], args: [u8]) -> bool {
+    if stored.len != args.len { return false }
+    for i in 0..args.len {
+        if stored[i] != args[i] { return false }
+    }
+    true
+}
+
+priv fn probe_entry_matches(entry: ProbeEntry, op: u8, data: [u8], args: [u8]) -> bool {
+    if entry.op != op || entry.input_len != data.len { return false }
+    if !args_equal(entry.args.view_of(), args) { return false }
+    entry.input_hash == std.hash.fnv1a(data)
+}
+
+/// Shared implementation of the `*_cached` exports: a matching retry returns the preserved
+/// probe result from one `std.hot` box; otherwise the codec runs and, on a status-2 probe,
+/// the result is kept in a fresh box whose handle is written to `ticket`.
+priv fn cached_call(op: u8, data: [u8], args: [u8], mut ticket: [u8], mut out: [u8]) -> u32 needs { std.tasks.Tasks, jxl.QuantBias } {
+    if out.len < 16 { return 0 }
+    let handle: u64 = ticket_handle(ticket)
+    if handle != 0u64 {
+        let cached: Option<ProbeEntry> = std.hot.try_box_into_inner<ProbeEntry>(handle)
+        set_ticket_handle(mut ticket, 0u64)
+        if cached is .Some(entry) {
+            if probe_entry_matches(entry, op, data, args) {
+                return write_codec_result(mut out, entry.result)
+            }
+        }
+    }
+    let result: CodecResult = if op == OP_DECODE {
+        decode_args_result(data, args)
+    } else {
+        encode_args_result(data, args)
+    }
+    let need: u64 = 16 + result.payload.len()
+    if result.status != STATUS_CODEC_ERROR && result.status != STATUS_NONE && out.len < need {
+        write_codec_result(mut out, result)
+        let entry: ProbeEntry = ProbeEntry {
+            op,
+            input_hash: std.hash.fnv1a(data),
+            input_len: data.len,
+            args: args.to_vec(),
+            result,
+        }
+        match std.hot.try_box_new<ProbeEntry>(entry) {
+            .Ok(h) => set_ticket_handle(mut ticket, h),
+            .Err(_) => (),
+        }
+        return 0
+    }
+    write_codec_result(mut out, result)
+}
+
+/// Decodes a JPEG XL file with djxl-style CLI options, preserving a status-2 probe result for a
+/// matching retry through `ticket` (8 bytes, zeroed by the caller).
+@export("blxl_decode_args_cached")
+pub fn blxl_decode_args_cached(data: [u8], args: [u8], mut ticket: [u8], mut out: [u8]) -> u32 {
+    provide { jxl.QuantBiasLive, std.tasks.PoolTasks } {
+        cached_call(OP_DECODE, data, args, mut ticket, mut out)
+    }
+}
+
+/// Encodes raw interleaved 8-bit samples with cjxl-style CLI options, preserving a status-2 probe
+/// result for a matching retry through `ticket` (8 bytes, zeroed by the caller).
+@export("blxl_encode_args_cached")
+pub fn blxl_encode_args_cached(data: [u8], args: [u8], mut ticket: [u8], mut out: [u8]) -> u32 {
+    provide { jxl.QuantBiasLive, std.tasks.PoolTasks } {
+        cached_call(OP_ENCODE, data, args, mut ticket, mut out)
+    }
+}
+
+/// Discards a cached probe result a ticket still holds and zeroes the ticket.
+@export("blxl_release_ticket")
+pub fn blxl_release_ticket(mut ticket: [u8]) -> u32 {
+    release_ticket_inner(mut ticket)
+}
+
+priv fn release_ticket_inner(mut ticket: [u8]) -> u32 {
+    let handle: u64 = ticket_handle(ticket)
+    if handle == 0u64 { return 0 }
+    let _ = std.hot.try_box_drop<ProbeEntry>(handle)
+    set_ticket_handle(mut ticket, 0u64)
+    0
 }
 
 /// Keep-alive anchor.

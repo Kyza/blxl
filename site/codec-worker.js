@@ -7,11 +7,14 @@
 // encode ok: { id, ok: true, kind: 2, width, height, channels, source, decodedWidth, decodedHeight, decodedChannels, output, decoded, elapsedMs }
 // error:      { id, ok: false, kind: 0, error, cliError? }   cliError = status-3 CLI parser message
 //
-// Every encode/decode goes through `blxl_encode_args` / `blxl_decode_args` with the UTF-8 CLI
-// argument string (`args`, empty string = CLI defaults).
+// Every encode/decode goes through `blxl_encode_args_cached` / `blxl_decode_args_cached` with the
+// UTF-8 CLI argument string (`args`, empty string = CLI defaults) and an 8-byte zeroed wasm
+// ticket. A status-2 size probe stores the computed result in wasm memory under that ticket, so
+// the matching retry copies it out without running the codec a second time. The ticket is
+// released and freed after every job.
 //
-// elapsedMs is measured only around the wasm call that produced the result (the final call
-// when the ABI's status 2 requires a size-probe call first).
+// elapsedMs spans the first codec call through the call that produced the result, so a
+// probe+retry reports the real conversion time (never just the cheap cached copy).
 
 const STATUS_UNKNOWN = 'conversion failed'
 const STATUS_DECODE_FAILED = 'the decoder could not read this jpeg xl file'
@@ -69,6 +72,7 @@ function decode(ex, bytes, args = '') {
   const argLen = argBytes.length
   let inPtr = 0
   let argPtr = 0
+  let ticketPtr = 0
   let outPtr = 0
   let outSize = 16
   try {
@@ -76,18 +80,19 @@ function decode(ex, bytes, args = '') {
     view(ex, inPtr, inLen).set(bytes)
     argPtr = alloc(ex, argLen)
     if (argLen > 0) view(ex, argPtr, argLen).set(argBytes)
+    ticketPtr = alloc(ex, 8)
+    view(ex, ticketPtr, 8).fill(0)
     outPtr = alloc(ex, 16)
   } catch {
     if (inPtr) free(ex, inPtr, inLen)
     if (argPtr) free(ex, argPtr, argLen)
+    if (ticketPtr) free(ex, ticketPtr, 8)
     return { error: STATUS_UNKNOWN }
   }
   let t0 = performance.now()
-  let rc = ex.blxl_decode_args(inPtr, inLen, argPtr, argLen, outPtr, outSize) >>> 0
-  let t1 = performance.now()
+  let rc = ex.blxl_decode_args_cached(inPtr, inLen, argPtr, argLen, ticketPtr, 8, outPtr, outSize) >>> 0
   let h = header(ex, outPtr)
   let status = h.getUint32(0, true)
-  let elapsedMs = t1 - t0
   if (rc === 0 && status === 2) {
     const w = h.getUint32(4, true)
     const ht = h.getUint32(8, true)
@@ -100,21 +105,24 @@ function decode(ex, bytes, args = '') {
     try {
       outPtr = alloc(ex, outSize)
     } catch {
+      ex.blxl_release_ticket(ticketPtr, 8)
       free(ex, inPtr, inLen)
       free(ex, argPtr, argLen)
+      free(ex, ticketPtr, 8)
       return { error: STATUS_UNKNOWN }
     }
-    t0 = performance.now()
-    rc = ex.blxl_decode_args(inPtr, inLen, argPtr, argLen, outPtr, outSize) >>> 0
-    t1 = performance.now()
+    rc = ex.blxl_decode_args_cached(inPtr, inLen, argPtr, argLen, ticketPtr, 8, outPtr, outSize) >>> 0
     h = header(ex, outPtr)
     status = h.getUint32(0, true)
-    elapsedMs = t1 - t0
   }
+  let t1 = performance.now()
+  let elapsedMs = t1 - t0
   if (status === 3) {
     const message = cliErrorMessage(ex, outPtr, h)
+    ex.blxl_release_ticket(ticketPtr, 8)
     free(ex, inPtr, inLen)
     free(ex, argPtr, argLen)
+    free(ex, ticketPtr, 8)
     free(ex, outPtr, outSize)
     return { error: message, cliError: true }
   }
@@ -123,8 +131,10 @@ function decode(ex, bytes, args = '') {
   const channels = h.getUint32(12, true)
   let samples = null
   if (rc !== 0) samples = view(ex, outPtr + 16, width * height * channels).slice()
+  ex.blxl_release_ticket(ticketPtr, 8)
   free(ex, inPtr, inLen)
   free(ex, argPtr, argLen)
+  free(ex, ticketPtr, 8)
   free(ex, outPtr, outSize)
   if (rc === 0) return { error: STATUS_DECODE_FAILED }
   return { width, height, channels, samples, elapsedMs }
@@ -248,6 +258,7 @@ async function encode(ex, bytes, args = '') {
   const argLen = argBytes.length
   let inPtr = 0
   let argPtr = 0
+  let ticketPtr = 0
   let outPtr = 0
   let outSize = 4096
   try {
@@ -267,18 +278,19 @@ async function encode(ex, bytes, args = '') {
     }
     argPtr = alloc(ex, argLen)
     if (argLen > 0) view(ex, argPtr, argLen).set(argBytes)
+    ticketPtr = alloc(ex, 8)
+    view(ex, ticketPtr, 8).fill(0)
     outPtr = alloc(ex, outSize)
   } catch {
     if (inPtr) free(ex, inPtr, inSize)
     if (argPtr) free(ex, argPtr, argLen)
+    if (ticketPtr) free(ex, ticketPtr, 8)
     return { error: STATUS_UNKNOWN }
   }
   let t0 = performance.now()
-  let rc = ex.blxl_encode_args(inPtr, inSize, argPtr, argLen, outPtr, outSize) >>> 0
-  let t1 = performance.now()
+  let rc = ex.blxl_encode_args_cached(inPtr, inSize, argPtr, argLen, ticketPtr, 8, outPtr, outSize) >>> 0
   let h = header(ex, outPtr)
   let status = h.getUint32(0, true)
-  let elapsedMs = t1 - t0
   if (rc === 0 && status === 2) {
     const need = 16 + h.getUint32(4, true)
     free(ex, outPtr, outSize)
@@ -286,21 +298,24 @@ async function encode(ex, bytes, args = '') {
     try {
       outPtr = alloc(ex, outSize)
     } catch {
+      ex.blxl_release_ticket(ticketPtr, 8)
       free(ex, inPtr, inSize)
       free(ex, argPtr, argLen)
+      free(ex, ticketPtr, 8)
       return { error: STATUS_UNKNOWN }
     }
-    t0 = performance.now()
-    rc = ex.blxl_encode_args(inPtr, inSize, argPtr, argLen, outPtr, outSize) >>> 0
-    t1 = performance.now()
+    rc = ex.blxl_encode_args_cached(inPtr, inSize, argPtr, argLen, ticketPtr, 8, outPtr, outSize) >>> 0
     h = header(ex, outPtr)
     status = h.getUint32(0, true)
-    elapsedMs = t1 - t0
   }
+  let t1 = performance.now()
+  let elapsedMs = t1 - t0
   if (status === 3) {
     const message = cliErrorMessage(ex, outPtr, h)
+    ex.blxl_release_ticket(ticketPtr, 8)
     free(ex, inPtr, inSize)
     free(ex, argPtr, argLen)
+    free(ex, ticketPtr, 8)
     free(ex, outPtr, outSize)
     return { error: message, cliError: true }
   }
@@ -309,8 +324,10 @@ async function encode(ex, bytes, args = '') {
     const len = h.getUint32(4, true)
     output = view(ex, outPtr + 16, len).slice()
   }
+  ex.blxl_release_ticket(ticketPtr, 8)
   free(ex, inPtr, inSize)
   free(ex, argPtr, argLen)
+  free(ex, ticketPtr, 8)
   free(ex, outPtr, outSize)
   if (rc === 0) return { error: STATUS_ENCODE_FAILED }
   // Decode the produced codestream back through the wasm decoder (default options) for the
