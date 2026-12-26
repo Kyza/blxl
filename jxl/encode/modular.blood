@@ -1410,6 +1410,7 @@ priv fn new_plane_filled(width: u64, height: u64, is_meta: bool) -> ModularChann
 
 /// Forward RCT transform: the exact inverse of `jxl.rct_pixel` for each op (perm has no
 /// effect on the encoder since every channel is coded symmetrically).
+@inline(always)
 @overflow(wrap)
 pub fn forward_rct(op: u32, r: i32, g: i32, b: i32) -> (i32, i32, i32) {
     if op == 0 { return (r, g, b) }
@@ -1940,6 +1941,7 @@ pub fn zero_token_counts() -> Vec<u32> {
 /// Gradient-difference of a reference channel at tile-local (x, y) within the tile
 /// spanning absolute (ox, oy) in `data`, matching `precompute_channel_refs` in
 /// jxl/modular/decode.blood (which runs per tile/group).
+@inline(always)
 @overflow(wrap)
 priv fn reference_diff(data: [i32], width: u64, ox: u64, oy: u64, x: u64, y: u64) -> i32 {
     let v: i32 = mod_i32_at(data, (oy + y) * width + (ox + x))
@@ -1995,16 +1997,25 @@ priv fn previous_reference_slots(classes: [ClassPlan], ci: u64, job: TileJob, pl
 /// Appends the two reference property values (properties 19 and 23) for every pixel of `job`.
 @overflow(wrap)
 priv fn job_ref_props(job: TileJob, planes: [ModularChannel], prev0: Option<u64>, prev1: Option<u64>, mut out: Vec<i32>) -> () {
+    let has0: bool = match prev0 { .Some(slot) => slot < planes.len(), .None => false }
+    let has1: bool = match prev1 { .Some(slot) => slot < planes.len(), .None => false }
+    if !has0 && !has1 {
+        for _ in 0..(job.tw * job.th) {
+            out.push(0)
+            out.push(0)
+        }
+        return
+    }
+    let slot0: u64 = match prev0 { .Some(slot) => slot, .None => 0 }
+    let slot1: u64 = match prev1 { .Some(slot) => slot, .None => 0 }
+    let data0: [i32] = if has0 { planes[slot0].data.view_of() } else { [] }
+    let data1: [i32] = if has1 { planes[slot1].data.view_of() } else { [] }
+    let width0: u64 = if has0 { planes[slot0].width } else { 0 }
+    let width1: u64 = if has1 { planes[slot1].width } else { 0 }
     for y in 0..job.th {
         for x in 0..job.tw {
-            let v0: i32 = match prev0 {
-                .Some(slot) => if slot < planes.len() { reference_diff(planes[slot].data.view_of(), planes[slot].width, job.ox, job.oy, x, y) } else { 0 },
-                .None => 0,
-            }
-            let v1: i32 = match prev1 {
-                .Some(slot) => if slot < planes.len() { reference_diff(planes[slot].data.view_of(), planes[slot].width, job.ox, job.oy, x, y) } else { 0 },
-                .None => 0,
-            }
+            let v0: i32 = if has0 { reference_diff(data0, width0, job.ox, job.oy, x, y) } else { 0 }
+            let v1: i32 = if has1 { reference_diff(data1, width1, job.ox, job.oy, x, y) } else { 0 }
             out.push(v0)
             out.push(v1)
         }
@@ -2079,7 +2090,7 @@ priv fn extra_bits_from_counts(flat_counts: [u32], hist_len: u64, nhist: u64) ->
     extras
 }
 
-/// Picks the lowest-cost candidate from per-candidate 256-bin token counts.
+/// Picks the lowest-cost candidate from per-candidate token counts.
 @overflow(wrap)
 priv fn best_candidate_from_counts(candidates: [u32], flat_counts: [u32], hist_len: u64) -> (u32, f64) {
     let n: u64 = candidates.len()
@@ -2113,7 +2124,7 @@ priv fn best_predictor_for_jobs(jobs: [TileJob], planes: [ModularChannel], candi
 @overflow(wrap)
 priv fn best_predictor_for_jobs_with_tokens(jobs: [TileJob], planes: [ModularChannel], candidates: [u32], step: u64, collect: bool) -> (u32, f64, Vec<Vec<u8>>) {
     let n = candidates.len()
-    let hist_len: u64 = 256
+    let hist_len: u64 = MAX_TOKEN_COUNT
     let counts_all: Vec<u32> = Vec.filled(n * hist_len, 0)
     let preds: Vec<Predictor> = Vec.with_capacity(n)
     let token_streams: Vec<Vec<u8>> = Vec.with_capacity(if collect { n } else { 0 })
@@ -2176,7 +2187,7 @@ priv fn dedup_after_sample(dedup: bool, num_weights: u64, raw_seen: u64) -> bool
 @overflow(wrap)
 priv fn exact_predictor_with_cache(jobs: [TileJob], planes: [ModularChannel], candidates: [u32], wp_props: [i32], ref_props: [i32], step: u64, allow_wp: bool) -> (u32, f64, SampleCache) {
     let n: u64 = candidates.len()
-    let hist_len: u64 = 256
+    let hist_len: u64 = MAX_TOKEN_COUNT
     let counts_all: Vec<u32> = Vec.filled(n * hist_len, 0)
     let preds: Vec<Predictor> = Vec.with_capacity(n)
     let has_wp = false
@@ -2211,6 +2222,7 @@ priv fn exact_predictor_with_cache(jobs: [TileJob], planes: [ModularChannel], ca
                 let pd: PredictionData = region_prediction_data(data, plane_w, job.ox, job.oy, job.tw, x, y)
                 let sample: i32 = data[plane_row + x]
                 let wp_pred: i64 = wp_prediction_or_zero(mut wp, has_wp, x, y, pd)
+                if has_wp { wp.update_errors(sample, x, y) }
                 let sample_here: bool = step <= 1 || (x & sample_mask) == 0
                 for k in 0..n {
                     let pred_v: i64 = preds[k].predict_one(pd, wp_pred)
@@ -2223,7 +2235,6 @@ priv fn exact_predictor_with_cache(jobs: [TileJob], planes: [ModularChannel], ca
                     }
                     if sample_here { st[k] = token.to_u8() }
                 }
-                if has_wp { wp.update_errors(sample, x, y) }
                 if sample_here {
                     let at: u64 = layout_row + x
                     let wp_prop: i32 = if has_wp_props && at < wp_props.len() { wp_props[at] } else { 0 }
@@ -2294,6 +2305,7 @@ priv fn empty_sample_cache() -> SampleCache {
 }
 
 /// Weighted predictor value for a pixel, or 0 when weighted prediction is not evaluated.
+@inline(always)
 @overflow(wrap)
 priv fn wp_prediction_or_zero(mut wp: WeightedPredictorState, has_wp: bool, x: u64, y: u64, pd: PredictionData) -> i64 {
     if has_wp {
@@ -2351,8 +2363,8 @@ priv fn record_sample(mut bins: Vec<u8>, mut tokens: Vec<u8>, mut weights: Vec<u
     }
     let slot: u64 = h
     loop {
-        if table.lookup(slot) is .Some(uidx) {
-            let ui: u64 = uidx.to_u64()
+        if table.get_view(slot) is .Some(uidx) {
+            let ui: u64 = uidx.to_owned().to_u64()
             if sample_matches(bins.view_of(), tokens.view_of(), sb, st, ui) {
                 let old: u32 = weights[ui]
                 weights[ui] = old + 1
@@ -2467,16 +2479,23 @@ priv fn frontier_candidate_costs(cache: SampleCache, subset: [u32], k: u64, tota
     }
     let out: Vec<f64> = Vec.with_capacity(nprop * nthresholds)
     let tbase: u64 = k * MAX_TOKEN_COUNT
+    // Tokens with zero total weight never change `below` and contribute no float term,
+    // so visiting only the active tokens in ascending order is bit-identical.
+    let active: Vec<u32> = Vec.with_capacity(MAX_TOKEN_COUNT)
+    for t in 0..MAX_TOKEN_COUNT {
+        if totals[tbase + t] > 0 { active.push(t.to_u32()) }
+    }
     for pi in 0..nprop {
-        let below: Vec<u32> = Vec.filled(MAX_TOKEN_COUNT, 0)
+        let below: [u32; 128] = [0; 128]
         let right_total: u64 = 0
         for kt in 0..nthresholds {
             let base: u64 = pi * pstride + kt * MAX_TOKEN_COUNT
             let added: u64 = 0
-            for t in 0..MAX_TOKEN_COUNT {
+            for ti in 0..active.len() {
+                let t: u64 = active[ti].to_u64()
                 let v: u32 = bins[base + t]
                 if v > 0 {
-                    below[t] += v
+                    below[t] = below[t] + v
                     added += v.to_u64()
                 }
             }
@@ -2494,9 +2513,10 @@ priv fn frontier_candidate_costs(cache: SampleCache, subset: [u32], k: u64, tota
             let log_l: f64 = log2_count(left_total, log2_table)
             let rc: f64 = 0.0
             let lc: f64 = 0.0
-            for t in 0..MAX_TOKEN_COUNT {
+            for ti in 0..active.len() {
+                let t: u64 = active[ti].to_u64()
                 let c: u64 = below[t].to_u64()
-                let ex: f64 = if t < TOKEN_EXTRA_BITS.len() { TOKEN_EXTRA_BITS[t].to_f64() } else { ans_token_extra_bits(t.to_u32()).to_f64() }
+                let ex: f64 = TOKEN_EXTRA_BITS[t].to_f64()
                 if c > 0 {
                     rc += c.to_f64() * (log_r - log2_count(c, log2_table) + ex)
                 }
@@ -2726,7 +2746,7 @@ priv struct CoarseCounts {
 @overflow(wrap)
 priv fn coarse_counts_for_job(job: TileJob, planes: [ModularChannel], preds: [Predictor]) -> CoarseCounts {
     let n: u64 = preds.len()
-    let counts: Vec<u32> = Vec.filled(n * 256, 0)
+    let counts: Vec<u32> = Vec.filled(n * MAX_TOKEN_COUNT, 0)
     let extra: Vec<u64> = Vec.filled(n, 0)
     if job.slot >= planes.len() {
         return CoarseCounts { counts, extra }
@@ -2745,7 +2765,7 @@ priv fn coarse_counts_for_job(job: TileJob, planes: [ModularChannel], preds: [Pr
                 let pred_v: i64 = preds[k].predict_one(pd, wp_pred)
                 let uu: u32 = residual_u((sample.to_i64() - pred_v).to_i32())
                 let token: u64 = ans_token(uu).to_u64()
-                let at: u64 = k * 256 + token
+                let at: u64 = k * MAX_TOKEN_COUNT + token
                 if at < counts.len() {
                     let old: u32 = counts[at]
                     counts[at] = old + 1
@@ -2943,29 +2963,66 @@ priv fn estimated_planes_cost(planes: [ModularChannel], parallel: bool) -> f64 n
 /// interleaved samples, computing the forward RCT once per pixel.
 @overflow(wrap)
 priv fn fill_transformed_row(mut dst: Vec<i32>, samples: [u32], width: u64, channels: u64, y: u64, use_rct: bool, rct_type: u32) {
+    let base: u64 = y * width * channels
     if channels < 3 || !use_rct {
         for x in 0..width {
-            let base: u64 = (y * width + x) * channels
             for ch in 0..channels {
-                dst[ch * width + x] = samples[base + ch].to_i32()
+                dst[ch * width + x] = samples[base + x * channels + ch].to_i32()
             }
         }
         return
     }
     let op: u32 = rct_type % 7
+    if channels == 3 {
+        if rct_type < 7 {
+            for x in 0..width {
+                let r: i32 = samples[base + x * 3].to_i32()
+                let g: i32 = samples[base + x * 3 + 1].to_i32()
+                let b: i32 = samples[base + x * 3 + 2].to_i32()
+                let (a, bb, c) = forward_rct(op, r, g, b)
+                dst[x] = a
+                dst[width + x] = bb
+                dst[2 * width + x] = c
+            }
+        } else {
+            for x in 0..width {
+                let r: i32 = samples[base + x * 3].to_i32()
+                let g: i32 = samples[base + x * 3 + 1].to_i32()
+                let b: i32 = samples[base + x * 3 + 2].to_i32()
+                let (a, bb, c) = forward_rct_type(rct_type, r, g, b)
+                dst[x] = a
+                dst[width + x] = bb
+                dst[2 * width + x] = c
+            }
+        }
+        return
+    }
     for x in 0..width {
-        let base: u64 = (y * width + x) * channels
-        let r: i32 = samples[base].to_i32()
-        let g: i32 = samples[base + 1].to_i32()
-        let b: i32 = samples[base + 2].to_i32()
+        let base_x: u64 = base + x * channels
+        let r: i32 = samples[base_x].to_i32()
+        let g: i32 = samples[base_x + 1].to_i32()
+        let b: i32 = samples[base_x + 2].to_i32()
         let (a, bb, c) = if rct_type < 7 { forward_rct(op, r, g, b) } else { forward_rct_type(rct_type, r, g, b) }
         dst[x] = a
         dst[width + x] = bb
         dst[2 * width + x] = c
         for ch in 3..channels {
-            dst[ch * width + x] = samples[base + ch].to_i32()
+            dst[ch * width + x] = samples[base_x + ch].to_i32()
         }
     }
+}
+
+/// Adds one token to each of the three layout-trial histograms (West, Select, Gradient).
+@inline(always)
+@overflow(wrap)
+priv fn count_three_tokens(mut counts_all: Vec<u32>, base: u64, sample: i32, p0: i64, p1: i64, p2: i64) {
+    let s64: i64 = sample.to_i64()
+    let at0: u64 = base + ans_token(residual_u((s64 - p0).to_i32())).to_u64()
+    counts_all[at0] = counts_all[at0] + 1u32
+    let at1: u64 = base + MAX_TOKEN_COUNT + ans_token(residual_u((s64 - p1).to_i32())).to_u64()
+    counts_all[at1] = counts_all[at1] + 1u32
+    let at2: u64 = base + 2u64 * MAX_TOKEN_COUNT + ans_token(residual_u((s64 - p2).to_i32())).to_u64()
+    counts_all[at2] = counts_all[at2] + 1u32
 }
 
 /// Streaming equivalent of `estimated_planes_cost(build_image_planes(...))` for an
@@ -2976,11 +3033,12 @@ priv fn fill_transformed_row(mut dst: Vec<i32>, samples: [u32], width: u64, chan
 priv fn estimated_planes_cost_streaming(samples: [u32], width: u64, height: u64, channels: u64, use_rct: bool, rct_type: u32) -> Vec<f64> {
     // Fixed to LAYOUT_PREDICTORS = [1 (West), 4 (Select), 5 (Gradient)].
     let n: u64 = 3
-    let hist_len: u64 = 256
+    let hist_len: u64 = MAX_TOKEN_COUNT
     let counts_all: Vec<u32> = Vec.filled(channels * n * hist_len, 0)
     let cur: Vec<i32> = Vec.filled(channels * width, 0)
     let prev: Vec<i32> = Vec.filled(channels * width, 0)
     let y: u64 = 0
+    let hist_stride: u64 = hist_len * n
     while y < height {
         if y == 0 {
             fill_transformed_row(mut cur, samples, width, channels, y, use_rct, rct_type)
@@ -2988,45 +3046,44 @@ priv fn estimated_planes_cost_streaming(samples: [u32], width: u64, height: u64,
             fill_transformed_row(mut prev, samples, width, channels, y - 1, use_rct, rct_type)
             fill_transformed_row(mut cur, samples, width, channels, y, use_rct, rct_type)
         }
-        let x: u64 = 0
-        while x < width {
+        if width > 0 {
             for pi in 0..channels {
-                let idx: u64 = pi * width + x
-                let left: i32 = if x > 0 {
-                    cur[idx - 1]
-                } else if y > 0 {
-                    prev[idx]
-                } else {
-                    0
-                }
-                let top: i32 = if y > 0 { prev[idx] } else { left }
-                let topleft: i32 = if x > 0 && y > 0 { prev[idx - 1] } else { left }
+                let idx: u64 = pi * width
+                let p0: i64 = if y > 0 { prev[idx].to_i64() } else { 0 }
                 let sample: i32 = cur[idx]
-                let l64: i64 = left.to_i64()
-                let t64: i64 = top.to_i64()
-                let tl64: i64 = topleft.to_i64()
-                let s64: i64 = sample.to_i64()
-                let base: u64 = (pi * n) * hist_len
-                let tok0: u64 = ans_token(residual_u((s64 - l64).to_i32())).to_u64()
-                let at0: u64 = base + tok0
-                if at0 < counts_all.len() {
-                    let old: u32 = counts_all[at0]
-                    counts_all[at0] = old + 1
-                }
-                let tok1: u64 = ans_token(residual_u((s64 - predict_select(l64, t64, tl64)).to_i32())).to_u64()
-                let at1: u64 = base + hist_len + tok1
-                if at1 < counts_all.len() {
-                    let old: u32 = counts_all[at1]
-                    counts_all[at1] = old + 1
-                }
-                let tok2: u64 = ans_token(residual_u((s64 - clamped_gradient(l64, t64, tl64)).to_i32())).to_u64()
-                let at2: u64 = base + 2 * hist_len + tok2
-                if at2 < counts_all.len() {
-                    let old: u32 = counts_all[at2]
-                    counts_all[at2] = old + 1
-                }
+                count_three_tokens(mut counts_all, pi * hist_stride, sample, p0, p0, p0)
             }
-            x += ESTIMATE_STEP
+        }
+        let x: u64 = ESTIMATE_STEP
+        if y == 0 {
+            while x < width {
+                for pi in 0..channels {
+                    let idx: u64 = pi * width + x
+                    let l64: i64 = cur[idx - 1].to_i64()
+                    let sample: i32 = cur[idx]
+                    count_three_tokens(mut counts_all, pi * hist_stride, sample, l64, l64, l64)
+                }
+                x += ESTIMATE_STEP
+            }
+        } else {
+            while x < width {
+                for pi in 0..channels {
+                    let idx: u64 = pi * width + x
+                    let l64: i64 = cur[idx - 1].to_i64()
+                    let t64: i64 = prev[idx].to_i64()
+                    let tl64: i64 = prev[idx - 1].to_i64()
+                    let sample: i32 = cur[idx]
+                    count_three_tokens(
+                        mut counts_all,
+                        pi * hist_stride,
+                        sample,
+                        l64,
+                        predict_select(l64, t64, tl64),
+                        clamped_gradient(l64, t64, tl64),
+                    )
+                }
+                x += ESTIMATE_STEP
+            }
         }
         y += ESTIMATE_STEP
     }
@@ -3233,7 +3290,7 @@ priv fn best_predictor_for_class(jobs: [TileJob], planes: [ModularChannel], para
             if ji < jobs.len() {
                 coarse_counts_for_job(jobs[ji], planes, pview)
             } else {
-                CoarseCounts { counts: Vec.filled(npred * 256, 0), extra: Vec.filled(npred, 0) }
+                CoarseCounts { counts: Vec.filled(npred * MAX_TOKEN_COUNT, 0), extra: Vec.filled(npred, 0) }
             }
         })
     } else {
@@ -3245,11 +3302,11 @@ priv fn best_predictor_for_class(jobs: [TileJob], planes: [ModularChannel], para
     }
     let coarse: Vec<f64> = Vec.with_capacity(npred)
     for k in 0..npred {
-        let counts: Vec<u32> = Vec.filled(256, 0)
+        let counts: Vec<u32> = Vec.filled(MAX_TOKEN_COUNT, 0)
         let extra: u64 = 0
         for res in coarse_results {
-            for t in 0..256 {
-                let at: u64 = k * 256 + t
+            for t in 0..MAX_TOKEN_COUNT {
+                let at: u64 = k * MAX_TOKEN_COUNT + t
                 if at < res.counts.len() {
                     let v: u32 = res.counts[at]
                     if v > 0 { counts[t] += v }
@@ -3372,46 +3429,56 @@ priv fn choose_leaf_job(job: TileJob, planes: [ModularChannel], tree: ClassTree,
     let plane_w: u64 = planes[job.slot].width
     let data: [i32] = planes[job.slot].data.view_of()
     let wp: WeightedPredictorState = WeightedPredictorState.new(WeightedHeader.default(), job.tw)
-    let hist_len: u64 = 256
+    let hist_len: u64 = MAX_TOKEN_COUNT
+    let wp_props_len: u64 = wp_props.len()
+    let ref_props_len: u64 = ref_props.len()
+    let token_table_len: u64 = token_table.len()
+    // Map each candidate slot to its index in the 15-entry prediction table; invalid ids
+    // point at the trailing zero entry, matching the old `pid < 14` fallback.
+    let pred_index: Vec<u64> = Vec.with_capacity(nc)
+    for k in 0..nc {
+        let pid: u32 = candidate_ids[k]
+        pred_index.push(if pid < 14u32 { pid.to_u64() } else { 14u64 })
+    }
     for y in 0..job.th {
         let row_off: u64 = base_offset + y * job.tw
         let plane_row: u64 = (job.oy + y) * plane_w + job.ox
         for x in 0..job.tw {
             let pd: PredictionData = region_prediction_data(data, plane_w, job.ox, job.oy, job.tw, x, y)
             let at: u64 = row_off + x
-            let wp_prop: i32 = if has_wp_props && at < wp_props.len() { wp_props[at] } else { 0 }
-            let ref0: i32 = if has_ref_props && at * 2 + 1 < ref_props.len() { ref_props[at * 2] } else { 0 }
-            let ref1: i32 = if has_ref_props && at * 2 + 1 < ref_props.len() { ref_props[at * 2 + 1] } else { 0 }
+            let wp_prop: i32 = if has_wp_props && at < wp_props_len { wp_props[at] } else { 0 }
+            let ref0: i32 = if has_ref_props && at * 2 + 1 < ref_props_len { ref_props[at * 2] } else { 0 }
+            let ref1: i32 = if has_ref_props && at * 2 + 1 < ref_props_len { ref_props[at * 2 + 1] } else { 0 }
             let local: u64 = walk_class_tree(tree, pd, wp_prop, ref0, ref1)
             leaves.push(local.to_u16())
             let sample: i32 = data[plane_row + x]
             let wp_pred: i64 = wp_prediction_or_zero(mut wp, has_wp, x, y, pd)
+            if has_wp { wp.update_errors(sample, x, y) }
             let l64: i64 = pd.left.to_i64()
             let t64: i64 = pd.top.to_i64()
             let tl64: i64 = pd.topleft.to_i64()
-            let pvals: [i64; 14] = [
-                0i64,
-                l64,
-                t64,
-                (l64 + t64) / 2,
-                predict_select(l64, t64, tl64),
-                clamped_gradient(l64, t64, tl64),
-                wp_pred,
-                pd.topright.to_i64(),
-                tl64,
-                pd.leftleft.to_i64(),
-                (l64 + tl64) / 2,
-                (t64 + tl64) / 2,
-                (t64 + pd.topright.to_i64()) / 2,
-                (6 * t64 - 2 * pd.toptop.to_i64() + 7 * l64 + pd.leftleft.to_i64() + pd.toprightright.to_i64() + 3 * pd.topright.to_i64() + 8) / 16,
+            let pvals: [i32; 15] = [
+                0i32,
+                pd.left,
+                pd.top,
+                ((l64 + t64) / 2).to_i32(),
+                predict_select(l64, t64, tl64).to_i32(),
+                clamped_gradient(l64, t64, tl64).to_i32(),
+                wp_pred.to_i32(),
+                pd.topright,
+                pd.topleft,
+                pd.leftleft,
+                ((l64 + tl64) / 2).to_i32(),
+                ((t64 + tl64) / 2).to_i32(),
+                ((t64 + pd.topright.to_i64()) / 2).to_i32(),
+                ((6 * t64 - 2 * pd.toptop.to_i64() + 7 * l64 + pd.leftleft.to_i64() + pd.toprightright.to_i64() + 3 * pd.topright.to_i64() + 8) / 16).to_i32(),
+                0i32,
             ]
-            let s64: i64 = sample.to_i64()
             let hbase: u64 = local * nc * hist_len
             for k in 0..nc {
-                let pid: u32 = candidate_ids[k]
-                let pred_v: i64 = if pid < 14u32 { pvals[pid.to_u64()] } else { 0 }
-                let uu: u32 = residual_u((s64 - pred_v).to_i32())
-                let token: u64 = if uu.to_u64() < token_table.len() {
+                let pred_v: i32 = pvals[pred_index[k]]
+                let uu: u32 = residual_u(sample.wrapping_sub(pred_v))
+                let token: u64 = if uu.to_u64() < token_table_len {
                     token_table[uu.to_u64()].to_u64()
                 } else {
                     ans_token(uu).to_u64()
@@ -3420,7 +3487,6 @@ priv fn choose_leaf_job(job: TileJob, planes: [ModularChannel], tree: ClassTree,
                 let old: u32 = counts[cat]
                 counts[cat] = old + 1
             }
-            if has_wp { wp.update_errors(sample, x, y) }
         }
     }
 }
@@ -3446,7 +3512,7 @@ priv fn choose_leaf_predictors(jobs: [TileJob], planes: [ModularChannel], tree: 
     if nleaves == 0 || nc == 0 {
         return (Vec.filled(nleaves, 5), Vec.filled(valid_total, 0u16))
     }
-    let hist_len: u64 = 256
+    let hist_len: u64 = MAX_TOKEN_COUNT
     let nhist: u64 = nleaves * nc
     let counts: Vec<u32> = Vec.filled(nhist * hist_len, 0)
     let has_wp = false
@@ -3768,7 +3834,8 @@ priv fn build_classes(sections: [SectionPlan], planes: [ModularChannel], counts:
     classes
 }
 
-/// Counts one token into the leaf's 256-bin histogram.
+/// Counts one token into the leaf's token histogram.
+@inline(always)
 @overflow(wrap)
 priv fn count_leaf_token(mut leaf_counts: Vec<Vec<u32>>, leaf: u64, token: u32) {
     if leaf < leaf_counts.len() {
@@ -3868,7 +3935,7 @@ priv fn build_section_tokens(sections: [SectionPlan], classes: [ClassPlan], para
     let num_leaves: u64 = global_leaf_count(classes)
     let leaf_counts: Vec<Vec<u32>> = Vec.with_capacity(num_leaves)
     for _ in 0..num_leaves {
-        leaf_counts.push(zero_token_counts())
+        leaf_counts.push(Vec.filled(MAX_TOKEN_COUNT, 0))
     }
     let class_uu_offset: Vec<u64> = Vec.filled(classes.len(), 0)
     if !parallel {
@@ -3980,6 +4047,37 @@ priv fn build_section_tokens(sections: [SectionPlan], classes: [ClassPlan], para
 
 // ── Section serialization ─────────────────────────────────────────────────────────────────────
 
+/// Tokens and extra-bit counts of `value` for the four standard `hybrid_uint_candidates`
+/// configs, sharing the leading-zero and mantissa computation.
+@inline(always)
+@overflow(wrap)
+priv fn hybrid_encode_std_four(value: u32) -> ([u32; 4], [u32; 4]) {
+    let tokens: [u32; 4] = [0; 4]
+    let nbits: [u32; 4] = [0; 4]
+    let n: u32 = if value > 0 { floor_log2_u32(value) } else { 0 }
+    let m: u32 = if value > 0 { value - (1u32 << n) } else { 0 }
+    if value < 16 {
+        tokens[0] = value
+        tokens[1] = value
+    } else {
+        tokens[0] = 16u32 + ((n - 4u32) << 2) + (m >> (n - 2u32))
+        nbits[0] = n - 2u32
+        tokens[1] = 16u32 + ((n - 4u32) << 3) + ((m >> (n - 1u32)) << 2) + (m & 3u32)
+        nbits[1] = n - 3u32
+    }
+    if value > 0 {
+        tokens[2] = n + 1u32
+        nbits[2] = n
+    }
+    if value < 4 {
+        tokens[3] = value
+    } else {
+        tokens[3] = (n << 1) + (m & 1u32)
+        nbits[3] = n - 1u32
+    }
+    (tokens, nbits)
+}
+
 /// Clusters the leaf histograms, picks the best HybridUint config per cluster, then builds
 /// the normalized ANS distributions and codecs. Returns (leaf -> cluster map, configs,
 /// dists, codecs).
@@ -3992,6 +4090,11 @@ priv fn build_leaf_codecs(leaf_counts: [Vec<u32>], built: [BuiltSection], parall
     }
     let cands: Vec<HybridUintConfig> = hybrid_uint_candidates()
     let ncand = cands.len()
+    let std_four: bool = ncand == 4
+        && cands[0].split_exponent == 4u32 && cands[0].msb_in_token == 2u32 && cands[0].lsb_in_token == 0u32
+        && cands[1].split_exponent == 4u32 && cands[1].msb_in_token == 1u32 && cands[1].lsb_in_token == 2u32
+        && cands[2].split_exponent == 0u32 && cands[2].msb_in_token == 0u32 && cands[2].lsb_in_token == 0u32
+        && cands[3].split_exponent == 2u32 && cands[3].msb_in_token == 0u32 && cands[3].lsb_in_token == 1u32
     let cfg_counts: Vec<u32> = Vec.filled(ncand * num_clusters * 256, 0)
     let cfg_extra: Vec<u64> = Vec.filled(ncand * num_clusters, 0)
     for section in built {
@@ -4001,15 +4104,28 @@ priv fn build_leaf_codecs(leaf_counts: [Vec<u32>], built: [BuiltSection], parall
             let leaf: u64 = if i < leaves.len() { leaves[i].to_u64() } else { 0 }
             let cl: u64 = if leaf < leaf_map.len() { leaf_map[leaf].to_u64() } else { 0 }
             let uu_v: u32 = uu_vals[i]
-            for c in 0..ncand {
-                let (token, nbits, _bits) = hybrid_encode(cands[c], uu_v)
-                let idx: u64 = c * num_clusters + cl
-                let at: u64 = idx * 256 + token.to_u64()
-                if at < cfg_counts.len() {
-                    let old: u32 = cfg_counts[at]
-                    cfg_counts[at] = old + 1
+            if std_four {
+                let (tokens, nbits) = hybrid_encode_std_four(uu_v)
+                for c in 0..4 {
+                    let idx: u64 = c * num_clusters + cl
+                    let at: u64 = idx * 256 + tokens[c].to_u64()
+                    if at < cfg_counts.len() {
+                        let old: u32 = cfg_counts[at]
+                        cfg_counts[at] = old + 1
+                    }
+                    if idx < cfg_extra.len() { cfg_extra[idx] += nbits[c].to_u64() }
                 }
-                if idx < cfg_extra.len() { cfg_extra[idx] += nbits.to_u64() }
+            } else {
+                for c in 0..ncand {
+                    let (token, nbits, _bits) = hybrid_encode(cands[c], uu_v)
+                    let idx: u64 = c * num_clusters + cl
+                    let at: u64 = idx * 256 + token.to_u64()
+                    if at < cfg_counts.len() {
+                        let old: u32 = cfg_counts[at]
+                        cfg_counts[at] = old + 1
+                    }
+                    if idx < cfg_extra.len() { cfg_extra[idx] += nbits.to_u64() }
+                }
             }
         }
     }
