@@ -68,12 +68,6 @@ priv fn wp_at(buffers: [WpRowEntry], idx: u64) -> WpRowEntry {
     if idx < buffers.len() { buffers[idx] } else { WpRowEntry.default() }
 }
 
-@overflow(wrap)
-@inline(always)
-priv fn wp_set(mut buffers: Vec<WpRowEntry>, idx: u64, v: WpRowEntry) {
-    if idx < buffers.len() { buffers[idx] = v }
-}
-
 @derive(Copy, Eq)
 pub struct PredictionData {
     pub left: i32,
@@ -253,16 +247,15 @@ pub fn WeightedPredictorState.predict_and_property(mut s: WeightedPredictorState
     let te_ne_i32: i32 = 0
 
     if x >= 1 && x + 1 < xsize {
-        let bufs: [WpRowEntry] = s.buffers.view_of()
-        let e_n2: WpRowEntry = bufs[x * 2 + prev_row]
-        let e_ne2: WpRowEntry = bufs[(x + 1) * 2 + prev_row]
-        err_nw = bufs[(x - 1) * 2 + prev_row].pred_errors
+        let e_n2: WpRowEntry = s.buffers[x * 2 + prev_row]
+        let e_ne2: WpRowEntry = s.buffers[(x + 1) * 2 + prev_row]
+        err_nw = s.buffers[(x - 1) * 2 + prev_row].pred_errors
         err_n = e_n2.pred_errors
         err_ne = e_ne2.pred_errors
-        te_w_i32 = bufs[x * 2 + cur_row].error
+        te_w_i32 = s.buffers[x * 2 + cur_row].error
         te_nw_i32 = e_n2.error
         te_n_i32 = e_ne2.error
-        te_ne_i32 = bufs[(x + 2) * 2 + prev_row].error
+        te_ne_i32 = s.buffers[(x + 2) * 2 + prev_row].error
     } else {
         let pos_ne: u64 = if x + 1 < xsize - 1 { x + 1 } else { xsize - 1 }
         let pos_nw: u64 = x.saturating_sub(1)
@@ -366,34 +359,26 @@ pub fn WeightedPredictorState.update_errors(mut s: WeightedPredictorState, corre
     let prev_row: u64 = y0 & 1
 
     let val: i64 = correct_val.to_i64() << 3
-    let new_err: i32 = (s.pred - val).to_i32()
     let cur_idx: u64 = (x + 1) * 2 + cur_row
     let prev_idx: u64 = (x + 1) * 2 + prev_row
-    let own_idx: u64 = x * 2 + cur_row
+    let mut_cur: WpRowEntry = s.buffers[cur_idx]
+    mut_cur.error = (s.pred - val).to_i32()
+    s.buffers[cur_idx] = mut_cur
+
     let err0: u32 = ((abs_i64(s.prediction[0] - val) + PREDICTION_ROUND) >> PRED_EXTRA_BITS).to_u32()
     let err1: u32 = ((abs_i64(s.prediction[1] - val) + PREDICTION_ROUND) >> PRED_EXTRA_BITS).to_u32()
     let err2: u32 = ((abs_i64(s.prediction[2] - val) + PREDICTION_ROUND) >> PRED_EXTRA_BITS).to_u32()
     let err3: u32 = ((abs_i64(s.prediction[3] - val) + PREDICTION_ROUND) >> PRED_EXTRA_BITS).to_u32()
 
-    if cur_idx < s.buffers.len() && own_idx < s.buffers.len() && prev_idx < s.buffers.len() {
-        s.buffers[cur_idx].error = new_err
-        s.buffers[own_idx].pred_errors = [err0, err1, err2, err3]
-        s.buffers[prev_idx].pred_errors[0] = s.buffers[prev_idx].pred_errors[0].wrapping_add(err0)
-        s.buffers[prev_idx].pred_errors[1] = s.buffers[prev_idx].pred_errors[1].wrapping_add(err1)
-        s.buffers[prev_idx].pred_errors[2] = s.buffers[prev_idx].pred_errors[2].wrapping_add(err2)
-        s.buffers[prev_idx].pred_errors[3] = s.buffers[prev_idx].pred_errors[3].wrapping_add(err3)
-        return
-    }
-    let mut_cur: WpRowEntry = wp_at(s.buffers.view_of(), cur_idx)
-    mut_cur.error = new_err
-    wp_set(mut s.buffers, cur_idx, mut_cur)
-    let mut_own: WpRowEntry = wp_at(s.buffers.view_of(), own_idx)
+    let own_idx: u64 = x * 2 + cur_row
+    let mut_own: WpRowEntry = s.buffers[own_idx]
     mut_own.pred_errors = [err0, err1, err2, err3]
-    wp_set(mut s.buffers, own_idx, mut_own)
-    let mut_prev: WpRowEntry = wp_at(s.buffers.view_of(), prev_idx)
+    s.buffers[own_idx] = mut_own
+
+    let mut_prev: WpRowEntry = s.buffers[prev_idx]
     mut_prev.pred_errors[0] = mut_prev.pred_errors[0].wrapping_add(err0)
     mut_prev.pred_errors[1] = mut_prev.pred_errors[1].wrapping_add(err1)
     mut_prev.pred_errors[2] = mut_prev.pred_errors[2].wrapping_add(err2)
     mut_prev.pred_errors[3] = mut_prev.pred_errors[3].wrapping_add(err3)
-    wp_set(mut s.buffers, prev_idx, mut_prev)
+    s.buffers[prev_idx] = mut_prev
 }

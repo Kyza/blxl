@@ -37,10 +37,11 @@ codec Web Worker.
 
 Explain and demonstrate blxl by letting a visitor decode and encode a real file in the
 browser with the actual Blood codec. The showcase is a working proof: bring a `.jxl` and get
-a PNG preview/download, or bring a PNG/JPEG/WebP and get a `.jxl` (the showcase wasm
-converter follows the same cjxl rules: empty args/default distance 1.0 encode VarDCT lossy;
-`-d 0`, `--modular=1` or `--quality=100` encode modular lossless; RGBA with VarDCT is
-rejected). Nothing is uploaded.
+a PNG preview/download, or bring a PNG/JPEG/WebP and get a `.jxl` (the showcase converter's
+default encode command is `./cjxl photo.png photo.jxl -d 0`, so uploads encode lossless
+modular; the converter flag selectors can choose lossy `-d`/`-q`, `--effort`, `--modular`,
+`--container` and `--num_threads`. Empty wasm args still follow cjxl's default distance 1.0
+VarDCT; RGBA with VarDCT is rejected). Nothing is uploaded.
 
 - **Status:** pre-alpha. Decoder covers the JPEG XL feature set tracked in
   `docs/CHECKLIST.md`; encoder covers lossless modular and VarDCT lossy (`cjxl -d > 0`,
@@ -198,6 +199,19 @@ provenance → limits → footer.
   benchmark modes. Each chip has its tool colour and a `title`
   with the role; the names are always visible text (never colour alone). The row wraps and
   stays inside the viewport at 1280×900, 900×1200 and 420×900.
+- CLI feature parity strip (`#hero-parity`, `.hero-parity`), directly after the hero tool
+  chips and before the benchmark wins row: one item per JPEG XL CLI tool showing
+  `<tool> <N>% parity` and `<supported+partial>/<total> · <N>% fully supported`:
+  `blxl 100% parity 9/9 · 100% fully supported`,
+  `djxl 100% parity 28/28 · 86% fully supported`,
+  `cjxl 75% parity 46/61 · 61% fully supported`,
+  `jxltran 100% parity 68/68 · 99% fully supported` (detail
+  `--brob=compress blocked on Blood pkg/brotli encoder, all other options implemented`) and
+  `cjxl_tiny 100% parity 1/1 · 100% fully supported`. It carries the note
+  `parity = supported + partial options / documented reference options · full details and
+  statuses are in the option suites below`. `cjxl` and `djxl` are computed live from
+  `CJXL_OPTIONS` / `DJXL_OPTIONS` via `parityCounts` / `parityPercent`; the other three
+  come from `CLI_PARITY_FIXED` with source comments.
 - Wins row (`#hero-wins`, `.hero-stats.hero-wins`), directly below the accuracy/conformance
   tiles: three tiles computed at runtime from `./bench.json` (never hardcoded; `…` while it
   loads, `benchmark data unavailable` when the fetch fails):
@@ -345,14 +359,19 @@ provenance → limits → footer.
   The encode status is deliberately lossless-neutral: the gauge reports whether the round-trip
   is exact or lossy.
 - **Encode default vs `-d 0` (normative):** the default active encode command is
-  `./cjxl photo.png photo.jxl`; empty args and that command both use cjxl's default distance
-  1.0, so the wasm converter encodes with VarDCT lossy (and `--effort`, `--container=1`,
-  `--num_threads` apply). `-d 0`, `--modular=1` or `--quality=100` encode with the modular
-  lossless encoder. Native `cjxl` keeps Gray/Gray+alpha input in Gray colour space and
-  writes VarDCT alpha as a modular extra channel; the wasm showcase converter still expands
-  grayscale input to RGB for VarDCT and rejects four-channel RGBA input with status 3 and the
-  exact message `VarDCT encoding does not support alpha channels; use --modular=1 or -d 0 to
-  encode with modular lossless instead.`, shown in `#status` and `.preview-error`.
+  `./cjxl photo.png photo.jxl -d 0`, so a dropped PNG/JPEG/WebP encodes with the modular
+  lossless encoder and the live gauge shows `lossless ✓ · max Δ 0 · 0 pixels differ · vs
+  original PNG`. The converter flag selectors switch between lossless and lossy (`-d` /
+  `-q`, mutually exclusive), `--effort`, `--modular`, `--container=1` and `--num_threads`;
+  the resulting command updates `ui.activeEncodeCommand` / `ui.activeDecodeCommand` live
+  and is shown in `.converter-flags-command` and `.preview-command`. Empty wasm args and
+  `-d > 0` without `--modular=1` use cjxl's default distance 1.0 / VarDCT; `-d 0`,
+  `--modular=1` or `--quality=100` encode modular lossless. Native `cjxl` keeps
+  Gray/Gray+alpha input in Gray colour space and writes VarDCT alpha as a modular extra
+  channel; the wasm showcase converter still expands grayscale input to RGB for VarDCT and
+  rejects four-channel RGBA input with status 3 and the exact message `VarDCT encoding does
+  not support alpha channels; use --modular=1 or -d 0 to encode with modular lossless
+  instead.`, shown in `#status` and `.preview-error`.
 - Stats `#converter-stats`: `File`, `Input`, `Output`, `Time`; `Time` is the worker codec
   call interval only (`t0 = performance.now()` immediately before the final
   `ex.blxl_decode`/`ex.blxl_encode`, `t1` immediately after, `elapsedMs = t1 - t0`;
@@ -363,6 +382,60 @@ provenance → limits → footer.
 - Worker boundary code panel lists the postMessage and timing lines and the option-aware
   wasm exports (`blxl_decode_args` / `blxl_encode_args`; legacy `blxl_decode` /
   `blxl_encode` unchanged).
+
+#### Converter flag selectors (normative)
+
+A compact panel `div#converter-flags.converter-flags` is rendered directly inside
+`converterBand()` before the dropzone, so it is part of the converter and visible before the
+samples and status line. It shows only flags the wasm converter actually applies
+(`jxl_wasm/main.blood`); the full option suites remain below.
+
+- Header: `.code-title` `converter flags`, caption
+  `only flags applied by the wasm converter are shown · full option suites are below`,
+  and a button `#apply-flags.btn.primary.sm.converter-flags-apply` labelled
+  `Apply & Convert`.
+- Encode group (`role="group"`, label `encode · cjxl-style`), ids and defaults:
+  - `#flag-distance` — `distance (-d)`, number `0..25` step `0.1`, default `0` (lossless),
+    hint `0 = lossless · 0..25`.
+  - `#flag-quality` — `quality (-q)`, number `0..100` step `1`, placeholder `optional`,
+    disabled while distance has a value; hint
+    `0..100 · mutually exclusive with distance · clear distance to use`.
+  - `#flag-effort` — `effort (-e)`, number `1..10` step `1`, default `7`, shown with
+    `#flag-effort-value`; hint `1..10 · default 7`.
+  - `#flag-modular` — checkbox `modular (--modular=1)`, hint `force modular lossless`.
+  - `#flag-container` — checkbox `container (--container=1)`, hint
+    `ISOBMFF container wrapper`.
+  - `#flag-encode-threads` — `num_threads (--num_threads)`, number min `-1`, default `-1`,
+    hint `-1 = all cores`.
+- Decode group (`role="group"`, label `decode · djxl-style`):
+  - `#flag-downsampling` — `<select>` with options `1`, `2`, `4`, `8` (default `1`), hint
+    `1/2/4/8 · output scale`.
+  - `#flag-color-space` — text input, placeholder `RGB_D65_SRG_Per_SRG`, hint
+    `optional · e.g. RGB_D65_SRG_Per_SRG`.
+  - `#flag-display-nits` — number min `0`, default `0`, hint `0 = off`.
+  - `#flag-decode-threads` — `num_threads (--num_threads)`, number min `-1`, default `-1`,
+    hint `-1 = all cores`.
+  - `#flag-norender-spotcolors` — checkbox `norender_spotcolors`, hint
+    `skip spot-colour rendering`.
+- Command readout `.converter-flags-command` contains `#flag-encode-command` and
+  `#flag-decode-command` bound to `ui.activeEncodeCommand` and `ui.activeDecodeCommand`.
+  Builders `encodeCommandFromFlags()` / `decodeCommandFromFlags()` start from
+  `ENCODE_BASE_COMMAND = './cjxl photo.png photo.jxl'` and
+  `DECODE_BASE_COMMAND = './djxl in.jxl out.png'`. Defaults produce exactly
+  `./cjxl photo.png photo.jxl -d 0` and `./djxl in.jxl out.png`.
+  Encode emits `-d <distance>` when distance is non-empty, else `-q <quality>` when quality
+  is non-empty; `-e <effort>` when effort is not `7`; `--modular=1`; `--container=1`;
+  `--num_threads=<N>` when not `-1`. Decode emits `--downsampling=<N>` when not `1`;
+  `--color_space=<desc>`; `--display_nits=<N>` when not `0`; `--norender_spotcolors`;
+  `--num_threads=<N>` when not `-1`.
+- Selecting distance clears and disables quality; selecting quality clears and disables
+  distance; clearing either re-enables the other.
+- Any control input updates both active commands immediately (`updateConvertCommands()`).
+  Changing a control schedules a debounced (450 ms) `runActiveCommand(kind)` only when
+  `jobState.lastSource` exists, is for the same kind, and the converter is not busy. The
+  `Apply & Convert` button (`applyFlags()`) updates the commands and calls
+  `runActiveCommand(src.kind)` when an input is loaded; with no input it only updates the
+  command and leaves the status waiting (it does not open the file picker).
 
 #### Live conversion gauge (normative)
 
@@ -379,20 +452,25 @@ It always shows:
      is `lossless ✓ · max Δ 0 · 0 pixels differ · vs original PNG` (format name from the
      extension) only when the round-trip is exact, or `max Δ N · P pixels differ · PSNR dB ·
      vs original PNG` otherwise. Color tone `good` when max Δ is 0, `warn` up to 2, `bad`
-     above. With the default encode command (VarDCT) an encode shows lossy stats (`max Δ > 0`);
-     after changing the command to `./cjxl photo.png photo.jxl -d 0` the same image shows
-     `lossless ✓ · max Δ 0 · 0 pixels differ · vs original PNG`.
-   - Decode (sample or uploaded `.jxl`):
-     - if `ui.jxlNative` and a native `<img>` render succeeds: compare against the native JXL
-       render drawn to a canvas, label `vs native JXL render`;
-     - if native JXL is unavailable (or the native probe fails) and the sample has a bundled
-       `./samples/<name>.png`: compare against that bundled reference, label
+     above. With the default encode command (`./cjxl photo.png photo.jxl -d 0`) an encode
+     shows `lossless ✓ · max Δ 0 · 0 pixels differ · vs original PNG`; selecting distance 1
+     or quality 90 in the converter flags and applying shows lossy stats (`max Δ > 0`).
+   - Decode (sample or uploaded `.jxl`): the wasm pixels come directly from the worker
+     samples (`samplesToRgba(reply.width, reply.height, reply.channels, reply.samples)`),
+     never from a canvas readback.
+     - if the input has a bundled `./samples/<name>.png` reference (the four converter
+       samples): compare against that bundled reference first, label
        `vs bundled libjxl reference PNG` (the generator writes it from the native Blood
-       decoder);
-     - for an uploaded `.jxl` with no native render: `no reference available` (never
-       guessed).
-   - On a native mismatch (> tolerance) the quality line shows the native-render error and
-     the gauge note explains the canvas fallback.
+       decoder). All four samples render `lossless ✓ · max Δ 0 · 0 pixels differ · vs
+       bundled libjxl reference PNG` and `threshold 6.1e-5: PASS`;
+     - otherwise if `ui.jxlNative` and a native `<img>` render succeeds: compare against the
+       native JXL render drawn to a canvas, label `vs native JXL render`;
+     - for an uploaded `.jxl` with no native render and no bundled reference:
+       `no reference available` (never guessed).
+   - `setDecodeComparison()` renders the decode quality/parity rows. On a native mismatch
+     (> tolerance) the preview falls back to the canvas and the gauge note explains it
+     (`native JXL render mismatch (max Δ N); showing canvas preview` or
+     `native JXL render unavailable; showing canvas preview`).
 2. **Live speed** (`#gauge-speed`, `live speed`): `{reply.elapsedMs} ms · {MP} MP · {MP/s}
    MP/s` computed from the worker's codec-call `elapsedMs`, the image megapixels
    (`width * height / 1e6`) and `MP/s = MP / (elapsedMs / 1000)`.
@@ -402,8 +480,8 @@ It always shows:
    on the site, labeled `PARITY_THRESHOLD_LABEL = '6.1e-5'`); normalized max error is
    `maxDiff / 255` (`maxChannelDiff` also returns `mse`, `rmse`, `normalizedMax` and
    `normalizedRmse`). `formatParityGap(cmp, hasReference)` renders:
-   - with a reference (encode vs the exact source pixels; decode vs the native JXL render or
-     the bundled reference PNG):
+   - with a reference (encode vs the exact source pixels; decode vs the bundled reference PNG
+     when available, otherwise the native JXL render):
      `parity gap: max Δ N (X.XXXe±Y normalized) · P pixels differ · PSNR Z dB · threshold
      6.1e-5: PASS` when `maxDiff / 255 <= PARITY_THRESHOLD` (for 8-bit pixels that means
      `maxDiff == 0`), otherwise `... · threshold 6.1e-5: FAIL`. Tone is `good` on PASS and
@@ -413,6 +491,18 @@ It always shows:
 4. The gauge updates on every conversion (sample click, upload, `Run In Converter`) and is
    cleared in `revokeUrls()`/`clearOutput()` on errors. On an error the preview returns to the
    empty prompt and no stale gauge is shown.
+5. **Report issue on parity FAIL (normative):** `formatParityGap` also returns `passed`
+   (`true` on PASS, `false` on FAIL, `null` when no reference exists). Only when
+   `passed === false` (`maxDiff / 255 > 6.1e-5`) `previewGauge()` renders
+   `<a id="report-issue" class="btn primary sm report-issue" target="_blank"
+   rel="noopener">Report Issue on GitHub</a>` inside the gauge. `buildIssueUrl()` builds
+   `https://github.com/Kyza/blxl/issues/new?title=<encoded>&body=<encoded>` with title
+   `Converter parity FAIL: <file> (<encode|decode>)` and a body containing converter kind,
+   active command, file name, dimensions, input size, output size, conversion quality text,
+   parity gap text, speed text, browser user agent, and the line
+   `Attach the input file only if it can be shared publicly.` The body never contains image
+   bytes. The button is hidden when parity passes or no reference exists, and is cleared in
+   `revokeUrls()` / `clearOutput()` (`ui.issueUrl.val = ''`).
 
 #### CLI commands and option suites (normative)
 
@@ -423,7 +513,7 @@ It always shows:
 - Each suite has a `Run In Converter` button (`.run-in-converter`). It runs that exact
   command line against the current input in the wasm converter without re-uploading.
 - Active commands live in state: `ui.activeEncodeCommand` (default `./cjxl photo.png
-  photo.jxl`) and `ui.activeDecodeCommand` (default `./djxl in.jxl out.png`). Editing a
+  photo.jxl -d 0`) and `ui.activeDecodeCommand` (default `./djxl in.jxl out.png`). Editing a
   suite's textarea updates the corresponding active command; checking options updates it
   too. PNG/JPEG/WebP uploads encode with the active cjxl command; `.jxl` uploads and bundled
   samples decode with the active djxl command. The preview/loading toolbar shows
@@ -438,8 +528,8 @@ It always shows:
   line (`args`), so CLI validation is the shared Blood CLI parser. Status-3 parser/validation
   errors are returned verbatim (`cliError: true`) and shown prominently in both `#status`
   (`.status-line.error`) and the `.preview-error` banner with the active command — never
-  swallowed. Defaults (`./cjxl photo.png photo.jxl`, `./djxl in.jxl out.png`) keep the
-  default behavior: bare codestream encode, default decode.
+  swallowed. Defaults (`./cjxl photo.png photo.jxl -d 0`, `./djxl in.jxl out.png`) keep
+  the default behavior: lossless modular bare codestream encode, default decode.
 - `--container=1` encodes an ISOBMFF container (`00 00 00 0c 4a 58 4c 20 0d 0a 87 0a`);
   default / `--container=0` is a bare codestream. `--downsampling=1|2|4|8` in the wasm
   converter maps 2/4/8 to `DecodeOptions.downsampling_shift` 1/2/3 (1 and any other value
@@ -514,9 +604,9 @@ reusable two-way comparison built with plain DOM + CSS (no library):
 - Recorded outcomes (`statusPanel('recorded outcomes', GATES_OUTCOMES)` — exact strings
   kept, tokens wrapped in `.tok.tok-good` / `.tok.tok-bad` / `.tok.tok-warn`):
   - `blood check → ok: check` (`ok: check` good/green)
-  - `blood test → picked=664 executed=664 passed=664 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
-    (`picked=664`, `executed=664`, `passed=664`, `failed=0` good/green; a non-zero
-    `failed=` is bad/red). Full output: `ok listed=0 picked=664 executed=664 passed=664
+  - `blood test → picked=667 executed=667 passed=667 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
+    (`picked=667`, `executed=667`, `passed=667`, `failed=0` good/green; a non-zero
+    `failed=` is bad/red). Full output: `ok listed=0 picked=667 executed=667 passed=667
     failed=0 skipped=0 refused=0`.
   - `bandage → no findings in 175 files · 1.8% duplicated, 54 suppressed` (good/green) —
     current full output: `no findings in 175 files` / `1.8% duplicated, 54 suppressed`;
@@ -921,7 +1011,8 @@ Statuses are rendered as badges in every option row and in the suite header coun
   cjxl: starting with `1` appends the single-frame `jxli` box (`OFCi` = codestream header
   length, `TNUM=1`, `TDEN=1000`, `Ti=0`, `Fi=1`); wasm converter ignores).
 - partial: `-d/--distance` (0 = lossless modular; >0 VarDCT lossy; the wasm converter
-  follows the same rule: empty args/default distance 1.0 -> VarDCT), `-q/--quality` (mapped
+  follows the same rule: empty args/default distance 1.0 -> VarDCT, while the site's default
+  encode command passes `-d 0`), `-q/--quality` (mapped
   to distance; 100 = lossless), `-m/--modular` (1 = force modular lossless; 0 = encoder
   chooses), `-x/--dec-hints` (`-x key=value` supports `color_space`, `icc_pathname`,
   `exif`, `xmp`, `jumbf`, `strip`), `--allow_expert_options` (allows effort 11),
@@ -1165,7 +1256,7 @@ and `Back To Top` (smooth scroll unless `prefers-reduced-motion: reduce`).
 | `site/package.blood` | Package `site`, entry `site.main`; deps `jxl` and `blxl` (`.Path`), caps/test_caps `[.Fs, .Env, .Stdio, .Scheduler]`, batches `site` (`site/main.blood`) and `tests` (`site/site_tests.blood`, `site/site_crip_tests.blood`), test_dep crip v0.6.0 (`caps: [.Fs]`). |
 | `site/main.blood` | Native Blood site generator. Reads `site/*` assets and `site/bench.json`; copies `testdata/` samples; scans `testdata/corpus/{jxl,gb82,gb82-sc}`, copies images + LICENSE into `out/corpus/<suite>/...` and emits `out/corpus.json`; decodes each sample with `jxl.parse_jxl_file` + `jxl.decode_codestream` and writes `samples/<base>.png` via `blxl.png_bytes` / `png_bytes_rgb` / `png_bytes_gray_alpha` / `png_bytes_gray`; writes `.nojekyll` and `codec.wasm`. Exits 1 with an `error: ...` stderr line on failure. |
 | `site/bench.json` | Tracked `bench --site-json` export: every benchmark number and command the page shows (see Section 4.5). |
-| `site/index.html` | HTML shell: title `blxl — JPEG XL in Blood`, description, stylesheet, module script, `<div id="app">`, hidden file input. |
+| `site/index.html` | HTML shell: title `blxl: JPEG XL in Blood`, description, stylesheet, module script, `<div id="app">`, hidden file input. |
 | `site/style.css` | All styling, palette, animations, full-width revealer/preview, win-cell highlight, option suite, responsive rules. |
 | `site/site.js` | VanJS 1.5.2 app + main-thread glue + embedded option data; fetches `./bench.json` and `./corpus.json` at runtime and renders all benchmark/chart/table/sizes/modes/conformance/corpus blocks from them. No codec call and no hardcoded benchmark numbers. |
 | `site/codec-worker.js` | Module worker: lazily loads `codec.wasm`, runs `blxl_decode_args`/`blxl_encode_args` (legacy `blxl_decode`/`blxl_encode` unchanged), measures codec time, round-trip decodes encode output after timing, transfers buffers. |
@@ -1274,9 +1365,10 @@ When `testdata/corpus` is absent, `corpus/**` is omitted and `corpus.json` conta
   `blxl_encode_args`; on `rc == 0 && status == 2` reallocate from `16 + header[4]`.
   The reply also carries `source` (the exact RGBA pixels that were encoded) for the live
   gauge. `--container=1` produces an ISOBMFF container, default/`--container=0` a bare
-  codestream. Empty args and the default command `./cjxl photo.png photo.jxl` use cjxl's
-  default distance 1.0 and therefore encode VarDCT lossy; `-d 0`, `--modular=1` or
-  `--quality=100` encode modular lossless. Grayscale input is expanded to RGB for VarDCT.
+  codestream. Empty args use cjxl's default distance 1.0 and therefore encode VarDCT
+  lossy; the site's default command is `./cjxl photo.png photo.jxl -d 0`, and `-d 0`,
+  `--modular=1` or `--quality=100` encode modular lossless. Grayscale input is expanded to
+  RGB for VarDCT.
   RGBA input with VarDCT returns status 3 with `VarDCT encoding does not support alpha
   channels; use --modular=1 or -d 0 to encode with modular lossless instead.`. The legacy
   `blxl_encode` export stays modular lossless. `--codestream_level` and `--premultiply` are
@@ -1406,8 +1498,20 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 - `vendored VanJS is the single-file MIT ES module`.
 - `every cjxl and djxl help option is present in the site option data`: the option
   completeness contract in Section 5.1 (50 cjxl + 28 djxl captured lines; 89 records).
+- `site title and CLI parity percentages are up front`: exact `<title>blxl: JPEG XL in
+  Blood</title>`, the `CLI_PARITY_FIXED` counts and detail strings, `cjxl`/`djxl` counts
+  computed from `CJXL_OPTIONS`/`DJXL_OPTIONS`, `parityPercent` rounding, the rendered
+  parity/detail template strings, `heroToolChips(), heroParityStrip(),` placement, hero
+  parity CSS classes, and the README title/parity table/order before `Blocked on Blood`.
+- `converter flag selectors cover the wasm-applied flags`: default encode/decode commands,
+  the exact `WASM_ENCODE_FLAGS` / `WASM_DECODE_FLAGS` lists, all eleven control ids and
+  defaults, command-builder tokens, distance/quality mutual exclusion, debounced auto-rerun,
+  `Apply & Convert`, caption text and the flag CSS classes.
+- `parity FAIL renders a prefilled GitHub issue report button`: `URL_ISSUE_NEW`, title and
+  body fields, `encodeURIComponent` URL construction, button id/class/text, `passed`
+  gating, gauge update call sites, `ui.issueUrl.val = ''` clears, and `.report-issue` CSS.
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
-  absence of the old benchmark numbers in `site.js`, current gates (`picked=664`, `no
+  absence of the old benchmark numbers in `site.js`, current gates (`picked=667`, `no
   findings in 175 files`, `1.8% duplicated, 54 suppressed`, `bandage complexity → no findings
   in 175 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
   cjxl_tiny`), `--num_threads is honored by djxl and cjxl`, and sa-4 features. It also
@@ -1505,8 +1609,8 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 ### Build/artifacts
 
 - A1. `blood check` → `ok: check`.
-- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=664
-  executed=664 passed=664 failed=0 skipped=0 refused=0` (includes the
+- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=667
+  executed=667 passed=667 failed=0 skipped=0 refused=0` (includes the
   site/bench tests and the merged VarDCT/parity/CMS/G18/G4/G19/G20/JPEG-output/JPEG-reconstruction tests).
 - A3. `bandage` → `no findings in 175 files` / `1.8% duplicated, 54 suppressed`;
   `bandage complexity` → `no findings in 175 files` / `8 suppressed`;
@@ -1553,9 +1657,11 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   verification run); keyboard `Home`/`ArrowRight`/`End` yields `0`/`1`/`100`.
 - B5. Uploading a PNG encodes; status `encoded W × H`; revealer labels `Original`
   / `Decoded .jxl`, both sides load, and the download is `.jxl`. With the default command
-  (`./cjxl photo.png photo.jxl`) the encode is VarDCT lossy (gauge `max Δ` > 0, no
-  `lossless ✓`); with `./cjxl photo.png photo.jxl -d 0` the gauge is
-  `lossless ✓ · max Δ 0 · 0 pixels differ · vs original PNG`.
+  (`./cjxl photo.png photo.jxl -d 0`) the gauge is
+  `lossless ✓ · max Δ 0 · 0 pixels differ · vs original PNG` and the parity line shows
+  `threshold 6.1e-5: PASS`; selecting distance `1` (or clearing distance and selecting
+  quality `90`) and clicking `Apply & Convert` re-runs the same input and shows `FAIL`
+  with the `Report Issue on GitHub` button.
 - B6. Both option suites are closed initially; opening shows all rows (61 cjxl, 28 djxl),
   filter works, and toggling options updates the builder command (e.g.
   `./cjxl photo.png photo.jxl --distance=1.0`; `./djxl in.jxl out.png --alpha_blend
@@ -1588,7 +1694,7 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   dragenter puts `dragging` on the whole card with the accent border and dragleave removes
   it.
 - B15. Colour coding in the DOM: recorded-outcomes tokens `.tok-good` for `ok: check`,
-  `picked=664`, `executed=664`, `passed=664`, `failed=0`, `no findings in 175 files`,
+  `picked=667`, `executed=667`, `passed=667`, `failed=0`, `no findings in 175 files`,
   `1.8% duplicated, 54 suppressed`, `bandage complexity → no findings in 175 files · 8
   suppressed`, `ok: 0 lint findings`;
   `.tok-bad` for `conformance=fail` and `10 failed`; `.tok-warn`
@@ -1655,11 +1761,8 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   emitted anywhere (Tiny is C++). Decode/encode/corpus tables show every tool; null entries
   render `—` with the explanatory title; winners are the fastest non-null tool.
 - B22. Live conversion gauge: uploading an opaque PNG with the default encode command
-  (`./cjxl photo.png photo.jxl`) shows `.preview-gauge` inside the card with
-  `conversion quality: max Δ N · P pixels differ · PSNR ... dB · vs original PNG` (lossy);
-  after setting the command to `./cjxl photo.png photo.jxl -d 0` and clicking
-  `Run In Converter` on the same input the
-  gauge shows `lossless ✓ · max Δ 0 · 0 pixels differ · vs original PNG` (exact source
+  (`./cjxl photo.png photo.jxl -d 0`) shows `.preview-gauge` inside the card with
+  `lossless ✓ · max Δ 0 · 0 pixels differ · vs original PNG` (exact source
   pixels: `codec-worker.js` `readPixels` uses WebCodecs `ImageDecoder` + `VideoFrame.copyTo`
   first, then `createImageBitmap(blob, { colorSpaceConversion: 'none' })` + `OffscreenCanvas`
   with `{ colorSpace: 'srgb' }`; decoding the site-produced JXL with `./bin/blxl decode`
@@ -1667,11 +1770,15 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   `parity` line computed only from the live pixel comparison: `parity gap: max Δ N (X.XXXe±Y
   normalized) · P pixels differ · PSNR Z dB · threshold 6.1e-5: PASS` (or `FAIL`), where PASS
   means normalized max error <= `PARITY_THRESHOLD = 6.1e-5` (for 8-bit pixels `maxDiff == 0`),
-  with tone good on PASS and bad on FAIL. With no reference available it shows `no reference
-  available · threshold 6.1e-5: not checked` with muted tone. The gauge never reads
+  with tone good on PASS and bad on FAIL; a FAIL additionally renders
+  `#report-issue.btn.primary.sm.report-issue` labelled `Report Issue on GitHub` whose href
+  starts with `https://github.com/Kyza/blxl/issues/new` with encoded title/body, while PASS
+  and no-reference results render no report button. With no reference available it shows
+  `no reference available · threshold 6.1e-5: not checked` with muted tone. The gauge never reads
   `bench.json` and shows no benchmark comparison lines (`gaugeCompareBlock`, `findBenchRow`,
   `.gauge-ref*` are absent). Clicking `has_permutation.jxl` shows the gauge updated for
-  decode; with no native JXL it compares `vs bundled libjxl reference PNG`; an uploaded
+  decode; all four samples compare `vs bundled libjxl reference PNG` and PASS with max Δ 0;
+  an uploaded
   `.jxl` with no native render shows `no reference available` and `not checked`. On an error
   the gauge is cleared and the empty prompt returns.
 - B24. `--norender_spotcolors`: decoding the spot-color conformance fixture
@@ -1697,3 +1804,25 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   <https://github.com/anomalyco/blood/issues/270>,
   <https://github.com/anomalyco/blood/issues/3049> and
   <https://github.com/anomalyco/blood/issues/6064>.
+- B26. Title and up-front parity: `document.title` is exactly `blxl: JPEG XL in Blood`;
+  `#hero-parity` sits after `.hero-tools` and before `#hero-wins`, and renders
+  `blxl 100% parity 9/9 · 100% fully supported`,
+  `djxl 100% parity 28/28 · 86% fully supported`,
+  `cjxl 75% parity 46/61 · 61% fully supported`,
+  `jxltran 100% parity 68/68 · 99% fully supported` and
+  `cjxl_tiny 100% parity 1/1 · 100% fully supported`; README starts with
+  `# blxl: JPEG XL in Blood` and has the same five-row table before `Blocked on Blood`.
+- B27. Converter flag selectors: `#converter-flags` renders inside `#converter` before
+  `#dropzone`; the default commands are `./cjxl photo.png photo.jxl -d 0` and
+  `./djxl in.jxl out.png`; the eleven controls `#flag-distance`, `#flag-quality`,
+  `#flag-effort`, `#flag-modular`, `#flag-container`, `#flag-encode-threads`,
+  `#flag-downsampling`, `#flag-color-space`, `#flag-display-nits`,
+  `#flag-norender-spotcolors`, `#flag-decode-threads` update
+  `#flag-encode-command`/`#flag-decode-command` live; distance and quality clear/disable
+  each other; `#apply-flags` runs the active command for the loaded input (or only updates
+  the command when no input is loaded).
+- B28. Parity FAIL report button: PASS/no-reference hide `#report-issue`; FAIL shows it with
+  text `Report Issue on GitHub` and href `https://github.com/Kyza/blxl/issues/new?title=...&body=...`
+  where the decoded title is `Converter parity FAIL: <file> (<encode|decode>)` and the body
+  includes converter, command, file, dimensions, input size, output size, conversion
+  quality, parity gap, speed, user agent and the public-sharing line, with no image bytes.

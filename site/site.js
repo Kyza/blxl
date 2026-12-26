@@ -3,7 +3,7 @@
 // handles UI state, file input, previews, downloads and worker messages. See docs/SITE_SPEC.md.
 import van from './vendor/van-1.5.2.js'
 
-const { div, span, p, h1, h2, a, button, img, pre, code, table, thead, tbody, tr, th, td, section, header, footer, aside, ul, ol, li, input, details, summary, label, textarea } = van.tags
+const { div, span, p, h1, h2, a, button, img, pre, code, table, thead, tbody, tr, th, td, section, header, footer, aside, ul, ol, li, input, details, summary, label, textarea, option, select } = van.tags
 const svg = van.tags('http://www.w3.org/2000/svg')
 const { state, derive } = van
 
@@ -14,6 +14,7 @@ const URL_BLOOD_3136 = 'https://github.com/anomalyco/blood/pull/3136'
 const URL_BLOOD_270 = 'https://github.com/anomalyco/blood/issues/270'
 const URL_BLOOD_3049 = 'https://github.com/anomalyco/blood/issues/3049'
 const URL_BLOOD_6064 = 'https://github.com/anomalyco/blood/issues/6064'
+const URL_ISSUE_NEW = 'https://github.com/Kyza/blxl/issues/new'
 const URL_LIBJXL = 'https://github.com/libjxl/libjxl'
 const URL_JXLRS = 'https://github.com/libjxl/jxl-rs'
 const URL_ISO = 'https://www.iso.org/standard/85066.html'
@@ -55,8 +56,16 @@ const ENCODE_TOOLS = [
 const NULL_CELL = '—'
 const NULL_CELL_TITLE = 'not available: this tool failed or did not produce a result for this file'
 
-const DEFAULT_ENCODE_COMMAND = './cjxl photo.png photo.jxl'
+const ENCODE_BASE_COMMAND = './cjxl photo.png photo.jxl'
+const DECODE_BASE_COMMAND = './djxl in.jxl out.png'
+const DEFAULT_ENCODE_COMMAND = './cjxl photo.png photo.jxl -d 0'
 const DEFAULT_DECODE_COMMAND = './djxl in.jxl out.png'
+
+// Only flags the wasm converter actually applies (jxl_wasm/main.blood):
+// encode: --distance/-d, --quality/-q, --effort/-e, --modular, --container, --num_threads
+// decode: --downsampling, --color_space, --display_nits, --norender_spotcolors, --num_threads
+const WASM_ENCODE_FLAGS = ['--distance', '--quality', '--effort', '--modular', '--container', '--num_threads']
+const WASM_DECODE_FLAGS = ['--downsampling', '--color_space', '--display_nits', '--norender_spotcolors', '--num_threads']
 
 const COMMANDS = [
   'blood build blxl.main -o ./blxl',
@@ -1092,6 +1101,48 @@ const DJXL_OPTIONS = [
   },
 ]
 
+// Documented reference option counts for the CLI tools whose option data is not embedded
+// in this file. Fixed counts and their sources:
+// - blxl: 9 documented commands/subcommands (info, decode, debug, version, help, djxl, cjxl, jxltran, cjxl_tiny)
+// - jxltran: 68 documented options; 1 partial (--brob=compress blocked on Blood pkg/brotli encoder)
+// - cjxl_tiny: 1 documented option (-d)
+const CLI_PARITY_FIXED = {
+  blxl: { supported: 9, partial: 0, total: 9, detail: '9/9 documented commands/subcommands: info, decode, debug, version, help, djxl, cjxl, jxltran, cjxl_tiny' },
+  jxltran: { supported: 67, partial: 1, total: 68, detail: '--brob=compress blocked on Blood pkg/brotli encoder, all other options implemented' },
+  cjxl_tiny: { supported: 1, partial: 0, total: 1, detail: '1/1 documented option: -d' },
+}
+
+function parityCounts(options) {
+  const supported = options.filter((o) => o.status === 'supported').length
+  const partial = options.filter((o) => o.status === 'partial').length
+  return { supported, partial, total: options.length }
+}
+
+function parityPercent(value, total) {
+  return total > 0 ? Math.round((value / total) * 100) : 0
+}
+
+// Parity = (supported + partial) / documented reference options; fully supported = supported / total.
+// cjxl and djxl come from CJXL_OPTIONS / DJXL_OPTIONS so they never drift from the option suites.
+function cliParityEntries() {
+  const raw = [
+    { key: 'blxl', ...CLI_PARITY_FIXED.blxl },
+    { key: 'djxl', ...parityCounts(DJXL_OPTIONS) },
+    { key: 'cjxl', ...parityCounts(CJXL_OPTIONS) },
+    { key: 'jxltran', ...CLI_PARITY_FIXED.jxltran },
+    { key: 'cjxl_tiny', ...CLI_PARITY_FIXED.cjxl_tiny },
+  ]
+  return raw.map((e) => {
+    const parity = e.supported + e.partial
+    return {
+      ...e,
+      parity,
+      parityPct: parityPercent(parity, e.total),
+      fullyPct: parityPercent(e.supported, e.total),
+    }
+  })
+}
+
 const DECODER_FEATURES = [
   ['entropy', 'hybrid uint, huffman, ANS, context maps, LZ77'],
   ['modular', 'MA tree, predictors, RCT, palette, squeeze, multi-group tiles'],
@@ -1139,7 +1190,7 @@ const ROADMAP = [
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=664 executed=664 passed=664 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'blood test → picked=667 executed=667 passed=667 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
   'bandage → no findings in 175 files · 1.8% duplicated, 54 suppressed',
   'bandage complexity → no findings in 175 files · 8 suppressed',
   'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',
@@ -1183,6 +1234,7 @@ const ui = {
   gaugeParity: state(''),
   gaugeParityTone: state('muted'),
   gaugeNote: state(''),
+  issueUrl: state(''),
   nativeMismatch: state(false),
   nativeMismatchReason: state(''),
   compareBefore: state(''),
@@ -1584,6 +1636,120 @@ function setActiveCommand(kind, value) {
   else ui.activeDecodeCommand.val = value
 }
 
+// ---------------------------------------------------------------------------
+// Converter flag selectors
+// ---------------------------------------------------------------------------
+
+function flagValue(id) {
+  const el = document.getElementById(id)
+  return el ? String(el.value).trim() : ''
+}
+
+function flagChecked(id) {
+  const el = document.getElementById(id)
+  return !!(el && el.checked)
+}
+
+function quoteArg(value) {
+  return /\s/.test(value) ? `"${value.replace(/"/g, '\\"')}"` : value
+}
+
+function encodeCommandFromFlags() {
+  const parts = [ENCODE_BASE_COMMAND]
+  const distance = flagValue('flag-distance')
+  const quality = flagValue('flag-quality')
+  const effort = flagValue('flag-effort')
+  const threads = flagValue('flag-encode-threads')
+  if (distance !== '') parts.push(`-d ${distance}`)
+  else if (quality !== '') parts.push(`-q ${quality}`)
+  if (effort !== '' && effort !== '7') parts.push(`-e ${effort}`)
+  if (flagChecked('flag-modular')) parts.push('--modular=1')
+  if (flagChecked('flag-container')) parts.push('--container=1')
+  if (threads !== '' && threads !== '-1') parts.push(`--num_threads=${threads}`)
+  return parts.join(' ')
+}
+
+function decodeCommandFromFlags() {
+  const parts = [DECODE_BASE_COMMAND]
+  const downsampling = flagValue('flag-downsampling')
+  const colorSpace = flagValue('flag-color-space')
+  const nits = flagValue('flag-display-nits')
+  const threads = flagValue('flag-decode-threads')
+  if (downsampling !== '' && downsampling !== '1') parts.push(`--downsampling=${downsampling}`)
+  if (colorSpace !== '') parts.push(`--color_space=${quoteArg(colorSpace)}`)
+  if (nits !== '' && nits !== '0') parts.push(`--display_nits=${nits}`)
+  if (flagChecked('flag-norender-spotcolors')) parts.push('--norender_spotcolors')
+  if (threads !== '' && threads !== '-1') parts.push(`--num_threads=${threads}`)
+  return parts.join(' ')
+}
+
+function updateConvertCommands() {
+  ui.activeEncodeCommand.val = encodeCommandFromFlags()
+  ui.activeDecodeCommand.val = decodeCommandFromFlags()
+}
+
+let flagRunTimer = null
+
+function scheduleFlagRun(kind) {
+  updateConvertCommands()
+  if (flagRunTimer) clearTimeout(flagRunTimer)
+  const src = jobState.lastSource
+  if (!src || jobState.busy || src.kind !== kind) return
+  // Debounced: large images must not re-encode on every keystroke.
+  flagRunTimer = setTimeout(() => {
+    flagRunTimer = null
+    if (jobState.busy) return
+    if (jobState.lastSource === src) runActiveCommand(kind)
+  }, 450)
+}
+
+function applyFlags() {
+  if (flagRunTimer) {
+    clearTimeout(flagRunTimer)
+    flagRunTimer = null
+  }
+  updateConvertCommands()
+  const src = jobState.lastSource
+  if (!src) return
+  runActiveCommand(src.kind)
+}
+
+function bindFlagControls() {
+  const controls = [
+    ['flag-distance', 'encode'], ['flag-quality', 'encode'], ['flag-effort', 'encode'],
+    ['flag-modular', 'encode'], ['flag-container', 'encode'], ['flag-encode-threads', 'encode'],
+    ['flag-downsampling', 'decode'], ['flag-color-space', 'decode'], ['flag-display-nits', 'decode'],
+    ['flag-norender-spotcolors', 'decode'], ['flag-decode-threads', 'decode'],
+  ]
+  for (const [id, kind] of controls) {
+    const el = document.getElementById(id)
+    if (!el) continue
+    el.addEventListener('input', () => updateConvertCommands())
+    el.addEventListener('change', () => scheduleFlagRun(kind))
+  }
+  const distance = document.getElementById('flag-distance')
+  const quality = document.getElementById('flag-quality')
+  if (distance && quality) {
+    distance.addEventListener('input', () => {
+      if (distance.value.trim() !== '') quality.value = ''
+      quality.disabled = distance.value.trim() !== ''
+      updateConvertCommands()
+    })
+    quality.addEventListener('input', () => {
+      if (quality.value.trim() !== '') distance.value = ''
+      distance.disabled = quality.value.trim() !== ''
+      updateConvertCommands()
+    })
+    quality.disabled = distance.value.trim() !== ''
+  }
+  const effort = document.getElementById('flag-effort')
+  const effortOut = document.getElementById('flag-effort-value')
+  if (effort && effortOut) {
+    effort.addEventListener('input', () => { effortOut.textContent = effort.value })
+  }
+  updateConvertCommands()
+}
+
 function optionSuite(tool, options, baseCommand, source) {
   const query = state('')
   const command = state(baseCommand)
@@ -1808,6 +1974,27 @@ function heroToolChips() {
   )
 }
 
+function heroParityStrip() {
+  const entries = cliParityEntries()
+  return div({ class: 'hero-parity', id: 'hero-parity', role: 'list', 'aria-label': 'JPEG XL CLI feature parity' },
+    span({ class: 'hero-parity-label' }, 'CLI feature parity:'),
+    ...entries.map((e) => span({
+      class: `hero-parity-item tool-${e.key}`,
+      role: 'listitem',
+      'data-tool': e.key,
+      'data-parity': `${e.parity}/${e.total}`,
+      'data-fully-supported': `${e.supported}/${e.total}`,
+      title: e.detail || `${e.supported} supported + ${e.partial} partial of ${e.total} documented options`,
+    },
+      span({ class: 'hero-parity-tool' }, e.key),
+      span({ class: 'hero-parity-pct' }, `${e.parityPct}% parity`),
+      span({ class: 'hero-parity-detail' }, `${e.parity}/${e.total} · ${e.fullyPct}% fully supported`),
+      e.detail ? span({ class: 'hero-parity-note-item' }, e.detail) : '',
+    )),
+    span({ class: 'hero-parity-note' }, 'parity = supported + partial options / documented reference options · full details and statuses are in the option suites below'),
+  )
+}
+
 function heroWinsPlaceholder() {
   if (ui.benchError.val) return span({ class: 'stat-value win-unavailable' }, 'benchmark data unavailable')
   return span({ class: 'stat-value win-loading' }, '…')
@@ -1924,6 +2111,7 @@ function hero() {
           ),
           p({ class: 'caveat' }, 'VarDCT lossy: libjxl-tiny-derived; alpha uses a modular extra channel (wasm converter still needs -d 0 for alpha).'),
           heroToolChips(),
+          heroParityStrip(),
         ),
         div({ class: 'hero-card' },
           div({ class: 'hero-card-head' }, span('JPEG XL'), span('codec pipeline')),
@@ -2088,6 +2276,15 @@ function previewGauge() {
       span({ id: 'gauge-parity', class: () => `gauge-value ${ui.gaugeParityTone.val}` }, () => ui.gaugeParity.val || 'measuring…'),
     ),
     () => ui.gaugeNote.val ? div({ class: 'gauge-note', id: 'gauge-note' }, ui.gaugeNote.val) : '',
+    () => ui.issueUrl.val
+      ? a({
+          id: 'report-issue',
+          class: 'btn primary sm report-issue',
+          href: ui.issueUrl.val,
+          target: '_blank',
+          rel: 'noopener',
+        }, 'Report Issue on GitHub')
+      : '',
   )
 }
 
@@ -2155,12 +2352,101 @@ function previewCard() {
   )
 }
 
+function converterFlags() {
+  const field = (labelFor, labelText, control, hint, hintId = '') => div({
+    class: 'flag-field',
+  },
+    label({ class: 'flag-label', for: labelFor }, labelText),
+    control,
+    hint ? span({ class: 'flag-hint', id: hintId || undefined }, hint) : '',
+  )
+  return div({ class: 'converter-flags', id: 'converter-flags' },
+    div({ class: 'converter-flags-head' },
+      span({ class: 'code-title' }, 'converter flags'),
+      span({ class: 'converter-flags-caption' }, 'only flags applied by the wasm converter are shown · full option suites are below'),
+      button({ type: 'button', id: 'apply-flags', class: 'btn primary sm converter-flags-apply', onclick: applyFlags }, 'Apply & Convert'),
+    ),
+    div({ class: 'converter-flags-groups' },
+      div({ class: 'flag-group', role: 'group', 'aria-labelledby': 'flag-encode-label' },
+        div({ class: 'flag-group-title', id: 'flag-encode-label' }, 'encode · cjxl-style'),
+        div({ class: 'flag-grid' },
+          field('flag-distance', 'distance (-d)',
+            input({ type: 'number', id: 'flag-distance', class: 'flag-input', min: '0', max: '25', step: '0.1', value: '0', 'aria-describedby': 'flag-distance-hint' }),
+            '0 = lossless · 0..25', 'flag-distance-hint'),
+          field('flag-quality', 'quality (-q)',
+            input({ type: 'number', id: 'flag-quality', class: 'flag-input', min: '0', max: '100', step: '1', placeholder: 'optional', disabled: true, 'aria-describedby': 'flag-quality-hint' }),
+            '0..100 · mutually exclusive with distance · clear distance to use', 'flag-quality-hint'),
+          field('flag-effort', 'effort (-e)',
+            div({ class: 'flag-range-row' },
+              input({ type: 'number', id: 'flag-effort', class: 'flag-input', min: '1', max: '10', step: '1', value: '7', 'aria-describedby': 'flag-effort-hint' }),
+              span({ class: 'flag-range-value', id: 'flag-effort-value' }, '7'),
+            ),
+            '1..10 · default 7', 'flag-effort-hint'),
+          field('flag-encode-threads', 'num_threads (--num_threads)',
+            input({ type: 'number', id: 'flag-encode-threads', class: 'flag-input', min: '-1', max: '64', step: '1', value: '-1', 'aria-describedby': 'flag-encode-threads-hint' }),
+            '-1 = all cores', 'flag-encode-threads-hint'),
+          div({ class: 'flag-field flag-check-field' },
+            label({ class: 'flag-check-label', for: 'flag-modular' },
+              input({ type: 'checkbox', id: 'flag-modular', class: 'opt-check' }),
+              span({ class: 'flag-label' }, 'modular (--modular=1)'),
+            ),
+            span({ class: 'flag-hint' }, 'force modular lossless'),
+          ),
+          div({ class: 'flag-field flag-check-field' },
+            label({ class: 'flag-check-label', for: 'flag-container' },
+              input({ type: 'checkbox', id: 'flag-container', class: 'opt-check' }),
+              span({ class: 'flag-label' }, 'container (--container=1)'),
+            ),
+            span({ class: 'flag-hint' }, 'ISOBMFF container wrapper'),
+          ),
+        ),
+      ),
+      div({ class: 'flag-group', role: 'group', 'aria-labelledby': 'flag-decode-label' },
+        div({ class: 'flag-group-title', id: 'flag-decode-label' }, 'decode · djxl-style'),
+        div({ class: 'flag-grid' },
+          field('flag-downsampling', 'downsampling (--downsampling)',
+            select({ id: 'flag-downsampling', class: 'flag-input' },
+              option({ value: '1' }, '1'),
+              option({ value: '2' }, '2'),
+              option({ value: '4' }, '4'),
+              option({ value: '8' }, '8'),
+            ),
+            '1/2/4/8 · output scale'),
+          field('flag-color-space', 'color_space (--color_space)',
+            input({ type: 'text', id: 'flag-color-space', class: 'flag-input', placeholder: 'RGB_D65_SRG_Per_SRG', spellcheck: 'false' }),
+            'optional · e.g. RGB_D65_SRG_Per_SRG'),
+          field('flag-display-nits', 'display_nits (--display_nits)',
+            input({ type: 'number', id: 'flag-display-nits', class: 'flag-input', min: '0', step: '1', value: '0' }),
+            '0 = off'),
+          field('flag-decode-threads', 'num_threads (--num_threads)',
+            input({ type: 'number', id: 'flag-decode-threads', class: 'flag-input', min: '-1', max: '64', step: '1', value: '-1' }),
+            '-1 = all cores'),
+          div({ class: 'flag-field flag-check-field' },
+            label({ class: 'flag-check-label', for: 'flag-norender-spotcolors' },
+              input({ type: 'checkbox', id: 'flag-norender-spotcolors', class: 'opt-check' }),
+              span({ class: 'flag-label' }, 'norender_spotcolors'),
+            ),
+            span({ class: 'flag-hint' }, 'skip spot-colour rendering'),
+          ),
+        ),
+      ),
+    ),
+    div({ class: 'converter-flags-command' },
+      span({ class: 'flag-cmd-label' }, 'encode'),
+      code({ class: 'flag-cmd-value', id: 'flag-encode-command' }, () => ui.activeEncodeCommand.val),
+      span({ class: 'flag-cmd-label' }, 'decode'),
+      code({ class: 'flag-cmd-value', id: 'flag-decode-command' }, () => ui.activeDecodeCommand.val),
+    ),
+  )
+}
+
 function converterBand() {
   return band(
     'converter',
     'CONVERTER',
     'local wasm · worker · nothing uploaded.',
     'drop a file, choose one, or try a sample.',
+    converterFlags(),
     div({
       id: 'dropzone',
       class: dropClass,
@@ -3385,6 +3671,7 @@ function revokeUrls() {
   ui.gaugeParity.val = ''
   ui.gaugeParityTone.val = 'muted'
   ui.gaugeNote.val = ''
+  ui.issueUrl.val = ''
   ui.nativeMismatch.val = false
   ui.nativeMismatchReason.val = ''
 }
@@ -3495,14 +3782,56 @@ function maxChannelDiff(rgbaA, rgbaB) {
 
 function formatParityGap(cmp, hasReference) {
   if (!hasReference) {
-    return { text: `no reference available · threshold ${PARITY_THRESHOLD_LABEL}: not checked`, tone: 'muted' }
+    return { text: `no reference available · threshold ${PARITY_THRESHOLD_LABEL}: not checked`, tone: 'muted', passed: null }
   }
   const passed = cmp.maxDiff / 255 <= PARITY_THRESHOLD
   const psnr = Number.isFinite(cmp.psnr) ? `${cmp.psnr.toFixed(2)} dB` : '∞ dB'
   return {
     text: `parity gap: max Δ ${cmp.maxDiff} (${(cmp.maxDiff / 255).toExponential(3)} normalized) · ${cmp.diffPixels} pixels differ · PSNR ${psnr} · threshold ${PARITY_THRESHOLD_LABEL}: ${passed ? 'PASS' : 'FAIL'}`,
     tone: passed ? 'good' : 'bad',
+    passed,
   }
+}
+
+function buildIssueUrl(info) {
+  const title = `Converter parity FAIL: ${info.fileName} (${info.kind})`
+  const body = [
+    'Converter parity FAIL',
+    '',
+    `converter: ${info.kind}`,
+    `command: ${info.command}`,
+    `file: ${info.fileName}`,
+    `dimensions: ${info.width} × ${info.height}`,
+    `input size: ${info.input}`,
+    `output size: ${info.output}`,
+    `conversion quality: ${info.quality}`,
+    `parity: ${info.parity}`,
+    `speed: ${info.speed}`,
+    `user agent: ${info.userAgent}`,
+    '',
+    'Attach the input file only if it can be shared publicly.',
+  ].join('\n')
+  return `${URL_ISSUE_NEW}?title=${encodeURIComponent(title)}&body=${encodeURIComponent(body)}`
+}
+
+function updateIssueReport(kind, fileName, width, height, parity) {
+  if (!parity || parity.passed !== false) {
+    ui.issueUrl.val = ''
+    return
+  }
+  ui.issueUrl.val = buildIssueUrl({
+    kind,
+    fileName,
+    width,
+    height,
+    command: kind === 'encode' ? ui.activeEncodeCommand.val : ui.activeDecodeCommand.val,
+    input: ui.input.val,
+    output: ui.output.val,
+    quality: ui.gaugeQuality.val,
+    parity: parity.text,
+    speed: ui.gaugeSpeed.val,
+    userAgent: navigator.userAgent,
+  })
 }
 
 function qualityText(cmp, reference) {
@@ -3628,16 +3957,6 @@ function loadImageElement(url) {
   })
 }
 
-function canvasToRgba(canvas) {
-  if (!canvas) return null
-  try {
-    const ctx = canvas.getContext('2d')
-    return ctx.getImageData(0, 0, canvas.width, canvas.height).data
-  } catch {
-    return null
-  }
-}
-
 async function nativeRenderCompare(url, expectedRgba, width, height) {
   try {
     const image = await loadImageElement(url)
@@ -3697,14 +4016,25 @@ async function updateEncodeGauge(reply, fileName, original) {
     const parity = formatParityGap(cmp, true)
     ui.gaugeParity.val = parity.text
     ui.gaugeParityTone.val = parity.tone
+    updateIssueReport('encode', fileName, reply.width, reply.height, parity)
   } else {
     ui.gaugeQuality.val = 'no reference available'
     ui.gaugeTone.val = 'muted'
     const parity = formatParityGap(null, false)
     ui.gaugeParity.val = parity.text
     ui.gaugeParityTone.val = parity.tone
+    updateIssueReport('encode', fileName, reply.width, reply.height, parity)
   }
   await checkNativePreview(wasmRgba, reply.decodedWidth, reply.decodedHeight)
+}
+
+function setDecodeComparison(fileName, reply, cmp, referenceLabel) {
+  ui.gaugeQuality.val = qualityText(cmp, referenceLabel)
+  ui.gaugeTone.val = cmp.maxDiff === 0 ? 'good' : (cmp.maxDiff <= 2 ? 'warn' : 'bad')
+  const parity = formatParityGap(cmp, true)
+  ui.gaugeParity.val = parity.text
+  ui.gaugeParityTone.val = parity.tone
+  updateIssueReport('decode', fileName, reply.width, reply.height, parity)
 }
 
 async function updateDecodeGauge(reply, fileName, original) {
@@ -3713,54 +4043,41 @@ async function updateDecodeGauge(reply, fileName, original) {
   ui.gaugeQuality.val = 'measuring reference…'
   ui.gaugeTone.val = 'muted'
   ui.gaugeNote.val = ''
-  const previewRgba = canvasToRgba(ui.previewCanvas.val)
-  const wasmRgba = previewRgba || samplesToRgba(reply.width, reply.height, reply.channels, reply.samples)
+  const wasmRgba = samplesToRgba(reply.width, reply.height, reply.channels, reply.samples)
+  let nativeCmp = null
   if (ui.jxlNative.val && ui.previewNativeUrl.val) {
-    const cmp = await nativeRenderCompare(ui.previewNativeUrl.val, wasmRgba, reply.width, reply.height)
-    if (cmp === null) {
+    nativeCmp = await nativeRenderCompare(ui.previewNativeUrl.val, wasmRgba, reply.width, reply.height)
+    if (nativeCmp === null) {
       ui.nativeMismatchReason.val = 'unavailable'
       ui.nativeMismatch.val = true
       ui.gaugeNote.val = 'native JXL render unavailable; showing canvas preview'
-    } else if (cmp.maxDiff > NATIVE_RENDER_TOLERANCE) {
+    } else if (nativeCmp.maxDiff > NATIVE_RENDER_TOLERANCE) {
       ui.nativeMismatchReason.val = 'mismatch'
       ui.nativeMismatch.val = true
-      ui.gaugeQuality.val = qualityText(cmp, 'vs native JXL render')
-      ui.gaugeTone.val = 'bad'
-      const parity = formatParityGap(cmp, true)
-      ui.gaugeParity.val = parity.text
-      ui.gaugeParityTone.val = parity.tone
-      ui.gaugeNote.val = `native JXL render mismatch (max Δ ${cmp.maxDiff}); showing canvas preview`
-      return
-    } else {
-      ui.gaugeQuality.val = qualityText(cmp, 'vs native JXL render')
-      ui.gaugeTone.val = cmp.maxDiff === 0 ? 'good' : 'warn'
-      const parity = formatParityGap(cmp, true)
-      ui.gaugeParity.val = parity.text
-      ui.gaugeParityTone.val = parity.tone
-      return
+      ui.gaugeNote.val = `native JXL render mismatch (max Δ ${nativeCmp.maxDiff}); showing canvas preview`
     }
   }
   if (original && original.url) {
     try {
       const reference = await decodeImageToRgba(await (await fetch(original.url)).blob())
       if (reference && reference.width === reply.width && reference.height === reply.height) {
-        const cmp = maxChannelDiff(wasmRgba, reference.pixels)
-        ui.gaugeQuality.val = qualityText(cmp, 'vs bundled libjxl reference PNG')
-        ui.gaugeTone.val = cmp.maxDiff === 0 ? 'good' : (cmp.maxDiff <= 2 ? 'warn' : 'bad')
-        const parity = formatParityGap(cmp, true)
-        ui.gaugeParity.val = parity.text
-        ui.gaugeParityTone.val = parity.tone
+        setDecodeComparison(fileName, reply, maxChannelDiff(wasmRgba, reference.pixels), 'vs bundled libjxl reference PNG')
         return
       }
     } catch {
       // no bundled reference available
     }
   }
+  if (nativeCmp) {
+    setDecodeComparison(fileName, reply, nativeCmp, 'vs native JXL render')
+    return
+  }
   ui.gaugeQuality.val = 'no reference available'
   ui.gaugeTone.val = 'muted'
   const parity = formatParityGap(null, false)
   ui.gaugeParity.val = parity.text
   ui.gaugeParityTone.val = parity.tone
+  updateIssueReport('decode', fileName, reply.width, reply.height, parity)
 }
 
 async function acceptReply(reply, fileName, inputLen, original) {
@@ -4014,6 +4331,8 @@ function mount() {
     })
     .then((data) => { ui.corpusData.val = data })
     .catch(() => { ui.corpusError.val = true })
+
+  bindFlagControls()
 
   const inputEl = document.getElementById('file')
   inputEl.addEventListener('change', () => {
