@@ -810,6 +810,11 @@ than `jxl_cli`'s.
 ## Benchmarks
 
 - [x] Blood benchmark harness (`bench/main.blood`) comparing blxl, libjxl `djxl`, jxl-rs `jxl_cli`
+- [x] Site export records host metadata (`host`: `cpu_model`, `logical_cpus`, `os`) and the
+      showcase benchmark caption renders `host: <cpu_model> · <n> logical CPUs` (hidden when
+      an older `bench.json` has no `host`); current tracked `site/bench.json` remains the
+      `2026-12-26T02:56:54.87773283Z` export without `host` until it is regenerated after
+      the codec work (current trunk `db698f5`)
 - [x] Regenerate `site/bench.json` with the full site export and show the benchmark
       implementations on the showcase site with their Linguist colours, updated size matrix and
       gate counts — regenerated on trunk `256da88`

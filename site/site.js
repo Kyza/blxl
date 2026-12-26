@@ -1195,8 +1195,8 @@ const ROADMAP = [
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=669 executed=669 passed=669 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
-  'bandage → no findings in 175 files · 1.9% duplicated, 58 suppressed',
+  'blood test → picked=670 executed=670 passed=670 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'bandage → no findings in 175 files · 1.9% duplicated, 59 suppressed',
   'bandage complexity → no findings in 175 files · 8 suppressed',
   'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',
 ]
@@ -2657,6 +2657,17 @@ function benchCaption() {
   return `source: ${b.command} · generated ${b.generated_utc} · ${b.hyperfine} · runs ${b.runs} · warmup ${b.warmup} · corpus runs ${b.corpus_runs} · Blood blxl ${t.blxl} · C++ libjxl djxl ${t.djxl} · Rust jxl-rs jxl_cli ${t.jxl_cli}`
 }
 
+function benchHost() {
+  const b = benchData()
+  const h = b && b.host
+  if (!h) return ''
+  const parts = []
+  if (h.cpu_model) parts.push(h.cpu_model)
+  if (h.logical_cpus) parts.push(`${h.logical_cpus} logical CPUs`)
+  if (!parts.length) return ''
+  return `host: ${parts.join(' · ')}`
+}
+
 function benchCommands() {
   const b = benchData()
   const runs = b ? b.runs : '?'
@@ -3237,6 +3248,10 @@ function benchmarksBand() {
     'hyperfine · real corpus images.',
     '',
     () => benchData() ? p({ class: 'caption' }, benchCaption()) : benchUnavailable(),
+    () => {
+      const host = benchHost()
+      return host ? p({ class: 'caption' }, host) : ''
+    },
     implLegend(),
     div({ class: 'bench-legend' },
       span({ class: 'legend-item' }, span({ class: 'legend-swatch bar-blxl' }), IMPL.blood),

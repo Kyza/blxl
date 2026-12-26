@@ -176,14 +176,20 @@ matrix can place them in the same row).
 
 Writes the `blxl-site-bench-v1` JSON document that `site/site.js` fetches at runtime as
 `./bench.json` (generated into `site/dist/bench.json` by `site/main.blood`). Top-level keys:
-`schema`, `generated_utc`, `command`, `runs`, `warmup`, `threads`, `hyperfine`, `corpus_root`,
-`corpus_runs`, `corpus_warmup`, `tools`, `decode`, `corpus`, `encode`, `tiny`, `transcode`,
-`sizes`, `conformance`.
+`schema`, `generated_utc`, `command`, `runs`, `warmup`, `threads`, `hyperfine`, `host`,
+`corpus_root`, `corpus_runs`, `corpus_warmup`, `tools`, `decode`, `corpus`, `encode`, `tiny`,
+`transcode`, `sizes`, `conformance`.
 
 - `tools`: resolved paths for `blxl`, `djxl`, `jxl_cli`, `cjxl`,
   `cjxl_ref`, `cjxl_tiny`, `cjxl_tiny_ref`, `jxltran`, `jxltran_ref`,
   `codec_wasm` and `hyperfine`. Missing optional tools resolve to their default path and
   produce null cells, never a failed export.
+- `host`: machine metadata for the run: `cpu_model` (Linux: first `model name` value in
+  `/proc/cpuinfo`, trimmed; macOS: `sysctl -n machdep.cpu.brand_string`; otherwise
+  `"unknown"`), `logical_cpus` (the process's available logical CPU count) and `os`
+  (`linux`, `macos`, `windows` or `wasm`). The showcase site renders it beside the export
+  caption as `host: <cpu_model> · <n> logical CPUs` and hides that line when `host` is
+  absent from an older export.
 - `decode`: 10 real corpus files (all 4 photographic `.jxl` plus 6 feature/edge corpus files) at
   threads `1` and `max`, with `blxl`, `djxl` and `jxl_cli` means,
   `commands` for all three and a per-row `winner`.
@@ -214,7 +220,8 @@ sizes binaries: ['blxl', 'djxl', 'cjxl', 'jxltran', 'cjxl_tiny', 'codec.wasm', '
 
 Current tracked export: 117,895 B, generated `2026-12-26T02:56:54.87773283Z` by
 `/home/kyza/Projects/blxl/bin/bench --site-json site/bench.json --runs 20 --warmup 3 --threads both`
-(runs 20, warmup 3, threads `1` and `max`). Decode winners across the 20 featured rows:
+(runs 20, warmup 3, threads `1` and `max`). That tracked export predates the `host` block;
+it will gain `host` the next time it is regenerated. Decode winners across the 20 featured rows:
 `jxl_cli` 17, `blxl` 3, `djxl` 0. Corpus winners across the 184 rows: `jxl_cli` 123,
 `blxl` 61, `djxl` 0. Size totals: ours 6 binaries 15,581,697 B vs references 4 binaries
 1,866,328 B = 8.35x.
