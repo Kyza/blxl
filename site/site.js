@@ -796,8 +796,8 @@ const DJXL_OPTIONS = [
     syntax: "--output_format=OUTPUT_FORMAT_DESC",
     name: "--output_format",
     short: "",
-    status: "partial",
-    note: "png/apng, jpg/jpeg (lossless jbrd reconstruction when present), pnm family, pgx, npy, exif/xmp/jumbf; exr rejected",
+    status: "supported",
+    note: "png/apng, jpg/jpeg (lossless jbrd reconstruction when present), pnm family, pgx, npy, exr, exif/xmp/jumbf",
     sample: "--output_format=png",
     example: "./djxl in.jxl out.png --output_format=png",
     desc: "Set the output format. This overrides the output format detected from a potential file extension in the OUTPUT filename. Must be one of png, apng, jpg, jpeg, npy, pgx, pam, pgm, ppm, pnm, pfm, exr, exif, xmp, xml, jumb, jumbf when converted to lower case.",
@@ -1133,7 +1133,7 @@ const CJXL_BLOCKED_FLAGS = [
 
 function parityNote(key, e) {
   if (key === 'djxl') {
-    return `${e.partial} partial · EXR + .npy-only flags not implemented yet · --use_sjpeg blocked on Blood pkg/image`
+    return `${e.partial} partial · .npy-only flags not implemented yet · --use_sjpeg blocked on Blood pkg/image`
   }
   if (key === 'cjxl') {
     return `${e.partial} partial · ${CJXL_BLOCKED_FLAGS.length} blocked on Blood (pkg/image) · ${e.ignored - CJXL_BLOCKED_FLAGS.length} not implemented yet`
@@ -1147,7 +1147,7 @@ function cliParityEntries() {
     {
       key: 'djxl',
       ...parityCounts(DJXL_OPTIONS),
-      detail: '4 partial: --use_sjpeg blocked on Blood pkg/image (no sjpeg path); EXR output and .npy-only --preview_out/--metadata_out not implemented yet',
+      detail: '3 partial: --use_sjpeg blocked on Blood pkg/image (no sjpeg path); .npy-only --preview_out/--metadata_out not implemented yet',
     },
     {
       key: 'cjxl',
@@ -1183,6 +1183,7 @@ const DECODER_FEATURES = [
   ['features', 'patches, splines, blending, noise synthesis'],
   ['frames', 'multi-frame/animation, 4 reference slots, LF frames, preview frames, progressive VarDCT, partial decode'],
   ['channels', 'alpha/spot channels, ICC parsing, float bit depths, frame name/duration, premultiplied alpha'],
+  ['output', 'PNG/APNG, JPG/JPEG (lossless jbrd reconstruction when present), PNM family, PGX, NPY, EXR (OpenEXR 2.0 scanline, HALF B,G,R or A,B,G,R, NO_COMPRESSION; header attributes including dataWindow/displayWindow, chromaticities and whiteLuminance; forces linear RGB_D65_SRG_Rel_Lin, warns `Warning: colorspace ignored for EXR output` on conflicting --color_space; premultiplies RGB when alpha is unassociated), EXIF/XMP/JUMBF'],
   ['api', 'decode_codestream, decode_codestream_f32, decode_codestream16, decode_codestream_frames_f32, decode_codestream_f32_partial, decode_codestream_f32_with_callback, streaming Decoder (BOX/BOX_COMPLETE/FRAME_PROGRESSION/JPEG_RECONSTRUCTION events, box getters, opt-in output-buffer statuses via Decoder.use_output_buffers(true): NeedPreviewOutBuffer, NeedImageOutBuffer, BoxNeedMoreOutput, JpegNeedMoreOutput, with set_*_buffer/get_*_buffer), parse_jxl_file, metadata_out, preview_out, icc_out, orig_icc_out, no_coalescing, APNG, File.has_box'],
 ]
 
@@ -1224,9 +1225,9 @@ const ROADMAP = [
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=785 executed=785 passed=785 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
-  'bandage → no findings in 189 files · 2.2% duplicated, 66 suppressed',
-  'bandage complexity → no findings in 189 files · 8 suppressed',
+  'blood test → picked=789 executed=789 passed=789 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'bandage → no findings in 191 files · 2.2% duplicated, 66 suppressed',
+  'bandage complexity → no findings in 191 files · 8 suppressed',
   'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',
 ]
 
@@ -2698,7 +2699,7 @@ const HERO_WIN_TOOLS = [
 ]
 
 // Compiled test count recorded by the last full `blood test` run of this branch.
-const VERIFIED_TEST_COUNT = 785
+const VERIFIED_TEST_COUNT = 789
 
 function heroStats() {
   return div({ class: 'hero-stats', id: 'hero-stats', 'aria-label': 'blxl results at a glance' },
