@@ -68,6 +68,28 @@ pub fn hybrid_uint_candidates() -> Vec<HybridUintConfig> {
     out
 }
 
+/// The four libjxl fast configs plus the remaining configs in jixel's 12-entry
+/// `HYBRID_CANDIDATES` list (deduplicated).
+pub fn hybrid_uint_candidates_extended() -> Vec<HybridUintConfig> {
+    let out: Vec<HybridUintConfig> = hybrid_uint_candidates()
+    let extras: [HybridUintConfig; 10] = [
+        HybridUintConfig { split_exponent: 1, msb_in_token: 0, lsb_in_token: 0 },
+        HybridUintConfig { split_exponent: 2, msb_in_token: 0, lsb_in_token: 0 },
+        HybridUintConfig { split_exponent: 3, msb_in_token: 0, lsb_in_token: 0 },
+        HybridUintConfig { split_exponent: 4, msb_in_token: 0, lsb_in_token: 0 },
+        HybridUintConfig { split_exponent: 4, msb_in_token: 1, lsb_in_token: 0 },
+        HybridUintConfig { split_exponent: 4, msb_in_token: 1, lsb_in_token: 1 },
+        HybridUintConfig { split_exponent: 5, msb_in_token: 0, lsb_in_token: 0 },
+        HybridUintConfig { split_exponent: 5, msb_in_token: 1, lsb_in_token: 0 },
+        HybridUintConfig { split_exponent: 5, msb_in_token: 2, lsb_in_token: 0 },
+        HybridUintConfig { split_exponent: 6, msb_in_token: 1, lsb_in_token: 0 },
+    ]
+    for cfg in extras {
+        out.push(cfg)
+    }
+    out
+}
+
 /// Encoding bits used to signal `config` in the histogram header.
 @overflow(wrap)
 pub fn hybrid_config_signal_bits(config: HybridUintConfig) -> f64 {
@@ -483,6 +505,43 @@ pub fn write_hybrid_uint(mut w: BitWriter, log_alpha_size: u32, split_exponent: 
         let lsb_bits: u32 = ceil_log2_u32(split_exponent - msb_in_token + 1)
         w.write(lsb_in_token.to_u64(), lsb_bits)
     }
+}
+
+/// Writes the ANS-only histogram tail shared by modular trees and VarDCT codes:
+/// `use_prefix_code = 0`, log_alpha_size, one HybridUint config per histogram, then the
+/// ANS distributions.
+@overflow(wrap)
+pub fn write_ans_histograms_with_configs(mut w: BitWriter, configs: [HybridUintConfig], dists: [AnsDistribution]) {
+    w.write(0, 1) // use_prefix_code = 0 -> ANS
+    w.write((ANS_LOG_ALPHA_SIZE - 5).to_u64(), 2)
+    for i in 0..dists.len() {
+        if i >= configs.len() { break }
+        let cfg: HybridUintConfig = configs[i]
+        write_hybrid_uint(mut w, ANS_LOG_ALPHA_SIZE, cfg.split_exponent, cfg.msb_in_token, cfg.lsb_in_token)
+    }
+    for dist in dists {
+        write_ans_histogram(mut w, dist)
+    }
+}
+
+/// Estimated total bits for coding `counts` with normalized `dist`: exact
+/// expected ANS payload bits from the normalized frequencies plus the exact
+/// serialized histogram header bits and `extra_bits`.
+@overflow(wrap)
+pub fn ans_coding_cost_bits(counts: [u32], dist: AnsDistribution, extra_bits: u64) -> f64 {
+    let log_sum: f64 = ANS_SUM_PROBS.to_f64().log2()
+    let payload: f64 = 0.0
+    for i in 0..counts.len() {
+        let c: u32 = counts[i]
+        if c > 0 {
+            let f: u16 = if i < dist.frequencies.len() { dist.frequencies[i] } else { 0 }
+            let freq: f64 = if f > 0 { f.to_f64() } else { 1.0 }
+            payload += c.to_f64() * (log_sum - freq.log2())
+        }
+    }
+    let hw: BitWriter = BitWriter.new()
+    write_ans_histogram(mut hw, dist)
+    payload + extra_bits.to_f64() + hw.len_bits().to_f64()
 }
 
 /// Estimates the cost in bits of a token histogram plus extra bits.
