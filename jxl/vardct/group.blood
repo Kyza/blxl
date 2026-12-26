@@ -143,7 +143,7 @@ pub fn decode_channel_coeffs(mut current_coeffs: [i32], permutation: [u32], num_
 /// Dequantizes one channel of a block into `block_c`.
 @inline(always)
 @overflow(wrap)
-pub fn dequant_channel(scaled_dequant: f32, dequant_matrix: [f32], bias_c: f32, bias_num: f32, qblock_c: [i32], has_cfl: bool, cfl_mul: f32, block_y: [f32], mut block_c: [f32]) requires qblock_c.len() >= dequant_matrix.len() && block_c.len() >= dequant_matrix.len() && (!has_cfl || block_y.len() >= dequant_matrix.len()) {
+pub fn dequant_channel(scaled_dequant: f32, dequant_matrix: [f32], bias_c: f32, bias_num: f32, qblock_c: [i32], has_cfl: bool, cfl_mul: f32, block_y: [f32], mut block_c: [f32]) needs { QuantBias } requires qblock_c.len() >= dequant_matrix.len() && block_c.len() >= dequant_matrix.len() && (!has_cfl || block_y.len() >= dequant_matrix.len()) {
     let n = dequant_matrix.len()
     let sdv = std.simd.f32x8.splat(scaled_dequant)
     let bcv = std.simd.f32x8.splat(bias_c)
@@ -158,15 +158,7 @@ pub fn dequant_channel(scaled_dequant: f32, dequant_matrix: [f32], bias_c: f32, 
             std.simd.i32x8.to_f32(q) * bcv
         } else {
             let bias_arr: [f32; 8] = [0.0; 8]
-            for j in 0..8u64 {
-                let qi: i32 = qblock_c[k + j]
-                let qfj: f32 = qi.to_f32()
-                if qi > -2 && qi < 2 {
-                    bias_arr[j] = qfj * bias_c
-                } else {
-                    bias_arr[j] = fma32(-bias_num, approx_reciprocal(qfj), qfj)
-                }
-            }
+            QuantBias.adjust8(qblock_c[k..k + 8], bias_c, bias_num, mut bias_arr)
             std.simd.f32x8.from_array(bias_arr)
         }
         let mul: simd<f32, 8> = std.simd.f32x8.load_slice(dequant_matrix, k) * sdv
@@ -193,7 +185,7 @@ pub fn dequant_channel(scaled_dequant: f32, dequant_matrix: [f32], bias_c: f32, 
 /// Dequantizes all three channels of a block.
 /// `coeffs[c]` holds the quantized coefficients; `block[c]` receives the dequantized ones.
 @overflow(wrap)
-pub fn dequant_block(transform_type: HfTransformType, inv_global_scale: f32, quant: u32, x_dm_multiplier: f32, b_dm_multiplier: f32, x_cc_mul: f32, b_cc_mul: f32, size: u64, dequant_matrices: DequantMatrices, biases: [f32; 4], coeffs: Vec<Vec<i32>>, mut block: Vec<Vec<f32>>, active: [bool; 3], nz: [u64; 3], dc_only: [bool; 3]) {
+pub fn dequant_block(transform_type: HfTransformType, inv_global_scale: f32, quant: u32, x_dm_multiplier: f32, b_dm_multiplier: f32, x_cc_mul: f32, b_cc_mul: f32, size: u64, dequant_matrices: DequantMatrices, biases: [f32; 4], coeffs: Vec<Vec<i32>>, mut block: Vec<Vec<f32>>, active: [bool; 3], nz: [u64; 3], dc_only: [bool; 3]) needs { QuantBias } {
     let scaled_dequant_y: f32 = inv_global_scale / quant.to_f32()
 
     // Channel 1 (Y)
@@ -271,7 +263,7 @@ priv fn channel_active(sbx: [u64; 3], sby: [u64; 3], hshift: [u64; 3], vshift: [
 /// `lf_image` is at block resolution; `lf_origin[c]` is the block coordinate of the LF group's
 /// origin for channel c.
 @overflow(wrap)
-pub fn dequant_and_transform_to_pixels(quant_biases: [f32; 4], x_dm_multiplier: f32, b_dm_multiplier: f32, mut pixels: Vec<ImageF32>, inv_global_scale: f32, mut transform_buffer: Vec<Vec<f32>>, mut lf_buf: Vec<f32>, hshift: [u64; 3], vshift: [u64; 3], gx: u64, gy: u64, bx: u64, by: u64, sbx: [u64; 3], sby: [u64; 3], lf_image: Vec<ImageF32>, lf_origin_x: [u64; 3], lf_origin_y: [u64; 3], x_cc_mul: f32, b_cc_mul: f32, raw_quant: u32, transform_type: HfTransformType, num_blocks: u64, num_coeffs: u64, coeffs: Vec<Vec<i32>>, dequant_matrices: DequantMatrices, nz: [u64; 3], active: [bool; 3], ox_off: [u64; 3], oy_off: [u64; 3]) {
+pub fn dequant_and_transform_to_pixels(quant_biases: [f32; 4], x_dm_multiplier: f32, b_dm_multiplier: f32, mut pixels: Vec<ImageF32>, inv_global_scale: f32, mut transform_buffer: Vec<Vec<f32>>, mut lf_buf: Vec<f32>, hshift: [u64; 3], vshift: [u64; 3], gx: u64, gy: u64, bx: u64, by: u64, sbx: [u64; 3], sby: [u64; 3], lf_image: Vec<ImageF32>, lf_origin_x: [u64; 3], lf_origin_y: [u64; 3], x_cc_mul: f32, b_cc_mul: f32, raw_quant: u32, transform_type: HfTransformType, num_blocks: u64, num_coeffs: u64, coeffs: Vec<Vec<i32>>, dequant_matrices: DequantMatrices, nz: [u64; 3], active: [bool; 3], ox_off: [u64; 3], oy_off: [u64; 3]) needs { QuantBias } {
     let dc_only: [bool; 3] = [
         num_blocks == 1 && nz[0] == 0 && (nz[1] == 0 || x_cc_mul == 0.0),
         num_blocks == 1 && nz[1] == 0,
@@ -331,7 +323,7 @@ pub fn dequant_and_transform_to_pixels(quant_biases: [f32; 4], x_dm_multiplier: 
 /// Decodes one VarDCT HF group into `pixels` (3 f32 planes: the full-frame planes, or the
 /// group's staging planes when `ox_off`/`oy_off` give the staging origin in pixel coordinates).
 @overflow(wrap)
-pub fn decode_vardct_group(group: u64, mut pass_bits: Vec<BitReader>, fh: FrameHeader, quant_params: QuantizerParams, color_correlation: ColorCorrelationParams, bctx: BlockContextMap, hf_meta: HfMetadata, lf_image: Vec<ImageF32>, dequant_matrices: DequantMatrices, pass_data: Vec<PassDecodeData>, num_histograms: u64, quant_biases: [f32; 4], mut pixels: Vec<ImageF32>, ox_off: [u64; 3], oy_off: [u64; 3]) -> () fails { Error } {
+pub fn decode_vardct_group(group: u64, mut pass_bits: Vec<BitReader>, fh: FrameHeader, quant_params: QuantizerParams, color_correlation: ColorCorrelationParams, bctx: BlockContextMap, hf_meta: HfMetadata, lf_image: Vec<ImageF32>, dequant_matrices: DequantMatrices, pass_data: Vec<PassDecodeData>, num_histograms: u64, quant_biases: [f32; 4], mut pixels: Vec<ImageF32>, ox_off: [u64; 3], oy_off: [u64; 3]) -> () needs { QuantBias } fails { Error } {
     let x_dm_multiplier: f32 = (1.0f32 / 1.25).pow(fh.x_qm_scale.to_f32() - 2.0)
     let b_dm_multiplier: f32 = (1.0f32 / 1.25).pow(fh.b_qm_scale.to_f32() - 2.0)
 
@@ -511,7 +503,7 @@ pub fn vardct_group_staging(fh: FrameHeader, group: u64) -> ([u64; 3], [u64; 3],
 
 /// Decodes one VarDCT HF group into its own staging planes so groups can run in parallel.
 @overflow(wrap)
-pub fn decode_vardct_group_staged(group: u64, data: [u8], spans: Vec<SectionSpan>, num_lf_groups: u64, num_groups: u64, fh: FrameHeader, quant_params: QuantizerParams, color_correlation: ColorCorrelationParams, bctx: BlockContextMap, hf_meta: HfMetadata, lf_image: Vec<ImageF32>, dequant_matrices: DequantMatrices, pass_data: Vec<PassDecodeData>, num_histograms: u64, quant_biases: [f32; 4]) -> VardctGroupStaging {
+pub fn decode_vardct_group_staged(group: u64, data: [u8], spans: Vec<SectionSpan>, num_lf_groups: u64, num_groups: u64, fh: FrameHeader, quant_params: QuantizerParams, color_correlation: ColorCorrelationParams, bctx: BlockContextMap, hf_meta: HfMetadata, lf_image: Vec<ImageF32>, dequant_matrices: DequantMatrices, pass_data: Vec<PassDecodeData>, num_histograms: u64, quant_biases: [f32; 4]) -> VardctGroupStaging needs { QuantBias } {
     let pass_bits: Vec<BitReader> = Vec.with_capacity(fh.passes.num_passes.to_u64())
     for p in 0..fh.passes.num_passes.to_u64() {
         let span: SectionSpan = spans[2 + num_lf_groups + num_groups * p + group]
