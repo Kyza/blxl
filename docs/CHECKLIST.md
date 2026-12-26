@@ -26,8 +26,8 @@ measured decoder corpus results.
 Last measured state (2026-12-25, trunk `33bc7ba`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review, all gates green; `site/bench.json` regenerated on trunk `6c5673d`, generated `2026-12-26T01:16:00.244182311Z`, 117,826 B):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=667 executed=667 passed=667 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 175 files` (`1.8% duplicated, 54 suppressed`); `bandage complexity` → `no findings in 175 files` (`8 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=668 executed=668 passed=668 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 175 files` (`1.7% duplicated, 54 suppressed`); `bandage complexity` → `no findings in 175 files` (`8 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - Blood toolchain: `workspace.blood` pins `toolchain: "0.0.23"`, CI (`.github/workflows/site.yml`)
   installs Blood 0.0.23, and `package.lock` pins `brotli`, `image` and `verify` at `v0.0.23`.
@@ -504,8 +504,8 @@ than `jxl_cli`'s.
       `bandage complexity ... 7 suppressed`; djxl 23/5/0, cjxl 9/6/46; hero wins corpus blxl 47
       `/ jxl_cli 137, featured blxl 4 / jxl_cli 16; size totals 14,265,007 B / 7.64x.
       That measurement is historical: the current tracked export is `site/bench.json` on trunk
-      `6c5673d`, generated `2026-12-26T01:16:00.244182311Z` (117,826 B), with 667 tests,
-      `bandage` no findings in 175 files (`1.8% duplicated, 54 suppressed`), `bandage complexity`
+      `6c5673d`, generated `2026-12-26T01:16:00.244182311Z` (117,826 B), with 668 tests,
+      `bandage` no findings in 175 files (`1.7% duplicated, 54 suppressed`), `bandage complexity`
       8 suppressed and 0 lint findings; decode winners `jxl_cli` 16 / `blxl` 4 / `djxl` 0, corpus
       winners `jxl_cli` 123 / `blxl` 58 / `djxl` 3, size totals 15,405,048 B / 8.25x.
 - [x] Showcase site copy sync for trunk `31bc1ff`: gate counts updated to `picked=657
@@ -534,8 +534,8 @@ than `jxl_cli`'s.
       · 8 suppressed`. `site/site_tests.blood` asserts the new notes, totals and rejects
       `picked=657` / `no findings in 174 files`. No codec or benchmark changes
       (`site/bench.json` untouched).
-- [x] Showcase site copy sync for trunk `33bc7ba`: gate counts updated to `picked=667
-      executed=667 passed=667 failed=0`; `bandage → no findings in 175 files · 1.8%
+- [x] Showcase site copy sync for trunk `33bc7ba`: gate counts updated to `picked=668
+      executed=668 passed=668 failed=0`; `bandage → no findings in 175 files · 1.7%
       duplicated, 54 suppressed`; `bandage complexity → no findings in 175 files · 8
       suppressed`. cjxl option records updated for the remaining options implemented in
       `1d8c092` (`--ec_resampling`, `--upsampling_mode`, `--keep_invisible`,
@@ -641,14 +641,16 @@ than `jxl_cli`'s.
 
 - [x] Title, up-front CLI parity, converter flag selectors, lossless converter default and
       GitHub issue report button: site title and README H1 are `blxl: JPEG XL in Blood`;
-      hero parity strip and README table show blxl 100%/100%, djxl 100%/86%,
-      cjxl 75%/61%, jxltran 100%/99%, cjxl_tiny 100%/100% (parity = supported + partial
-      over documented reference options; fully supported shown separately); converter flag
+      hero parity card grid and README table have exactly four cards/rows (no blxl card):
+      djxl 86% parity (24/28 supported · 4 partial), cjxl 61% parity (37/61 supported ·
+      9 partial · 15 ignored), jxltran 99% parity (67/68 supported · 1 partial), cjxl_tiny
+      100% parity (1/1 supported); `parity = fully supported options / documented reference
+      options · partial options are not counted`; converter flag
       selectors in `#converter-flags` map the wasm-applied encode/decode flags with a live
       command and `Apply & Convert`; default encode command is `./cjxl photo.png photo.jxl
       -d 0`; parity FAIL shows `Report Issue on GitHub` linking to
       `https://github.com/Kyza/blxl/issues/new` with prefilled title/body. Docs:
-      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (667 total tests).
+      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (668 total tests).
 
 - [x] Blood static site generator (`site/main.blood` → `site/dist/`)
 - [x] Showcase page rebuilt as plain HTML/CSS/JS driven by vendored VanJS 1.5.2
@@ -1307,7 +1309,7 @@ tasks); `blood test`'s 30 s default timeout per test applies, so use `target`, `
       No single-arm `match`, empty statement blocks or `for _ in 0..0` placeholders were found;
       131 indexed loops that genuinely need an index or a partial range were kept, and
       `.len() == 0` checks were kept because that is the repo's pervasive convention. Gates:
-      `blood check` ok; `BLOOD_NO_VERDICT_CACHE=1 blood test` 667/667 passed; `bandage` and
+      `blood check` ok; `BLOOD_NO_VERDICT_CACHE=1 blood test` 668/668 passed; `bandage` and
       `bandage complexity` no findings; `blood lint` 0 findings; encoder output byte-identical
       (35-PNG total 9,358,455 B).
 - [x] Docs updated (`README.md`, `docs/PORT_MAP.md`, this checklist) — decode/encode benchmark tables refreshed to trunk `603789b`/`2795f0d` numbers

@@ -10,17 +10,16 @@ A Blood implementation of JPEG XL (ISO/IEC 18181): the codec library, drop-in co
 
 ## CLI feature parity
 
-Parity is `(supported + partial) / documented reference options`; fully supported is shown separately.
+`parity = fully supported options / documented reference options · partial options are not counted`
 
-| Tool | Parity | Fully supported | Details |
-|---|---|---|---|
-| `blxl` | 100% (9/9) | 100% (9/9) | `info`, `decode`, `debug`, `version`, `help`, `djxl`, `cjxl`, `jxltran`, `cjxl_tiny` |
-| `djxl` | 100% (28/28) | 86% (24/28) | 24 supported + 4 partial |
-| `cjxl` | 75% (46/61) | 61% (37/61) | 37 supported + 9 partial |
-| `jxltran` | 100% (68/68) | 99% (67/68) | `--brob=compress` blocked on Blood pkg/brotli encoder, all other options implemented |
-| `cjxl_tiny` | 100% (1/1) | 100% (1/1) | `-d` |
+| Tool | Parity | Fully supported | Not counted | Details |
+|---|---|---|---|---|
+| `djxl` | 86% | 24/28 | 4 partial | — |
+| `cjxl` | 61% | 37/61 | 9 partial, 15 ignored | — |
+| `jxltran` | 99% | 67/68 | 1 partial | `--brob=compress` blocked on Blood pkg/brotli encoder, all other options implemented |
+| `cjxl_tiny` | 100% | 1/1 | none | `-d` |
 
-Full details and statuses for every `cjxl` and `djxl` option are in the option suites on the showcase site.
+`blxl` is the project's own combined CLI and is intentionally not compared. Full details and statuses for every `cjxl` and `djxl` option are in the option suites on the showcase site.
 
 ## Blocked on Blood (0.0.23)
 
