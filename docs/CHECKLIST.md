@@ -92,12 +92,14 @@ than `jxl_cli`'s.
 The seven "Next moves, in order" from the private phone-images report. Status notes are as of
 2026-12-26 on this branch.
 
-- [ ] 1. JPEG lossless transcode/reconstruction (blocked on Blood `pkg/image` metadata): libjxl
+- [ ] 1. JPEG lossless transcode/reconstruction (blocked on Blood `pkg/image` JPEG coefficients): libjxl
       is ~19.9x faster and 3.22x smaller on pictures/JPEG at default `-d 0`; until then compare
       at `-j 0`.
-      - **Status: blocked.** `Blood pkg/image` does not expose JPEG coefficients or metadata
+      - **Status: blocked.** `Blood pkg/image` does not expose JPEG coefficients
         (Blood issue `#6064`). The decoder `djxl` can reconstruct from `jbrd` but the encoder
         cannot produce it. Compare JPEG inputs at `-j 0` until the Blood package exposes them.
+        JPEG/GIF ICC/Exif/XMP metadata passthrough is implemented separately in blxl by scanning
+        raw segments (A5, commit `a757c0b`, merged `dca31fb`).
 - [x] 2. Modular encoder hot path for screenshots (palette/MA-tree learning, repeated-colour
       sampling) and decoder 8-bit/npy output path: lossless screenshots ~1% smaller but ~1.7x
       slower; lossy already wins on both.
@@ -138,8 +140,8 @@ The seven "Next moves, in order" from the private phone-images report. Status no
         6 WebP inputs fail in both encoders because Blood's
         `pkg/image` does not decode those files, which is tracked under Blood package limits.
 - [x] 5. Native cjxl EXIF orientation: parse APP1 Exif orientation in `blxl/input.blood`
-      `read_jpeg` and plumb into ImageMetadata/frame orientation — blocked on Blood `pkg/image`
-      returning pixels only (issue `#6064`).
+      `read_jpeg` and plumb into ImageMetadata/frame orientation (Blood `pkg/image` returns pixels
+      only, so the raw JPEG bytes are scanned; issue `#6064`).
       - **Status: done** (commit `fc8b7bf`). `blxl/input.blood` `jpeg_exif_orientation` scans
         JPEG APP1 `Exif\0\0` segments for TIFF tag `0x0112` (1..8, default 1; II and MM byte
         orders, multiple/non-Exif APP1 segments, malformed segments skipped) and `read_jpeg`
@@ -653,7 +655,9 @@ rare.
       - Blocked by: Blood `pkg/image` 0.0.23 returns pixels only (`image.decode`; its private
         `image.jpeg.Metadata` has only dimensions/restart/Adobe/JFIF/progressive) and exposes no
         JPEG DCT coefficients, Huffman tables or markers (Blood issue #6064 per
-        `docs/CHECKLIST.md:98`). Also Blood `pkg/brotli` 0.0.23 has no encoder, and the `jbrd`
+        `docs/CHECKLIST.md:98`). JPEG/GIF ICC/Exif/XMP metadata passthrough is implemented in
+        blxl by scanning raw segments (A5), so only the coefficients/tables/markers remain
+        blocked. Also Blood `pkg/brotli` 0.0.23 has no encoder, and the `jbrd`
         box stores a Brotli-compressed APP/COM/inter-marker/tail stream
         (`jxl/jpeg/jpeg_data.blood:359-372` reads it with `brotli.decompress`).
       - Evidence in docs: `docs/CHECKLIST.md:95-100` (Status: blocked), `README.md:18,28`,
@@ -1050,7 +1054,7 @@ removed when Blood ships the replacement:
       ported); `--modular_lossy_palette` (no lossy modular palette quantization; accepted and
       the progressive warning is preserved); `--lossless_jpeg=1`,
       `--allow_jpeg_reconstruction`, `--jpeg_reconstruction_*` (Blood pkg/image decodes pixels
-      only and has no JPEG DCT coefficients/metadata for encoder-side transcode).
+      only and has no JPEG DCT coefficients for encoder-side transcode).
       Verified with `blood check`, `BLOOD_NO_VERDICT_CACHE=1 blood test` (683 passed) and the
       35-PNG corpus total 9,358,455 B vs libjxl 9,459,644 B.
       `--num_threads` is honored (merged at `ad65865`, commit `76e454e`): status line prints `jxl.reported_threads` and the
