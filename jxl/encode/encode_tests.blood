@@ -2251,3 +2251,71 @@ test "modular and vardct encoders write the image orientation" {
         assert pvimg.width == 260 && pvimg.height == 300
     }
 }
+
+test "modular animation encodes multiple frames with per-frame alpha and durations" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let f0: Vec<u32> = Vec.with_capacity(24)
+        let f1: Vec<u32> = Vec.with_capacity(24)
+        for y in 0..2u64 {
+            for x in 0..3u64 {
+                f0.push(200)
+                f0.push(10)
+                f0.push(20)
+                f0.push(255)
+                f1.push((x * 50).to_u32())
+                f1.push((y * 40).to_u32())
+                f1.push(90)
+                f1.push(if (x + y) % 2 == 0 { 0u32 } else { 128u32 })
+            }
+        }
+        let src0: Vec<u32> = f0.clone()
+        let src1: Vec<u32> = f1.clone()
+        let name0: Vec<u8> = Vec.new()
+        name0.push_bytes(b"one")
+        let name1: Vec<u8> = Vec.new()
+        name1.push_bytes(b"two")
+        let frames: Vec<AnimationFrame> = Vec.with_capacity(2)
+        frames.push(AnimationFrame { samples: f0, duration: 5, name: name0 })
+        frames.push(AnimationFrame { samples: f1, duration: 12, name: name1 })
+        let options: EncodeOptions = EncodeOptions { container: false, squeeze: false }
+        let encoded: Vec<u8> = encode_modular_animation(3, 2, 4, frames, 8, 3, options, [], Vec.new())?
+        // have_animation + AnimationHeader in the ImageMetadata.
+        let br: BitReader = BitReader.new(encoded.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        assert file.image_metadata.have_animation
+        assert file.image_metadata.animation.tps_numerator == 100
+        assert file.image_metadata.animation.tps_denominator == 1
+        assert file.image_metadata.animation.num_loops == 3
+        assert !file.image_metadata.animation.have_timecodes
+        assert file.image_metadata.extra_channel_info.len() == 1
+        assert file.image_metadata.extra_channel_info[0].ec_type is .Alpha
+        // One decoded image per visible frame with the right dimensions, durations and RGBA.
+        let decoded: Vec<DecodedImageF32> = decode_codestream_frames_f32(encoded.view_of(), DecodeOptions.default())?
+        assert decoded.len() == 2
+        let durations: [u32; 2] = [5u32, 12u32]
+        let names: [str; 2] = ["one", "two"]
+        for fi in 0..2u64 {
+            let img: DecodedImageF32 = decoded[fi]
+            assert img.width == 3 && img.height == 2 && img.channels == 4 && img.num_frames == 1
+            assert img.bit_depth == 8
+            assert img.frames.len() == 1
+            assert img.frames[0].duration == durations[fi]
+            assert std.text.from_utf8_lossy(img.frames[0].name.view_of()) == names[fi]
+            let src: [u32] = if fi == 0 { src0.view_of() } else { src1.view_of() }
+            assert samples_match_data(img.data.view_of(), src, 8)
+        }
+        let all: DecodedImageF32 = decode_codestream_f32(encoded.view_of())?
+        assert all.num_frames == 2
+        assert all.frames.len() == 2
+        assert all.frames[0].duration == 5 && all.frames[1].duration == 12
+        // Single-frame modular encoding still writes no animation metadata or duration.
+        let plain: Vec<u8> = encode_modular_lossless_options(3, 2, 4, src0.view_of(), 8, options)?
+        let pbr: BitReader = BitReader.new(plain.view_of())
+        let pfile: FileHeader = read_file_header(mut pbr)?
+        assert !pfile.image_metadata.have_animation
+        let single: Vec<DecodedImageF32> = decode_codestream_frames_f32(plain.view_of(), DecodeOptions.default())?
+        assert single.len() == 1
+        assert single[0].frames[0].duration == 0
+        assert samples_match_data(single[0].data.view_of(), src0.view_of(), 8)
+    }
+}
