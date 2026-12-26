@@ -279,11 +279,12 @@ provenance → limits → footer.
     non-zero. Open Blood issue: <https://github.com/anomalyco/blood/issues/2490> and open
     PR: <https://github.com/anomalyco/blood/pull/3136>, both linked in the callout.
   - Target-architecture conditional compilation: Blood 0.0.23 has no user-visible
-    `@cfg(target_arch)` or `target_arch` query. `@target_feature` is restricted to the
-    `std`/compiler realm and accepts only `avx512_v4`, `avx512_vnni`, `avx512_vbmi2` and
-    `avx512_bitalg`; `std.cpu` exposes only those four runtime probes (no `has_avx2`, no
-    `arch()`). As a result, the pure-Blood x86-AVX2 reciprocal parity shim in
-    `jxl/vardct/approx_rcp.blood` is compiled into all targets including wasm32 and ARM,
+    `@cfg(target_arch)` or `target_arch` query for pure-Blood code. `@target_feature` is
+    restricted to the `std`/compiler realm and accepts only `avx512_v4`, `avx512_vnni`,
+    `avx512_vbmi2` and `avx512_bitalg`; `std.cpu` exposes only those four runtime probes
+    (no `has_avx2`, no `arch()`). `blxl` is Blood plus one small native C helper
+    (`jxl/native/quant_bias.c`) compiled per target and statically linked, with no `unsafe`;
+    the pure-Blood reciprocal fallback in `jxl/vardct/approx_rcp.blood` remains ungated,
     and wasm FMA parity falls back to software `fmaf`. Open Blood issues:
     <https://github.com/anomalyco/blood/issues/270> and
     <https://github.com/anomalyco/blood/issues/3049>, both linked in the callout.
@@ -293,9 +294,10 @@ provenance → limits → footer.
     <https://github.com/anomalyco/blood/issues/6064>, linked in the callout.
 - `URL_BLOOD_2490`, `URL_BLOOD_3136`, `URL_BLOOD_270`, `URL_BLOOD_3049` and
   `URL_BLOOD_6064` are the link constants used by `blockedBand()`.
-- `LIMITATIONS` starts with a `blood` entry summarising the same three blocks, and
-  `ROADMAP` lists target-architecture conditional compilation (Blood issues #270 and
-  #3049) and JPEG/GIF metadata passthrough alongside its existing items.
+- `LIMITATIONS` starts with a `blood` entry summarising the same three blocks (noting Blood
+  plus the small native C helper `jxl/native/quant_bias.c` and no `unsafe`), and `ROADMAP`
+  lists target-architecture conditional compilation for pure-Blood code (Blood issues #270
+  and #3049) and JPEG/GIF metadata passthrough alongside its existing items.
 
 ### 4.3 Converter + revealer
 
@@ -617,14 +619,14 @@ reusable two-way comparison built with plain DOM + CSS (no library):
 - Recorded outcomes (`statusPanel('recorded outcomes', GATES_OUTCOMES)` — exact strings
   kept, tokens wrapped in `.tok.tok-good` / `.tok.tok-bad` / `.tok.tok-warn`):
   - `blood check → ok: check` (`ok: check` good/green)
-  - `blood test → picked=669 executed=669 passed=669 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
-    (`picked=669`, `executed=669`, `passed=669`, `failed=0` good/green; a non-zero
-    `failed=` is bad/red). Full output: `ok listed=0 picked=669 executed=669 passed=669
+  - `blood test → picked=672 executed=672 passed=672 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
+    (`picked=672`, `executed=672`, `passed=672`, `failed=0` good/green; a non-zero
+    `failed=` is bad/red). Full output: `ok listed=0 picked=672 executed=672 passed=672
     failed=0 skipped=0 refused=0`.
-  - `bandage → no findings in 175 files · 1.9% duplicated, 58 suppressed` (good/green) —
-    current full output: `no findings in 175 files` / `1.9% duplicated, 58 suppressed`;
-  - `bandage complexity → no findings in 175 files · 8 suppressed` (good/green) — current
-    full output: `no findings in 175 files` / `8 suppressed`
+  - `bandage → no findings in 177 files · 1.9% duplicated, 59 suppressed` (good/green) —
+    current full output: `no findings in 177 files` / `1.9% duplicated, 59 suppressed`;
+  - `bandage complexity → no findings in 177 files · 8 suppressed` (good/green) — current
+    full output: `no findings in 177 files` / `8 suppressed`
   - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings`
     (good/green)
 - Code panel with the `jxl_wasm/main.blood (blxl_decode)` snippet (unchanged ABI).
@@ -1166,12 +1168,18 @@ grayscale inputs are written as valid 3-component RGB JPEGs (the libjxl referenc
   `Blood 0.0.23 · workspace.blood`;
   `jxl-rs · libjxl · libjxl-tiny · jxltran · BSD-3-Clause · JPEG XL Project Authors ·
   licenses/ · NOTICE.md`;
-  `pure Blood: no unsafe · no FFI · UI: HTML/CSS/JS + VanJS 1.5.2 MIT + codec wasm worker`.
+  `Blood + small native C helper (jxl/native/quant_bias.c, statically linked) · no unsafe · UI: HTML/CSS/JS + VanJS 1.5.2 MIT + codec wasm worker`.
 - Five links: github.com/Kyza/blxl, github.com/libjxl/libjxl, github.com/libjxl/jxl-rs,
   github.com/anomalyco/blood, ISO/IEC 18181-1:2024 (exact URLs in `site.js`).
 
 ### 6.3 Limits
 
+- `blood`: `Blocked on Blood 0.0.23: jxltran --brob=compress has no Brotli encoder;
+  target-architecture conditional compilation is unavailable for pure-Blood code (blxl is
+  Blood plus a small native C helper in jxl/native/quant_bias.c, no unsafe, so the
+  pure-Blood reciprocal fallback in jxl/vardct/approx_rcp.blood cannot be gated per target)
+  and wasm FMA falls back to software fmaf; JPEG/GIF ICC/Exif/XMP metadata passthrough is
+  unavailable because pkg/image decode returns pixels only.`
 - `encoder`: `VarDCT lossy uses the libjxl-tiny-derived encoder; native cjxl supports
   VarDCT alpha (modular extra channel), Gray/Gray+alpha, resampling, EPF/gaborish/
   faster_decoding, intensity_target, CfL/AQ, progressive AC/DC (--progressive,
@@ -1239,7 +1247,10 @@ grayscale inputs are written as valid 3-component RGB JPEGs (the libjxl referenc
   file-by-file idiomatic review complete (99 files, 863 insertions / 966 deletions). wasm is
   still somewhat slower than pre-parity because parity-required FMA lowers to software fmaf.
   Per-row decoder/encoder winners are highlighted in the benchmark tables and blxl is not
-  fastest on every image.`
+  fastest on every image. Pass 3 (encoder 861e370, decoder b848837, merged aac568d/db698f5)
+  plus the native C 8-lane dequant bias helper (015c8d2, merged 0b85b6a) cut 35-PNG encode
+  to 7.789 s / 499.7 MiB (output still 9,358,455 B) and 184-file CLI t1 decode 16,360.7 →
+  15,831.7 ms (-3.2%, 184/184 bit-exact; zoltan -6.0%, effort_3 -7.7%).`
 - `site`: `no size cap; bounded by browser memory.`
 - Roadmap: `jxltran --brob=compress (Blood brotli has no encoder).`;
   `CMYK/LUT ICC profiles · remaining G20 encoder items (frame settings, debug/stats) ·
@@ -1548,10 +1559,11 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   body fields, `encodeURIComponent` URL construction, button id/class/text, `passed`
   gating, gauge update call sites, `ui.issueUrl.val = ''` clears, and `.report-issue` CSS.
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
-  absence of the old benchmark numbers in `site.js`, current gates (`picked=669`, `no
-  findings in 175 files`, `1.9% duplicated, 58 suppressed`, `bandage complexity → no findings
-  in 175 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
-  cjxl_tiny`), `--num_threads is honored by djxl and cjxl`, and sa-4 features. It also
+  absence of the old benchmark numbers in `site.js`, current gates (`picked=672`, `no
+  findings in 177 files`, `1.9% duplicated, 59 suppressed`, `bandage complexity → no findings
+  in 177 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
+  cjxl_tiny`), negative assertions for `picked=670` and `no findings in 175 files`,
+  `--num_threads is honored by djxl and cjxl`, and sa-4 features. It also
   asserts the upfront `blockedBand()` (`blocked`/`BLOCKED ON BLOOD`, mounted between
   `hero()` and `converterBand()`, title `Blocked on Blood (0.0.23)`, the brotli, target-arch
   and pkg/image facts, both Blood issue URLs, the matching `LIMITATIONS` entry and the new
@@ -1646,11 +1658,11 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 ### Build/artifacts
 
 - A1. `blood check` → `ok: check`.
-- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=669
-  executed=669 passed=669 failed=0 skipped=0 refused=0` (includes the
+- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=672
+  executed=672 passed=672 failed=0 skipped=0 refused=0` (includes the
   site/bench tests and the merged VarDCT/parity/CMS/G18/G4/G19/G20/JPEG-output/JPEG-reconstruction tests).
-- A3. `bandage` → `no findings in 175 files` / `1.9% duplicated, 58 suppressed`;
-  `bandage complexity` → `no findings in 175 files` / `8 suppressed`;
+- A3. `bandage` → `no findings in 177 files` / `1.9% duplicated, 59 suppressed`;
+  `bandage complexity` → `no findings in 177 files` / `8 suppressed`;
   `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` →
   `ok: 0 lint findings`.
 - A4. `blood run site.main -- --codec ./bin/codec.wasm --out site/dist` creates the files
@@ -1731,8 +1743,8 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   dragenter puts `dragging` on the whole card with the accent border and dragleave removes
   it.
 - B15. Colour coding in the DOM: recorded-outcomes tokens `.tok-good` for `ok: check`,
-  `picked=669`, `executed=669`, `passed=669`, `failed=0`, `no findings in 175 files`,
-  `1.9% duplicated, 58 suppressed`, `bandage complexity → no findings in 175 files · 8
+  `picked=672`, `executed=672`, `passed=672`, `failed=0`, `no findings in 177 files`,
+  `1.9% duplicated, 59 suppressed`, `bandage complexity → no findings in 177 files · 8
   suppressed`, `ok: 0 lint findings`;
   `.tok-bad` for `conformance=fail` and `10 failed`; `.tok-warn`
   for `4 skipped`; conformance pills 10 PASS / 10 FAIL / 4 SKIP with 17 `.conf-over` and
