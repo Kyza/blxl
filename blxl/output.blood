@@ -86,9 +86,17 @@ priv fn png_predict(filter: u8, left: i32, up: i32, ul: i32) -> i32 {
     }
 }
 
+/// Sum-of-absolute-residuals score of one PNG filter byte, folded into 0..255 signed.
+@overflow(wrap)
+priv fn png_residual_score(diff: i32) -> u64 {
+    let res: i32 = diff & 255
+    let signed: i32 = if res < 128 { res } else { res - 256 }
+    if signed < 0 { (-signed).to_u64() } else { signed.to_u64() }
+}
+
 /// Adaptive per-row PNG filtering: chooses the filter with the smallest sum of absolute
 /// signed residuals, like libpng's `png_write_find_filter` (filters 0..4, ties keep the
-/// lower filter number).
+/// lower filter number). All five filter scores are accumulated in one pass over the row.
 @overflow(wrap)
 priv fn png_filter_rows(width: u64, height: u64, bpp: u64, pixels: [u8]) -> Vec<u8> {
     let row_len: u64 = width * bpp
@@ -96,24 +104,38 @@ priv fn png_filter_rows(width: u64, height: u64, bpp: u64, pixels: [u8]) -> Vec<
     for y in 0..height {
         let cur_start: u64 = y * row_len
         let prev_start: u64 = if y > 0 { (y - 1) * row_len } else { 0 }
+        let score0: u64 = 0
+        let score1: u64 = 0
+        let score2: u64 = 0
+        let score3: u64 = 0
+        let score4: u64 = 0
+        for x in 0..row_len {
+            let cur: i32 = pixels[cur_start + x].to_i32()
+            let left: i32 = if x >= bpp { pixels[cur_start + x - bpp].to_i32() } else { 0 }
+            let up: i32 = if y > 0 { pixels[prev_start + x].to_i32() } else { 0 }
+            let ul: i32 = if y > 0 && x >= bpp { pixels[prev_start + x - bpp].to_i32() } else { 0 }
+            score0 += png_residual_score(cur)
+            score1 += png_residual_score(cur - left)
+            score2 += png_residual_score(cur - up)
+            score3 += png_residual_score(cur - ((left + up) / 2))
+            score4 += png_residual_score(cur - png_predict(4u8, left, up, ul))
+        }
         let best_filter: u8 = 0
-        let best_score: u64 = 0xffffffffffffffffu64
-        for f in 0..5u8 {
-            let score: u64 = 0
-            for x in 0..row_len {
-                let cur: i32 = pixels[cur_start + x].to_i32()
-                let left: i32 = if x >= bpp { pixels[cur_start + x - bpp].to_i32() } else { 0 }
-                let up: i32 = if y > 0 { pixels[prev_start + x].to_i32() } else { 0 }
-                let ul: i32 = if y > 0 && x >= bpp { pixels[prev_start + x - bpp].to_i32() } else { 0 }
-                let pred: i32 = png_predict(f, left, up, ul)
-                let res: i32 = (cur - pred) & 255
-                let signed: i32 = if res < 128 { res } else { res - 256 }
-                score += signed.abs().to_u64()
-            }
-            if score < best_score {
-                best_score = score
-                best_filter = f
-            }
+        let best_score: u64 = score0
+        if score1 < best_score {
+            best_score = score1
+            best_filter = 1
+        }
+        if score2 < best_score {
+            best_score = score2
+            best_filter = 2
+        }
+        if score3 < best_score {
+            best_score = score3
+            best_filter = 3
+        }
+        if score4 < best_score {
+            best_filter = 4
         }
         raw.push(best_filter)
         for x in 0..row_len {
@@ -502,12 +524,14 @@ pub fn npy_header(xsize: u64, ysize: u64, num_channels: u64, num_frames: u64) ->
 @overflow(wrap)
 pub fn npy_bytes_f32(xsize: u64, ysize: u64, num_channels: u64, num_frames: u64, data: [f32]) -> Vec<u8> {
     let hdr: Vec<u8> = npy_header(xsize, ysize, num_channels, num_frames)
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hdr.len() + data.len() * 4)
-    b.push_bytes(hdr.view_of())
-    for v in data {
-        b.push_u32_le(v.to_bits())
+    let payload: u64 = data.len() * 4
+    let out: Vec<u8> = Vec.filled(hdr.len() + payload, 0u8)
+    {
+        let dst: [u8] = out.view_of_mut()
+        let _ = std.slice.copy_from(mut dst[0..hdr.len()], hdr.view_of())
+        let _ = f32_to_le_bytes_into(mut dst[hdr.len()..hdr.len() + payload], data, 0, data.len())
     }
-    b.into_vec()
+    out
 }
 
 /// Writes `data[start..start+n]` as little-endian float32 bytes into `dst[0..n*4]` using
@@ -775,6 +799,56 @@ test "PNG single image writes libjxl colour chunks" {
     // Embedded-ICC primary: only iCCP, no cICP/cHRM/gAMA.
     let primary: Vec<u8> = png_encode_single(2, 2, 8, 2, px, .None, [1, 2, 3], 255.0f32, [], [])
     assert test_png_chunk_types(primary.view_of()) == "IHDR,iCCP,IDAT,IEND"
+}
+
+test "adaptive PNG filtering scores all filters in one pass" {
+    let width: u64 = 5
+    let height: u64 = 4
+    let bpp: u64 = 3
+    let pixels: Vec<u8> = Vec.with_capacity(width * height * bpp)
+    for y in 0..height {
+        for x in 0..width {
+            pixels.push(((x * 37 + y * 11) % 256).to_u8())
+            pixels.push(((x * 17 + y * 53 + 20) % 256).to_u8())
+            pixels.push(((x * 91 + y * 7 + 200) % 256).to_u8())
+        }
+    }
+    let raw: Vec<u8> = png_filter_rows(width, height, bpp, pixels.view_of())
+    let row_len: u64 = width * bpp
+    assert raw.len() == (row_len + 1) * height
+    for y in 0..height {
+        let cur_start: u64 = y * row_len
+        let prev_start: u64 = if y > 0 { (y - 1) * row_len } else { 0 }
+        let best_filter: u8 = 0
+        let best_score: u64 = 0xffffffffffffffffu64
+        for f in 0..5u8 {
+            let score: u64 = 0
+            for x in 0..row_len {
+                let cur: i32 = pixels[cur_start + x].to_i32()
+                let left: i32 = if x >= bpp { pixels[cur_start + x - bpp].to_i32() } else { 0 }
+                let up: i32 = if y > 0 { pixels[prev_start + x].to_i32() } else { 0 }
+                let ul: i32 = if y > 0 && x >= bpp { pixels[prev_start + x - bpp].to_i32() } else { 0 }
+                let pred: i32 = png_predict(f, left, up, ul)
+                let res: i32 = (cur - pred) & 255
+                let signed: i32 = if res < 128 { res } else { res - 256 }
+                score += if signed < 0 { (-signed).to_u64() } else { signed.to_u64() }
+            }
+            if score < best_score {
+                best_score = score
+                best_filter = f
+            }
+        }
+        let row_start: u64 = y * (row_len + 1)
+        assert raw[row_start] == best_filter
+        for x in 0..row_len {
+            let cur: i32 = pixels[cur_start + x].to_i32()
+            let left: i32 = if x >= bpp { pixels[cur_start + x - bpp].to_i32() } else { 0 }
+            let up: i32 = if y > 0 { pixels[prev_start + x].to_i32() } else { 0 }
+            let ul: i32 = if y > 0 && x >= bpp { pixels[prev_start + x - bpp].to_i32() } else { 0 }
+            let pred: i32 = png_predict(best_filter, left, up, ul)
+            assert raw[row_start + 1 + x] == ((cur - pred) & 255).to_u8()
+        }
+    }
 }
 
 test "APNG writes acTL, per-frame fcTL and fdAT chunks" {

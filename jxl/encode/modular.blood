@@ -1084,6 +1084,8 @@ priv struct Layout {
     pub num_colors: u32,
     pub squeeze_ops: Vec<SqueezeOp>,
     pub planes: Vec<ModularChannel>,
+    pub pal_cost: f64 = 0.0,
+    pub rct_cost: f64 = 0.0,
 }
 
 /// Writes the global GroupHeader: use_global_tree, default weighted predictor, then the
@@ -1210,6 +1212,7 @@ priv fn token_counts_diff_cost_tabled(total: [u32], below: [u32], log2_table: [f
 }
 
 /// Maps a signed residual to the HybridUint symbol value (`unpack_signed` inverse).
+@inline(always)
 @overflow(wrap)
 pub fn residual_u(residual: i32) -> u32 {
     let u: i64 = if residual >= 0 { residual.to_i64() * 2 } else { -residual.to_i64() * 2 - 1 }
@@ -1538,6 +1541,7 @@ priv fn apply_forward_squeezes(move planes: Vec<ModularChannel>, ops: [SqueezeOp
 priv struct PalettePlanes {
     pub num_colors: u32,
     pub planes: Vec<ModularChannel>,
+    pub estimated_cost: f64,
 }
 
 /// Packs one pixel's samples into a 64-bit palette key (channels * bits <= 64).
@@ -1550,13 +1554,41 @@ priv fn pack_color(samples: [u32], base: u64, channels: u64, bits: u32) -> u64 {
     key
 }
 
-/// Builds a palette + index plane when the image has at most `max_colors` distinct
-/// colours. Returns None as soon as one more colour is found.
+/// Builds the palette and index planes for one palette entry order (`order[new] = old`).
 @overflow(wrap)
-priv fn try_build_palette(width: u64, height: u64, channels: u64, samples: [u32], bits: u32, max_colors: u64) -> Option<PalettePlanes> {
+priv fn palette_planes_for_order(num_colors: u64, channels: u64, entries: [u32], indices: [i32], order: [u32], width: u64, height: u64) -> Vec<ModularChannel> {
+    let remap: Vec<u32> = Vec.filled(num_colors, 0)
+    for new_i in 0..num_colors {
+        remap[order[new_i].to_u64()] = new_i.to_u32()
+    }
+    // Palette channel: width = num_colors, height = channels; row c holds channel c.
+    let pal: ModularChannel = new_plane(num_colors, channels, true)
+    for c in 0..channels {
+        for new_i in 0..num_colors {
+            let old_i: u64 = order[new_i].to_u64()
+            pal.data.push(mod_u32_at(entries, old_i * channels + c).to_i32())
+        }
+    }
+    let index_plane: ModularChannel = new_plane(width, height, false)
+    for v in indices {
+        index_plane.data.push(remap[v.to_u64()].to_i32())
+    }
+    let planes: Vec<ModularChannel> = Vec.with_capacity(2)
+    planes.push(pal)
+    planes.push(index_plane)
+    planes
+}
+
+/// Builds a palette + index plane when the image has at most `max_colors` distinct
+/// colours. Returns None as soon as one more colour is found. Three palette index orders
+/// (first-seen, frequency descending, luma ascending) are scored with the layout cost
+/// estimate and the cheapest is kept; ties keep the first-seen order.
+@overflow(wrap)
+priv fn try_build_palette(width: u64, height: u64, channels: u64, samples: [u32], bits: u32, max_colors: u64, parallel: bool) -> Option<PalettePlanes> needs { std.tasks.Tasks } {
     if max_colors == 0 { return .None }
     let map: Map<u64, u32> = Map.new()
     let entries: Vec<u32> = Vec.with_capacity(if max_colors < 4096 { max_colors * channels } else { 4096 * channels })
+    let counts: Vec<u32> = Vec.new()
     let indices: Vec<i32> = Vec.with_capacity(width * height)
     for y in 0..height {
         for x in 0..width {
@@ -1564,6 +1596,8 @@ priv fn try_build_palette(width: u64, height: u64, channels: u64, samples: [u32]
             let key: u64 = pack_color(samples, base, channels, bits)
             if map.lookup(key) is .Some(idx) {
                 indices.push(idx.to_i32())
+                let old_c: u32 = counts[idx.to_u64()]
+                counts[idx.to_u64()] = old_c + 1
             } else {
                 if map.len() >= max_colors {
                     return .None
@@ -1573,27 +1607,55 @@ priv fn try_build_palette(width: u64, height: u64, channels: u64, samples: [u32]
                 for c in 0..channels {
                     entries.push(mod_u32_at(samples, base + c))
                 }
+                counts.push(1)
                 indices.push(idx.to_i32())
             }
         }
     }
     let num_colors: u32 = map.len().to_u32()
     if num_colors == 0 { return .None }
-    // Palette channel: width = num_colors, height = channels; row c holds channel c.
-    let pal: ModularChannel = new_plane(num_colors.to_u64(), channels, true)
-    for c in 0..channels {
-        for i in 0..num_colors.to_u64() {
-            pal.data.push(mod_u32_at(entries.view_of(), i * channels + c).to_i32())
+    let n: u64 = num_colors.to_u64()
+    let identity: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n { identity.push(i.to_u32()) }
+    let by_frequency: Vec<u32> = identity.clone()
+    by_frequency.sort_by { a, b => {
+        let ca: u32 = counts[a.to_u64()]
+        let cb: u32 = counts[b.to_u64()]
+        if ca != cb { return cb.cmp(ca) }
+        a.cmp(b)
+    } }
+    let luma_keys: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let base: u64 = i * channels
+        let r: u64 = mod_u32_at(entries.view_of(), base).to_u64()
+        let g: u64 = if channels > 1 { mod_u32_at(entries.view_of(), base + 1).to_u64() } else { r }
+        let b: u64 = if channels > 2 { mod_u32_at(entries.view_of(), base + 2).to_u64() } else { g }
+        luma_keys.push(r * 299u64 + g * 587u64 + b * 114u64)
+    }
+    let by_luma: Vec<u32> = identity.clone()
+    by_luma.sort_by { a, b => {
+        let ka: u64 = luma_keys[a.to_u64()]
+        let kb: u64 = luma_keys[b.to_u64()]
+        if ka != kb { return ka.cmp(kb) }
+        a.cmp(b)
+    } }
+    let orders: Vec<Vec<u32>> = Vec.with_capacity(3)
+    orders.push(identity)
+    orders.push(by_frequency)
+    orders.push(by_luma)
+    let best_planes: Vec<ModularChannel> = Vec.new()
+    let best_cost: f64 = 0.0
+    let first = true
+    for order in orders {
+        let planes: Vec<ModularChannel> = palette_planes_for_order(n, channels, entries.view_of(), indices.view_of(), order.view_of(), width, height)
+        let cost: f64 = estimated_planes_cost(planes.view_of(), parallel)
+        if first || cost < best_cost {
+            first = false
+            best_cost = cost
+            best_planes = planes
         }
     }
-    let index_plane: ModularChannel = new_plane(width, height, false)
-    for v in indices {
-        index_plane.data.push(v)
-    }
-    let planes: Vec<ModularChannel> = Vec.with_capacity(2)
-    planes.push(pal)
-    planes.push(index_plane)
-    .Some(PalettePlanes { num_colors, planes })
+    .Some(PalettePlanes { num_colors, planes: best_planes, estimated_cost: best_cost })
 }
 
 // ── Section jobs ──────────────────────────────────────────────────────────────────────────────
@@ -2864,7 +2926,7 @@ priv fn estimated_planes_cost_streaming(samples: [u32], width: u64, height: u64,
 /// RCT operation for 3+ channels, then optionally applies the squeeze transform.
 /// `palette_policy`: 0 = pick by estimated cost, 1 = force palette when available,
 /// 2 = never use a palette.
-priv fn build_palette_layout(num_colors: u32, move pal_planes: Vec<ModularChannel>, channels: u64, use_squeeze: bool) -> Layout {
+priv fn build_palette_layout(num_colors: u32, move pal_planes: Vec<ModularChannel>, channels: u64, use_squeeze: bool, pal_cost: f64) -> Layout {
     let ops: Vec<SqueezeOp> = if use_squeeze { plan_squeezes(pal_planes.view_of()) } else { Vec.new() }
     let squeezed: Vec<ModularChannel> = if ops.len() > 0 { apply_forward_squeezes(move pal_planes, ops.view_of()) } else { pal_planes }
     Layout {
@@ -2875,6 +2937,7 @@ priv fn build_palette_layout(num_colors: u32, move pal_planes: Vec<ModularChanne
         num_colors,
         squeeze_ops: ops,
         planes: squeezed,
+        pal_cost,
     }
 }
 
@@ -2913,17 +2976,17 @@ priv fn build_layout(width: u64, height: u64, channels: u64, samples: [u32], bit
     // Palette candidate.
     let allow_palette: bool = !split && channels != 2 && palette_policy != 2 && palette_policy != 3
         && !(forced_cs > 0) && params.palette_max_colors > 0
-    let pal_opt: Option<PalettePlanes> = if allow_palette { try_build_palette(width, height, channels, samples, bits, params.palette_max_colors) } else { .None }
+    let pal_opt: Option<PalettePlanes> = if allow_palette { try_build_palette(width, height, channels, samples, bits, params.palette_max_colors, parallel) } else { .None }
     // Policy 1 forces the palette layout when one exists, so skip the RCT trial and the
-    // palette cost estimate entirely.
+    // palette cost estimate entirely (the palette cost estimate already ranked palette orders).
     if palette_policy == 1 {
         if pal_opt is .Some(pal) {
-            return build_palette_layout(pal.num_colors, move pal.planes, channels, actual_squeeze)
+            return build_palette_layout(pal.num_colors, move pal.planes, channels, actual_squeeze, pal.estimated_cost)
         }
     }
     let pal_cost: f64 = 0.0
     if pal_opt is .Some(pal) {
-        pal_cost = estimated_planes_cost(pal.planes.view_of(), parallel)
+        pal_cost = pal.estimated_cost
     }
     // Best RCT operation for the plain layout (or the forced one).
     let best_rct_type: u32 = if forced_cs > 0 { forced_cs.to_u32() } else { 6 }
@@ -2989,7 +3052,7 @@ priv fn build_layout(width: u64, height: u64, channels: u64, samples: [u32], bit
     if pal_opt is .Some(pal) {
         let take_palette: bool = if palette_policy == 1 { true } else { pal_cost < base_cost }
         if take_palette {
-            return build_palette_layout(pal.num_colors, move pal.planes, channels, actual_squeeze)
+            return build_palette_layout(pal.num_colors, move pal.planes, channels, actual_squeeze, pal_cost)
         }
     }
     let base_planes: Vec<ModularChannel> = build_image_planes(samples, width, height, channels, use_rct_planes, best_rct_type, split, params.alpha_w, params.alpha_h, params.alpha_shift)
@@ -3003,6 +3066,7 @@ priv fn build_layout(width: u64, height: u64, channels: u64, samples: [u32], bit
         num_colors: 0,
         squeeze_ops: ops,
         planes: squeezed,
+        rct_cost: base_cost,
     }
 }
 
@@ -3931,6 +3995,11 @@ priv fn num_lf_groups_for(width: u64, height: u64, group_dim: u64) -> u64 {
     groups_w * groups_h
 }
 
+/// Ratio at which the palette layout is trusted without an exact trial encode: when its
+/// estimated cost is at most 4/5 of the plain (RCT) layout's, the palette layout wins
+/// comfortably and encoding both layouts wastes the plain trial.
+priv const PALETTE_TRUST_DIVISOR: f64 = 1.25
+
 /// Encodes the bare codestream (no container). For lossless images where a palette is
 /// available, encodes both the palette layout and the best non-palette layout and keeps
 /// the smaller actual output (estimated layout costs are not accurate enough).
@@ -3956,6 +4025,11 @@ priv fn encode_codestream(width: u64, height: u64, channels: u64, samples: [u32]
         return encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, first_layout, 0, tuning)
     }
     let plain: Layout = build_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, parallel, params_plain)
+    // A palette that estimates at least 20% cheaper than the best RCT layout is encoded
+    // alone: the exact trial encode of the plain layout would only be discarded.
+    if plain.rct_cost > 0.0 && first_layout.pal_cost * PALETTE_TRUST_DIVISOR <= plain.rct_cost {
+        return encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, intensity_target, display_w, display_h, upsampling, spec, group_order, center_x, center_y, first_layout, 0, tuning)
+    }
     let plain_bytes: Vec<u8> = Vec.new()
     let pal_bytes: Vec<u8> = Vec.new()
     if parallel {

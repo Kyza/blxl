@@ -615,7 +615,7 @@ priv fn skip_preview_frame(data: [u8], file: FileHeader, mut br: BitReader, allo
     pfh.is_visible()
 }
 
-/// Decodes a streamable single-frame XYB codestream directly to 8-bit output, converting each
+/// Decodes a streamable single-frame codestream directly to 8-bit output, converting each
 /// interleaved row chunk in place instead of materializing the full float image.
 @overflow(wrap)
 priv fn decode_codestream_u8_streamed(data: [u8], file: FileHeader, embedded_icc: Vec<u8>, mut br: BitReader) -> Option<DecodedImage> needs { std.tasks.Tasks, QuantBias } fails { Error } {
@@ -623,7 +623,7 @@ priv fn decode_codestream_u8_streamed(data: [u8], file: FileHeader, embedded_icc
     let ctx: FrameHeaderContext = frame_header_context(file, false)
     let fh: FrameHeader = read_frame_header(mut br, ctx)?
     postprocess_frame_header(mut fh, ctx)
-    if !is_streamable_xyb(file, fh) { return .None }
+    if !can_stream_frame(file, fh) { return .None }
     let (orig_icc, icc) = output_icc_profiles(file, embedded_icc)?
     let spans: Vec<SectionSpan> = read_frame_sections(data, mut br, fh)?
     let total: u64 = total_section_bytes(spans)
@@ -631,22 +631,25 @@ priv fn decode_codestream_u8_streamed(data: [u8], file: FileHeader, embedded_icc
     let bytes_read: u64 = (br.total_bits_read() + 7) / 8
     let (w, h) = fh.size_upsampled()
     if w == 0 || h == 0 { fail Error.Unsupported }
-    let row_bytes: u64 = w * 3
+    let out_ce: ColorEncoding = output_color_encoding(file)
+    let color_channels: u64 = if out_ce.color_space is .Gray { 1 } else { 3 }
+    let channels: u64 = color_channels + file.image_metadata.extra_channel_info.len()
+    let row_bytes: u64 = w * channels
     let out_data: Vec<u8> = Vec.filled(row_bytes * h, 0u8)
     {
         let dst: [u8] = out_data.view_of_mut()
-        decode_codestream_f32_xyb_rows(data, |y: u64, chunk: [f32]| {
+        decode_codestream_f32_rows(data, |y: u64, chunk: [f32]| {
             let rows: u64 = chunk.len() / row_bytes
             let dst_off: u64 = y * row_bytes
             let total_bytes: u64 = rows * row_bytes
             if rows > 1 && chunk.len() >= PARALLEL_MIN_SAMPLES {
                 std.tasks.par_for_chunks_mut<u8>(mut dst[dst_off..dst_off + total_bytes], row_bytes, |r: u64, mut row: [u8]| {
-                    decoded_row_to_u8(mut row, chunk, r * row_bytes, w, y + r, 3)
+                    decoded_row_to_u8(mut row, chunk, r * row_bytes, w, y + r, channels)
                 })
             } else {
                 for r in 0..rows {
                     let o: u64 = dst_off + r * row_bytes
-                    decoded_row_to_u8(mut dst[o..o + row_bytes], chunk, r * row_bytes, w, y + r, 3)
+                    decoded_row_to_u8(mut dst[o..o + row_bytes], chunk, r * row_bytes, w, y + r, channels)
                 }
             }
         })?
@@ -664,7 +667,7 @@ priv fn decode_codestream_u8_streamed(data: [u8], file: FileHeader, embedded_icc
     return .Some(DecodedImage {
         width: w,
         height: h,
-        channels: 3,
+        channels,
         bit_depth: file.image_metadata.bit_depth.bits_per_sample,
         data: out_data,
         icc,

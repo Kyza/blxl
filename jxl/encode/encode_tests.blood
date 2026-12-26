@@ -653,6 +653,39 @@ test "encode uses palette for few-color image" {
     }
 }
 
+test "palette ordering race picks the cheapest order and round-trips" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let width: u64 = 64
+    let height: u64 = 48
+    let samples: Vec<u8> = Vec.with_capacity(width * height * 3)
+    for y in 0..height {
+        for x in 0..width {
+            let ramp: u64 = (x * 3 + y) % 32
+            let r: u8 = if y < 24 { (20 + ramp * 4).to_u8() } else if y < 40 { 30 } else { 250 }
+            let g: u8 = if y < 24 { (210 - ramp * 6).to_u8() } else if y < 40 { 120 } else { 250 }
+            let b: u8 = if y < 24 { (40 + ramp * 2).to_u8() } else if y < 40 { 200 } else { 250 }
+            samples.push(r)
+            samples.push(g)
+            samples.push(b)
+        }
+    }
+    let encoded: Vec<u8> = encode_modular_lossless(width, height, 3, samples.view_of())?
+    let desc: str = describe_modular_header(encoded.view_of())?
+    assert desc.contains("Palette begin=0")
+    let samples32: Vec<u32> = Vec.with_capacity(samples.len())
+    for s in samples { samples32.push(s.to_u32()) }
+    let plain: Vec<u8> = encode_modular_lossless_options(width, height, 3, samples32.view_of(), 8, EncodeOptions { container: false, squeeze: false, modular_palette_colors: 0 })?
+    assert encoded.len() <= plain.len()
+    let again: Vec<u8> = encode_modular_lossless(width, height, 3, samples.view_of())?
+    assert encoded.len() == again.len()
+    for i in 0..encoded.len() { assert encoded[i] == again[i] }
+    let img: DecodedImage = decode_codestream(encoded.view_of())?
+    assert img.width == width && img.height == height && img.channels == 3
+    assert img.data.len() == samples.len()
+    for i in 0..samples.len() { assert img.data[i] == samples[i] }
+    }
+}
+
 test "encode 16-bit palette round-trips" {
     provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
     let width: u64 = 24
