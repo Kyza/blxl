@@ -154,3 +154,493 @@ test "cms skcms approximate pow matches the skcms polynomial" {
     // skcms powf_(0.5, 2.4) evaluated with its approximate log2/exp2.
     cms_close(skcms_powf(0.5f32, 2.4f32), 0.18946436f32, 1e-5f32)
 }
+
+// ── Synthetic LUT-based ICC profiles ────────────────────────────────────────────────────────
+
+priv fn lut_u16(mut b: Vec<u8>, v: u16) {
+    b.push((v >> 8).to_u8())
+    b.push(v.to_u8())
+}
+
+priv fn lut_u32(mut b: Vec<u8>, v: u32) {
+    b.push((v >> 24).to_u8())
+    b.push((v >> 16).to_u8())
+    b.push((v >> 8).to_u8())
+    b.push(v.to_u8())
+}
+
+priv fn lut_write_u32(mut b: Vec<u8>, pos: u64, v: u32) {
+    b[pos] = (v >> 24).to_u8()
+    b[pos + 1] = (v >> 16).to_u8()
+    b[pos + 2] = (v >> 8).to_u8()
+    b[pos + 3] = v.to_u8()
+}
+
+priv fn lut_s15_value(v: f32) -> u32 {
+    (v * 65536.0f32).round().to_i32().to_u32()
+}
+
+priv fn lut_s15(mut b: Vec<u8>, v: f32) {
+    lut_u32(mut b, lut_s15_value(v))
+}
+
+priv fn lut_tag(mut b: Vec<u8>, tag: str) {
+    for i in 0..4 { b.push(tag.byte(i)) }
+}
+
+/// Builds a minimal ICC profile with the given header data colour space/PCS and tag list.
+priv fn lut_profile(data_space: str, pcs: str, tags: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let header: Vec<u8> = Vec.filled(128, 0u8)
+    for i in 0..4 {
+        header[16 + i] = data_space.byte(i)
+        header[20 + i] = pcs.byte(i)
+        header[36 + i] = "acsp".byte(i)
+    }
+    header[8] = 0x02u8
+    header[9] = 0x10u8
+    lut_write_u32(mut header, 68, lut_s15_value(0.9642f32))
+    lut_write_u32(mut header, 72, lut_s15_value(1.0f32))
+    lut_write_u32(mut header, 76, lut_s15_value(0.8249f32))
+    let out: Vec<u8> = Vec.new()
+    out.push_bytes(header.view_of())
+    lut_u32(mut out, tags.len().to_u32())
+    let pos: u64 = 128 + 4 + 12 * tags.len()
+    for i in 0..tags.len() {
+        lut_tag(mut out, tags[i].0)
+        lut_u32(mut out, pos.to_u32())
+        lut_u32(mut out, tags[i].1.len().to_u32())
+        pos += tags[i].1.len()
+    }
+    for i in 0..tags.len() {
+        out.push_bytes(tags[i].1.view_of())
+    }
+    lut_write_u32(mut out, 0, out.len().to_u32())
+    out
+}
+
+priv fn lut_xyz_tag(x: f32, y: f32, z: f32) -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    lut_tag(mut b, "XYZ ")
+    lut_u32(mut b, 0)
+    lut_s15(mut b, x)
+    lut_s15(mut b, y)
+    lut_s15(mut b, z)
+    b
+}
+
+/// sRGB primaries adapted to D50 (the PCS matrix used by the synthetic RGB LUT profiles).
+priv fn lut_srgb_matrix() -> Matrix3x3 fails { Error } {
+    primaries_to_xyz_d50(
+        0.64f32, 0.33f32, 0.30f32, 0.60f32, 0.15f32, 0.06f32, 0.3127f32, 0.3290f32,
+    )?
+}
+
+/// 3x3 identity matrix as 9 s15Fixed16 values.
+priv fn lut_push_identity_matrix(mut b: Vec<u8>) {
+    for i in 0..3 {
+        for j in 0..3 {
+            lut_s15(mut b, if i == j { 1.0f32 } else { 0.0f32 })
+        }
+    }
+}
+
+/// mft1 (lut8Type) RGB -> XYZ D50 LUT: input table squares the channel, CLUT applies the
+/// sRGB D50 matrix, output table is the identity.
+priv fn lut_mft1_rgb() -> Vec<u8> fails { Error } {
+    let m: Matrix3x3 = lut_srgb_matrix()?
+    let b: Vec<u8> = Vec.new()
+    lut_tag(mut b, "mft1")
+    lut_u32(mut b, 0)
+    b.push(3u8)
+    b.push(3u8)
+    b.push(2u8)
+    b.push(0u8)
+    lut_push_identity_matrix(mut b)
+    for _ in 0..3 {
+        for i in 0..256u64 {
+            let v: f32 = i.to_f32() / 255.0f32
+            b.push((v * v * 255.0f32).round().to_u8())
+        }
+    }
+    for ix in 0..2u64 {
+        for iy in 0..2u64 {
+            for iz in 0..2u64 {
+                let xyz: [f64; 3] = mul_3x3_vector(m, [ix.to_f64(), iy.to_f64(), iz.to_f64()])
+                for c in 0..3u64 {
+                    let v: f32 = xyz[c].to_f32().clamp(0.0f32, 1.0f32)
+                    b.push((v * 255.0f32).round().to_u8())
+                }
+            }
+        }
+    }
+    for _ in 0..3 {
+        for i in 0..256u64 { b.push(i.to_u8()) }
+    }
+    b
+}
+
+/// mft2 (lut16Type) RGB -> XYZ D50 LUT: same squares+matrix formula with 16-bit tables.
+priv fn lut_mft2_rgb() -> Vec<u8> fails { Error } {
+    let m: Matrix3x3 = lut_srgb_matrix()?
+    let b: Vec<u8> = Vec.new()
+    lut_tag(mut b, "mft2")
+    lut_u32(mut b, 0)
+    b.push(3u8)
+    b.push(3u8)
+    b.push(2u8)
+    b.push(0u8)
+    lut_push_identity_matrix(mut b)
+    lut_u16(mut b, 256u16)
+    lut_u16(mut b, 2u16)
+    for _ in 0..3 {
+        for i in 0..256u64 {
+            let v: f32 = i.to_f32() / 255.0f32
+            lut_u16(mut b, (v * v * 65535.0f32).round().to_u16())
+        }
+    }
+    for ix in 0..2u64 {
+        for iy in 0..2u64 {
+            for iz in 0..2u64 {
+                let xyz: [f64; 3] = mul_3x3_vector(m, [ix.to_f64(), iy.to_f64(), iz.to_f64()])
+                for c in 0..3u64 {
+                    let v: f32 = xyz[c].to_f32().clamp(0.0f32, 1.0f32)
+                    lut_u16(mut b, (v * 65535.0f32).round().to_u16())
+                }
+            }
+        }
+    }
+    for _ in 0..3 {
+        lut_u16(mut b, 0u16)
+        lut_u16(mut b, 65535u16)
+    }
+    b
+}
+
+priv fn lut_para_tag(mut b: Vec<u8>, gamma: f32) {
+    lut_tag(mut b, "para")
+    lut_u32(mut b, 0)
+    lut_u16(mut b, 0u16)
+    lut_u16(mut b, 0u16)
+    lut_s15(mut b, gamma)
+}
+
+/// mAB (lutAToBType) RGB -> XYZ D50 LUT with gamma-2 A curves, a 2x2x2 CLUT for the sRGB
+/// D50 matrix, identity M curves and an identity matrix (stored scaled by 32768/65535 for
+/// PCS XYZ), and identity B curves.
+priv fn lut_mab_rgb() -> Vec<u8> fails { Error } {
+    let m: Matrix3x3 = lut_srgb_matrix()?
+    let b: Vec<u8> = Vec.new()
+    lut_tag(mut b, "mAB ")
+    lut_u32(mut b, 0)
+    b.push(3u8)
+    b.push(3u8)
+    lut_u16(mut b, 0u16)
+    lut_u32(mut b, 80u32)   // B curves
+    lut_u32(mut b, 176u32)  // matrix
+    lut_u32(mut b, 128u32)  // M curves
+    lut_u32(mut b, 224u32)  // CLUT
+    lut_u32(mut b, 32u32)   // A curves
+    for _ in 0..3 { lut_para_tag(mut b, 2.0f32) }
+    for _ in 0..3 { lut_para_tag(mut b, 1.0f32) }
+    for _ in 0..3 { lut_para_tag(mut b, 1.0f32) }
+    for i in 0..3 {
+        for j in 0..3 {
+            // The parser multiplies PCS-XYZ mAB matrix values by 65535/32768.
+            lut_s15(mut b, if i == j { 32768.0f32 / 65535.0f32 } else { 0.0f32 })
+        }
+    }
+    for _ in 0..3 { lut_s15(mut b, 0.0f32) }
+    for _ in 0..16 { b.push(0u8) }
+    b[224] = 2u8
+    b[225] = 2u8
+    b[226] = 2u8
+    b.push(2u8)
+    for _ in 0..3 { b.push(0u8) }
+    for ix in 0..2u64 {
+        for iy in 0..2u64 {
+            for iz in 0..2u64 {
+                let xyz: [f64; 3] = mul_3x3_vector(m, [ix.to_f64(), iy.to_f64(), iz.to_f64()])
+                for c in 0..3u64 {
+                    let v: f32 = xyz[c].to_f32().clamp(0.0f32, 1.0f32)
+                    lut_u16(mut b, (v * 65535.0f32).round().to_u16())
+                }
+            }
+        }
+    }
+    b
+}
+
+/// mft2 CMYK A2B0 LUT: device CMY/K (ICC 0 = no ink, 1 = max ink) maps to linear sRGB
+/// `(1-C)*(1-K), (1-M)*(1-K), (1-Y)*(1-K)` through the sRGB D50 matrix, so a JXL CMYK value
+/// (0 = max ink, 1 = white) transforms to linear sRGB `(r*k, g*k, b*k)`.
+priv fn lut_mft2_cmyk() -> Vec<u8> fails { Error } {
+    let m: Matrix3x3 = lut_srgb_matrix()?
+    let b: Vec<u8> = Vec.new()
+    lut_tag(mut b, "mft2")
+    lut_u32(mut b, 0)
+    b.push(4u8)
+    b.push(3u8)
+    b.push(2u8)
+    b.push(0u8)
+    lut_push_identity_matrix(mut b)
+    lut_u16(mut b, 2u16)
+    lut_u16(mut b, 2u16)
+    for _ in 0..4 {
+        lut_u16(mut b, 0u16)
+        lut_u16(mut b, 65535u16)
+    }
+    for ic in 0..2u64 {
+        for im in 0..2u64 {
+            for iy in 0..2u64 {
+                for ik in 0..2u64 {
+                    let rgb: [f64; 3] = [
+                        ((1u64 - ic) * (1u64 - ik)).to_f64(),
+                        ((1u64 - im) * (1u64 - ik)).to_f64(),
+                        ((1u64 - iy) * (1u64 - ik)).to_f64(),
+                    ]
+                    let xyz: [f64; 3] = mul_3x3_vector(m, rgb)
+                    for c in 0..3u64 {
+                        let v: f32 = xyz[c].to_f32().clamp(0.0f32, 1.0f32)
+                        lut_u16(mut b, (v * 65535.0f32).round().to_u16())
+                    }
+                }
+            }
+        }
+    }
+    for _ in 0..3 {
+        lut_u16(mut b, 0u16)
+        lut_u16(mut b, 65535u16)
+    }
+    b
+}
+
+/// mBA (lutBToAType) PCS XYZ -> CMYK B2A0 LUT: a 2x2x2 grid whose output is
+/// (X, Y, Z, 0.5), with identity B and A curves.
+priv fn lut_mba_cmyk() -> Vec<u8> {
+    let b: Vec<u8> = Vec.new()
+    lut_tag(mut b, "mBA ")
+    lut_u32(mut b, 0)
+    b.push(3u8)
+    b.push(4u8)
+    lut_u16(mut b, 0u16)
+    lut_u32(mut b, 32u32)   // B curves (3)
+    lut_u32(mut b, 0u32)    // matrix
+    lut_u32(mut b, 0u32)    // M curves
+    lut_u32(mut b, 144u32)  // CLUT
+    lut_u32(mut b, 80u32)   // A curves (4)
+    for _ in 0..3 { lut_para_tag(mut b, 1.0f32) }
+    for _ in 0..4 { lut_para_tag(mut b, 1.0f32) }
+    for _ in 0..16 { b.push(0u8) }
+    b[144] = 2u8
+    b[145] = 2u8
+    b[146] = 2u8
+    b.push(2u8)
+    for _ in 0..3 { b.push(0u8) }
+    for ix in 0..2u64 {
+        for iy in 0..2u64 {
+            for iz in 0..2u64 {
+                lut_u16(mut b, (ix * 65535u64).to_u16())
+                lut_u16(mut b, (iy * 65535u64).to_u16())
+                lut_u16(mut b, (iz * 65535u64).to_u16())
+                lut_u16(mut b, 32768u16)
+            }
+        }
+    }
+    b
+}
+
+test "CMS parses and transforms LUT-based RGB ICC profiles (mft1/mft2/mAB/mft3)" {
+    let dst: ColorEncoding = cms_parse("RGB_D65_SRG_Rel_Lin")
+    let src: ColorEncoding = cms_parse("sRGB")
+    let wtpt: Vec<u8> = lut_xyz_tag(0.9642f32, 1.0f32, 0.8249f32)
+    let bodies: Vec<Vec<u8>> = Vec.new()
+    bodies.push(lut_mft1_rgb()?)
+    bodies.push(lut_mft2_rgb()?)
+    bodies.push(lut_mab_rgb()?)
+    let kinds: [u32; 3] = [0u32, 1u32, 2u32]
+    let tols: [f32; 3] = [0.005f32, 1e-4f32, 3e-4f32]
+    for i in 0..3u64 {
+        let tags: Vec<(str, Vec<u8>)> = Vec.new()
+        tags.push(("A2B0", bodies[i].clone()))
+        tags.push(("wtpt", wtpt.clone()))
+        let icc: Vec<u8> = lut_profile("RGB ", "XYZ ", tags)
+        let profile: IccProfile = parse_icc_profile(icc.view_of())
+        assert profile.valid
+        assert profile.is_lut
+        assert !profile.is_gray
+        assert !profile.is_cmyk
+        assert profile.lut_a2b.kind == kinds[i]
+        assert profile.lut_a2b.in_channels == 3 && profile.lut_a2b.out_channels == 3
+        let pcs: [f32; 4] = profile.lut_a2b.eval([0.25f32, 0.5f32, 0.75f32, 0.0f32])
+        let expected_pcs: [f64; 3] = mul_3x3_vector(lut_srgb_matrix()?, [
+            (0.25f32 * 0.25f32).to_f64(),
+            (0.5f32 * 0.5f32).to_f64(),
+            (0.75f32 * 0.75f32).to_f64(),
+        ])
+        cms_close(pcs[0], expected_pcs[0].to_f32(), 0.01f32)
+        cms_close(pcs[1], expected_pcs[1].to_f32(), 0.01f32)
+        cms_close(pcs[2], expected_pcs[2].to_f32(), 0.01f32)
+        let t: CmsTransform = build_cms_transform(src, icc.view_of(), dst, 255.0f32, 0.0f32, true)?
+        assert t.enabled
+        assert t.src_is_lut
+        assert !t.src_is_cmyk
+        let got: [f32; 3] = t.transform_rgb(0.25f32, 0.5f32, 0.75f32)
+        cms_close3(got, [0.0625f32, 0.25f32, 0.5625f32], tols[i])
+        let got2: [f32; 3] = t.transform_rgb(0.0f32, 1.0f32, 0.5f32)
+        cms_close3(got2, [0.0f32, 1.0f32, 0.25f32], tols[i])
+    }
+    // `mft3` is accepted as an alias for the mAB layout.
+    let tags3: Vec<(str, Vec<u8>)> = Vec.new()
+    let mft3: Vec<u8> = bodies[2].clone()
+    mft3[0] = 'm'
+    mft3[1] = 'f'
+    mft3[2] = 't'
+    mft3[3] = '3'
+    tags3.push(("A2B0", mft3))
+    tags3.push(("wtpt", wtpt.clone()))
+    let icc3: Vec<u8> = lut_profile("RGB ", "XYZ ", tags3)
+    let p3: IccProfile = parse_icc_profile(icc3.view_of())
+    assert p3.valid && p3.is_lut && p3.lut_a2b.kind == 2
+}
+
+test "CMS combines CMYK LUT profile with the Black extra channel" {
+    let dst: ColorEncoding = cms_parse("RGB_D65_SRG_Rel_Lin")
+    let src: ColorEncoding = cms_parse("sRGB")
+    let tags: Vec<(str, Vec<u8>)> = Vec.new()
+    tags.push(("A2B0", lut_mft2_cmyk()?))
+    tags.push(("B2A0", lut_mba_cmyk()))
+    tags.push(("wtpt", lut_xyz_tag(0.9642f32, 1.0f32, 0.8249f32)))
+    let icc: Vec<u8> = lut_profile("CMYK", "XYZ ", tags)
+    let profile: IccProfile = parse_icc_profile(icc.view_of())
+    assert profile.valid
+    assert profile.is_lut
+    assert profile.is_cmyk
+    assert profile.lut_a2b.kind == 1
+    assert profile.lut_a2b.in_channels == 4 && profile.lut_a2b.out_channels == 3
+    assert profile.lut_a2b.grid[0] == 2 && profile.lut_a2b.grid[3] == 2
+    // B2A0 is parsed too (PCS XYZ -> 4 device channels).
+    assert profile.lut_b2a.present && profile.lut_b2a.kind == 3
+    assert profile.lut_b2a.in_channels == 3 && profile.lut_b2a.out_channels == 4
+    let b2a: [f32; 4] = profile.lut_b2a.eval([0.2f32, 0.4f32, 0.6f32, 0.0f32])
+    cms_close(b2a[0], 0.2f32, 5e-4f32)
+    cms_close(b2a[1], 0.4f32, 5e-4f32)
+    cms_close(b2a[2], 0.6f32, 5e-4f32)
+    cms_close(b2a[3], 32768.0f32 / 65535.0f32, 5e-4f32)
+
+    let t: CmsTransform = build_cms_transform(src, icc.view_of(), dst, 255.0f32, 0.0f32, true)?
+    assert t.enabled
+    assert t.src_is_lut
+    assert t.src_is_cmyk
+    let r: f32 = 0.25f32
+    let g: f32 = 0.5f32
+    let b: f32 = 0.75f32
+    let k: f32 = 0.4f32
+    // JXL CMYK stores 0 = max ink, 1 = white; the LUT sees inverted device values and maps
+    // them to linear sRGB (r*k, g*k, b*k), so the linear-sRGB destination cancels the matrix.
+    let base: [f32; 3] = t.transform_rgb_with_black(r, g, b, k)
+    cms_close3(base, [r * k, g * k, b * k], 1e-4f32)
+    // Changing the Black channel changes the output.
+    let other: [f32; 3] = t.transform_rgb_with_black(r, g, b, 0.9f32)
+    assert (other[0] - base[0]).abs() + (other[1] - base[1]).abs() + (other[2] - base[2]).abs() > 1e-3f32
+
+    // apply_planes_with_black combines 3 colour planes with the Black plane per pixel.
+    let planes: Vec<ImageF32> = Vec.new()
+    let p0: ImageF32 = ImageF32.new(2, 1)
+    let p1: ImageF32 = ImageF32.new(2, 1)
+    let p2: ImageF32 = ImageF32.new(2, 1)
+    let pk: ImageF32 = ImageF32.new(2, 1)
+    p0.data[0] = r
+    p1.data[0] = g
+    p2.data[0] = b
+    pk.data[0] = k
+    p0.data[1] = 0.1f32
+    p1.data[1] = 0.2f32
+    p2.data[1] = 0.3f32
+    pk.data[1] = 0.8f32
+    planes.push(p0)
+    planes.push(p1)
+    planes.push(p2)
+    t.apply_planes_with_black(mut planes, pk)?
+    cms_close3([planes[0].data[0], planes[1].data[0], planes[2].data[0]], base, 1e-5f32)
+    let second: [f32; 3] = t.transform_rgb_with_black(0.1f32, 0.2f32, 0.3f32, 0.8f32)
+    cms_close3([planes[0].data[1], planes[1].data[1], planes[2].data[1]], second, 1e-5f32)
+}
+
+test "decoder combines CMYK LUT profile with the Black extra channel" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tags: Vec<(str, Vec<u8>)> = Vec.new()
+        tags.push(("A2B0", lut_mft2_cmyk()?))
+        tags.push(("wtpt", lut_xyz_tag(0.9642f32, 1.0f32, 0.8249f32)))
+        let icc: Vec<u8> = lut_profile("CMYK", "XYZ ", tags)
+        let ce: ColorEncoding = ColorEncoding.default()
+        ce.want_icc = true
+        let samples: Vec<u32> = Vec.new()
+        samples.push(255u32)
+        samples.push(0u32)
+        samples.push(128u32)
+        samples.push(64u32)
+        samples.push(0u32)
+        samples.push(255u32)
+        samples.push(64u32)
+        samples.push(255u32)
+        let opts: EncodeOptions = EncodeOptions {
+            container: false,
+            squeeze: false,
+            use_color_encoding: true,
+            color_encoding: ce,
+            extra_channel_black: true,
+        }
+        let encoded: Vec<u8> = encode_modular_lossless_with_metadata(
+            2, 1, 4, samples.view_of(), 8, opts, icc.view_of(), Vec.new(),
+        )?
+        let jf: File = parse_jxl_file(encoded.view_of())?
+        let hbr: BitReader = BitReader.new(jf.codestream.view_of())
+        let file: FileHeader = read_file_header(mut hbr)?
+        assert file.image_metadata.extra_channel_info.len() == 1
+        assert file.image_metadata.extra_channel_info[0].ec_type is .Black
+        // Default decode keeps the four channels: C, M, Y in colour planes + Black extra.
+        let default_img: DecodedImageF32 = decode_codestream_f32(jf.codestream.view_of())?
+        assert default_img.channels == 4
+        cms_close(default_img.data[0], 1.0f32, 1e-4f32)
+        cms_close(default_img.data[3], 64.0f32 / 255.0f32, 1e-4f32)
+
+        let dst: ColorEncoding = cms_parse("RGB_D65_SRG_Rel_Lin")
+        let converted: DecodedImageF32 = decode_codestream_f32_with_options(
+            jf.codestream.view_of(),
+            DecodeOptions { output_color: dst, use_output_color: true },
+        )?
+        assert converted.channels == 4
+        assert converted.width == 2 && converted.height == 1
+        let t: CmsTransform = build_cms_transform(
+            file.image_metadata.color_encoding, icc.view_of(), dst, 255.0f32, 0.0f32, true,
+        )?
+        for px in 0..2u64 {
+            let base: u64 = px * 4
+            let r: f32 = default_img.data[base]
+            let g: f32 = default_img.data[base + 1]
+            let b: f32 = default_img.data[base + 2]
+            let k: f32 = default_img.data[base + 3]
+            let expected: [f32; 3] = t.transform_rgb_with_black(r, g, b, k)
+            cms_close(converted.data[base], expected[0], 1e-5f32)
+            cms_close(converted.data[base + 1], expected[1], 1e-5f32)
+            cms_close(converted.data[base + 2], expected[2], 1e-5f32)
+            // The Black extra channel is passed through unchanged.
+            cms_close(converted.data[base + 3], k, 1e-5f32)
+        }
+    }
+}
+
+test "CMS rejects an unsupported CMYK profile as a source" {
+    let dst: ColorEncoding = cms_parse("sRGB")
+    let src: ColorEncoding = cms_parse("sRGB")
+    let tags: Vec<(str, Vec<u8>)> = Vec.new()
+    tags.push(("wtpt", lut_xyz_tag(0.9642f32, 1.0f32, 0.8249f32)))
+    let icc: Vec<u8> = lut_profile("CMYK", "XYZ ", tags)
+    let profile: IccProfile = parse_icc_profile(icc.view_of())
+    assert !profile.valid
+    let failed: bool = try {
+        let _ = build_cms_transform(src, icc.view_of(), dst, 255.0f32, 0.0f32, true)?
+        false
+    } catch { Error.Unsupported => true, e => fail e }
+    assert failed
+}

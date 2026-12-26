@@ -182,11 +182,45 @@ pub fn apply_color_transform(mut color: Vec<ImageF32>, file: FileHeader, fh: Fra
     }
 }
 
+/// Like [[apply_color_transform]], also passing the extra channel planes so a CMYK source
+/// profile transform can combine the colour channels with the Black extra channel.
+pub fn apply_color_transform_with_extra(mut color: Vec<ImageF32>, extra: Vec<ImageF32>, file: FileHeader, fh: FrameHeader, info: OutputColorInfo, cms: CmsTransform) -> () needs { std.tasks.Tasks } fails { Error } {
+    if fh.do_ycbcr {
+        ycbcr_to_rgb(mut color)?
+        apply_cms_with_extra(mut color, extra, file.image_metadata, cms)?
+    } else if file.image_metadata.xyb_encoded {
+        xyb_color_convert(mut color, info)?
+    } else {
+        apply_cms_with_extra(mut color, extra, file.image_metadata, cms)?
+    }
+}
+
+priv fn apply_cms_with_extra(mut color: Vec<ImageF32>, extra: Vec<ImageF32>, metadata: ImageMetadata, cms: CmsTransform) -> () fails { Error } {
+    if cms.src_is_cmyk {
+        let black_idx: i64 = black_channel_index(metadata)
+        if black_idx < 0 { fail Error.Unsupported }
+        let bi: u64 = black_idx.to_u64()
+        if bi >= extra.len() { fail Error.Unsupported }
+        cms.apply_planes_with_black(mut color, extra[bi])?
+    } else {
+        cms.apply_planes(mut color)
+    }
+}
+
 /// Finds the index of the first alpha extra channel, or -1.
 @overflow(wrap)
 pub fn alpha_channel_index(metadata: ImageMetadata) -> i64 {
     for i in 0..metadata.extra_channel_info.len() {
         if metadata.extra_channel_info[i].ec_type is .Alpha { return i.to_i64() }
+    }
+    -1
+}
+
+/// Finds the index of the first Black extra channel (CMYK), or -1.
+@overflow(wrap)
+pub fn black_channel_index(metadata: ImageMetadata) -> i64 {
+    for i in 0..metadata.extra_channel_info.len() {
+        if metadata.extra_channel_info[i].ec_type is .Black { return i.to_i64() }
     }
     -1
 }
