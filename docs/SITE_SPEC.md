@@ -42,7 +42,7 @@ a PNG preview/download, or bring a PNG/JPEG/WebP and get a `.jxl` (the showcase 
 default encode command is `./cjxl photo.png photo.jxl -d 0`, so uploads encode lossless
 modular; the converter flag selectors can choose lossy `-d`/`-q`, `--effort`, `--modular`,
 `--container` and `--num_threads`. Empty wasm args still follow cjxl's default distance 1.0
-VarDCT; RGBA with VarDCT is rejected). Nothing is uploaded.
+VarDCT; RGBA with VarDCT writes alpha as a modular extra channel). Nothing is uploaded.
 
 - **Status:** pre-alpha. Decoder covers the JPEG XL feature set tracked in
   `docs/CHECKLIST.md`; encoder covers lossless modular and VarDCT lossy (`cjxl -d > 0`,
@@ -408,10 +408,10 @@ Page order: hero → blocked → parity → converter → results → benchmarks
   `-d > 0` without `--modular=1` use cjxl's default distance 1.0 / VarDCT; `-d 0`,
   `--modular=1` or `--quality=100` encode modular lossless. Native `cjxl` keeps
   Gray/Gray+alpha input in Gray colour space and writes VarDCT alpha as a modular extra
-  channel; the wasm showcase converter still expands grayscale input to RGB for VarDCT and
-  rejects four-channel RGBA input with status 3 and the exact message `VarDCT encoding does
-  not support alpha channels; use --modular=1 or -d 0 to encode with modular lossless
-  instead.`, shown in `#status` and `.preview-error`.
+  channel; the wasm showcase converter expands grayscale input to RGB for VarDCT and writes
+  four-channel RGBA alpha as a lossless modular extra channel (the native default
+  `--alpha_distance=0`, non-premultiplied), so RGBA `-d 1` (and empty args) produce a
+  4-channel VarDCT codestream whose alpha round-trips exactly.
 - **Cohesive Blood stats system (normative):** `#preview-gauge` and `#converter-stats` are
   merged into ONE panel inside the converter card: `div#converter-stats.converter-stats.preview-stats`
   (class adds `preview-stats-loading` while `ui.loading.val`), rendered in both empty/loading
@@ -993,8 +993,8 @@ Statuses are rendered as badges in every option row and in the suite header coun
   and validated; no effect` are `--disable_perceptual_optimizations`,
   `--modular_lossy_palette`, `--pre-compact` and `--post-compact` (the badge still reads
   `parsed, ignored`). Native cjxl additionally supports VarDCT alpha (a modular extra
-  channel) and keeps Gray/Gray+alpha input in Gray colour space; the wasm converter still
-  expands grayscale to RGB and rejects RGBA VarDCT.
+  channel) and keeps Gray/Gray+alpha input in Gray colour space; the wasm converter
+  expands grayscale to RGB and encodes RGBA VarDCT alpha as a lossless modular extra channel.
 
 **djxl (28):** 24 supported, 4 partial, 0 ignored.
 - supported: `-V/--version`, `--quiet`, `-v/--verbose`, `-h/--help`,
@@ -1284,8 +1284,9 @@ When `testdata/corpus` is absent, `corpus/**` is omitted and `corpus.json` conta
   lossy; the site's default command is `./cjxl photo.png photo.jxl -d 0`, and `-d 0`,
   `--modular=1` or `--quality=100` encode modular lossless. Grayscale input is expanded to
   RGB for VarDCT.
-  RGBA input with VarDCT returns status 3 with `VarDCT encoding does not support alpha
-  channels; use --modular=1 or -d 0 to encode with modular lossless instead.`. The legacy
+  RGBA input with VarDCT writes the alpha channel as a modular extra channel (lossless by
+  default, matching native cjxl's `--alpha_distance=0`); the decoded image has 4 channels
+  and the RGB pixels match the same image encoded without alpha. The legacy
   `blxl_encode` export stays modular lossless. `--codestream_level` and `--premultiply` are
   parsed but not applied by the wasm encoder (like all other recognized cjxl flags not listed
   above); native `cjxl` applies them. After timing and freeing buffers, decode the
@@ -1471,7 +1472,7 @@ blood build site.serve -o ./bin/blxl-serve
   and pkg/image facts, both Blood issue URLs, the matching `LIMITATIONS` entry and the new
   `ROADMAP` items), the current hero badges/caveat, both `within 6.1e-5` tiles as `120 / 120`, the
   VarDCT encoder facts/callout (`modular + VarDCT`, `libjxl-tiny-derived`, native cjxl alpha
-  and Gray/Gray+alpha, wasm converter still rejects RGBA VarDCT, progressive AC/DC and
+  and Gray/Gray+alpha, wasm converter writes RGBA VarDCT alpha, progressive AC/DC and
   center-first group order), the new encoder facts
   (input formats, `ICC / Exif / XMP / JUMBF (CLI and library API)`, `-x color_space /
   icc_pathname / exif / xmp / jumbf / strip`, `EncodeOptions` G20 options), the new

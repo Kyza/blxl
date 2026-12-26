@@ -23,6 +23,35 @@ priv fn make_image(width: u64, height: u64, channels: u64) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
+priv fn make_rgba_image(width: u64, height: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12 + width * height * 4)
+    b.push_u32_le(width.to_u32())
+    b.push_u32_le(height.to_u32())
+    b.push_u32_le(4u32)
+    for y in 0..height {
+        for x in 0..width {
+            b.push_byte((x * 8).to_u8())
+            b.push_byte((y * 8).to_u8())
+            b.push_byte(((x + y) * 4).to_u8())
+            b.push_byte((x * 15).to_u8())
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn rgba_to_rgb(data: [u8], width: u64, height: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12 + width * height * 3)
+    b.push_u32_le(width.to_u32())
+    b.push_u32_le(height.to_u32())
+    b.push_u32_le(3u32)
+    for i in 0..(width * height) {
+        b.push_byte(data[12 + i * 4])
+        b.push_byte(data[12 + i * 4 + 1])
+        b.push_byte(data[12 + i * 4 + 2])
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
 priv fn encode_ok(data: [u8], args: str) -> Vec<u8> needs { std.tasks.Tasks } {
     let args_bytes: Vec<u8> = std.bytes.of_str(args)
     let out: Vec<u8> = Vec.filled(BIG, 0u8)
@@ -423,25 +452,64 @@ test "blxl_encode_args VarDCT honors --effort, --container=1 and --modular=1" {
     }
 }
 
-test "blxl_encode_args rejects RGBA for VarDCT and keeps it for modular lossless" {
+test "blxl_encode_args encodes RGBA VarDCT with a modular alpha channel and keeps modular lossless" {
     provide { jxl.QuantBiasLive, std.tasks.PoolTasks } {
-        let data: Vec<u8> = make_image(8, 8, 4)
-        expect_encode_error(data.view_of(), "-d 1", "VarDCT encoding does not support alpha channels; use --modular=1 or -d 0 to encode with modular lossless instead.")
-        expect_encode_error(data.view_of(), "", "VarDCT encoding does not support alpha channels; use --modular=1 or -d 0 to encode with modular lossless instead.")
-        let lossless: Vec<u8> = encode_ok(data.view_of(), "-d 0")
-        let h: jxl.FileHeader = file_header_of(lossless.view_of())?
-        assert !h.image_metadata.xyb_encoded
-        let dec: Vec<u8> = decode_ok(lossless.view_of(), "")
+        let data: Vec<u8> = make_rgba_image(16, 16)
+        let lossy: Vec<u8> = encode_ok(data.view_of(), "-d 1")
+        let h: jxl.FileHeader = file_header_of(lossy.view_of())?
+        assert h.image_metadata.xyb_encoded
+        assert h.image_metadata.extra_channel_info.len() == 1
+        assert h.image_metadata.extra_channel_info[0].ec_type is .Alpha
+        assert !h.image_metadata.extra_channel_info[0].alpha_associated
+        let default_lossy: Vec<u8> = encode_ok(data.view_of(), "")
+        let hd: jxl.FileHeader = file_header_of(default_lossy.view_of())?
+        assert hd.image_metadata.xyb_encoded
+        assert !bytes_differ(lossy.view_of(), default_lossy.view_of())
+        let dec: Vec<u8> = decode_ok(lossy.view_of(), "")
         assert read_u32(dec.view_of(), 0) == 0
-        assert read_u32(dec.view_of(), 4) == 8
-        assert read_u32(dec.view_of(), 8) == 8
+        assert read_u32(dec.view_of(), 4) == 16
+        assert read_u32(dec.view_of(), 8) == 16
         assert read_u32(dec.view_of(), 12) == 4
-        assert dec.len() == 16 + 8 * 8 * 4
-        for i in 0..(8u64 * 8u64 * 4u64) {
-            assert dec[16 + i] == data[12 + i]
+        assert dec.len() == 16 + 16 * 16 * 4
+        // Alpha is the modular extra channel, lossless by default.
+        for i in 0..(16u64 * 16u64) {
+            assert dec[16 + i * 4 + 3] == data[12 + i * 4 + 3]
+        }
+        // RGB is lossy VarDCT and identical to encoding the same pixels without alpha.
+        let rgb_data: Vec<u8> = rgba_to_rgb(data.view_of(), 16, 16)
+        let rgb_codestream: Vec<u8> = encode_ok(rgb_data.view_of(), "-d 1")
+        let rgb_dec: Vec<u8> = decode_ok(rgb_codestream.view_of(), "")
+        assert read_u32(rgb_dec.view_of(), 12) == 3
+        assert rgb_dec.len() == 16 + 16 * 16 * 3
+        let rgb_differs: bool = false
+        for i in 0..(16u64 * 16u64) {
+            for c in 0..3u64 {
+                assert dec[16 + i * 4 + c] == rgb_dec[16 + i * 3 + c]
+                if dec[16 + i * 4 + c] != data[12 + i * 4 + c] { rgb_differs = true }
+            }
+        }
+        assert rgb_differs
+        let lossless: Vec<u8> = encode_ok(data.view_of(), "-d 0")
+        let hl: jxl.FileHeader = file_header_of(lossless.view_of())?
+        assert !hl.image_metadata.xyb_encoded
+        let dec0: Vec<u8> = decode_ok(lossless.view_of(), "")
+        assert read_u32(dec0.view_of(), 0) == 0
+        assert read_u32(dec0.view_of(), 4) == 16
+        assert read_u32(dec0.view_of(), 8) == 16
+        assert read_u32(dec0.view_of(), 12) == 4
+        assert dec0.len() == 16 + 16 * 16 * 4
+        for i in 0..(16u64 * 16u64 * 4u64) {
+            assert dec0[16 + i] == data[12 + i]
         }
         let modular: Vec<u8> = encode_ok(data.view_of(), "--modular=1")
-        assert modular.len() > 0
+        assert !bytes_differ(modular.view_of(), lossless.view_of())
+        // The ABI accepts only 1, 3 or 4 channels; other counts are a status-1 codec error.
+        let gray_alpha: Vec<u8> = make_image(8, 8, 2)
+        let args: Vec<u8> = std.bytes.of_str("-d 1")
+        let out: Vec<u8> = Vec.filled(BIG, 0u8)
+        let rc: u32 = blxl_encode_args_inner(gray_alpha.view_of(), args.view_of(), mut out)
+        assert rc == 0
+        assert read_u32(out.view_of(), 0) == 1
     }
 }
 

@@ -56,9 +56,8 @@ namespace jxl_wasm
 // the CLI. Like native `cjxl`, `-d 0` or `--modular=1` (including `--quality=100`) encodes with
 // the modular lossless encoder, while `distance > 0` without `--modular=1` (the default distance
 // is 1.0) encodes with VarDCT using `--effort`, `--distance`/`--quality` and `--container=1`.
-// VarDCT expands 1-channel grayscale input to RGB and rejects 4-channel RGBA input with status 3
-// and `VarDCT encoding does not support alpha channels; use --modular=1 or -d 0 to encode with
-// modular lossless instead.` (use `-d 0` or `--modular=1` to keep alpha with modular lossless).
+// VarDCT expands 1-channel grayscale input to RGB and writes 4-channel RGBA alpha as a modular
+// extra channel (lossless alpha, like native cjxl's default `--alpha_distance=0`).
 // `--num_threads` limits workers through jxl.LimitedTasks for both modular and VarDCT encoding.
 //
 // Decoder options: parsed and validated by the shared pure djxl parser (`--num_threads` limits
@@ -84,8 +83,6 @@ priv const STATUS_NONE: u32 = 4
 priv const OP_DECODE: u8 = 1
 priv const OP_ENCODE: u8 = 2
 priv const TICKET_BYTES: u64 = 8
-
-priv const VARDCT_ALPHA_ERROR: str = "VarDCT encoding does not support alpha channels; use --modular=1 or -d 0 to encode with modular lossless instead."
 
 /// A finished codec result, before it is written into the caller's output slice.
 /// `field0..2` are the ABI header words (width/height/channels for decode, codestream length
@@ -189,29 +186,52 @@ priv fn decode_with_options(data: [u8], options: jxl.DecodeOptions, mut out: [u8
 }
 
 /// Encodes already-parsed samples as modular lossless (`lossless`) or VarDCT (grayscale expanded
-/// to RGB for VarDCT), optionally wrapping the result in the ISOBMFF container.
+/// to RGB, RGBA split into RGB plus a modular alpha extra channel), optionally wrapping the
+/// result in the ISOBMFF container.
 priv fn encode_samples(width: u64, height: u64, channels: u64, samples: [u32], lossless: bool, distance: f32, effort: u64, use_container: bool) -> Vec<u8> needs { std.tasks.Tasks } fails { jxl.Error } {
     if lossless {
         return jxl.encode_modular_lossless_container(width, height, channels, samples, 8, use_container)?
+    }
+    let num_pixels: u64 = width * height
+    let alpha_values: Vec<u32> = if channels == 4 {
+        let out: Vec<u32> = Vec.with_capacity(num_pixels)
+        for i in 0..num_pixels {
+            out.push(samples[i * 4 + 3])
+        }
+        out
+    } else {
+        Vec.new()
     }
     let vardct_options: jxl.VardctOptions = jxl.VardctOptions {
         effort: effort,
         container: false,
         bits_per_sample: 8,
         srgb: true,
+        alpha: alpha_values,
     }
-    let codestream: Vec<u8> = if channels == 1 {
-        let rgb32: Vec<u32> = Vec.with_capacity(width * height * 3)
-        for i in 0..(width * height) {
-            let v: u32 = samples[i]
-            rgb32.push(v)
-            rgb32.push(v)
-            rgb32.push(v)
+    let rgb32: Vec<u32> = if channels == 4 {
+        let out: Vec<u32> = Vec.with_capacity(num_pixels * 3)
+        for i in 0..num_pixels {
+            let base: u64 = i * 4
+            out.push(samples[base])
+            out.push(samples[base + 1])
+            out.push(samples[base + 2])
         }
-        jxl.encode_vardct_srgb(width, height, rgb32.view_of(), 8, distance, vardct_options)?
+        out
+    } else if channels == 1 {
+        let out: Vec<u32> = Vec.with_capacity(num_pixels * 3)
+        for i in 0..num_pixels {
+            let v: u32 = samples[i]
+            out.push(v)
+            out.push(v)
+            out.push(v)
+        }
+        out
     } else {
-        jxl.encode_vardct_srgb(width, height, samples, 8, distance, vardct_options)?
+        Vec.new()
     }
+    let rgb_view: [u32] = if rgb32.len() > 0 { rgb32.view_of() } else { samples }
+    let codestream: Vec<u8> = jxl.encode_vardct_srgb(width, height, rgb_view, 8, distance, vardct_options)?
     if use_container {
         jxl.wrap_jxl_container(codestream.view_of())
     } else {
@@ -230,7 +250,6 @@ priv fn encode_result(data: [u8], use_container: bool, num_threads: i64, lossles
     let expected: u64 = width * height * channels
     if data.len < 12 + expected { return codec_error_result() }
     if channels != 1 && channels != 3 && channels != 4 { return codec_error_result() }
-    if !lossless && channels == 4 { return cli_error_result(VARDCT_ALPHA_ERROR) }
     let samples: Vec<u32> = Vec.with_capacity(expected)
     for i in 0..expected {
         samples.push(data[12 + i].to_u32())
