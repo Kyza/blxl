@@ -251,7 +251,7 @@ Page order: hero → blocked → parity → converter → results → benchmarks
 - Hero wins strip (`heroWins()` / `#hero-wins`): `Speed Wins` (`Blood 93 / Rust 91 / C++
   0`), `Memory Wins` (`Blood 48 / Rust 136 / C++ 0`), `Binary Size` (`8.48×` plus
   `{ours B} vs {ref B} = {ours_count} vs {ref_count} binaries / {jxl_cli B} Rust jxl_cli`),
-  and `Tests` (`689/689`, `all suites · 0 failed` from `VERIFIED_TEST_COUNT`). The hero runs
+  and `Tests` (`695/695`, `all suites · 0 failed` from `VERIFIED_TEST_COUNT`). The hero runs
   the Blood `hero-stats` / `hero-wins` grid; cell sizes and spacing were increased for
   legibility.
 - Build commands live in `<details class="hero-build" open>` (`Build And Run`, 6 commands,
@@ -430,16 +430,17 @@ Page order: hero → blocked → parity → converter → results → benchmarks
   spanning both columns. The same panel updates together on every conversion and never
   renders separate floating stat cards.
 - Stats `#converter-stats`: `File`, `Input`, `Output`, `Time`, `Size Ratio`; `Time` is the
-  worker codec call interval only (`t0 = performance.now()` immediately before the final
-  `ex.blxl_decode`/`ex.blxl_encode`, `t1` immediately after, `elapsedMs = t1 - t0`;
-  formatted `formatMs(Math.round(elapsedMs * 10))`). File size formatting follows the
-  previous spec (`B`, one-decimal `KB`, two-decimal `MB`).
+  worker codec call interval only: `t0 = performance.now()` immediately before the first
+  `ex.blxl_decode_args_cached`/`ex.blxl_encode_args_cached` call and `t1` immediately after
+  the call that produced the result (the matching cached retry on a status-2 probe), with
+  `elapsedMs = t1 - t0` formatted by `formatMs(Math.round(elapsedMs * 10))`. File size
+  formatting follows the previous spec (`B`, one-decimal `KB`, two-decimal `MB`).
 - Download link `#download` appears only after success: `Download {base}.png` for decode or
   `Download {base}.jxl` for encode, in `.download-row` inside `#dropzone` between the stats
   panel and the flags.
 - Worker boundary code panel lists the postMessage and timing lines and the option-aware
-  wasm exports (`blxl_decode_args` / `blxl_encode_args`; legacy `blxl_decode` /
-  `blxl_encode` unchanged).
+  wasm exports (`blxl_decode_args_cached` / `blxl_encode_args_cached`; `blxl_decode_args` /
+  `blxl_encode_args` and legacy `blxl_decode` / `blxl_encode` unchanged).
 
 #### Clipboard and link input (normative)
 
@@ -688,8 +689,9 @@ is true it has class `preview-gauge-loading` with `measuring…` placeholders an
   shows a hint in `#status`; if the current input is the wrong kind (e.g. a PNG while
   running djxl options), it shows a `.preview-hint` banner plus the `#status` hint and does
   not crash or clear the preview.
-- The worker always calls `blxl_decode_args` / `blxl_encode_args` with the UTF-8 command
-  line (`args`), so CLI validation is the shared Blood CLI parser. Status-3 parser/validation
+- The worker always calls `blxl_decode_args_cached` / `blxl_encode_args_cached` with the
+  UTF-8 command line (`args`), so CLI validation is the shared Blood CLI parser and status-3
+  probe/retry results are preserved exactly like success probes. Status-3 parser/validation
   errors are returned verbatim (`cliError: true`) and shown prominently in both `#status`
   (`.status-line.error`) and the `.preview-error` banner with the active command — never
   swallowed. Defaults (`./cjxl photo.png photo.jxl -d 0`, `./djxl in.jxl out.png`) keep
@@ -1152,11 +1154,11 @@ grayscale inputs are written as valid 3-component RGB JPEGs (the libjxl referenc
 | `site/index.html` | HTML shell: title `blxl: JPEG XL in Blood`, description, stylesheet, module script, hidden `<svg class="stamp-defs" width="0" height="0" aria-hidden="true">` with the four `blxl-stamp-ink`/`-2`/`-3`/`-4` SVG wear filters (`feTurbulence` seed 7/19/31/43 + `feDisplacementMap`, not `display: none`), `<div id="app">`, hidden file input. |
 | `site/style.css` | All styling, palette (including Blood CLI parity tokens), inline link colour, painted-red `.stamp` highlight, viscous Blood textures, animation primitives, full-width revealer/preview, win-cell highlight, option suite, single-column Limits & Roadmap, responsive rules. |
 | `site/site.js` | VanJS 1.5.2 app + main-thread glue + embedded option data; fetches `./bench.json` and `./corpus.json` at runtime and renders all benchmark/chart/table/sizes/modes/conformance/corpus blocks from them. No codec call and no hardcoded benchmark numbers. |
-| `site/codec-worker.js` | Module worker: lazily loads `codec.wasm`, runs `blxl_decode_args`/`blxl_encode_args` (legacy `blxl_decode`/`blxl_encode` unchanged), measures codec time, round-trip decodes encode output after timing, transfers buffers. |
+| `site/codec-worker.js` | Module worker: lazily loads `codec.wasm`, runs `blxl_decode_args_cached`/`blxl_encode_args_cached` with an 8-byte ticket so a status-2 probe is followed by a cached retry (one full codec pass; legacy `blxl_decode`/`blxl_encode` unchanged), measures codec time across probe through result, round-trip decodes encode output after timing, transfers buffers. |
 | `site/vendor/van-1.5.2.js` | VanJS 1.5.2 (4,864 B, MIT). |
 | `site/site_tests.blood` | Static asset + option-completeness + claims + bench.json/corpus tests. |
 | `site/site_crip_tests.blood` | crip fault-injection tests for the generator over `std.sys.MemFs` (valid sample bytes are loaded from `testdata/gradient_lossless.jxl`; seeds `site/bench.json`; checks copied samples, reference PNGs, text outputs and the unavailable `corpus.json`). |
-| `jxl_wasm/main.blood` | Wasm ABI (`blxl_decode`, `blxl_decode_args`, `blxl_encode`, `blxl_encode_args`); empty encode args use cjxl distance 1.0 VarDCT, `-d 0`/`--modular=1` use modular lossless, legacy `blxl_encode` stays modular lossless. |
+| `jxl_wasm/main.blood` | Wasm ABI (`blxl_decode`, `blxl_decode_args`, `blxl_encode`, `blxl_encode_args`, `blxl_decode_args_cached`, `blxl_encode_args_cached`, `blxl_release_ticket`); the `*_cached` exports preserve a status-2 probe result across the matching retry via an 8-byte ticket; empty encode args use cjxl distance 1.0 VarDCT, `-d 0`/`--modular=1` use modular lossless, legacy `blxl_encode` stays modular lossless. |
 | `site/dist/` | Generated (not committed). |
 
 Generated `site/dist` contents (exact):
@@ -1229,14 +1231,28 @@ When `testdata/corpus` is absent, `corpus/**` is omitted and `corpus.json` conta
 // error:     { id, ok: false, kind: 0, error, cliError? }
 ```
 
-- Every encode/decode job goes through the option-aware exports: `blxl_decode_args(inPtr, inLen, argPtr, argLen, outPtr, outSize)` and
-  `blxl_encode_args(inPtr, inSize, argPtr, argLen, outPtr, outSize)`.
+- Every encode/decode job goes through the option-aware cached exports:
+  `blxl_decode_args_cached(inPtr, inLen, argPtr, argLen, ticketPtr, 8, outPtr, outSize)` and
+  `blxl_encode_args_cached(inPtr, inSize, argPtr, argLen, ticketPtr, 8, outPtr, outSize)`.
   `args` is the UTF-8 active CLI command line (`ui.activeDecodeCommand` /
   `ui.activeEncodeCommand`; empty or filename-only args are the defaults). The worker
-  allocates the args bytes in wasm memory and frees them after every call.
-- Decode: copy input, call `blxl_decode_args` with a 16-byte header; if `rc == 0 &&
+  allocates the args bytes and an 8-byte zeroed ticket in wasm memory, releases the ticket
+  (`blxl_release_ticket(ticketPtr, 8)`) and frees both after every call.
+  The cached ABI keeps exactly the plain exports' output layout and status-2 probe semantics:
+  the probe computes the full result, writes `status=2` plus the required sizes, stores the
+  result in a `std.hot` box keyed by op + input FNV-1a hash/length + exact args bytes, and
+  writes the box handle into the ticket; the matching retry consumes the box once and copies
+  the stored 16-byte header + payload into `out` without rerunning the codec. A retry with a
+  different op, input or args discards the entry and runs the codec normally. The plain
+  `blxl_decode`, `blxl_decode_args`, `blxl_encode` and `blxl_encode_args` exports keep
+  recomputing on every call with unchanged status-2 semantics.
+  `ticket` is a caller-allocated 8-byte little-endian handle buffer, zeroed before the first
+  call; a ticket shorter than 8 bytes disables caching but keeps the result correct.
+- Decode: copy input, call `blxl_decode_args_cached` with a 16-byte header; if `rc == 0 &&
   status == 2`, read `w`,`h`,`c` and reallocate `16 + w*h*c` (a status-2 CLI error probe has
-  height/channels 0, so the message length in field 4 is used instead); no size limit.
+  height/channels 0, so the message length in field 4 is used instead), then call
+  `blxl_decode_args_cached` again with the same input, args and ticket so the cached probe
+  result is copied out; no size limit.
   Downsampling (`--downsampling=2|4|8`) really changes the output dimensions (2/4/8 map to
   `downsampling_shift` 1/2/3; 1 and other values map to 0), and
   `--norender_spotcolors` sets `DecodeOptions.render_spotcolors` to false in the wasm
@@ -1259,7 +1275,9 @@ When `testdata/corpus` is absent, `corpus/**` is omitted and `corpus.json` conta
   `new OffscreenCanvas(width, height)`) with `getContext('2d', { colorSpace: 'srgb',
   willReadFrequently: true })` (then plain `getContext('2d')`). Channel count 4 if any
   alpha != 255 else 3; build `width, height, channels` + samples; call
-  `blxl_encode_args`; on `rc == 0 && status == 2` reallocate from `16 + header[4]`.
+  `blxl_encode_args_cached`; on `rc == 0 && status == 2` reallocate from `16 + header[4]`
+  and call `blxl_encode_args_cached` again with the same ticket so the probe result is
+  copied out.
   The reply also carries `source` (the exact RGBA pixels that were encoded) for the live
   gauge. `--container=1` produces an ISOBMFF container, default/`--container=0` a bare
   codestream. Empty args use cjxl's default distance 1.0 and therefore encode VarDCT
@@ -1273,7 +1291,8 @@ When `testdata/corpus` is absent, `corpus/**` is omitted and `corpus.json` conta
   above); native `cjxl` applies them. After timing and freeing buffers, decode the
   produced codestream back through the wasm decoder with default options (`const roundtrip
   = decode(ex, output, '')`); a failed round-trip returns `the encoder could not encode this
-  image`. `elapsedMs` is strictly the final `blxl_encode_args` interval. With `-d 0`,
+  image`. `elapsedMs` spans the first `blxl_encode_args_cached` call through the call that
+  produced the result (the cached retry, not just the cheap copy). With `-d 0`,
   uploading an opaque PNG through the site and decoding the produced JXL with `./bin/blxl
   decode` is pixel-exact (max diff 0); with the default VarDCT command the gauge reports
   lossy differences (`max Δ > 0`).
@@ -1442,7 +1461,7 @@ blood build site.serve -o ./bin/blxl-serve
   body fields, `encodeURIComponent` URL construction, button id/class/text, `passed`
   gating, gauge update call sites, `ui.issueUrl.val = ''` clears, and `.report-issue` CSS.
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
-  absence of the old benchmark numbers in `site.js`, current gates (`picked=689`, `no
+  absence of the old benchmark numbers in `site.js`, current gates (`picked=695`, `no
   findings in 180 files`, `2.1% duplicated, 61 suppressed`, `bandage complexity → no findings
   in 180 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
   cjxl_tiny`), negative assertions for `picked=670` and `no findings in 175 files`,
@@ -1496,9 +1515,11 @@ blood build site.serve -o ./bin/blxl-serve
   (`builder-cmd-input`, `Run In Converter`, `preview-command`, `preview-error`,
   `preview-hint`), `setActiveCommand` / `activeCommandLine` / `runActiveCommand`, the
   `--downsampling` note (`native djxl: libjxl progressive-pass hint (full output dimensions;
-  ds8 DC pause)`, `wasm converter maps 2/4/8 to downsampling_shift 1/2/3`), and the worker's `blxl_decode_args` /
-  `blxl_encode_args` calls, `textEncoder.encode(args)`, status-3 handling and absence of
-  legacy direct calls (`ex.blxl_decode(`, `ex.blxl_encode(`).
+  ds8 DC pause)`, `wasm converter maps 2/4/8 to downsampling_shift 1/2/3`), and the worker's
+  `blxl_decode_args_cached` / `blxl_encode_args_cached` calls, ticket allocation/release,
+  single span timing (`t0` before the first call, `t1` after the result call),
+  `textEncoder.encode(args)`, status-3 handling and absence of legacy direct calls
+  (`ex.blxl_decode(`, `ex.blxl_encode(`).
 - `tracked bench.json carries every benchmark section and real images only`: schema,
   metadata, `tools`, `decode`, `corpus`, `encode`, `tiny`, `transcode`, `sizes`,
   `conformance` + summary; the four photographic files; no `gradient_lossy.jxl` /
@@ -1559,11 +1580,11 @@ blood build site.serve -o ./bin/blxl-serve
 ### 8.7 Performance budgets
 
 Measured asset byte sizes (final build):
-`index.html` 1,907 B, `style.css` 110,328 B, `site.js` 271,546 B, `codec-worker.js`
-13,657 B, `vendor/van-1.5.2.js` 4,864 B → 402,302 B (~392.9 KiB) of code;
+`index.html` 1,907 B, `style.css` 110,328 B, `site.js` 271,914 B, `codec-worker.js`
+14,529 B, `vendor/van-1.5.2.js` 4,864 B → 403,542 B (~394.1 KiB) of code;
 `bench.json` 164,875 B (corpus rows now carry RSS fields),
 `corpus.json` 31,331 B with the full corpus (268 B when
-`testdata/corpus` is absent), `codec.wasm` 2,801,046 B (lazy-loaded in the worker only).
+`testdata/corpus` is absent), `codec.wasm` 2,856,069 B (lazy-loaded in the worker only).
 The page fetches `bench.json` and `corpus.json` at mount; no UI wasm and no codec call on
 the main thread. One worker and one wasm instance for the page lifetime; object URLs are
 revoked; one conversion is in flight at a time. Zero network requests for user file data;
@@ -1574,8 +1595,8 @@ only local static assets are requested.
 ### Build/artifacts
 
 - A1. `blood check` → `ok: check`.
-- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=689
-  executed=689 passed=689 failed=0 skipped=0 refused=0` (includes the
+- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=695
+  executed=695 passed=695 failed=0 skipped=0 refused=0` (includes the
   site/bench tests and the merged VarDCT/parity/CMS/G18/G4/G19/G20/JPEG-output/JPEG-reconstruction tests).
 - A3. `bandage` → `no findings in 180 files` / `2.1% duplicated, 61 suppressed`;
   `bandage complexity` → `no findings in 180 files` / `8 suppressed`;
@@ -1585,8 +1606,9 @@ only local static assets are requested.
   in Section 8.1, including all four reference PNGs, `bench.json` (when the bench file
   exists), `corpus.json` and all 219 corpus images + 3 LICENSE files under `corpus/`;
   `codec.wasm` has zero imports and exports `memory`, `blood_alloc`, `blood_free`,
-  `blxl_decode`, `blxl_decode_args`, `blxl_encode`, `blxl_encode_args` (plus the internal
-  `__wasm_call_ctors` and `__blood_last_trap_ptr`). With `--bench FILE` it copies that file to
+  `blxl_decode`, `blxl_decode_args`, `blxl_encode`, `blxl_encode_args`,
+  `blxl_decode_args_cached`, `blxl_encode_args_cached`, `blxl_release_ticket` (plus the
+  internal `__wasm_call_ctors` and `__blood_last_trap_ptr`). With `--bench FILE` it copies that file to
   `<out>/bench.json`; when the bench file is missing it exits 0, prints the note, and
   writes no `<out>/bench.json`.
 - A5. `site/dist/samples/` has the four `.jxl` files (159, 458, 52, 2295 B) and four PNG
@@ -1665,7 +1687,7 @@ only local static assets are requested.
   dragenter puts `dragging` on the whole card with the accent border and dragleave removes
   it.
 - B15. Colour coding in the DOM: recorded-outcomes tokens `.tok-good` for `ok: check`,
-  `picked=689`, `executed=689`, `passed=689`, `failed=0`, `no findings in 180 files`,
+  `picked=695`, `executed=695`, `passed=695`, `failed=0`, `no findings in 180 files`,
   `2.1% duplicated, 61 suppressed`, `bandage complexity → no findings in 180 files · 8
   suppressed`, `ok: 0 lint findings`;
   `.tok-bad` for `conformance=fail` and `10 failed`; `.tok-warn`

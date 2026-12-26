@@ -615,3 +615,233 @@ test "option errors follow the size probe convention" {
         assert std.text.from_utf8_lossy(dfull[16..drc2.to_u64()]) == dmessage
     }
 }
+
+
+priv fn cached_decode(data: [u8], args: [u8], mut ticket: [u8], mut out: [u8]) -> u32 needs { std.tasks.Tasks, jxl.QuantBias } {
+    cached_call(OP_DECODE, data, args, mut ticket, mut out)
+}
+
+priv fn cached_encode(data: [u8], args: [u8], mut ticket: [u8], mut out: [u8]) -> u32 needs { std.tasks.Tasks, jxl.QuantBias } {
+    cached_call(OP_ENCODE, data, args, mut ticket, mut out)
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+test "cached decode probe retry returns identical bytes and consumes the ticket" {
+    provide { jxl.QuantBiasLive, std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(16, 16, 3)
+        let codestream: Vec<u8> = encode_ok(data.view_of(), "-d 0")
+        let args: Vec<u8> = Vec.new()
+        let expected: Vec<u8> = decode_ok(codestream.view_of(), "")
+        let ticket: Vec<u8> = Vec.filled(8, 0u8)
+        let probe: Vec<u8> = Vec.filled(16, 0u8)
+        let rc: u32 = cached_decode(codestream.view_of(), args.view_of(), mut ticket, mut probe)
+        assert rc == 0
+        assert read_u32(probe.view_of(), 0) == 2
+        assert read_u32(probe.view_of(), 4) == 16
+        assert read_u32(probe.view_of(), 8) == 16
+        assert read_u32(probe.view_of(), 12) == 3
+        assert ticket_handle(ticket.view_of()) != 0u64
+        let full: Vec<u8> = Vec.filled(16 + 16 * 16 * 3, 0u8)
+        let rc2: u32 = cached_decode(codestream.view_of(), args.view_of(), mut ticket, mut full)
+        assert rc2.to_u64() == 16 + 16 * 16 * 3
+        assert read_u32(full.view_of(), 0) == 0
+        assert ticket_handle(ticket.view_of()) == 0u64
+        assert bytes_equal(full.view_of(), expected.view_of())
+        // A consumed ticket has no cached entry: the next call recomputes the same bytes.
+        let full2: Vec<u8> = Vec.filled(16 + 16 * 16 * 3, 0u8)
+        let rc3: u32 = cached_decode(codestream.view_of(), args.view_of(), mut ticket, mut full2)
+        assert rc3.to_u64() == 16 + 16 * 16 * 3
+        assert bytes_equal(full2.view_of(), expected.view_of())
+    }
+}
+
+test "cached decode retry with a different input or args does not reuse the probe result" {
+    provide { jxl.QuantBiasLive, std.tasks.PoolTasks } {
+        let data_a: Vec<u8> = make_image(16, 16, 3)
+        let data_b: Vec<u8> = make_image(16, 16, 3)
+        data_b[12] = data_b[12] ^ 0x5au8
+        let code_a: Vec<u8> = encode_ok(data_a.view_of(), "-d 0")
+        let code_b: Vec<u8> = encode_ok(data_b.view_of(), "-d 0")
+        assert bytes_differ(code_a.view_of(), code_b.view_of())
+        let empty_args: Vec<u8> = Vec.new()
+        let expected_b: Vec<u8> = decode_ok(code_b.view_of(), "")
+        let ticket: Vec<u8> = Vec.filled(8, 0u8)
+        let probe: Vec<u8> = Vec.filled(16, 0u8)
+        let rc: u32 = cached_decode(code_a.view_of(), empty_args.view_of(), mut ticket, mut probe)
+        assert rc == 0 && read_u32(probe.view_of(), 0) == 2
+        assert ticket_handle(ticket.view_of()) != 0u64
+        let full_b: Vec<u8> = Vec.filled(BIG, 0u8)
+        let rc_b: u32 = cached_decode(code_b.view_of(), empty_args.view_of(), mut ticket, mut full_b)
+        assert rc_b.to_u64() == expected_b.len()
+        assert ticket_handle(ticket.view_of()) == 0u64
+        for i in 0..expected_b.len() {
+            assert full_b[i] == expected_b[i]
+        }
+        // Different args on the same input: --downsampling=2 must decode at 8x8, not replay 16x16.
+        let expected_ds: Vec<u8> = decode_ok(code_a.view_of(), "--downsampling=2")
+        let ds_args: Vec<u8> = std.bytes.of_str("--downsampling=2")
+        let ticket2: Vec<u8> = Vec.filled(8, 0u8)
+        let probe2: Vec<u8> = Vec.filled(16, 0u8)
+        let rc2: u32 = cached_decode(code_a.view_of(), empty_args.view_of(), mut ticket2, mut probe2)
+        assert rc2 == 0 && read_u32(probe2.view_of(), 0) == 2
+        assert ticket_handle(ticket2.view_of()) != 0u64
+        let full_ds: Vec<u8> = Vec.filled(BIG, 0u8)
+        let rc_ds: u32 = cached_decode(code_a.view_of(), ds_args.view_of(), mut ticket2, mut full_ds)
+        assert rc_ds.to_u64() == expected_ds.len()
+        assert read_u32(full_ds.view_of(), 0) == 0
+        assert read_u32(full_ds.view_of(), 4) == 8
+        assert read_u32(full_ds.view_of(), 8) == 8
+        for i in 0..expected_ds.len() {
+            assert full_ds[i] == expected_ds[i]
+        }
+    }
+}
+
+test "cached encode probe retry matches direct encode and rejects mismatched op, input and args" {
+    provide { jxl.QuantBiasLive, std.tasks.PoolTasks } {
+        let data_a: Vec<u8> = make_image(16, 16, 3)
+        let data_b: Vec<u8> = make_image(16, 16, 3)
+        data_b[12] = data_b[12] ^ 0x3cu8
+        let lossless_args: Vec<u8> = std.bytes.of_str("-d 0")
+        let lossy_args: Vec<u8> = std.bytes.of_str("-d 1")
+        let expected_a: Vec<u8> = encode_ok(data_a.view_of(), "-d 0")
+        let expected_b: Vec<u8> = encode_ok(data_b.view_of(), "-d 0")
+        let expected_lossy: Vec<u8> = encode_ok(data_a.view_of(), "-d 1")
+        // Probe, then matching retry into the exact size.
+        let ticket: Vec<u8> = Vec.filled(8, 0u8)
+        let probe: Vec<u8> = Vec.filled(16, 0u8)
+        let rc: u32 = cached_encode(data_a.view_of(), lossless_args.view_of(), mut ticket, mut probe)
+        assert rc == 0 && read_u32(probe.view_of(), 0) == 2
+        assert read_u32(probe.view_of(), 4) == expected_a.len().to_u32()
+        assert ticket_handle(ticket.view_of()) != 0u64
+        let full: Vec<u8> = Vec.filled(16 + expected_a.len(), 0u8)
+        let rc2: u32 = cached_encode(data_a.view_of(), lossless_args.view_of(), mut ticket, mut full)
+        assert rc2.to_u64() == 16 + expected_a.len()
+        assert read_u32(full.view_of(), 0) == 0
+        assert ticket_handle(ticket.view_of()) == 0u64
+        for i in 0..expected_a.len() {
+            assert full[16 + i] == expected_a[i]
+        }
+        // Different input: must return B's codestream, not A's cached probe.
+        let ticket_b: Vec<u8> = Vec.filled(8, 0u8)
+        let probe_b: Vec<u8> = Vec.filled(16, 0u8)
+        let rc_b0: u32 = cached_encode(data_a.view_of(), lossless_args.view_of(), mut ticket_b, mut probe_b)
+        assert rc_b0 == 0 && read_u32(probe_b.view_of(), 0) == 2
+        let full_b: Vec<u8> = Vec.filled(BIG, 0u8)
+        let rc_b: u32 = cached_encode(data_b.view_of(), lossless_args.view_of(), mut ticket_b, mut full_b)
+        assert rc_b.to_u64() == 16 + expected_b.len()
+        for i in 0..expected_b.len() {
+            assert full_b[16 + i] == expected_b[i]
+        }
+        // Different args: -d 1 must produce VarDCT, not the cached -d 0 result.
+        let ticket_d: Vec<u8> = Vec.filled(8, 0u8)
+        let probe_d: Vec<u8> = Vec.filled(16, 0u8)
+        let rc_d0: u32 = cached_encode(data_a.view_of(), lossless_args.view_of(), mut ticket_d, mut probe_d)
+        assert rc_d0 == 0 && read_u32(probe_d.view_of(), 0) == 2
+        let full_d: Vec<u8> = Vec.filled(BIG, 0u8)
+        let rc_d: u32 = cached_encode(data_a.view_of(), lossy_args.view_of(), mut ticket_d, mut full_d)
+        assert rc_d.to_u64() == 16 + expected_lossy.len()
+        for i in 0..expected_lossy.len() {
+            assert full_d[16 + i] == expected_lossy[i]
+        }
+        // Different op: a decode call with an encode-probe ticket must not return the encode result.
+        let image: Vec<u8> = make_image(16, 16, 3)
+        let ticket_op: Vec<u8> = Vec.filled(8, 0u8)
+        let probe_op: Vec<u8> = Vec.filled(16, 0u8)
+        let rc_op0: u32 = cached_encode(image.view_of(), lossless_args.view_of(), mut ticket_op, mut probe_op)
+        assert rc_op0 == 0 && read_u32(probe_op.view_of(), 0) == 2
+        let empty_args: Vec<u8> = Vec.new()
+        let full_op: Vec<u8> = Vec.filled(BIG, 0u8)
+        let rc_op: u32 = cached_decode(image.view_of(), empty_args.view_of(), mut ticket_op, mut full_op)
+        assert rc_op == 0
+        assert read_u32(full_op.view_of(), 0) == 1
+        assert ticket_handle(ticket_op.view_of()) == 0u64
+    }
+}
+
+test "cached CLI errors probe and retry as status 3 and reject mismatched args" {
+    provide { jxl.QuantBiasLive, std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(16, 16, 3)
+        let codestream: Vec<u8> = encode_ok(data.view_of(), "-d 0")
+        let bad_encode_args: Vec<u8> = std.bytes.of_str("--bogus=1")
+        let message: str = "Unknown argument: --bogus=1"
+        let ticket: Vec<u8> = Vec.filled(8, 0u8)
+        let probe: Vec<u8> = Vec.filled(16, 0u8)
+        let rc: u32 = cached_encode(data.view_of(), bad_encode_args.view_of(), mut ticket, mut probe)
+        assert rc == 0
+        assert read_u32(probe.view_of(), 0) == 2
+        assert read_u32(probe.view_of(), 4) == message.len().to_u32()
+        assert read_u32(probe.view_of(), 8) == 0 && read_u32(probe.view_of(), 12) == 0
+        assert ticket_handle(ticket.view_of()) != 0u64
+        let full: Vec<u8> = Vec.filled(16 + message.len(), 0u8)
+        let rc2: u32 = cached_encode(data.view_of(), bad_encode_args.view_of(), mut ticket, mut full)
+        assert rc2.to_u64() == 16 + message.len()
+        assert read_u32(full.view_of(), 0) == 3
+        assert std.text.from_utf8_lossy(full[16..rc2.to_u64()]) == message
+        assert ticket_handle(ticket.view_of()) == 0u64
+        // Decode CLI error probe/retry.
+        let bad_decode_args: Vec<u8> = std.bytes.of_str("--num_threads=-2")
+        let dmessage: str = "Invalid flag value for --num_threads: must be -1, 0 or positive."
+        let dticket: Vec<u8> = Vec.filled(8, 0u8)
+        let dprobe: Vec<u8> = Vec.filled(16, 0u8)
+        let drc: u32 = cached_decode(codestream.view_of(), bad_decode_args.view_of(), mut dticket, mut dprobe)
+        assert drc == 0
+        assert read_u32(dprobe.view_of(), 0) == 2
+        assert read_u32(dprobe.view_of(), 4) == dmessage.len().to_u32()
+        assert ticket_handle(dticket.view_of()) != 0u64
+        let dfull: Vec<u8> = Vec.filled(BIG, 0u8)
+        let drc2: u32 = cached_decode(codestream.view_of(), bad_decode_args.view_of(), mut dticket, mut dfull)
+        assert drc2.to_u64() == 16 + dmessage.len()
+        assert read_u32(dfull.view_of(), 0) == 3
+        assert std.text.from_utf8_lossy(dfull[16..drc2.to_u64()]) == dmessage
+        // A cached CLI error must not leak into a retry with valid args.
+        let valid_args: Vec<u8> = std.bytes.of_str("-d 0")
+        let expected: Vec<u8> = encode_ok(data.view_of(), "-d 0")
+        let ticket_m: Vec<u8> = Vec.filled(8, 0u8)
+        let probe_m: Vec<u8> = Vec.filled(16, 0u8)
+        let rc_m0: u32 = cached_encode(data.view_of(), bad_encode_args.view_of(), mut ticket_m, mut probe_m)
+        assert rc_m0 == 0 && read_u32(probe_m.view_of(), 0) == 2
+        let full_m: Vec<u8> = Vec.filled(BIG, 0u8)
+        let rc_m: u32 = cached_encode(data.view_of(), valid_args.view_of(), mut ticket_m, mut full_m)
+        assert rc_m.to_u64() == 16 + expected.len()
+        for i in 0..expected.len() {
+            assert full_m[16 + i] == expected[i]
+        }
+    }
+}
+
+test "release_ticket drops a live probe result and short tickets disable caching" {
+    provide { jxl.QuantBiasLive, std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(16, 16, 3)
+        let args: Vec<u8> = std.bytes.of_str("-d 0")
+        let expected: Vec<u8> = encode_ok(data.view_of(), "-d 0")
+        let ticket: Vec<u8> = Vec.filled(8, 0u8)
+        let probe: Vec<u8> = Vec.filled(16, 0u8)
+        let rc: u32 = cached_encode(data.view_of(), args.view_of(), mut ticket, mut probe)
+        assert rc == 0 && read_u32(probe.view_of(), 0) == 2
+        assert ticket_handle(ticket.view_of()) != 0u64
+        let r: u32 = release_ticket_inner(mut ticket)
+        assert r == 0 && ticket_handle(ticket.view_of()) == 0u64
+        // Releasing an empty ticket is a no-op.
+        assert release_ticket_inner(mut ticket) == 0
+        // A ticket shorter than 8 bytes disables caching but keeps the status-2 retry result correct.
+        let short_ticket: Vec<u8> = Vec.filled(4, 0u8)
+        let short_probe: Vec<u8> = Vec.filled(16, 0u8)
+        let rc_s0: u32 = cached_encode(data.view_of(), args.view_of(), mut short_ticket, mut short_probe)
+        assert rc_s0 == 0 && read_u32(short_probe.view_of(), 0) == 2
+        assert read_u32(short_ticket.view_of(), 0) == 0
+        let full: Vec<u8> = Vec.filled(BIG, 0u8)
+        let rc_s: u32 = cached_encode(data.view_of(), args.view_of(), mut short_ticket, mut full)
+        assert rc_s.to_u64() == 16 + expected.len()
+        for i in 0..expected.len() {
+            assert full[16 + i] == expected[i]
+        }
+    }
+}

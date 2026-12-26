@@ -23,6 +23,8 @@ const ABI_DECODE = 'blxl_' + 'decode'
 const ABI_ENCODE = 'blxl_' + 'encode'
 const ABI_DECODE_ARGS = ABI_DECODE + '_args'
 const ABI_ENCODE_ARGS = ABI_ENCODE + '_args'
+const ABI_DECODE_CACHED = ABI_DECODE_ARGS + '_cached'
+const ABI_ENCODE_CACHED = ABI_ENCODE_ARGS + '_cached'
 
 // Language + implementation names used consistently across the site.
 const IMPL = {
@@ -1223,7 +1225,7 @@ const ROADMAP = [
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=689 executed=689 passed=689 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'blood test → picked=695 executed=695 passed=695 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
   'bandage → no findings in 180 files · 2.1% duplicated, 61 suppressed',
   'bandage complexity → no findings in 180 files · 8 suppressed',
   'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',
@@ -2697,7 +2699,7 @@ const HERO_WIN_TOOLS = [
 ]
 
 // Compiled test count recorded by the last full `blood test` run of this branch.
-const VERIFIED_TEST_COUNT = 689
+const VERIFIED_TEST_COUNT = 695
 
 function heroStats() {
   return div({ class: 'hero-stats', id: 'hero-stats', 'aria-label': 'blxl results at a glance' },
@@ -3570,10 +3572,10 @@ function converterBand() {
         'worker.postMessage({ id, op, fileName, bytes, args }, [bytes])',
         '// site/codec-worker.js (worker)',
         'const t0 = performance.now()',
-        `const rc = codec.${ABI_DECODE_ARGS}(inPtr, inLen, argPtr, argLen, outPtr, outLen) >>> 0`,
+        `const rc = codec.${ABI_DECODE_CACHED}(inPtr, inLen, argPtr, argLen, ticketPtr, 8, outPtr, outLen) >>> 0`,
         'const t1 = performance.now()',
-        `// wasm exports: ${ABI_DECODE_ARGS} / ${ABI_ENCODE_ARGS} (legacy ${ABI_DECODE} / ${ABI_ENCODE} unchanged)`,
-        '// time = worker codec call only',
+        `// wasm exports: ${ABI_DECODE_CACHED} / ${ABI_ENCODE_CACHED} (plain ${ABI_DECODE_ARGS} / ${ABI_ENCODE_ARGS}, legacy ${ABI_DECODE} / ${ABI_ENCODE} unchanged)`,
+        '// time spans the first wasm call through the call that produced the result',
       ]),
     ),
   )
@@ -5182,7 +5184,7 @@ const ABI_LINES = [
   'u32 height   (decode) image height; (encode/status 3) 0',
   'u32 channels (decode) 1..4;         (encode/status 3) 0',
   'bytes         (decode) interleaved u8 samples; (encode) JPEG XL codestream; (status 3) UTF-8 parser error',
-  `wasm exports: ${ABI_DECODE_ARGS}, ${ABI_ENCODE_ARGS} (legacy ${ABI_DECODE}, ${ABI_ENCODE} unchanged)`,
+  `wasm exports: ${ABI_DECODE_CACHED}, ${ABI_ENCODE_CACHED} (plain ${ABI_DECODE_ARGS}, ${ABI_ENCODE_ARGS}; legacy ${ABI_DECODE}, ${ABI_ENCODE} unchanged)`,
 ]
 
 const CODEC_MAP_STAGES = {
@@ -5338,7 +5340,7 @@ const TAB_CODE = {
   ],
   wasm: [
     'blood build jxl_wasm.root --target wasm32-unknown-unknown --emit cdylib -o ./bin/codec.wasm',
-    `// exports: ${ABI_DECODE_ARGS}, ${ABI_ENCODE_ARGS} (legacy ${ABI_DECODE}, ${ABI_ENCODE} unchanged; see jxl_wasm/main.blood)`,
+    `// exports: ${ABI_DECODE_CACHED}, ${ABI_ENCODE_CACHED} (plain ${ABI_DECODE_ARGS}, ${ABI_ENCODE_ARGS}; legacy ${ABI_DECODE}, ${ABI_ENCODE} unchanged; see jxl_wasm/main.blood)`,
   ],
 }
 
@@ -5373,7 +5375,7 @@ function interfacesDetails() {
         ['blxl CLI', 'info, decode, debug, djxl, cjxl, version, help'],
         ['djxl drop-in', 'png/pnm/pgx/npy/jpg/exif/xmp/jumbf + option suite'],
         ['cjxl drop-in', 'modular lossless + VarDCT lossy, --container=0/1, resampling/loop filter/alpha/progressive/group-order/modular tuning options'],
-        ['jxl_wasm', `wasm32 cdylib exports ${ABI_DECODE_ARGS}, ${ABI_ENCODE_ARGS} (legacy ${ABI_DECODE}, ${ABI_ENCODE})`],
+        ['jxl_wasm', `wasm32 cdylib exports ${ABI_DECODE_CACHED}, ${ABI_ENCODE_CACHED} (plain ${ABI_DECODE_ARGS}, ${ABI_ENCODE_ARGS}; legacy ${ABI_DECODE}, ${ABI_ENCODE})`],
         ['site', 'HTML + VanJS 1.5.2 + codec wasm worker'],
       ]).map(([name, text]) => div({ class: 'feature-card' },
         div({ class: 'feature-name' }, name),
