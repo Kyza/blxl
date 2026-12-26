@@ -38,4 +38,4 @@ Blood 0.0.23 workspace implementing JPEG XL (ISO/IEC 18181).
 - Free functions taking a `mut` parameter must be called with `mut x` (`read_u32(mut br, c)`); method calls are automatic (`br.read(8)`).
 - Failures use `jxl.Error` (`fails { Error }`), propagate with `?`.
 - Use `get_view`/`get_cloned`/bounds checks for untrusted indices; `v[i]` traps.
-- No `unsafe` (Blood has none). One small native C helper exists: `jxl/native/quant_bias.c` (8-lane dequant bias), declared via Blood `ffi` / `Link.c_sources` in `jxl/package.blood`.
+- No `unsafe` (Blood has none). One native C helper exists: `jxl/native/quant_bias.c` — dequant bias (`blxl_adjust_quant_bias8`, `blxl_quant_bias_platform`), XYB→RGB interleave (`blxl_xyb_interleave`), Gaborish band/plane (`blxl_gaborish_band`, `blxl_gaborish_plane_inplace`) and EPF band (`blxl_epf_band`); AVX2/FMA + runtime AVX-512F dispatch on x86-64, aarch64 NEON for XYB, scalar fallback. Declared via Blood `ffi` / `Link.c_sources` in `jxl/package.blood`.
