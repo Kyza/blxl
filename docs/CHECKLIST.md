@@ -23,11 +23,11 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-image compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-25, trunk `8843164`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + fresh bench export + site copy sync + progressive/group-order parity, all gates green):
+Last measured state (2026-12-25, trunk `33bc7ba`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review, all gates green; `site/bench.json` refresh pending separately):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=661 executed=661 passed=661 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 175 files` (`1.9% duplicated, 55 suppressed`); `bandage complexity` → `no findings in 175 files` (`8 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=664 executed=664 passed=664 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 175 files` (`1.8% duplicated, 54 suppressed`); `bandage complexity` → `no findings in 175 files` (`8 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - Blood toolchain: `workspace.blood` pins `toolchain: "0.0.23"`, CI (`.github/workflows/site.yml`)
   installs Blood 0.0.23, and `package.lock` pins `brotli`, `image` and `verify` at `v0.0.23`.
@@ -265,7 +265,7 @@ than `jxl_cli`'s.
       1; ignored for modular per libjxl; >2 or with resampling rejected), and
       `--group_order`/`--center_x`/`--center_y` (center-first TOC permutation), wired through
       `EncodeOptions`/`VardctOptions` with encoder and CLI tests (+4 tests: total 661).
-      Further options implemented in this pass (+3 tests: total 664):
+      Further options implemented in commit `1d8c092` (+3 tests: total 664):
       `--ec_resampling` (-1/1/2/4/8; VarDCT and modular alpha; defaults to color resampling,
       clamps up to it, writes frame-header `ec_upsampling` and codes the extra channel at
       `ceil(display / ec_resampling)`, including multi-group split alpha);
@@ -311,9 +311,10 @@ than `jxl_cli`'s.
       with identical output sha256 `e5293f74648b2db2…`; `BLOOD_THREADS=1 --num_threads=4`
       prints `4 threads.` while running capped; `--num_threads=-2` prints the exact
       `Invalid flag value for --num_threads: must be -1, 0 or positive.` error and exits 1.
-      Site cjxl option record updated to `supported`. The item stays open while other
-      parsed-only options remain. Encode speed optimization and `LoopTrap` cleanup are in
-      flight in separate workstreams (not done).
+      Site cjxl option records updated to `supported`/`partial` accordingly. The item stays
+      open only for the documented architectural/upstream blockers above. Encode speed
+      optimization and `LoopTrap` cleanup are now merged (see the Encode benchmark and
+      Performance sections below; branch commit `321ede4`).
 - [x] libjxl-tiny equivalent VarDCT tiny encoder (`jxl/encode/tiny.blood`; Blood implementation
       based on libjxl-tiny and ISO/IEC 18181; PFM linear-sRGB input, no alpha) producing valid
       VarDCT codestreams that decode with `djxl`, `jxl_cli` and `blxl`, faster and with less
@@ -524,6 +525,24 @@ than `jxl_cli`'s.
       · 8 suppressed`. `site/site_tests.blood` asserts the new notes, totals and rejects
       `picked=657` / `no findings in 174 files`. No codec or benchmark changes
       (`site/bench.json` untouched).
+- [x] Showcase site copy sync for trunk `33bc7ba`: gate counts updated to `picked=664
+      executed=664 passed=664 failed=0`; `bandage → no findings in 175 files · 1.8%
+      duplicated, 54 suppressed`; `bandage complexity → no findings in 175 files · 8
+      suppressed`. cjxl option records updated for the remaining options implemented in
+      `1d8c092` (`--ec_resampling`, `--upsampling_mode`, `--keep_invisible`,
+      `--alpha_distance`, `--modular_predictor`, `--modular_colorspace`,
+      `--modular_group_size`, `--modular_nb_prev_channels`,
+      `--modular_palette_colors`, `--iterations`, `--responsive`, `--output_mode`,
+      `--streaming_input`, `--streaming_output`, `--buffering`, `--num_reps`,
+      `--frame_indexing`); `--lossless_jpeg`/reconstruction flags, `--compress_boxes`/
+      `--brotli_effort`, pre/post-compact, photon_noise/noise, dots, patches and
+      modular_lossy_palette stay documented blockers. Option totals: cjxl 37 supported / 9
+      partial / 15 ignored, djxl 24 supported / 4 partial / 0 ignored (61/13/15 overall).
+      Static copy updated with encode speed 2.28x (35 PNGs), decoder corpus -8.7% threads 1
+      / -13.5% max (bit-exact), LoopTrap cleanup and the completed idiomatic review.
+      `site/site_tests.blood` updated with the new totals, gates, copy and negative
+      `picked=661` / `1.9% duplicated, 55 suppressed` assertions. No codec or benchmark
+      changes (`site/bench.json` untouched).
 - [x] G4 partial progressive decode + G19 incremental streaming decoder API — merged at
       `544bc6f` (branch `e8a1e9f` / `sa-2-23f529d2`). `DecodeOptions.allow_partial_files:
       bool = false`; `read_frame_sections_impl(..., allow_partial)` tolerates missing TOC
@@ -588,7 +607,7 @@ than `jxl_cli`'s.
       `gaborish`, `faster_decoding`, `resampling`, `already_downsampled`, `alpha`,
       `alpha_associated` and `intensity_target`, plus progressive AC/DC and center-first group
       order (`jxl/encode/progressive.blood`). Remaining G20 surface: frame settings object,
-      upsampling mode, output streaming, debug/stats, JPEG transcode.
+      debug/stats, JPEG transcode.
 - [x] Library API parity — decoder options (downsampling, colour profile, keep
       orientation, 16-bit output, per-frame output), incremental/streaming decoder API
       (`Decoder` events `EVENT_BASIC_INFO`, `EVENT_COLOR_ENCODING`, `EVENT_PREVIEW_IMAGE`,
@@ -910,9 +929,13 @@ than `jxl_cli`'s.
       beats libjxl `cjxl -d 0` on the 35-PNG corpus (9,358,431 B vs 9,459,644 B = 0.989x) and
       on all 4 site encode samples; encode time increased to 50.59 s (24 threads) / 173.09 s
       (1 thread) for the 35 PNGs, see the Encode benchmark below.
-- [ ] Improve encode speed further: tree learning still scans whole pixel planes per frontier
-      node; parallel speedup and per-sample encode times are in the Encode benchmark.
-      (In flight in a separate workstream; not done.)
+- [x] Improve encode speed further — merged at `14fdc00` (branch commit `321ede4` / `sa-0-18fb5413`): cached context bins and candidate tokens per
+      sampled pixel during MA tree learning, derived per-pixel leaf streams once,
+      parallelized section token bands, skipped redundant full-plane scans, avoided
+      palette/RCT duplicate work, and computed forward RCT once per pixel. 35 PNGs at
+      default threads: 46,729.1 → 20,491.7 ms (2.28x), peak RSS 1382.2 → 830.2 MiB;
+      `BLOOD_THREADS=1`: 173.09 s → 39.29 s (4.41x); output byte-identical at 9,358,455 B
+      vs libjxl 9,459,644 B (0.9893x).
 - [x] Corpus benchmark mode: `./bin/bench --corpus [DIR]` (default `testdata/corpus/jxl`) times
       every `.jxl` file with the Blood decoder and prints per-file lines plus a summary
 - [x] Decode benchmark numbers recorded (see below)
@@ -985,9 +1008,12 @@ than `jxl_cli`'s.
 - [x] SIMD hot loops with `std.simd.*`: `float_to_u8`/dither, EPF (step 0/1/2), gaborish, XYB
       conversion/`linear_to_srgb`/`bt709`, upsampling, IDCT 8×8/32×32, noise synthesis, dequant,
       fixed-leaf modular decoding, blending
-- [ ] Remove `LoopTrap` bounds/overflow checks from hot loops (`blood profile` on zoltan still
-      reports 15 findings / 71 objects, e.g. LoopTrap `build_classes` 72, `compute_table` 65,
-      `epf_scalar_row` 51) (in flight in a separate workstream; not done)
+- [x] Remove `LoopTrap` bounds/overflow checks from hot loops — branch commit `321ede4`
+      (merged at `14fdc00`): static `blood profile cjxl.main --release --static --limit 1000000 --json`
+      total 1332/8670 → 1198/6700, repo code 499/4774 → 363/2801,
+      `jxl/encode/modular.blood` 93/746 → 39/197, `build_classes` 47 → 18,
+      `compute_table` 71 → 5, `epf_scalar_row` 49 → 2. The remaining top findings are IDCT
+      kernels and third-party image codecs.
 - [x] Cut allocation churn (profile now: 1.5k heap allocs, 2 buffer copies per 1 MP decode;
       was 169.4k heap allocs, 81.0k buffer copies)
 - [x] Re-run `./bin/bench` (hyperfine) and record the new numbers
@@ -1034,6 +1060,12 @@ than `jxl_cli`'s.
       branch): `blood check` ok; `blood test` `picked=638 executed=638 passed=638 failed=0`;
       `bandage` `no findings in 170 files` / `1.5% duplicated, 37 suppressed`; `bandage complexity`
       `no findings in 170 files` / `7 suppressed`; lint 0 findings.
+- [x] Modular decoder speed/RSS optimization — merged at `35bbc5d` (branch commits `db28c59`
+      and `8c0b8e5` / `sa-1-a5d3c160`): bitset MA-tree matcher, in-place RCT, row-wise
+      staging and fewer plane copies. 184-file corpus total 14,534.11 → 13,267.83 ms
+      (-8.7%) at threads 1 and 4,837.90 → 4,186.42 ms (-13.5%) at max; 4 new outputs,
+      e.g. `codec_wiki` max 115.45 → 75.14 ms and RSS 214.1 → 168.2 MiB; bit-exact on
+      188 files.
 
 ### SIMD / speed diagnosis (saved per kyza's request)
 
@@ -1228,7 +1260,8 @@ tasks); `blood test`'s 30 s default timeout per test applies, so use `target`, `
       `finish_modular_image`, `modular_to_extra_planes`)
 - [x] Every lint-flagged file reviewed and rewritten; `bandage` stays at zero findings; all tests
       stay green
-- [x] Full file-by-file idiomatic review beyond lint-flagged code: reviewed all 176 `.blood`
+- [x] Full file-by-file idiomatic review beyond lint-flagged code — merged at `33bc7ba`
+      (branch commit `1ae96e5`): 99 files, 863 insertions / 966 deletions; reviewed all 176 `.blood`
       sources (excluding `site/vendor` and `site/dist`) against the Blood style guide and
       repo conventions. Fixed 118 index-only loops → direct iteration, 385 redundant `let`
       annotations (138 `str`/119 `bool` literals, 128 direct `.len()`), all 10 `let _ = ident`
@@ -1239,8 +1272,8 @@ tasks); `blood test`'s 30 s default timeout per test applies, so use `target`, `
       131 indexed loops that genuinely need an index or a partial range were kept, and
       `.len() == 0` checks were kept because that is the repo's pervasive convention. Gates:
       `blood check` ok; `BLOOD_NO_VERDICT_CACHE=1 blood test` 664/664 passed; `bandage` and
-      `bandage complexity` no findings; `blood lint` 0 findings; 35-PNG cjxl output total
-      9,358,455 B and byte-identical to trunk
+      `bandage complexity` no findings; `blood lint` 0 findings; encoder output byte-identical
+      (35-PNG total 9,358,455 B).
 - [x] Docs updated (`README.md`, `docs/PORT_MAP.md`, this checklist) — decode/encode benchmark tables refreshed to trunk `603789b`/`2795f0d` numbers
 
 ## GitHub issues
