@@ -422,48 +422,157 @@ priv fn tiff_exif_orientation(data: [u8], base: u64, end: u64) -> u32 {
     1
 }
 
-/// Reads a JPEG's Exif Orientation (APP1 `Exif\0\0` segment, tag 0x0112) from the raw bytes.
-/// Returns 1 (Identity) when there is no valid Exif orientation. Non-Exif APP1 segments (XMP,
-/// ICC) and malformed segments are skipped; the first valid 1..8 orientation wins.
+/// Metadata carried by JPEG marker segments: Exif (APP1 `Exif\0\0`), XMP (APP1
+/// `http://ns.adobe.com/xap/1.0/\0`), multi-chunk ICC (APP2 `ICC_PROFILE\0`) and the
+/// Exif Orientation tag (1..8, 1 when absent).
+priv struct JpegMetadata {
+    pub exif: Vec<u8> = Vec.new(),
+    pub xmp: Vec<u8> = Vec.new(),
+    pub icc: Vec<u8> = Vec.new(),
+    pub orientation: u32 = 1,
+}
+
+/// One APP2 `ICC_PROFILE\0` chunk, kept until the whole chunk set is validated.
+priv struct JpegIccChunk {
+    pub seq: u32 = 0,
+    pub data: Vec<u8> = Vec.new(),
+}
+
+/// True when `data[at..end]` starts with the ASCII `sig`.
 @overflow(wrap)
-pub fn jpeg_exif_orientation(data: [u8]) -> u32 {
-    if data.len() < 4 || data[0] != 0xff || data[1] != 0xd8 { return 1 }
+priv fn sig_at(data: [u8], at: u64, end: u64, sig: str) -> bool {
+    if at + sig.len() > end { return false }
+    for i in 0..sig.len() {
+        if data[at + i] != sig.byte(i) { return false }
+    }
+    true
+}
+
+/// Scans JPEG marker segments before and after SOS, skipping entropy-coded scan data, and
+/// collects the first Exif payload (after `Exif\0\0`), the first XMP payload (after
+/// `http://ns.adobe.com/xap/1.0/\0`), the first valid 1..8 Exif orientation and the ICC
+/// profile assembled from the APP2 `ICC_PROFILE\0` chunk set. A malformed or incomplete ICC
+/// chunk set is ignored (the image still decodes), matching libjxl `ReadICCProfile`.
+@overflow(wrap)
+priv fn jpeg_scan_metadata(data: [u8]) -> JpegMetadata {
+    let meta: JpegMetadata = JpegMetadata {}
+    if data.len() < 4 || data[0] != 0xff || data[1] != 0xd8 { return meta }
+    let icc_chunks: Vec<JpegIccChunk> = Vec.new()
+    let icc_count: u32 = 0
+    let icc_valid: bool = true
+    let in_scan = false
     let pos: u64 = 2
     while pos + 1 < data.len() {
-        if data[pos] != 0xff { return 1 }
+        if data[pos] != 0xff {
+            if in_scan {
+                pos += 1
+                continue
+            }
+            break
+        }
+        // Fill bytes: any number of 0xFF before the marker byte.
+        while pos + 1 < data.len() && data[pos + 1] == 0xff { pos += 1 }
+        if pos + 1 >= data.len() { break }
         let marker: u8 = data[pos + 1]
         pos += 2
-        if marker == 0xff {
-            // Fill byte before a marker: step back one byte and re-read the marker.
-            pos -= 1
-            continue
+        if marker == 0x00 {
+            // Byte-stuffed 0xFF inside entropy-coded data.
+            if in_scan { continue }
+            break
         }
-        if marker == 0xd8 || marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) { continue }
-        if marker == 0xd9 || marker == 0xda { return 1 }
-        if pos + 2 > data.len() { return 1 }
+        if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) { continue }
+        if marker == 0xd8 { continue }
+        if marker == 0xd9 { break }
+        if pos + 2 > data.len() { break }
         let seg_len: u64 = data[pos].to_u64() * 256 + data[pos + 1].to_u64()
-        if seg_len < 2 { return 1 }
+        if seg_len < 2 { break }
         let payload: u64 = pos + 2
         let seg_end: u64 = pos + seg_len
-        if seg_end > data.len() { return 1 }
-        if marker == 0xe1 && seg_end - payload >= 6
-            && data[payload] == 'E' && data[payload + 1] == 'x'
-            && data[payload + 2] == 'i' && data[payload + 3] == 'f'
-            && data[payload + 4] == 0 && data[payload + 5] == 0 {
-            let orientation: u32 = tiff_exif_orientation(data, payload + 6, seg_end)
-            if orientation >= 2 && orientation <= 8 { return orientation }
+        if seg_end > data.len() { break }
+        if marker == 0xda {
+            in_scan = true
+            pos = seg_end
+            continue
+        }
+        if marker == 0xe1 {
+            if payload + 6 <= seg_end && sig_at(data, payload, seg_end, "Exif")
+                && data[payload + 4] == 0 && data[payload + 5] == 0 {
+                let orientation: u32 = tiff_exif_orientation(data, payload + 6, seg_end)
+                if meta.orientation == 1 && orientation >= 2 && orientation <= 8 {
+                    meta.orientation = orientation
+                }
+                if meta.exif.len() == 0 && seg_end > payload + 6 {
+                    for i in (payload + 6)..seg_end { meta.exif.push(data[i]) }
+                }
+            } else if payload + 29 <= seg_end
+                && sig_at(data, payload, seg_end, "http://ns.adobe.com/xap/1.0/")
+                && data[payload + 28] == 0 {
+                if meta.xmp.len() == 0 && seg_end > payload + 29 {
+                    for i in (payload + 29)..seg_end { meta.xmp.push(data[i]) }
+                }
+            }
+        } else if marker == 0xe2 && seg_end - payload >= 14
+            && sig_at(data, payload, seg_end, "ICC_PROFILE") && data[payload + 11] == 0 {
+            let seq: u32 = data[payload + 12].to_u32()
+            let count: u32 = data[payload + 13].to_u32()
+            let chunk_len: u64 = seg_end - (payload + 14)
+            if seq == 0 || seq > count || chunk_len == 0 {
+                icc_valid = false
+            } else if icc_count == 0 {
+                icc_count = count
+            } else if count != icc_count {
+                icc_valid = false
+            }
+            if icc_valid {
+                let duplicate = false
+                for chunk in icc_chunks {
+                    if chunk.seq == seq { duplicate = true }
+                }
+                if duplicate {
+                    icc_valid = false
+                } else {
+                    let chunk_data: Vec<u8> = Vec.with_capacity(chunk_len)
+                    for i in (payload + 14)..seg_end { chunk_data.push(data[i]) }
+                    icc_chunks.push(JpegIccChunk { seq, data: chunk_data })
+                }
+            }
         }
         pos = seg_end
     }
-    1
+    if icc_valid && icc_chunks.len() > 0 && icc_chunks.len().to_u32() == icc_count {
+        for seq in 1..(icc_count + 1) {
+            for chunk in icc_chunks {
+                if chunk.seq == seq {
+                    meta.icc.push_bytes(chunk.data.view_of())
+                }
+            }
+        }
+    }
+    meta
+}
+
+/// Reads a JPEG's Exif Orientation (APP1 `Exif\0\0` segment, tag 0x0112) from the raw bytes.
+/// Returns 1 (Identity) when there is no valid Exif orientation. Non-Exif APP1 segments (XMP,
+/// ICC) and malformed segments are skipped; the first valid 1..8 orientation wins.
+pub fn jpeg_exif_orientation(data: [u8]) -> u32 {
+    jpeg_scan_metadata(data).orientation
 }
 
 /// Reads a JPEG image (pixel decode through Blood `pkg/image`; lossless JPEG transcode is not
-/// implemented). Grayscale JPEGs stay grayscale. Exif orientation is read from the raw APP1
-/// bytes because `pkg/image` returns pixels only; the pixels themselves stay as stored.
+/// implemented). Grayscale JPEGs stay grayscale. Exif, XMP and ICC metadata are read from the
+/// raw marker segments because `pkg/image` returns pixels only; the pixels themselves stay as
+/// stored. An ICC profile sets `want_icc` so `cjxl` writes it into the JXL colour encoding.
 pub fn read_jpeg(data: [u8]) -> InputImage fails { jxl.Error } {
     let img: InputImage = read_via_image_package(data, true, true)?
+    let meta: JpegMetadata = jpeg_scan_metadata(data)
     img.orientation = jpeg_exif_orientation(data)
+    img.exif = meta.exif
+    img.xmp = meta.xmp
+    if meta.icc.len() > 0 {
+        img.icc = meta.icc
+        img.color_encoding.want_icc = true
+        img.color_from_file = true
+    }
     img
 }
 
@@ -492,28 +601,10 @@ priv fn gif_frame_delays_ms(data: [u8]) -> Vec<u32> {
                 pending = data[pos + 2].to_u32() + data[pos + 3].to_u32() * 256
                 pos += 6
             } else {
-                while pos < data.len() {
-                    let len: u8 = data[pos]
-                    pos += 1
-                    if len == 0 { break }
-                    pos += len.to_u64()
-                }
+                gif_skip_sub_blocks(data, mut pos)
             }
         } else if block == 0x2c {
-            if pos + 9 > data.len() { break }
-            let img_packed: u8 = data[pos + 8]
-            pos += 9
-            if img_packed & 0x80 != 0 {
-                pos += 3 * (1u64 << ((img_packed & 7).to_u64() + 1))
-            }
-            if pos >= data.len() { break }
-            pos += 1 // LZW minimum code size
-            while pos < data.len() {
-                let len: u8 = data[pos]
-                pos += 1
-                if len == 0 { break }
-                pos += len.to_u64()
-            }
+            if !gif_skip_image(data, mut pos) { break }
             delays.push(pending * 10)
             pending = 0
         } else {
@@ -523,12 +614,158 @@ priv fn gif_frame_delays_ms(data: [u8]) -> Vec<u32> {
     delays
 }
 
+/// Metadata carried by GIF Application Extensions: XMP (`XMP DataXMP`) and ICC
+/// (`ICCRGBG1012`).
+priv struct GifMetadata {
+    pub icc: Vec<u8> = Vec.new(),
+    pub xmp: Vec<u8> = Vec.new(),
+}
+
+/// Skips a GIF data sub-block list including its 0 terminator, advancing `pos`.
+@overflow(wrap)
+priv fn gif_skip_sub_blocks(data: [u8], mut pos: u64) {
+    while pos < data.len() {
+        let len: u8 = data[pos]
+        pos += 1
+        if len == 0 { break }
+        pos += len.to_u64()
+    }
+    if pos > data.len() { pos = data.len() }
+}
+
+/// Skips a GIF image descriptor, its optional local color table, the LZW minimum code size
+/// and the LZW data sub-blocks, advancing `pos`. Returns false when the block is truncated.
+@overflow(wrap)
+priv fn gif_skip_image(data: [u8], mut pos: u64) -> bool {
+    if pos + 9 > data.len() { return false }
+    let img_packed: u8 = data[pos + 8]
+    pos += 9
+    if img_packed & 0x80 != 0 {
+        pos += 3 * (1u64 << ((img_packed & 7).to_u64() + 1))
+    }
+    if pos >= data.len() { return false }
+    pos += 1 // LZW minimum code size
+    gif_skip_sub_blocks(data, mut pos)
+    true
+}
+
+/// Strips the Adobe XMP-in-GIF magic trailer (`0x01` followed by `0xFF` down to `0x00`,
+/// 257 bytes) ending at `nul` (the first 0x00 after the XMP data). Returns the end of the
+/// XMP payload: the start of the trailer when one is present, else `nul`.
+@overflow(wrap)
+priv fn gif_xmp_payload_end(data: [u8], start: u64, nul: u64) -> u64 {
+    if nul < start || nul - start + 1 < 257 { return nul }
+    let base: u64 = nul - 256
+    for i in 0..257u64 {
+        let expected: u8 = if i == 0 { 1u8 } else { (256 - i).to_u8() }
+        if data[base + i] != expected { return nul }
+    }
+    base
+}
+
+/// Walks the GIF block stream and extracts the first `XMP DataXMP` application extension
+/// (raw payload, magic trailer stripped) and the first `ICCRGBG1012` ICC profile (ordinary
+/// data sub-blocks).
+@overflow(wrap)
+priv fn gif_scan_metadata(data: [u8]) -> GifMetadata {
+    let meta: GifMetadata = GifMetadata {}
+    if data.len() < 13 { return meta }
+    let pos: u64 = 13
+    let packed: u8 = data[10]
+    if packed & 0x80 != 0 {
+        pos += 3 * (1u64 << ((packed & 7).to_u64() + 1))
+    }
+    let icc_taken = false
+    while pos < data.len() {
+        let block: u8 = data[pos]
+        pos += 1
+        if block == 0x3b { break }
+        if block == 0x21 {
+            if pos >= data.len() { break }
+            let label: u8 = data[pos]
+            pos += 1
+            if label == 0xf9 {
+                if pos + 6 > data.len() { break }
+                pos += 6
+            } else if label == 0xff {
+                if pos >= data.len() { break }
+                let app_size: u8 = data[pos]
+                let id_start: u64 = pos + 1
+                let id_end: u64 = id_start + app_size.to_u64()
+                if id_end > data.len() { break }
+                pos = id_end
+                if app_size == 11 && sig_at(data, id_start, id_end, "XMP DataXMP") {
+                    // The XMP packet is raw (not sub-block framed). The first 0x00 is the last
+                    // byte of the Adobe magic trailer when present, else the block terminator.
+                    let raw_start: u64 = pos
+                    let nul: u64 = raw_start
+                    while nul < data.len() && data[nul] != 0 { nul += 1 }
+                    let payload_end: u64 = if nul > raw_start {
+                        gif_xmp_payload_end(data, raw_start, nul)
+                    } else {
+                        nul
+                    }
+                    if meta.xmp.len() == 0 && payload_end > raw_start {
+                        for i in raw_start..payload_end { meta.xmp.push(data[i]) }
+                    }
+                    let after: u64 = if payload_end < nul { nul + 2 } else { nul + 1 }
+                    pos = if after > data.len() { data.len() } else { after }
+                } else if app_size == 11 && sig_at(data, id_start, id_end, "ICCRGBG1012") {
+                    if icc_taken {
+                        gif_skip_sub_blocks(data, mut pos)
+                    } else {
+                        icc_taken = true
+                        while pos < data.len() {
+                            let len: u8 = data[pos]
+                            pos += 1
+                            if len == 0 { break }
+                            if pos + len.to_u64() > data.len() { pos = data.len(); break }
+                            for i in pos..(pos + len.to_u64()) { meta.icc.push(data[i]) }
+                            pos += len.to_u64()
+                        }
+                    }
+                } else {
+                    gif_skip_sub_blocks(data, mut pos)
+                }
+            } else {
+                gif_skip_sub_blocks(data, mut pos)
+            }
+        } else if block == 0x2c {
+            if !gif_skip_image(data, mut pos) { break }
+        } else {
+            break
+        }
+    }
+    meta
+}
+
+/// Attaches GIF XMP/ICC metadata to a decoded GIF input; an ICC profile sets `want_icc`.
+priv fn gif_attach_metadata(move img: InputImage, data: [u8]) -> InputImage {
+    let meta: GifMetadata = gif_scan_metadata(data)
+    if meta.xmp.len() > 0 {
+        img.xmp = meta.xmp
+    }
+    if meta.icc.len() > 0 {
+        img.icc = meta.icc
+        img.color_encoding.want_icc = true
+        img.color_from_file = true
+    }
+    img
+}
+
 /// Reads a GIF image. Single-frame GIFs keep the first-frame path via Blood `pkg/image`;
 /// animated GIFs expose every composited RGBA canvas (disposal already applied by
 /// `image.gif_next`) as `animation_frames`, with frame 0 also in `samples`, per-frame GCE
 /// delays clamped to at least 10 ms and the NETSCAPE loop count in `animation_loops`.
-@overflow(wrap)
+/// XMP and ICC application extensions are read from the raw GIF blocks.
 pub fn read_gif(data: [u8]) -> InputImage fails { jxl.Error } {
+    let img: InputImage = read_gif_pixels(data)?
+    gif_attach_metadata(img, data)
+}
+
+/// Pixel decode half of `read_gif` (single-frame and animated paths).
+@overflow(wrap)
+priv fn read_gif_pixels(data: [u8]) -> InputImage fails { jxl.Error } {
     let caps: image.Caps = image.Caps.default()
     let probe: image.GifReader = try { image.gif_open(data, caps)? } catch {
         image.Error.Malformed => fail jxl.Error.InvalidBox,
