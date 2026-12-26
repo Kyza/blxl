@@ -22,14 +22,14 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-image compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-26, trunk `421731e`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish + VarDCT per-cluster HybridUint config selection and cluster cap + native cjxl Exif orientation + wasm RGBA VarDCT alpha + modular palette-order race, palette trust, inline helpers, streamed 8-bit decode, single-pass PNG filtering and SIMD npy bytes + jixel research + multi-frame modular animation with per-frame alpha and GIF/APNG input + 16-bit APNG animation input + modular local transforms in non-global GroupHeaders + streaming decoder output-buffer statuses + LUT-based ICC profiles and CMYK Black extra channel + Brotli metadata box compression for cjxl/jxltran + Blood scanner fixes (LICENSE, SECURITY.md, pinned GitHub Actions, no Libc bypass, process/native docs), all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
+Last measured state (2026-12-26, trunk `e1ddc9b`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish + VarDCT per-cluster HybridUint config selection and cluster cap + native cjxl Exif orientation + wasm RGBA VarDCT alpha + modular palette-order race, palette trust, inline helpers, streamed 8-bit decode, single-pass PNG filtering and SIMD npy bytes + jixel research + multi-frame modular animation with per-frame alpha and GIF/APNG input + 16-bit APNG animation input + modular local transforms in non-global GroupHeaders + streaming decoder output-buffer statuses + LUT-based ICC profiles and CMYK Black extra channel + Brotli metadata box compression for cjxl/jxltran + VarDCT AC strategy search + Blood scanner fixes (LICENSE, SECURITY.md, pinned GitHub Actions, no Libc bypass, process/native docs), all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=736 executed=736 passed=736 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 184 files` (`2.0% duplicated, 61 suppressed`); `bandage complexity` → `no findings in 184 files` (`8 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=743 executed=743 passed=743 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 185 files` (`2.0% duplicated, 60 suppressed`); `bandage complexity` → `no findings in 185 files` (`8 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - `blood test site/site_tests.blood` → `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0`
-- Current A/B backlog state: A15 (streaming decoder output-buffer statuses), A16 (modular local transforms in non-global GroupHeaders), A17 (LUT-based ICC profiles and CMYK Black extra channel) and B2 (Brotli metadata box compression for cjxl/jxltran) are done; `BLOOD_NO_VERDICT_CACHE=1 blood test` is 736/736 and `bandage` covers 184 files.
+- Current A/B backlog state: A6 (VarDCT AC strategy search), A15 (streaming decoder output-buffer statuses), A16 (modular local transforms in non-global GroupHeaders), A17 (LUT-based ICC profiles and CMYK Black extra channel) and B2 (Brotli metadata box compression for cjxl/jxltran) are done; `BLOOD_NO_VERDICT_CACHE=1 blood test` is 743/743 and `bandage` covers 185 files.
 - `jxl_wasm` cached ABI (`blxl_decode_args_cached`, `blxl_encode_args_cached`,
   `blxl_release_ticket`): a status-2 probe stores the computed result in a `std.hot` box keyed
   by op + input FNV-1a hash/length + exact args, and the matching retry copies it out once
@@ -362,7 +362,7 @@ rare.
         application extension. Not blocked by Blood. PNG and JXL passthrough already work.
       - Size/priority: **S–M**, **P2**.
 
-- [ ] **A6. VarDCT AC strategy search (DCT8 only).**
+- [x] **A6. VarDCT AC strategy search (DCT8 only).**
       - Feature: choose per-block AC strategies beyond DCT8 (16x16, 32x32, 16x8, 8x16, 32x8,
         8x32, 32x16, 16x32, 64x64/64x32/32x64/..., AFV0-3, 4x8/8x4, 4x4/2x2, identity).
       - Current behavior: every block is a DCT8 block; no strategy search and no multi-block
@@ -378,6 +378,18 @@ rare.
         `lib/jxl/enc_ac_strategy.cc` (not ported).
       - Blood: implementable in blxl.
       - Size/priority: **L**, **P1** (compression quality; not a correctness blocker).
+      - **Status: done** (commit `9830eff`, merged `e1ddc9b`): the search selects DCT8,
+        DCT16x16, DCT32x32, DCT16x8, DCT8x16, DCT32x16 and DCT16x32 per 32x32 block group;
+        DCT32x8 and DCT8x32 have full transform/quantization/tokenization support but are not
+        selected by the search (matching libjxl's merge heuristic). Effort >= 5 enables the
+        search (`vardct_effort_use_ac_strategy`, `jxl/encode/vardct.blood:288`), and
+        `VardctOptions.ac_strategy = 0` forces DCT8 (1 forces the search; -1/other follows
+        effort). Measured at `-d 1`: gb82-sc 2,146,044 → 1,985,445 B (-7.48%, 10 PNGs);
+        gb82 1,501,976 → 1,442,888 B (-3.93%, 25 PNGs, 23/25 smaller); encode 1.26x-1.45x
+        slower. Parent verification: `baby-lossless.png -d 1` = 27,736 B; our `djxl` vs
+        `/usr/sbin/djxl` max diff 1 on 11 of 995,328 samples. Tests:
+        `jxl/encode/ac_strategy_tests.blood` (5 tests) plus 2 forward-DCT tests in
+        `jxl/vardct/transforms_tests.blood`; total tests 743.
 
 - [ ] **A7. VarDCT/modular encoder compression and entropy simplifications beyond AC strategy.**
       - Current behavior: fixed 89-node DC context tree with Gradient prediction
@@ -555,18 +567,23 @@ rare.
 - [ ] **A20. Tiny encoder (`cjxl_tiny` / `jxl.encode_tiny_f32`) feature set.**
       - Current behavior: `jxl/encode/tiny.blood:11-13` `encode_tiny_f32` is a thin wrapper over
         `encode_vardct_f32(width, height, rgb, distance, VardctOptions {})`. `VardctOptions`
-        defaults `effort` to 7 (`jxl/encode/vardct.blood:79`), so chroma-from-luma
-        (`vardct_effort_use_cfl`, `effort >= 5`, line 280) and adaptive quantization
-        (`vardct_effort_use_aq`, `effort >= 7`, line 283) are ON. Remaining tiny gaps are the
-        shared VarDCT encoder limits: DCT8 only (A6), fixed 89-node DC tree / block context /
+        defaults `effort` to 7 (`jxl/encode/vardct.blood:84`), so chroma-from-luma
+        (`vardct_effort_use_cfl`, `effort >= 5`, line 281), adaptive quantization
+        (`vardct_effort_use_aq`, `effort >= 7`, line 284) and AC strategy search
+        (`vardct_effort_use_ac_strategy`, `effort >= 5`, line 288) are ON. Remaining tiny gaps
+        are the shared VarDCT encoder limits: fixed 89-node DC tree / block context /
         default coefficient order / ANS-only (A7), no alpha (the entry point takes RGB f32 only;
-        `alpha` stays empty), and single frame (A1). The `cjxl_tiny` CLI exposes only `-d DISTANCE`
-        (`site/site.js:1113`).
+        `alpha` stays empty), and single frame (no animation). The `cjxl_tiny` CLI exposes only
+        `-d DISTANCE` (`site/site.js:1113`).
       - Note: the "no adaptive quantization, no chroma-from-luma" description in the earlier phone
-        report notes is outdated; both are enabled since the effort-driven CfL/AQ commit.
+        report notes is outdated; both are enabled since the effort-driven CfL/AQ commit. AC
+        strategy search (A6, commit `9830eff`, merged `e1ddc9b`) is now included too: because
+        `encode_tiny_f32` defaults to effort 7 through the shared VarDCT encoder, it selects
+        DCT8/16x16/32x32/16x8/8x16/32x16/16x32; A20 remains open for alpha and single-frame
+        input (plus the shared A7 limits).
       - Blood: implementable in blxl.
-      - Size/priority: the remaining tiny gaps are the shared A1/A6/A7 items, **P2–P3** by
-        themselves.
+      - Size/priority: the remaining tiny gaps are the shared A7 items plus alpha and
+        single-frame input, **P2–P3** by themselves.
 
 - [ ] **A21. VarDCT (lossy) multi-frame animation.**
       - Feature: encode animated JPEG XL files with `distance > 0` / VarDCT frames (lossy animation),
