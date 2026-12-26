@@ -26,8 +26,8 @@ measured decoder corpus results.
 Last measured state (2026-12-25, trunk `33bc7ba`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review, all gates green; `site/bench.json` regenerated on trunk `6c5673d`, generated `2026-12-26T01:16:00.244182311Z`, 117,826 B):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=668 executed=668 passed=668 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 175 files` (`1.7% duplicated, 54 suppressed`); `bandage complexity` → `no findings in 175 files` (`8 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=669 executed=669 passed=669 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 175 files` (`1.9% duplicated, 58 suppressed`); `bandage complexity` → `no findings in 175 files` (`8 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - Blood toolchain: `workspace.blood` pins `toolchain: "0.0.23"`, CI (`.github/workflows/site.yml`)
   installs Blood 0.0.23, and `package.lock` pins `brotli`, `image` and `verify` at `v0.0.23`.
@@ -504,8 +504,8 @@ than `jxl_cli`'s.
       `bandage complexity ... 7 suppressed`; djxl 23/5/0, cjxl 9/6/46; hero wins corpus blxl 47
       `/ jxl_cli 137, featured blxl 4 / jxl_cli 16; size totals 14,265,007 B / 7.64x.
       That measurement is historical: the current tracked export is `site/bench.json` on trunk
-      `6c5673d`, generated `2026-12-26T01:16:00.244182311Z` (117,826 B), with 668 tests,
-      `bandage` no findings in 175 files (`1.7% duplicated, 54 suppressed`), `bandage complexity`
+      `6c5673d`, generated `2026-12-26T01:16:00.244182311Z` (117,826 B), with 669 tests,
+      `bandage` no findings in 175 files (`1.9% duplicated, 58 suppressed`), `bandage complexity`
       8 suppressed and 0 lint findings; decode winners `jxl_cli` 16 / `blxl` 4 / `djxl` 0, corpus
       winners `jxl_cli` 123 / `blxl` 58 / `djxl` 3, size totals 15,405,048 B / 8.25x.
 - [x] Showcase site copy sync for trunk `31bc1ff`: gate counts updated to `picked=657
@@ -534,8 +534,8 @@ than `jxl_cli`'s.
       · 8 suppressed`. `site/site_tests.blood` asserts the new notes, totals and rejects
       `picked=657` / `no findings in 174 files`. No codec or benchmark changes
       (`site/bench.json` untouched).
-- [x] Showcase site copy sync for trunk `33bc7ba`: gate counts updated to `picked=668
-      executed=668 passed=668 failed=0`; `bandage → no findings in 175 files · 1.7%
+- [x] Showcase site copy sync for trunk `33bc7ba`: gate counts updated to `picked=664
+      executed=664 passed=664 failed=0`; `bandage → no findings in 175 files · 1.8%
       duplicated, 54 suppressed`; `bandage complexity → no findings in 175 files · 8
       suppressed`. cjxl option records updated for the remaining options implemented in
       `1d8c092` (`--ec_resampling`, `--upsampling_mode`, `--keep_invisible`,
@@ -650,7 +650,7 @@ than `jxl_cli`'s.
       command and `Apply & Convert`; default encode command is `./cjxl photo.png photo.jxl
       -d 0`; parity FAIL shows `Report Issue on GitHub` linking to
       `https://github.com/Kyza/blxl/issues/new` with prefilled title/body. Docs:
-      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (668 total tests).
+      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (669 total tests).
 
 - [x] Blood static site generator (`site/main.blood` → `site/dist/`)
 - [x] Showcase page rebuilt as plain HTML/CSS/JS driven by vendored VanJS 1.5.2
@@ -1104,6 +1104,30 @@ than `jxl_cli`'s.
       (-8.7%) at threads 1 and 4,837.90 → 4,186.42 ms (-13.5%) at max; 4 new outputs,
       e.g. `codec_wiki` max 115.45 → 75.14 ms and RSS 214.1 → 168.2 MiB; bit-exact on
       188 files.
+- [x] Decoder speed/RSS pass 2 — merged at `e9dbf47` (branch commit `312fa70` /
+      `sa-1-bd78d31a`, `perf: stream f32 row output and trim modular decode hot paths`):
+      general row-streaming f32 decode/output (`StreamRowsInfo`, `stream_rows_info`,
+      `decode_codestream_f32_rows`, `stream_frame_planes`, `stream_interleave_rows`) so CLI
+      `.npy` writes row chunks without full interleaved materialization;
+      `release_non_output_buffers`; bitset matcher loops over real property count; WP cached
+      xsize; `hybrid_read_config_420` inline; `AnsReader.read` inlines alias decode body.
+      Verified bit-exact 188/188 files at threads 1 and max. CLI corpus threads=1 (2 reps
+      min, same-run): 16,434.5 → 15,754.1 ms (-4.14%), mean peak RSS 51.96 → 43.73 MiB
+      (-15.8%), wins vs jxl_cli 49/184 → 59/184, RSS wins 0/184 → 7/184; jxl_cli same-run
+      13,864.8 ms; in-process `bench --corpus --runs 3`: 13,262.96 → 13,008.40 ms (-1.92%);
+      progressive_5 RSS 267.0 → 142.1 MiB; bitdepth_16 RSS 104.6 → 65.1 MiB; added streaming
+      f32 rows test (+1). Blood still trails jxl_cli overall (15,754.1 vs 13,864.8 ms
+      same-run).
+- [x] Modular encoder speed/RSS pass 2 — merged at `a0a642e` (branch commit `cdbc078` /
+      `sa-0-3750d0d8`, `perf: accelerate modular encoder and cut peak memory`): weighted
+      SampleCache dedup (FNV-1a open addressing, multiplicity weights, adaptive probe
+      disable), indexed property dispatch/validated CONTEXT_BIN_TABLE, candidate token
+      stream reuse/preallocation, eager release of per-class buffers. 35-PNG encode
+      20,491.7 ms → 8.718 s ± 0.047 s default threads (5.36x vs original 46,729.1 ms), peak
+      RSS 830.2 → 563.9 MiB; `BLOOD_THREADS=1` 39,285.9 → 23.692 s; output still
+      byte-identical 9,358,455 B (35/35); 4-sample max ms flowers 199.7 → 180.82, night
+      363.2 → 169.93, codec_wiki 1601.3 → 642.90, gui 925.7 → 307.26; codec_wiki max RSS
+      707.8 → 438.70 MiB. Test added for context_bin (+1).
 
 ### SIMD / speed diagnosis (saved per kyza's request)
 
@@ -1309,7 +1333,7 @@ tasks); `blood test`'s 30 s default timeout per test applies, so use `target`, `
       No single-arm `match`, empty statement blocks or `for _ in 0..0` placeholders were found;
       131 indexed loops that genuinely need an index or a partial range were kept, and
       `.len() == 0` checks were kept because that is the repo's pervasive convention. Gates:
-      `blood check` ok; `BLOOD_NO_VERDICT_CACHE=1 blood test` 668/668 passed; `bandage` and
+      `blood check` ok; `BLOOD_NO_VERDICT_CACHE=1 blood test` 664/664 passed; `bandage` and
       `bandage complexity` no findings; `blood lint` 0 findings; encoder output byte-identical
       (35-PNG total 9,358,455 B).
 - [x] Docs updated (`README.md`, `docs/PORT_MAP.md`, this checklist) — decode/encode benchmark tables refreshed to trunk `603789b`/`2795f0d` numbers
