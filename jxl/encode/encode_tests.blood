@@ -2163,3 +2163,58 @@ test "encoded frames carry the photon noise flag and LUT" {
         let _auto_img: DecodedImageF32 = decode_codestream_f32(auto.view_of())?
     }
 }
+
+test "modular and vardct encoders write the image orientation" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let samples: Vec<u32> = vardct_smooth_srgb(16, 12, 8)
+        for o in 1..9u32 {
+            let expected: Orientation = orientation_from_u32(o)?
+            let modular: Vec<u8> = encode_modular_lossless_options(16, 12, 3, samples.view_of(), 8, EncodeOptions {
+                container: false, squeeze: false, orientation: o,
+            })?
+            let mbr: BitReader = BitReader.new(modular.view_of())
+            let mfile: FileHeader = read_file_header(mut mbr)?
+            assert mfile.image_metadata.orientation == expected
+            let mimg: DecodedImageF32 = decode_codestream_f32(modular.view_of())?
+            if expected.is_transposing() {
+                assert mimg.width == 12 && mimg.height == 16
+            } else {
+                assert mimg.width == 16 && mimg.height == 12
+            }
+            let mkept: DecodedImageF32 = decode_codestream_f32_with_options(modular.view_of(), DecodeOptions { keep_orientation: true })?
+            assert mkept.width == 16 && mkept.height == 12
+            let vd: Vec<u8> = encode_vardct_srgb(16, 12, samples.view_of(), 8, 1.0, VardctOptions {
+                effort: 7, container: false, bits_per_sample: 8, srgb: true, orientation: o,
+            })?
+            let vbr: BitReader = BitReader.new(vd.view_of())
+            let vfile: FileHeader = read_file_header(mut vbr)?
+            assert vfile.image_metadata.orientation == expected
+            let vimg: DecodedImageF32 = decode_codestream_f32(vd.view_of())?
+            if expected.is_transposing() {
+                assert vimg.width == 12 && vimg.height == 16
+            } else {
+                assert vimg.width == 16 && vimg.height == 12
+            }
+        }
+        // Orientation stays in the main frame metadata alongside tone mapping and the
+        // progressive/LF frame variants.
+        let prog_mod: Vec<u8> = encode_modular_lossless_options(16, 12, 3, samples.view_of(), 8, EncodeOptions {
+            container: false, squeeze: false, orientation: 6, progressive_ac: true, intensity_target: 200.0,
+        })?
+        let pmbr: BitReader = BitReader.new(prog_mod.view_of())
+        let pmfile: FileHeader = read_file_header(mut pmbr)?
+        assert pmfile.image_metadata.orientation is .Rotate90Cw
+        assert pmfile.image_metadata.tone_mapping.intensity_target == 200.0
+        let big: Vec<u32> = vardct_smooth_srgb(300, 260, 8)
+        let prog_vd: Vec<u8> = encode_vardct_srgb(300, 260, big.view_of(), 8, 1.0, VardctOptions {
+            effort: 7, container: false, bits_per_sample: 8, srgb: true, orientation: 8, progressive_dc: 1,
+        })?
+        let pvbr: BitReader = BitReader.new(prog_vd.view_of())
+        let pvfile: FileHeader = read_file_header(mut pvbr)?
+        assert pvfile.image_metadata.orientation is .Rotate90Ccw
+        let fhs: Vec<FrameHeader> = all_frame_headers(prog_vd.view_of())?
+        assert fhs.len() == 2 && fhs[0].frame_type is .LFFrame
+        let pvimg: DecodedImageF32 = decode_codestream_f32(prog_vd.view_of())?
+        assert pvimg.width == 260 && pvimg.height == 300
+    }
+}

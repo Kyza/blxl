@@ -31,6 +31,9 @@ pub struct InputImage {
     /// True for float PFM / float JXL input; pixel values are in `data_f32`.
     pub floating_point: bool = false,
     pub data_f32: Vec<f32> = Vec.new(),
+    /// Exif orientation (1..8) of the source pixels; 1 (Identity) for every format except
+    /// JPEG, whose APP1 Exif Orientation tag is read from the raw input bytes.
+    pub orientation: u32 = 1,
 }
 
 pub fn is_png(data: [u8]) -> bool {
@@ -371,10 +374,83 @@ priv fn read_via_image_package(data: [u8], check_gray: bool, relative_intent: bo
     InputImage { width, height, channels, samples, samples16: Vec.new(), bits: 8, color_encoding: ce }
 }
 
+/// Extracts the Exif Orientation tag (0x0112) from a TIFF blob spanning `data[base..end]`.
+/// Returns 1 (Identity) when the header is malformed or the tag is missing/not SHORT count 1.
+@overflow(wrap)
+priv fn tiff_exif_orientation(data: [u8], base: u64, end: u64) -> u32 {
+    if base + 8 > end { return 1 }
+    let big_endian: bool = if data[base] == 'M' && data[base + 1] == 'M' {
+        true
+    } else if data[base] == 'I' && data[base + 1] == 'I' {
+        false
+    } else {
+        return 1
+    }
+    if read_u16_at(data, base + 2, big_endian) != 42 { return 1 }
+    let ifd: u64 = base + read_u32_at(data, base + 4, big_endian).to_u64()
+    if ifd + 2 > end { return 1 }
+    let entries: u64 = read_u16_at(data, ifd, big_endian).to_u64()
+    let pos: u64 = ifd + 2
+    for _ in 0..entries {
+        if pos + 12 > end { return 1 }
+        let tag: u16 = read_u16_at(data, pos, big_endian)
+        if tag == 0x0112 {
+            let entry_type: u16 = read_u16_at(data, pos + 2, big_endian)
+            let count: u32 = read_u32_at(data, pos + 4, big_endian)
+            if entry_type == 3 && count == 1 {
+                let value: u32 = read_u16_at(data, pos + 8, big_endian).to_u32()
+                if value >= 1 && value <= 8 { return value }
+            }
+            return 1
+        }
+        pos += 12
+    }
+    1
+}
+
+/// Reads a JPEG's Exif Orientation (APP1 `Exif\0\0` segment, tag 0x0112) from the raw bytes.
+/// Returns 1 (Identity) when there is no valid Exif orientation. Non-Exif APP1 segments (XMP,
+/// ICC) and malformed segments are skipped; the first valid 1..8 orientation wins.
+@overflow(wrap)
+pub fn jpeg_exif_orientation(data: [u8]) -> u32 {
+    if data.len() < 4 || data[0] != 0xff || data[1] != 0xd8 { return 1 }
+    let pos: u64 = 2
+    while pos + 1 < data.len() {
+        if data[pos] != 0xff { return 1 }
+        let marker: u8 = data[pos + 1]
+        pos += 2
+        if marker == 0xff {
+            // Fill byte before a marker: step back one byte and re-read the marker.
+            pos -= 1
+            continue
+        }
+        if marker == 0xd8 || marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) { continue }
+        if marker == 0xd9 || marker == 0xda { return 1 }
+        if pos + 2 > data.len() { return 1 }
+        let seg_len: u64 = data[pos].to_u64() * 256 + data[pos + 1].to_u64()
+        if seg_len < 2 { return 1 }
+        let payload: u64 = pos + 2
+        let seg_end: u64 = pos + seg_len
+        if seg_end > data.len() { return 1 }
+        if marker == 0xe1 && seg_end - payload >= 6
+            && data[payload] == 'E' && data[payload + 1] == 'x'
+            && data[payload + 2] == 'i' && data[payload + 3] == 'f'
+            && data[payload + 4] == 0 && data[payload + 5] == 0 {
+            let orientation: u32 = tiff_exif_orientation(data, payload + 6, seg_end)
+            if orientation >= 2 && orientation <= 8 { return orientation }
+        }
+        pos = seg_end
+    }
+    1
+}
+
 /// Reads a JPEG image (pixel decode through Blood `pkg/image`; lossless JPEG transcode is not
-/// implemented). Grayscale JPEGs stay grayscale.
+/// implemented). Grayscale JPEGs stay grayscale. Exif orientation is read from the raw APP1
+/// bytes because `pkg/image` returns pixels only; the pixels themselves stay as stored.
 pub fn read_jpeg(data: [u8]) -> InputImage fails { jxl.Error } {
-    read_via_image_package(data, true, true)?
+    let img: InputImage = read_via_image_package(data, true, true)?
+    img.orientation = jpeg_exif_orientation(data)
+    img
 }
 
 /// Reads a GIF image (first frame, via Blood `pkg/image`; always RGB, alpha when transparent).

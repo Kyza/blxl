@@ -87,6 +87,65 @@ DIFF max=1.19209e-06 over=0 conformance_test_images/animation_spline_5.jxl
 `animation_spline.jxl` 0.000154), except that our `tirr_photo.jxl` output is closer to `djxl`
 than `jxl_cli`'s.
 
+## Phone-images report next moves (2026-12-26)
+
+The seven "Next moves, in order" from the private phone-images report. Status notes are as of
+2026-12-26 on this branch.
+
+- [ ] 1. JPEG lossless transcode/reconstruction (blocked on Blood `pkg/image` metadata): libjxl
+      is ~19.9x faster and 3.22x smaller on pictures/JPEG at default `-d 0`; until then compare
+      at `-j 0`.
+      - **Status: blocked.** `Blood pkg/image` does not expose JPEG coefficients or metadata
+        (Blood issue `#6064`). The decoder `djxl` can reconstruct from `jbrd` but the encoder
+        cannot produce it. Compare JPEG inputs at `-j 0` until the Blood package exposes them.
+- [ ] 2. Modular encoder hot path for screenshots (palette/MA-tree learning, repeated-colour
+      sampling) and decoder 8-bit/npy output path: lossless screenshots ~1% smaller but ~1.7x
+      slower; lossy already wins on both.
+      - **Status: not started.**
+- [ ] 3. Wasm RGBA VarDCT: split RGBA into RGB + modular alpha extra channel as native cjxl
+      does, closing the 96/822 status-3 rejections.
+      - **Status: not started.**
+- [ ] 4. Multi-frame GIF/APNG: document first-frame-only, or implement animation / consistent
+      alpha shape; 3 GIFs + 2 WebP are multi-frame; 6 WebP inputs fail in both native encoders.
+      - **Status: not started.** Current behavior is documented first-frame-only for GIF/APNG
+        (`blxl/input.blood` `read_gif`/`read_png`).
+- [x] 5. Native cjxl EXIF orientation: parse APP1 Exif orientation in `blxl/input.blood`
+      `read_jpeg` and plumb into ImageMetadata/frame orientation — blocked on Blood `pkg/image`
+      returning pixels only (issue `#6064`).
+      - **Status: done** (commit `fc8b7bf`). `blxl/input.blood` `jpeg_exif_orientation` scans
+        JPEG APP1 `Exif\0\0` segments for TIFF tag `0x0112` (1..8, default 1; II and MM byte
+        orders, multiple/non-Exif APP1 segments, malformed segments skipped) and `read_jpeg`
+        stores it on `InputImage.orientation`. `blxl/cjxl.blood` passes it to `EncodeOptions`
+        (modular) and `VardctOptions` (VarDCT), both defaulting to 1; `write_metadata_extra_fields`
+        writes `(orientation - 1)` in the 3-bit field, sets `extra_fields = 1` whenever
+        orientation != 1 or tone mapping is non-default, and writes the all-default tone mapping
+        bit when only orientation is non-default. Wasm input keeps orientation Identity.
+      - Evidence: `blxl/input_tests.blood` (all 8 values in II/MM, absent/malformed APP1 -> 1,
+        later APP1 after a malformed Exif APP1, `read_jpeg` from a synthetic JPEG),
+        `jxl/encode/encode_tests.blood` ("modular and vardct encoders write the image
+        orientation": all 8 values on both encoders, display/keep_orientation dimensions,
+        progressive AC + progressive DC LF frame cases), and `blxl/cli_tests.blood` ("cjxl_run
+        writes the Exif orientation of a JPEG input and decoders apply it": synthetic Exif JPEG
+        -> `cjxl -d 0` and `-d 1` -> header orientation + `djxl` PNG display dimensions). External
+        check on synthetic 4x2 JPEGs for orientations 1..8: our `cjxl` writes the same
+        `ImageMetadata.orientation` as `/usr/sbin/cjxl`, and our decoder, `/usr/sbin/djxl` and
+        Rust `jxl_cli` all produce pixels identical to PIL `ImageOps.exif_transpose` (browser
+        `createImageBitmap`/native JXL render applies the same orientation field).
+- [ ] 6. Parity hardening: keep cross-decoding the downloaded artifact (not only the in-process
+      wasm round trip), and consider a dimension cross-check against the original image as extra
+      hardening.
+      - **Status: partially implemented already** in `site/site.js`: the destruction checker
+        (`compareDestruction` / `compareLossyDestruction`) compares the wasm output against the
+        browser-decoded original including a shape/dimension cross-check and alpha check, and
+        `checkNativePreview` / `nativeRenderCompare` / `nativeRenderRgba` cross-decode the
+        actual encoded/decoded artifact with the browser's native JXL renderer (`NATIVE_RENDER_TOLERANCE = 8`,
+        destruction native tolerance 2). Remaining: review whether any artifact cross-decode path
+        is still in-process-only.
+- [ ] 7. Wasm threads: the single-pass cache is done; threading remains the next wasm speed
+      lever.
+      - **Status: not started; depends on wasm threads / `SharedArrayBuffer` support** in the
+        build target and browser (cross-origin isolation).
+
 ## Decoder (jxl-rs port, ISO/IEC 18181-1)
 
 ### Core codec — done
