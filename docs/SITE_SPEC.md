@@ -251,7 +251,7 @@ Page order: hero → blocked → parity → converter → results → benchmarks
 - Hero wins strip (`heroWins()` / `#hero-wins`): `Speed Wins` (`Blood 93 / Rust 91 / C++
   0`), `Memory Wins` (`Blood 48 / Rust 136 / C++ 0`), `Binary Size` (`8.48×` plus
   `{ours B} vs {ref B} = {ours_count} vs {ref_count} binaries / {jxl_cli B} Rust jxl_cli`),
-  and `Tests` (`791/791`, `all suites · 0 failed` from `VERIFIED_TEST_COUNT`). The hero runs
+  and `Tests` (`794/794`, `all suites · 0 failed` from `VERIFIED_TEST_COUNT`). The hero runs
   the Blood `hero-stats` / `hero-wins` grid; cell sizes and spacing were increased for
   legibility.
 - Build commands live in `<details class="hero-build" open>` (`Build And Run`, 6 commands,
@@ -862,7 +862,8 @@ before it resolves they show `loading benchmarks…`.
     `encoder modular + VarDCT`, `in browser codec.wasm`.
 - Closed `<details id="decoder-reference">` keeps the decoder feature grid, not-yet callout,
   blxl commands, ABI layout and the full searchable `djxl` option suite.
-- Closed `<details id="encoder-reference">` keeps the encoder facts, modular + VarDCT
+- Closed `<details id="encoder-reference">` keeps the encoder facts (including modular LZ77
+  encoding), modular + VarDCT
   callout, VarDCT-alpha caveat, commands, `jxl/encode/modular.blood` signatures and the full
   searchable `cjxl` option suite.
 ## 5. Full cjxl and djxl option suites
@@ -1480,10 +1481,12 @@ blood build site.serve -o ./bin/blxl-serve
   body fields, `encodeURIComponent` URL construction, button id/class/text, `passed`
   gating, gauge update call sites, `ui.issueUrl.val = ''` clears, and `.report-issue` CSS.
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
-  absence of the old benchmark numbers in `site.js`, current gates (`picked=791`, `no
-  findings in 191 files`, `2.2% duplicated, 66 suppressed`, `bandage complexity → no findings
-  in 191 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
-  cjxl_tiny`), negative assertions for `picked=790`, `executed=790`, `passed=790`,
+  absence of the old benchmark numbers in `site.js`, current gates (`picked=794`, `no
+  findings in 192 files`, `2.2% duplicated, 66 suppressed`, `bandage complexity → no findings
+  in 192 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
+  cjxl_tiny`), negative assertions for `picked=791`, `executed=791`, `passed=791`,
+  `no findings in 191 files`, `bandage complexity → no findings in 191 files · 8 suppressed`,
+  `const VERIFIED_TEST_COUNT = 791`, `picked=790`, `executed=790`, `passed=790`,
   `const VERIFIED_TEST_COUNT = 790`, `picked=789`, `executed=789`, `passed=789`,
   `picked=771`, `executed=771`, `passed=771`,
   `no findings in 187 files`, `2.2% duplicated, 65 suppressed`, `const VERIFIED_TEST_COUNT =
@@ -1501,7 +1504,7 @@ blood build site.serve -o ./bin/blxl-serve
   VarDCT encoder facts/callout (`modular + VarDCT`, `libjxl-tiny-derived`, native cjxl alpha
   and Gray/Gray+alpha, wasm converter writes RGBA VarDCT alpha, progressive AC/DC and
   center-first group order), the new encoder facts
-  (input formats, `ICC / Exif / XMP / JUMBF (CLI and library API)`, `-x color_space /
+  (input formats, modular LZ77 encoding, `ICC / Exif / XMP / JUMBF (CLI and library API)`, `-x color_space /
   icc_pathname / exif / xmp / jumbf / strip`, `EncodeOptions` G20 options), the new
   limitations/roadmap strings, the decoder gap list, encoder/decoder limits, the
   G18/G4/G19 feature strings (`CMS colour transforms, Rec.2408 tone mapping`, `partial
@@ -1626,11 +1629,11 @@ only local static assets are requested.
 ### Build/artifacts
 
 - A1. `blood check` → `ok: check`.
-- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=791
-  executed=791 passed=791 failed=0 skipped=0 refused=0` (includes the
+- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=794
+  executed=794 passed=794 failed=0 skipped=0 refused=0` (includes the
   site/bench tests and the merged VarDCT/parity/CMS/G18/G4/G19/G20/JPEG-output/JPEG-reconstruction tests).
-- A3. `bandage` → `no findings in 191 files` / `2.2% duplicated, 66 suppressed`;
-  `bandage complexity` → `no findings in 191 files` / `8 suppressed`;
+- A3. `bandage` → `no findings in 192 files` / `2.2% duplicated, 66 suppressed`;
+  `bandage complexity` → `no findings in 192 files` / `8 suppressed`;
   `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` →
   `ok: 0 lint findings`.
 - A4. `blood run site.main -- --codec ./bin/codec.wasm --out site/dist` creates the files
@@ -1718,8 +1721,8 @@ only local static assets are requested.
   dragenter puts `dragging` on the whole card with the accent border and dragleave removes
   it.
 - B15. Colour coding in the DOM: recorded-outcomes tokens `.tok-good` for `ok: check`,
-  `picked=791`, `executed=791`, `passed=791`, `failed=0`, `no findings in 191 files`,
-  `2.2% duplicated, 66 suppressed`, `bandage complexity → no findings in 191 files · 8
+  `picked=794`, `executed=794`, `passed=794`, `failed=0`, `no findings in 192 files`,
+  `2.2% duplicated, 66 suppressed`, `bandage complexity → no findings in 192 files · 8
   suppressed`, `ok: 0 lint findings`;
   `.tok-bad` for `conformance=fail` and `10 failed`; `.tok-warn`
   for `4 skipped`; conformance pills 10 PASS / 10 FAIL / 4 SKIP with 17 `.conf-over` and
