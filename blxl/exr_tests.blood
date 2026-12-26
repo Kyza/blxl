@@ -1,0 +1,247 @@
+namespace blxl
+
+// Unit tests for the pure-Blood OpenEXR scanline writer (`blxl/exr.blood`).
+
+priv fn test_u16(data: [u8], off: u64) -> u16 {
+    data[off].to_u16() | (data[off + 1].to_u16() << 8)
+}
+
+priv fn test_u32(data: [u8], off: u64) -> u32 {
+    data[off].to_u32()
+        | (data[off + 1].to_u32() << 8)
+        | (data[off + 2].to_u32() << 16)
+        | (data[off + 3].to_u32() << 24)
+}
+
+priv fn test_u64(data: [u8], off: u64) -> u64 {
+    test_u32(data, off).to_u64() | (test_u32(data, off + 4).to_u64() << 32)
+}
+
+priv fn find_nul(data: [u8], start: u64) -> u64 {
+    let i: u64 = start
+    while i < data.len() && data[i] != 0 { i += 1 }
+    i
+}
+
+priv fn header_end(data: [u8]) -> u64 {
+    let pos: u64 = 8
+    while pos < data.len() && data[pos] != 0 {
+        let name_end: u64 = find_nul(data, pos)
+        let type_end: u64 = find_nul(data, name_end + 1)
+        let size: u64 = test_u32(data, type_end + 1).to_u64()
+        pos = type_end + 5 + size
+    }
+    pos + 1
+}
+
+priv fn attr_value(data: [u8], name: str) -> Vec<u8> {
+    let pos: u64 = 8
+    while pos < data.len() && data[pos] != 0 {
+        let name_end: u64 = find_nul(data, pos)
+        let type_end: u64 = find_nul(data, name_end + 1)
+        let size: u64 = test_u32(data, type_end + 1).to_u64()
+        let val_start: u64 = type_end + 5
+        if std.text.from_utf8_lossy(data[pos..name_end]) == name {
+            let out: Vec<u8> = Vec.with_capacity(size)
+            out.push_bytes(data[val_start..val_start + size])
+            return out
+        }
+        pos = val_start + size
+    }
+    Vec.new()
+}
+
+priv fn header_attr_names(data: [u8]) -> str {
+    let pos: u64 = 8
+    let out = ""
+    while pos < data.len() && data[pos] != 0 {
+        let name_end: u64 = find_nul(data, pos)
+        let type_end: u64 = find_nul(data, name_end + 1)
+        let size: u64 = test_u32(data, type_end + 1).to_u64()
+        if out.len() > 0 { out.push(",") }
+        out.push(std.text.from_utf8_lossy(data[pos..name_end]))
+        pos = type_end + 5 + size
+    }
+    out
+}
+
+priv fn exr_image(width: u64, height: u64, channels: u64, move data: Vec<f32>, alpha_premultiplied: bool) -> jxl.DecodedImageF32 {
+    jxl.DecodedImageF32 {
+        width,
+        height,
+        channels,
+        num_frames: 1,
+        bit_depth: 32,
+        data,
+        icc: Vec.new(),
+        frames: Vec.new(),
+        alpha_premultiplied,
+        bytes_read: 0,
+    }
+}
+
+priv fn exr_color() -> jxl.ColorEncoding {
+    jxl.parse_color_space_description("RGB_D65_SRG_Rel_Lin") ?? jxl.ColorEncoding.default()
+}
+
+test "f32_to_f16 converts exactly like IEEE binary16 round-to-nearest-even" {
+    assert f32_to_f16(0.0f32) == 0x0000
+    assert f32_to_f16(-0.0f32) == 0x8000
+    assert f32_to_f16(1.0f32) == 0x3c00
+    assert f32_to_f16(-1.0f32) == 0xbc00
+    assert f32_to_f16(0.5f32) == 0x3800
+    assert f32_to_f16(0.25f32) == 0x3400
+    assert f32_to_f16(0.125f32) == 0x3000
+    assert f32_to_f16(0.75f32) == 0x3a00
+    assert f32_to_f16(65504.0f32) == 0x7bff
+    assert f32_to_f16(65520.0f32) == 0x7c00
+    assert f32_to_f16(-65520.0f32) == 0xfc00
+    assert f32_to_f16(std.f32.INFINITY) == 0x7c00
+    assert f32_to_f16(-std.f32.INFINITY) == 0xfc00
+    let nan: u16 = f32_to_f16(std.f32.NAN)
+    assert (nan & 0x7c00) == 0x7c00 && (nan & 0x03ff) != 0
+    // Smallest half subnormal is 2^-24; 2^-25 is a tie that rounds to even zero.
+    assert f32_to_f16(5.9604645e-8f32) == 0x0001
+    assert f32_to_f16(2.9802322e-8f32) == 0x0000
+    assert f32_to_f16(3.0e-8f32) == 0x0001
+    assert f32_to_f16(1e-45f32) == 0x0000
+    // Ties round to even.
+    assert f32_to_f16(1.00048828125f32) == 0x3c00
+    assert f32_to_f16(1.00146484375f32) == 0x3c02
+    assert f32_to_f16(-1.00048828125f32) == 0xbc00
+}
+
+test "exr_from_image writes RGB header, offset table and scanline blocks" {
+    let data: Vec<f32> = [
+        1.0, 0.5, 0.25,
+        0.0, 0.25, 1.0,
+        -1.0, 0.0, 0.5,
+        0.125, 0.75, 0.0,
+    ]
+    let img: jxl.DecodedImageF32 = exr_image(2, 2, 3, move data, false)
+    let out: Vec<u8> = exr_from_image(img, exr_color(), 255.0f32)
+    assert out.len() > 0
+    // Magic 20000630 and version 2 (version 2, flags 0), little-endian.
+    assert out[0] == 0x76 && out[1] == 0x2f && out[2] == 0x31 && out[3] == 0x01
+    assert out[4] == 2 && out[5] == 0 && out[6] == 0 && out[7] == 0
+
+    assert header_attr_names(out) == "channels,compression,dataWindow,displayWindow,lineOrder,pixelAspectRatio,screenWindowCenter,screenWindowWidth,chromaticities,whiteLuminance"
+    let chlist: Vec<u8> = attr_value(out, "channels")
+    assert chlist.len() == 3 * 18 + 1
+    assert chlist[0] == 'B' && chlist[1] == 0 && chlist[18] == 'G' && chlist[36] == 'R' && chlist[54] == 0
+    for c in 0..3 {
+        let base: u64 = c * 18
+        assert chlist[base + 1] == 0
+        assert test_u32(chlist, base + 2) == 1
+        assert chlist[base + 6] == 0 && chlist[base + 7] == 0 && chlist[base + 8] == 0 && chlist[base + 9] == 0
+        assert test_u32(chlist, base + 10) == 1
+        assert test_u32(chlist, base + 14) == 1
+    }
+
+    let compression: Vec<u8> = attr_value(out, "compression")
+    assert compression.len() == 1 && compression[0] == 0
+    let line_order: Vec<u8> = attr_value(out, "lineOrder")
+    assert line_order.len() == 1 && line_order[0] == 0
+
+    let window: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]
+    let data_window: Vec<u8> = attr_value(out, "dataWindow")
+    let display_window: Vec<u8> = attr_value(out, "displayWindow")
+    assert data_window.len() == 16 && display_window.len() == 16
+    for i in 0..16 {
+        assert data_window[i] == window[i]
+        assert display_window[i] == window[i]
+    }
+
+    let pixel_aspect: Vec<u8> = attr_value(out, "pixelAspectRatio")
+    assert pixel_aspect.len() == 4 && test_u32(pixel_aspect, 0) == std.f32.to_bits(1.0f32)
+    let sw_center: Vec<u8> = attr_value(out, "screenWindowCenter")
+    assert sw_center.len() == 8 && test_u32(sw_center, 0) == 0 && test_u32(sw_center, 4) == 0
+    let sw_width: Vec<u8> = attr_value(out, "screenWindowWidth")
+    assert sw_width.len() == 4 && test_u32(sw_width, 0) == std.f32.to_bits(1.0f32)
+
+    let chroma: Vec<u8> = attr_value(out, "chromaticities")
+    assert chroma.len() == 32
+    assert test_u32(chroma, 0) == std.f32.to_bits(0.6399987f32)
+    assert test_u32(chroma, 4) == std.f32.to_bits(0.33001015f32)
+    assert test_u32(chroma, 8) == std.f32.to_bits(0.3000038f32)
+    assert test_u32(chroma, 12) == std.f32.to_bits(0.60000336f32)
+    assert test_u32(chroma, 16) == std.f32.to_bits(0.15000205f32)
+    assert test_u32(chroma, 20) == std.f32.to_bits(0.059997204f32)
+    assert test_u32(chroma, 24) == std.f32.to_bits(0.3127f32)
+    assert test_u32(chroma, 28) == std.f32.to_bits(0.3290f32)
+
+    let white_lum: Vec<u8> = attr_value(out, "whiteLuminance")
+    assert white_lum.len() == 4 && test_u32(white_lum, 0) == std.f32.to_bits(255.0f32)
+
+    let table: u64 = header_end(out)
+    assert out[table - 1] == 0
+    let data_size: u64 = 2 * 3 * 2
+    let first_block: u64 = table + 2 * 8
+    let block_size: u64 = 8 + data_size
+    assert out.len() == first_block + 2 * block_size
+    assert test_u64(out, table) == first_block
+    assert test_u64(out, table + 8) == first_block + block_size
+
+    // Row 0: y=0, dataSize=12; B = [0.25, 1.0], G = [0.5, 0.25], R = [1.0, 0.0].
+    let b0: u64 = first_block
+    assert test_u32(out, b0) == 0 && test_u32(out, b0 + 4) == 12
+    let p0: u64 = b0 + 8
+    assert test_u16(out, p0) == 0x3400
+    assert test_u16(out, p0 + 2) == 0x3c00
+    assert test_u16(out, p0 + 4) == 0x3800
+    assert test_u16(out, p0 + 6) == 0x3400
+    assert test_u16(out, p0 + 8) == 0x3c00
+    assert test_u16(out, p0 + 10) == 0x0000
+
+    // Row 1: y=1, dataSize=12; B = [0.5, 0.0], G = [0.0, 0.75], R = [-1.0, 0.125].
+    let b1: u64 = first_block + block_size
+    assert test_u32(out, b1) == 1 && test_u32(out, b1 + 4) == 12
+    let p1: u64 = b1 + 8
+    assert test_u16(out, p1) == 0x3800
+    assert test_u16(out, p1 + 2) == 0x0000
+    assert test_u16(out, p1 + 4) == 0x0000
+    assert test_u16(out, p1 + 6) == 0x3a00
+    assert test_u16(out, p1 + 8) == 0xbc00
+    assert test_u16(out, p1 + 10) == 0x3000
+}
+
+test "exr_from_image writes RGBA and premultiplies only unassociated alpha" {
+    let data: Vec<f32> = [1.0, 0.5, 0.25, 0.5]
+    let unassociated: Vec<u8> = exr_from_image(exr_image(1, 1, 4, data.clone(), false), exr_color(), 100.0f32)
+
+    assert unassociated.len() > 0
+    let chlist: Vec<u8> = attr_value(unassociated, "channels")
+    assert chlist.len() == 4 * 18 + 1
+    assert chlist[0] == 'A' && chlist[18] == 'B' && chlist[36] == 'G' && chlist[54] == 'R' && chlist[72] == 0
+    let white_lum: Vec<u8> = attr_value(unassociated, "whiteLuminance")
+    assert test_u32(white_lum, 0) == std.f32.to_bits(100.0f32)
+    let table: u64 = header_end(unassociated)
+    let first_block: u64 = table + 8
+    assert test_u64(unassociated, table) == first_block
+    assert test_u32(unassociated, first_block) == 0
+    assert test_u32(unassociated, first_block + 4) == 8
+    let p0: u64 = first_block + 8
+    // A = 0.5, B = 0.25*0.5, G = 0.5*0.5, R = 1.0*0.5.
+    assert test_u16(unassociated, p0) == 0x3800
+    assert test_u16(unassociated, p0 + 2) == 0x3000
+    assert test_u16(unassociated, p0 + 4) == 0x3400
+    assert test_u16(unassociated, p0 + 6) == 0x3800
+
+    let associated: Vec<u8> = exr_from_image(exr_image(1, 1, 4, move data, true), exr_color(), 100.0f32)
+    let p1: u64 = first_block + 8
+    // A = 0.5, B = 0.25, G = 0.5, R = 1.0 (left as-is).
+    assert test_u16(associated, p1) == 0x3800
+    assert test_u16(associated, p1 + 2) == 0x3400
+    assert test_u16(associated, p1 + 4) == 0x3800
+    assert test_u16(associated, p1 + 6) == 0x3c00
+}
+
+test "exr_from_image rejects unsupported channel counts and empty images" {
+    assert exr_from_image(exr_image(1, 1, 1, [0.5f32], false), exr_color(), 255.0f32).len() == 0
+    assert exr_from_image(exr_image(1, 1, 2, [0.5f32, 1.0f32], false), exr_color(), 255.0f32).len() == 0
+    assert exr_from_image(exr_image(1, 1, 5, [0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32], false), exr_color(), 255.0f32).len() == 0
+    assert exr_from_image(exr_image(0, 1, 3, Vec.new(), false), exr_color(), 255.0f32).len() == 0
+    assert exr_from_image(exr_image(1, 1, 3, Vec.new(), false), exr_color(), 255.0f32).len() == 0
+    assert format_has_alpha(".exr")
+    assert !format_has_alpha(".jpg")
+}

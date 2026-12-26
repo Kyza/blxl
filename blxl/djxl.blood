@@ -588,7 +588,7 @@ pub fn output_filename(filename: str, extension: str, layer_index: u64, frame_in
 
 /// True when the output format can carry an alpha channel in the main output.
 pub fn format_has_alpha(extension: str) -> bool {
-    extension == ".png" || extension == ".apng" || extension == ".pam"
+    extension == ".png" || extension == ".apng" || extension == ".pam" || extension == ".exr"
 }
 
 /// Splits frame `f` out of a multi-frame decoded image.
@@ -964,12 +964,8 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         }
     }
 
-    let supported: bool = is_png || is_pnm || is_npy || is_exif || is_xmp || is_jumbf || is_pgx || is_jpeg
+    let supported: bool = is_png || is_pnm || is_npy || is_exif || is_xmp || is_jumbf || is_pgx || is_jpeg || is_exr
     if options.have_out && !options.disable_output && !supported {
-        if is_exr {
-            std.sys.Stdio.eprintln("can't decode to the file extension '${extension}'.")
-            return 1
-        }
         if extension.len() == 0 {
             std.sys.Stdio.eprintln("couldn't detect output format, consider using --output_format.")
         } else {
@@ -1047,10 +1043,19 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
 
     jf.exif = strip_exif_offset(jf.exif)
     jf.exif = reset_exif_orientation(jf.exif)
-    let use_output_color: bool = options.color_space.len() > 0
+    // OpenEXR output needs linear RGB; libjxl forces RGB_D65_SRG_Rel_Lin.
+    let exr_output: bool = is_exr && options.have_out && !options.disable_output
+    let color_space_desc: str = options.color_space
+    if exr_output {
+        if color_space_desc.len() > 0 && color_space_desc != "RGB_D65_SRG_Rel_Lin" {
+            std.sys.Stdio.eprintln("Warning: colorspace ignored for EXR output")
+        }
+        color_space_desc = "RGB_D65_SRG_Rel_Lin"
+    }
+    let use_output_color: bool = exr_output || color_space_desc.len() > 0
     let output_color: jxl.ColorEncoding = if use_output_color {
-        let .Some(c) = jxl.parse_color_space_description(options.color_space) else {
-            std.sys.Stdio.eprintln("Failed to parse color space ${options.color_space}.")
+        let .Some(c) = jxl.parse_color_space_description(color_space_desc) else {
+            std.sys.Stdio.eprintln("Failed to parse color space ${color_space_desc}.")
             std.sys.Stdio.eprintln("DecompressJxlToPackedPixelFile failed")
             return 1
         }
@@ -1136,7 +1141,7 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
                 [0.0, 0.0, 0.0]
             }
             if alpha_idx >= 0 {
-                let float_out: bool = extension == ".npy" || extension == ".pfm"
+                let float_out: bool = extension == ".npy" || extension == ".pfm" || extension == ".exr"
                 img = alpha_blend_image(move img, color_channels, color_channels + alpha_idx.to_u64(), background, !float_out)
                 ecs = extra_channels_without(ecs, alpha_idx.to_u64())
             }
@@ -1184,7 +1189,7 @@ pub fn djxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
                     } else {
                         -1
                     }
-                    let main_img: jxl.DecodedImageF32 = if extension == ".png" || extension == ".apng" {
+                    let main_img: jxl.DecodedImageF32 = if extension == ".png" || extension == ".apng" || extension == ".exr" {
                         select_channels(move use_img, color_channels, alpha_in_main, false)
                     } else if extension == ".pam" {
                         select_channels(move use_img, color_channels, alpha_in_main, true)
@@ -1436,6 +1441,15 @@ pub fn encode_output_ex(options: blxl_cli.DjxlOptions, img: jxl.DecodedImageF32,
     }
     if extension == ".npy" {
         return npy_bytes_f32(img.width, img.height, img.channels, img.num_frames, img.data.view_of())
+    }
+    if extension == ".exr" {
+        let color_encoding: jxl.ColorEncoding = jxl.parse_color_space_description("RGB_D65_SRG_Rel_Lin") ?? jxl.ColorEncoding.default()
+        let white_luminance: f32 = if options.display_nits > 0.0 {
+            options.display_nits.to_f32()
+        } else {
+            file_header.image_metadata.tone_mapping.intensity_target
+        }
+        return exr_from_image(img, color_encoding, white_luminance)
     }
     if extension == ".exif" {
         return jf.exif.clone()

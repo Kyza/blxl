@@ -1,0 +1,156 @@
+namespace blxl
+
+// OpenEXR scanline writer for djxl, following libjxl `lib/extras/enc/exr.cc`
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+
+/// Converts an IEEE-754 binary32 to binary16 (round to nearest even).
+pub fn f32_to_f16(x: f32) -> u16 {
+    let bits: u32 = std.f32.to_bits(x)
+    let sign: u32 = (bits >> 16) & 0x8000u32
+    let exp: u32 = (bits >> 23) & 0xffu32
+    let mant: u32 = bits & 0x7fffffu32
+    if exp == 0xffu32 {
+        // Infinities keep a zero mantissa; NaNs become a quiet NaN.
+        if mant == 0u32 { return (sign | 0x7c00u32).to_u16() }
+        return (sign | 0x7e00u32 | (mant >> 13)).to_u16()
+    }
+    let e: i32 = exp.to_i32() - 127
+    if e > 15 { return (sign | 0x7c00u32).to_u16() }
+    if e < -25 { return sign.to_u16() }
+    if e < -14 {
+        // Half subnormal: shift the implicit-bit mantissa right by 13 + shift bits.
+        let shift: u32 = (-14 - e).to_u32()
+        let m: u32 = mant | 0x800000u32
+        let rshift: u32 = 13u32 + shift
+        let shifted: u32 = m >> rshift
+        let rem: u32 = m & ((1u32 << rshift) - 1u32)
+        let halfway: u32 = 1u32 << (rshift - 1u32)
+        let round_up: bool = rem > halfway || (rem == halfway && (shifted & 1u32) == 1u32)
+        let add: u32 = if round_up { 1u32 } else { 0u32 }
+        return (sign | (shifted + add)).to_u16()
+    }
+    let h_exp: u32 = (e + 15).to_u32()
+    let h_mant: u32 = mant >> 13
+    let rem: u32 = mant & 0x1fffu32
+    let round_up: bool = rem > 0x1000u32 || (rem == 0x1000u32 && (h_mant & 1u32) == 1u32)
+    let add: u32 = if round_up { 1u32 } else { 0u32 }
+    (sign | (((h_exp << 10) | h_mant) + add)).to_u16()
+}
+
+priv fn exr_attr_header(mut out: std.bytes.Bytes, name: str, ty: str, size: u32) {
+    out.push_str(name)
+    out.push_byte(0)
+    out.push_str(ty)
+    out.push_byte(0)
+    out.push_u32_le(size)
+}
+
+/// Writes one OpenEXR scanline image with HALF channels from interleaved float32
+/// samples. Accepts 3 (RGB) or 4 (RGBA) channels; alpha is premultiplied into RGB
+/// when it is not already associated (`alpha_premultiplied` false). Returns an empty
+/// Vec for unsupported channel counts or empty images, so djxl prints `Encode failed`.
+@overflow(wrap)
+pub fn exr_from_image(img: jxl.DecodedImageF32, color_encoding: jxl.ColorEncoding, white_luminance: f32) -> Vec<u8> {
+    if img.channels != 3 && img.channels != 4 { return Vec.new() }
+    if img.width == 0 || img.height == 0 { return Vec.new() }
+    let width: u64 = img.width
+    let height: u64 = img.height
+    let channels: u64 = img.channels
+    if img.data.len() < width * height * channels { return Vec.new() }
+    let data: [f32] = img.data.view_of()
+    let premultiply: bool = channels == 4 && !img.alpha_premultiplied
+
+    let names: Vec<str> = Vec.with_capacity(channels)
+    if channels == 4 { names.push("A") }
+    names.push("B")
+    names.push("G")
+    names.push("R")
+
+    let chlist: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    for name in names {
+        chlist.push_str(name)
+        chlist.push_byte(0)
+        chlist.push_u32_le(1u32) // pixel type HALF
+        chlist.push_byte(0) // pLinear
+        chlist.push_byte(0)
+        chlist.push_byte(0)
+        chlist.push_byte(0)
+        chlist.push_u32_le(1u32) // xSampling
+        chlist.push_u32_le(1u32) // ySampling
+    }
+    chlist.push_byte(0) // end of channel list
+
+    let header: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512)
+    header.push_bytes([0x76u8, 0x2f, 0x31, 0x01]) // magic 20000630
+    header.push_u32_le(2u32) // version 2, flags 0
+    exr_attr_header(mut header, "channels", "chlist", chlist.len().to_u32())
+    header.push_bytes(chlist.view_of())
+
+    exr_attr_header(mut header, "compression", "compression", 1u32)
+    header.push_byte(0) // NO_COMPRESSION
+
+    exr_attr_header(mut header, "dataWindow", "box2i", 16u32)
+    header.push_u32_le(0u32)
+    header.push_u32_le(0u32)
+    header.push_u32_le((width - 1).to_u32())
+    header.push_u32_le((height - 1).to_u32())
+
+    exr_attr_header(mut header, "displayWindow", "box2i", 16u32)
+    header.push_u32_le(0u32)
+    header.push_u32_le(0u32)
+    header.push_u32_le((width - 1).to_u32())
+    header.push_u32_le((height - 1).to_u32())
+
+    exr_attr_header(mut header, "lineOrder", "lineOrder", 1u32)
+    header.push_byte(0) // INCREASING_Y
+
+    exr_attr_header(mut header, "pixelAspectRatio", "float", 4u32)
+    header.push_u32_le(std.f32.to_bits(1.0f32))
+
+    exr_attr_header(mut header, "screenWindowCenter", "v2f", 8u32)
+    header.push_u32_le(std.f32.to_bits(0.0f32))
+    header.push_u32_le(std.f32.to_bits(0.0f32))
+
+    exr_attr_header(mut header, "screenWindowWidth", "float", 4u32)
+    header.push_u32_le(std.f32.to_bits(1.0f32))
+
+    let pp: [(f32, f32); 3] = jxl.primaries_xy(color_encoding.primaries, color_encoding.custom_primaries)
+    let wp: (f32, f32) = jxl.white_point_xy(color_encoding.white_point, color_encoding.white)
+    let chroma: [f32; 8] = [pp[0].0, pp[0].1, pp[1].0, pp[1].1, pp[2].0, pp[2].1, wp.0, wp.1]
+    exr_attr_header(mut header, "chromaticities", "chromaticities", 32u32)
+    for v in chroma {
+        header.push_u32_le(std.f32.to_bits(v))
+    }
+
+    exr_attr_header(mut header, "whiteLuminance", "float", 4u32)
+    header.push_u32_le(std.f32.to_bits(white_luminance))
+
+    header.push_byte(0) // end of header
+
+    let header_len: u64 = header.len()
+    let data_size: u64 = width * channels * 2
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(header_len + height * (8 + 8 + data_size))
+    out.push_bytes(header.view_of())
+    let first_block: u64 = header_len + height * 8
+    for y in 0..height {
+        out.push_u64_le(first_block + y * (8 + data_size))
+    }
+    for y in 0..height {
+        out.push_u32_le(y.to_u32())
+        out.push_u32_le(data_size.to_u32())
+        for ch in 0..channels {
+            // chlist order is A,B,G,R (RGBA) or B,G,R (RGB): reverse of interleaved order.
+            let src_ch: u64 = channels - 1 - ch
+            for x in 0..width {
+                let pix: u64 = (y * width + x) * channels
+                let v: f32 = data[pix + src_ch]
+                if premultiply && src_ch < 3 {
+                    out.push_u16_le(f32_to_f16(v * data[pix + 3]))
+                } else {
+                    out.push_u16_le(f32_to_f16(v))
+                }
+            }
+        }
+    }
+    out.into_vec()
+}
