@@ -207,19 +207,16 @@ priv fn decode_modular_pixel_leaf(mut data: [i32], base: u64, x: u64, y: u64, pd
 @overflow(wrap)
 priv fn decode_modular_channel_fixed_leaf(mut buffers: [ModularChannel], bid: u64, w: u64, h: u64, has_wp: bool, predictor: Predictor, offset: i32, multiplier: u32, cluster: u64, fast420: bool, histograms: Histograms, mut reader: SymbolReader, mut br: BitReader, wp_header: WeightedHeader) -> () fails { Error } {
     if !reader.has_lz77() && predictor is .Zero {
-        match histograms.cluster_code_single(cluster) {
-            .Some(sym) => {
-                let uint: HybridUint = histograms.uint(cluster)
-                if sym < uint.split_token {
-                    let val: i32 = (offset.to_i64() + multiplier.to_i64() * unpack_signed(sym).to_i64()).to_i32()
-                    let data: [i32] = buffers[bid].data.view_of_mut()
-                    for y in 0..h {
-                        std.slice.fill(mut data[y * w..y * w + w], val)
-                    }
-                    return
+        if histograms.cluster_code_single(cluster) is .Some(sym) {
+            let uint: HybridUint = histograms.uint(cluster)
+            if sym < uint.split_token {
+                let val: i32 = (offset.to_i64() + multiplier.to_i64() * unpack_signed(sym).to_i64()).to_i32()
+                let data: [i32] = buffers[bid].data.view_of_mut()
+                for y in 0..h {
+                    std.slice.fill(mut data[y * w..y * w + w], val)
                 }
-            },
-            .None => {},
+                return
+            }
         }
     }
     let wp_state: WeightedPredictorState = WeightedPredictorState.new(wp_header, if has_wp { w } else { 0 })
@@ -325,7 +322,7 @@ pub fn decode_modular_channel(mut buffers: [ModularChannel], channel_ids: [u64],
 /// Local (per-stream) transforms are not applied yet.
 @overflow(wrap)
 pub fn decode_modular_subbitstream(mut buffers: [ModularChannel], channel_ids: [u64], stream_id: u64, header: GroupHeader, has_header: bool, global_tree: Option<Tree>, mut br: BitReader) -> () fails { Error } {
-    let is_empty: bool = true
+    let is_empty = true
     for id in channel_ids {
         if buffers[id].width != 0 && buffers[id].height != 0 { is_empty = false }
     }
@@ -385,10 +382,10 @@ pub fn decode_quant_table(index: u64, frame_header: FrameHeader, required_size_x
     let bufs: [ModularChannel] = buffers.items.slice_mut(0, 3)
     decode_modular_subbitstream(mut bufs, ids.view_of(), stream_id, hdr, false, global_tree, mut br)?
     let qtable: Vec<i32> = Vec.with_capacity(required_size_x * required_size_y * 3)
-    for c in 0..3 {
+    for buffer in buffers {
         for y in 0..required_size_y {
             for x in 0..required_size_x {
-                let entry: i32 = buffers[c].data[y * required_size_x + x]
+                let entry: i32 = buffer.data[y * required_size_x + x]
                 if entry <= 0 { fail Error.InvalidQuantEncoding }
                 qtable.push(entry)
             }

@@ -83,7 +83,7 @@ pub fn read_modular_image(mut br: BitReader, frame_header: FrameHeader, metadata
         let vs: u32 = frame_header.vshift(c).to_u32()
         let w: u64 = (fw + (1u64 << hs) - 1) >> hs
         let h: u64 = (fh + (1u64 << vs) - 1) >> vs
-        let id: u64 = buffers.len()
+        let id = buffers.len()
         buffers.push(ModularChannel.new_shifted(w, h, hs, vs, false, metadata.bit_depth.bits_per_sample))
         slots.push(ChannelSlot.new(id, w, h, hs, vs, false, metadata.bit_depth.bits_per_sample, .Some(c)))
         output_buffers[c] = id
@@ -98,7 +98,7 @@ pub fn read_modular_image(mut br: BitReader, frame_header: FrameHeader, metadata
         let ecups64: u64 = ecups.to_u64()
         let w: u64 = (suw + ecups64 - 1) / ecups64
         let h: u64 = (suh + ecups64 - 1) / ecups64
-        let id: u64 = buffers.len()
+        let id = buffers.len()
         buffers.push(ModularChannel.new_shifted(w, h, shift, shift, false, metadata.bit_depth.bits_per_sample))
         slots.push(ChannelSlot.new(id, w, h, shift, shift, false, metadata.bit_depth.bits_per_sample, .Some(3 + idx)))
         output_buffers[3 + idx] = id
@@ -127,7 +127,7 @@ pub fn read_modular_image(mut br: BitReader, frame_header: FrameHeader, metadata
 /// determines which coded channels live in section 0.
 @overflow(wrap)
 pub fn build_modular_image(mut img: ModularImage) -> () fails { Error } {
-    let n_transforms: u64 = img.header.transforms.len()
+    let n_transforms = img.header.transforms.len()
     for ti in 0..n_transforms {
         let gt: GroupTransform = img.header.transforms[ti]
         let t: Transform = gt.transform
@@ -144,8 +144,7 @@ pub fn build_modular_image(mut img: ModularImage) -> () fails { Error } {
     }
     // Section 0 holds the leading run of meta and small channels; jxl-rs uses take_while,
     // so the first large channel ends the section-0 list.
-    for i in 0..img.slots.len() {
-        let s: ChannelSlot = img.slots[i]
+    for s in img.slots {
         if s.is_meta || (s.width <= img.group_dim && s.height <= img.group_dim) {
             img.section0.push(s.buffer_id)
         } else {
@@ -174,7 +173,7 @@ priv fn apply_meta_rct(mut img: ModularImage, begin: u64, rct_type: u32) -> () f
         new_ids[2] = out2
     } else {
         for k in 0..3 {
-            let id: u64 = img.buffers.len()
+            let id = img.buffers.len()
             img.buffers.push(ModularChannel.new_shifted(s0.width, s0.height, s0.hshift, s0.vshift, s0.is_meta, s0.bit_depth))
             img.slots[begin + k].buffer_id = id
             img.slots[begin + k].output_channel_idx = .None
@@ -195,9 +194,9 @@ priv fn apply_meta_palette(mut img: ModularImage, begin: u64, num_channels: u32,
     let predictor: Predictor = predictor_from_u32(predictor_id)?
     let wp_header: WeightedHeader = img.header.wp_header
 
-    let pal_id: u64 = img.buffers.len()
+    let pal_id = img.buffers.len()
     img.buffers.push(ModularChannel.new_shifted((num_colors + num_deltas).to_u64(), nc, 0, 0, true, s0.bit_depth))
-    let inp_id: u64 = img.buffers.len()
+    let inp_id = img.buffers.len()
     img.buffers.push(ModularChannel.new_shifted(s0.width, s0.height, s0.hshift, s0.vshift, s0.is_meta, s0.bit_depth))
 
     img.steps.push(TransformStep.Palette { out, pal: pal_id, inp: inp_id, num_deltas, predictor, wp_header })
@@ -248,9 +247,9 @@ priv fn apply_meta_squeeze(mut img: ModularImage, sp: SqueezeParams) -> () fails
             let half: u64 = (h + 1) / 2
             (w, half, w, h - half)
         }
-        let avg_id: u64 = img.buffers.len()
+        let avg_id = img.buffers.len()
         img.buffers.push(ModularChannel.new_shifted(w0, h0, new_hs, new_vs, slot.is_meta, slot.bit_depth))
-        let res_id: u64 = img.buffers.len()
+        let res_id = img.buffers.len()
         img.buffers.push(ModularChannel.new_shifted(w1, h1, new_hs, new_vs, slot.is_meta, slot.bit_depth))
         if horizontal {
             img.steps.push(TransformStep.HSqueeze { out_id: slot.buffer_id, in0: avg_id, in1: res_id })
@@ -330,7 +329,7 @@ pub fn modular_section_channel_ids(img: ModularImage, section: u64, pass: u64, f
         fh.passes.downsampling_bracket(pass).1
     }
     let out: Vec<u64> = Vec.new()
-    let found_large: bool = false
+    let found_large = false
     for s in img.slots {
         if !found_large {
             if s.is_meta || (s.width <= img.group_dim && s.height <= img.group_dim) { continue }
@@ -372,8 +371,7 @@ pub fn plan_modular_group_tiles(img: ModularImage, channel_ids: Vec<u64>, group_
     let oys: Vec<u64> = Vec.new()
     let tws: Vec<u64> = Vec.new()
     let ths: Vec<u64> = Vec.new()
-    for i in 0..channel_ids.len() {
-        let bid: u64 = channel_ids[i]
+    for bid in channel_ids {
         let slot: ChannelSlot = ModularImage.slot_of_buffer(img, bid)
         let tile_w: u64 = tile_dim >> slot.hshift
         let tile_h: u64 = tile_dim >> slot.vshift
@@ -404,7 +402,7 @@ pub fn plan_modular_group_tiles(img: ModularImage, channel_ids: Vec<u64>, group_
 @overflow(wrap)
 pub fn decode_modular_group_to_staging(img: ModularImage, channel_ids: Vec<u64>, group_x: u64, group_y: u64, tile_dim: u64, stream_id: u64, global_tree: Option<Tree>, mut br: BitReader) -> ModularGroupStaging fails { Error } {
     let plan: ModularTilePlan = plan_modular_group_tiles(img, channel_ids, group_x, group_y, tile_dim)
-    let n: u64 = plan.bids.len()
+    let n = plan.bids.len()
     if n == 0 { return ModularGroupStaging { plan, tiles: Vec.new(), err: .None } }
 
     let tiles: Vec<ModularChannel> = Vec.new()
@@ -412,7 +410,7 @@ pub fn decode_modular_group_to_staging(img: ModularImage, channel_ids: Vec<u64>,
     for i in 0..n {
         let bid: u64 = plan.bids[i]
         let slot: ChannelSlot = ModularImage.slot_of_buffer(img, bid)
-        let tid: u64 = tiles.len()
+        let tid = tiles.len()
         tiles.push(ModularChannel.new_shifted(plan.tws[i], plan.ths[i], slot.hshift, slot.vshift, slot.is_meta, slot.bit_depth))
         tile_slots.push(ChannelSlot.new(tid, plan.tws[i], plan.ths[i], slot.hshift, slot.vshift, slot.is_meta, slot.bit_depth, .None))
     }

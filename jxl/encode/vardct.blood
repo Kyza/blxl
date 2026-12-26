@@ -408,7 +408,7 @@ priv fn tiny_cube_root_and_add(x: f32, add: f32) -> f32 {
         r = (4.0 / 3.0) * r - xa_3 * (r2 * r2)
     }
     let r2: f32 = r * r
-    r = r + (1.0 / 3.0) * (r - xa * (r2 * r2))
+    r += (1.0 / 3.0) * (r - xa * (r2 * r2))
     let r3: f32 = r * r
     r3 * x + add
 }
@@ -494,7 +494,7 @@ priv fn tiny_quantize_block_ac(block: [f32], c: u64, qm: [f32], quant_ac: u64, s
 priv fn tiny_quantize_roundtrip_y(block: [f32], qm: [f32], dqm: [f32], scale: f32, quant_ac: u64, xsize: u64, ysize: u64) -> (Vec<i32>, Vec<f32>) {
     let q: Vec<i32> = tiny_quantize_block_ac(block, 1, qm, quant_ac, scale, 1.0, xsize, ysize)
     let inv_qac: f32 = 1.0 / (scale * quant_ac.to_f32())
-    let size: u64 = q.len()
+    let size = q.len()
     let deq: Vec<f32> = Vec.with_capacity(size)
     for k in 0..size {
         let adj: f32 = adjust_quant_bias(q[k], TINY_QUANT_BIASES[1], TINY_QUANT_BIASES[3])
@@ -532,19 +532,15 @@ priv fn tiny_hist_distance(a: [u32], b: [u32], a_cost: f64, b_cost: f64) -> f64 
 
 @overflow(wrap)
 priv fn tiny_cluster_counts(input: Vec<Vec<u32>>, max_clusters: u64) -> (Vec<u8>, Vec<Vec<u32>>) {
-    let n: u64 = input.len()
+    let n = input.len()
     let totals: Vec<u64> = Vec.with_capacity(n)
     let costs: Vec<f64> = Vec.with_capacity(n)
-    for i in 0..n {
-        totals.push(tiny_counts_total(input[i].view_of()))
-        costs.push(entropy_cost_bits(input[i].view_of(), 0))
+    for hist in input {
+        totals.push(tiny_counts_total(hist.view_of()))
+        costs.push(entropy_cost_bits(hist.view_of(), 0))
     }
-    let symbols: Vec<u32> = Vec.with_capacity(n)
-    let dists: Vec<f64> = Vec.with_capacity(n)
-    for i in 0..n {
-        symbols.push(0xFFFF_FFFFu32)
-        dists.push(1.0e30)
-    }
+    let symbols: Vec<u32> = Vec.filled(n, 0xFFFF_FFFFu32)
+    let dists: Vec<f64> = Vec.filled(n, 1.0e30)
     let largest: u64 = 0
     for i in 0..n {
         if totals[i] == 0 {
@@ -563,7 +559,7 @@ priv fn tiny_cluster_counts(input: Vec<Vec<u32>>, max_clusters: u64) -> (Vec<u8>
         dists[largest] = 0.0
         let best: u64 = 0
         let best_d: f64 = 0.0
-        let found: bool = false
+        let found = false
         for i in 0..n {
             if dists[i] == 0.0 { continue }
             let d: f64 = tiny_hist_distance(input[i].view_of(), input[largest].view_of(), costs[i], costs[largest])
@@ -598,8 +594,8 @@ priv fn tiny_cluster_counts(input: Vec<Vec<u32>>, max_clusters: u64) -> (Vec<u8>
     for _ in 0..clusters.len() { old_new.push(0xFFFF_FFFFu32) }
     let out_clusters: Vec<Vec<u32>> = Vec.new()
     let context_map: Vec<u8> = Vec.with_capacity(n)
-    for i in 0..n {
-        let s: u64 = symbols[i].to_u64()
+    for symbol in symbols {
+        let s: u64 = symbol.to_u64()
         if s >= clusters.len() {
             context_map.push(0)
         } else if old_new[s] == 0xFFFF_FFFFu32 {
@@ -615,13 +611,13 @@ priv fn tiny_cluster_counts(input: Vec<Vec<u32>>, max_clusters: u64) -> (Vec<u8>
 
 @overflow(wrap)
 priv fn tiny_build_code(input: Vec<Vec<u32>>) -> TinyCode {
-    let n: u64 = input.len()
+    let n = input.len()
     let max_clusters: u64 = tiny_min_u64(TINY_MAX_CLUSTERS, n)
     let (context_map, clusters) = tiny_cluster_counts(input, max_clusters)
     let dists: Vec<AnsDistribution> = Vec.with_capacity(clusters.len())
     let codecs: Vec<AnsCodec> = Vec.with_capacity(clusters.len())
-    for i in 0..clusters.len() {
-        let dist: AnsDistribution = normalize_ans_frequencies(clusters[i].view_of())
+    for cluster in clusters {
+        let dist: AnsDistribution = normalize_ans_frequencies(cluster.view_of())
         dists.push(dist.clone())
         codecs.push(ans_codec(dist))
     }
@@ -639,8 +635,8 @@ priv fn tiny_write_histogram_header(mut w: BitWriter, num_contexts: u64, context
     for _ in 0..dists.len() {
         write_hybrid_uint(mut w, ANS_LOG_ALPHA_SIZE, ENC_SPLIT_EXPONENT, ENC_MSB_IN_TOKEN, ENC_LSB_IN_TOKEN)
     }
-    for i in 0..dists.len() {
-        write_ans_histogram(mut w, dists[i].clone())
+    for dist in dists {
+        write_ans_histogram(mut w, dist)
     }
 }
 
@@ -655,7 +651,7 @@ priv fn tiny_emit(mut uu: Vec<u32>, mut leaves: Vec<u32>, leaf: u64, value: u32)
 // ===== Tree =====
 
 @overflow(wrap)
-priv fn tiny_tree_leaf(channel: u64, stream: u64, num_dc_groups: u64, x: u64, y: u64, left: i32, top: i32, topleft: i32) -> u64 {
+priv fn tiny_tree_leaf(channel: u64, stream: u64, num_dc_groups: u64, y: u64, left: i32, top: i32, topleft: i32) -> u64 {
     let grad: i32 = (left.to_i64() + top.to_i64() - topleft.to_i64()).to_i32()
     let idx: u64 = 0
     while true {
@@ -682,7 +678,6 @@ priv fn tiny_tree_leaf(channel: u64, stream: u64, num_dc_groups: u64, x: u64, y:
         } else {
             idx = r.to_u64()
         }
-        let _ = x
     }
     0
 }
@@ -994,12 +989,8 @@ priv fn tiny_tokenize_channel(
     let nzero_ctx: u64 = tiny_nonzero_context(predicted, block_ctx)
     tiny_emit(mut uu, mut leaves, AC_CONTEXT_MAP[nzero_ctx].to_u64(), nzeros.to_u32())
     let xsize: u64 = if raw_strategy == 0 { 1 } else if raw_strategy == 1 { 1 } else { 2 }
-    let ysize: u64 = if raw_strategy == 0 { 1 } else if raw_strategy == 1 { 2 } else { 1 }
-    for iy in 0..ysize {
-        for ix in 0..xsize {
-            nzeros_cur[row_base + bx + ix] = nzeros.to_u8()
-            let _ = iy
-        }
+    for ix in 0..xsize {
+        nzeros_cur[row_base + bx + ix] = nzeros.to_u8()
     }
     let histo_offset: u64 = 148 + 458 * block_ctx
     let prev_init: u64 = if nzeros > size / 16 { 0 } else { 1 }
@@ -1066,8 +1057,8 @@ priv fn tiny_aq_quant_field(stripe: TinyStripe, sbw: u64, sbh: u64, base_qf: u8)
     }
     let inv_mean: f32 = 1.0 / (sum / nblocks.to_f64()).to_f32()
     let out: Vec<u8> = Vec.with_capacity(nblocks)
-    for i in 0..nblocks {
-        let raw: f32 = factors[i] * inv_mean
+    for factor in factors {
+        let raw: f32 = factor * inv_mean
         let f: f32 = if raw < 0.5 { 0.5 } else if raw > 2.0 { 2.0 } else { raw }
         let q: i64 = (base_qf.to_f32() * f).round().to_i64()
         let clamped: i64 = if q < 1 { 1 } else if q > 255 { 255 } else { q }
@@ -1131,7 +1122,7 @@ priv fn tiny_encode_ac_group(cfg: TinyConfig, rgb: [f32], gx: u64, gy: u64, spec
     let gbh: u64 = tiny_min_u64(TINY_GROUP_BLOCKS, cfg.blocks_y - gy * TINY_GROUP_BLOCKS)
     let ct_w: u64 = (gbw + 7) / 8
     let ct_h: u64 = (gbh + 7) / 8
-    let num_passes: u64 = spec.passes.len()
+    let num_passes = spec.passes.len()
     let pass_tokens: Vec<AnsTokenStream> = Vec.with_capacity(num_passes)
     for _ in 0..num_passes {
         pass_tokens.push(AnsTokenStream { uu: Vec.new(), leaves: Vec.new() })
@@ -1198,7 +1189,7 @@ priv fn tiny_encode_ac_group(cfg: TinyConfig, rgb: [f32], gx: u64, gy: u64, spec
         let ytox_tiles: Vec<i32> = cfl_pair.0
         let ytob_tiles: Vec<i32> = cfl_pair.1
         for by in 0..sbh {
-            for elem in mut nzeros_cur { elem = 0 }
+            for entry in mut nzeros_cur { entry = 0 }
             let has_top: bool = (sby0 + by) > 0
             for bx in 0..sbw {
                 let strat_byte: u8 = strat_stripe[by * sbw + bx]
@@ -1211,9 +1202,9 @@ priv fn tiny_encode_ac_group(cfg: TinyConfig, rgb: [f32], gx: u64, gy: u64, spec
                 let x_factor: f32 = ytox_tiles[tx].to_f32() * (1.0 / 84.0)
                 let b_factor: f32 = 1.0 + ytob_tiles[tx].to_f32() * (1.0 / 84.0)
                 let off: u64 = (by * sbw + bx) * 64
-                let cy: [f32] = cy_all.view_of()[off..off + 64]
-                let cx: [f32] = cx_all.view_of()[off..off + 64]
-                let cb: [f32] = cb_all.view_of()[off..off + 64]
+                let cy: [f32] = cy_all[off..off + 64]
+                let cx: [f32] = cx_all[off..off + 64]
+                let cb: [f32] = cb_all[off..off + 64]
                 // Y: DC + roundtrip quantization (the unapplied CfL uses the dequantized Y).
                 let q_dc_y: i32 = (inv_factor_y * cy[0]).round().to_i32()
                 quant_dc[1 * plane_size + blk_idx] = q_dc_y
@@ -1298,7 +1289,7 @@ priv fn tiny_emit_pixel(
     topleft: i32,
     value: i32,
 ) -> () {
-    let leaf: u64 = tiny_tree_leaf(channel, stream, num_dc_groups, x, y, left, top, topleft)
+    let leaf: u64 = tiny_tree_leaf(channel, stream, num_dc_groups, y, left, top, topleft)
     let pred: u64 = tiny_leaf_predictor(leaf)
     let guess: i32 = tiny_predict(pred, left, top, topleft)
     tiny_emit(mut uu, mut leaves, leaf, residual_u(value - guess))
@@ -1775,10 +1766,10 @@ priv fn tiny_quantize_alpha(move alpha_plane: Vec<i32>, distance: f32, bits_per_
     let raw_step: i64 = (0.25 * distance * scale).ceil().to_i64() + 1
     let step: i64 = if raw_step < 2 { 2 } else { raw_step }
     let half: i64 = step / 2
-    for elem in mut alpha_plane {
-        let v: i64 = elem.to_i64()
+    for pixel in mut alpha_plane {
+        let v: i64 = pixel.to_i64()
         let q: i64 = ((v + half) / step) * step
-        elem = if q > maxval.to_i64() { maxval.to_i32() } else if q < 0 { 0 } else { q.to_i32() }
+        pixel = if q > maxval.to_i64() { maxval.to_i32() } else if q < 0 { 0 } else { q.to_i32() }
     }
     alpha_plane
 }
@@ -2106,7 +2097,7 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
     // underflows once int(14680 / distance) reaches 0 (same clamp as cjxl_tiny).
     let dist: f32 = if !(clamped_dist <= 10000.0) { 10000.0 } else { clamped_dist }
     let spec: ProgressiveSpec = progressive_spec(options.progressive_ac, options.qprogressive_ac)
-    let num_passes: u64 = spec.passes.len()
+    let num_passes = spec.passes.len()
     let dp: TinyDistanceParams = tiny_distance_params(dist)
     let quant_field: u8 = vardct_effort_quant_field(options.effort)
     let (epf_iters, gab) = vardct_loop_filter(distance, options.effort, options.epf, options.gaborish, options.faster_decoding)
@@ -2204,9 +2195,9 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
     let alpha_groups: Vec<AnsTokenStream> = alpha_streams.2
     // Global DC (tree leaf) entropy code.
     let dc_counts: Vec<Vec<u32>> = tiny_empty_counts(TINY_NUM_DC_CONTEXTS)
-    for d in 0..num_dc_groups {
-        tiny_add_stream_counts(mut dc_counts, dc_streams[d].lf)
-        tiny_add_stream_counts(mut dc_counts, dc_streams[d].meta)
+    for dc_stream in dc_streams {
+        tiny_add_stream_counts(mut dc_counts, dc_stream.lf)
+        tiny_add_stream_counts(mut dc_counts, dc_stream.meta)
     }
     if alpha_small {
         tiny_add_stream_counts(mut dc_counts, alpha_global)
@@ -2296,9 +2287,9 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
         let w0: BitWriter = BitWriter.new()
         tiny_write_lf_global(mut w0, dp.global_scale, dp.quant_dc, dc_code, tree_code, tree_tokens, has_alpha, alpha_global, alpha_small)
         sections.push(w0.bytes())
-        for d in 0..num_dc_groups {
+        for dc_stream in dc_streams {
             let wd: BitWriter = BitWriter.new()
-            tiny_write_dc_group_into(mut wd, dc_streams[d], dc_code, !use_dc_frame)
+            tiny_write_dc_group_into(mut wd, dc_stream, dc_code, !use_dc_frame)
             sections.push(wd.bytes())
         }
         let wh: BitWriter = BitWriter.new()
@@ -2347,13 +2338,13 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
     tiny_write_frame_header(mut out_w, dp.x_qm_scale, epf_iters, gab, rs, ec_rs, ec_count, spec, use_dc_frame)
     write_toc_permutation(mut out_w, permutation.view_of())
     out_w.zero_pad_to_byte()
-    for s in 0..stream_sections.len() {
-        tiny_write_toc_entry(mut out_w, stream_sections[s].len())
+    for stream_section in stream_sections {
+        tiny_write_toc_entry(mut out_w, stream_section.len())
     }
     out_w.zero_pad_to_byte()
     let final: Vec<u8> = out_w.bytes()
-    for s in 0..stream_sections.len() {
-        for b in stream_sections[s] {
+    for stream_section in stream_sections {
+        for b in stream_section {
             final.push(b)
         }
     }

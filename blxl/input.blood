@@ -120,10 +120,10 @@ priv fn pnm_next_token(data: [u8], mut pos: u64) -> (Option<str>, u64) {
 @overflow(wrap)
 pub fn read_pnm(data: [u8]) -> InputImage fails { jxl.Error } {
     let pos: u64 = 0
-    let magic: str = match pnm_token(data, mut pos) { .Some(s) => s, .None => fail jxl.Error.InvalidSignature }
-    let ws: str = match pnm_token(data, mut pos) { .Some(s) => s, .None => fail jxl.Error.InvalidSignature }
-    let hs: str = match pnm_token(data, mut pos) { .Some(s) => s, .None => fail jxl.Error.InvalidSignature }
-    let ms: str = match pnm_token(data, mut pos) { .Some(s) => s, .None => fail jxl.Error.InvalidSignature }
+    let .Some(magic) = pnm_token(data, mut pos) else { fail jxl.Error.InvalidSignature }
+    let .Some(ws) = pnm_token(data, mut pos) else { fail jxl.Error.InvalidSignature }
+    let .Some(hs) = pnm_token(data, mut pos) else { fail jxl.Error.InvalidSignature }
+    let .Some(ms) = pnm_token(data, mut pos) else { fail jxl.Error.InvalidSignature }
     let width: u64 = std.num.parse_u64(ws) catch { _ => fail jxl.Error.InvalidSignature }
     let height: u64 = std.num.parse_u64(hs) catch { _ => fail jxl.Error.InvalidSignature }
     let maxval: u64 = std.num.parse_u64(ms) catch { _ => fail jxl.Error.InvalidSignature }
@@ -173,20 +173,20 @@ pub fn read_pam(data: [u8]) -> InputImage fails { jxl.Error } {
     let height: u64 = 0
     let depth: u64 = 3
     let maxval: u64 = 255
-    let is_gray: bool = false
-    let has_alpha: bool = false
+    let is_gray = false
+    let has_alpha = false
     let extra_ecs: u64 = 0
-    let done: bool = false
+    let done = false
     while !done {
         let (tok_opt, next) = pnm_next_token(data, mut pos)
         pos = next
-        let tok: str = match tok_opt { .Some(t) => t, .None => fail jxl.Error.InvalidSignature }
+        let .Some(tok) = tok_opt else { fail jxl.Error.InvalidSignature }
         if tok == "ENDHDR" {
             done = true
         } else if tok == "WIDTH" || tok == "HEIGHT" || tok == "DEPTH" || tok == "MAXVAL" {
             let (num_opt, next2) = pnm_next_token(data, mut pos)
             pos = next2
-            let num_str: str = match num_opt { .Some(t) => t, .None => fail jxl.Error.InvalidSignature }
+            let .Some(num_str) = num_opt else { fail jxl.Error.InvalidSignature }
             let num: u64 = std.num.parse_u64(num_str) catch { _ => fail jxl.Error.InvalidSignature }
             if tok == "WIDTH" { width = num }
             else if tok == "HEIGHT" { height = num }
@@ -195,7 +195,7 @@ pub fn read_pam(data: [u8]) -> InputImage fails { jxl.Error } {
         } else if tok == "TUPLTYPE" {
             let (tt_opt, next2) = pnm_next_token(data, mut pos)
             pos = next2
-            let tt: str = match tt_opt { .Some(t) => t, .None => fail jxl.Error.InvalidSignature }
+            let .Some(tt) = tt_opt else { fail jxl.Error.InvalidSignature }
             if tt == "RGB_ALPHA" { has_alpha = true }
             else if tt == "RGB" { }
             else if tt == "GRAYSCALE_ALPHA" { has_alpha = true; is_gray = true }
@@ -1030,10 +1030,7 @@ pub fn apply_dec_hints(move img: InputImage, hints: [ResolvedHint]) -> InputImag
     for h in hints {
         if h.key == "color_space" {
             if !out.color_from_file {
-                let parsed: jxl.ColorEncoding = match jxl.parse_color_space_description(h.value) {
-                    .Some(c) => c,
-                    .None => fail jxl.Error.InvalidColorEncoding,
-                }
+                let .Some(parsed) = jxl.parse_color_space_description(h.value) else { fail jxl.Error.InvalidColorEncoding }
                 let is_gray_input: bool = out.channels == 1 || out.channels == 2
                 let hint_gray: bool = parsed.color_space is .Gray
                 if is_gray_input != hint_gray { fail jxl.Error.InvalidColorEncoding }
@@ -1474,7 +1471,7 @@ test "read png iCCP and tEXt XMP chunks" {
     ihdr.push_byte(0)
     let xmp_text: [u8] = ['<', 'x', 'm', 'p', '/', '>']
     let text: Vec<u8> = Vec.with_capacity(20)
-    let key: str = "XML:com.adobe.xmp"
+    let key = "XML:com.adobe.xmp"
     for i in 0..key.len() { text.push(key.byte(i)) }
     text.push(0)
     text.push_bytes(xmp_text)
@@ -1562,14 +1559,14 @@ test "read png sRGB, gAMA and cHRM color chunks" {
 
     // iTXt XMP (uncompressed).
     let itxt: std.bytes.Bytes = std.bytes.Bytes.new()
-    let xmp_key: str = "XML:com.adobe.xmp"
+    let xmp_key = "XML:com.adobe.xmp"
     for i in 0..xmp_key.len() { itxt.push_byte(xmp_key.byte(i)) }
     itxt.push_byte(0)
     itxt.push_byte(0) // compression flag = 0
     itxt.push_byte(0) // compression method
     itxt.push_byte(0) // empty language tag
     itxt.push_byte(0) // empty translated keyword
-    let itxt_text: str = "<x/>"
+    let itxt_text = "<x/>"
     for i in 0..itxt_text.len() { itxt.push_byte(itxt_text.byte(i)) }
     let itxt_chunk: std.bytes.Bytes = std.bytes.Bytes.new()
     png_chunk(mut itxt_chunk, "iTXt", itxt.view_of())

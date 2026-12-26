@@ -71,7 +71,7 @@ priv fn rgb_gradient(width: u64, height: u64) -> Vec<u8> {
 priv fn index_of_bytes(hay: [u8], needle: [u8]) -> i64 {
     if needle.len() == 0 || hay.len() < needle.len() { return -1 }
     for i in 0..(hay.len() - needle.len() + 1) {
-        let ok: bool = true
+        let ok = true
         for k in 0..needle.len() {
             if hay[i + k] != needle[k] { ok = false }
         }
@@ -118,9 +118,7 @@ priv struct TestImage {
 
 /// Decodes any encoder output: single-group frames through the one-shot decoder, frames
 /// above 1024x1024 through the per-group assembler.
-priv fn decode_test_image(codestream: [u8], width: u64, height: u64) -> TestImage needs { std.tasks.Tasks } fails { Error } {
-    let _ = width
-    let _ = height
+priv fn decode_test_image(codestream: [u8]) -> TestImage needs { std.tasks.Tasks } fails { Error } {
     let img: DecodedImageF32 = decode_codestream_f32(codestream)?
     TestImage { width: img.width, height: img.height, channels: img.channels, bit_depth: img.bit_depth, data: img.data }
 }
@@ -355,7 +353,7 @@ test "encode multi-group rgb round-trips" {
     let height: u64 = 1200
     let samples: Vec<u8> = rgb_gradient(width, height)
     let encoded: Vec<u8> = encode_modular_lossless(width, height, 3, samples.view_of())?
-    let img: TestImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_test_image(encoded.view_of(), width, height)? }
+    let img: TestImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_test_image(encoded.view_of())? }
     assert img.width == width && img.height == height
     assert img.channels == 3
     assert img.bit_depth == 8
@@ -409,7 +407,7 @@ test "encode multi-group 16-bit gray round-trips" {
     let height: u64 = 1030
     let samples: Vec<u32> = pattern_samples(width, height, 1, 16, 11)
     let encoded: Vec<u8> = encode_modular_lossless_samples(width, height, 1, samples.view_of(), 16)?
-    let img: TestImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_test_image(encoded.view_of(), width, height)? }
+    let img: TestImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_test_image(encoded.view_of())? }
     assert img.width == width && img.height == height
     assert img.channels == 1
     assert img.bit_depth == 16
@@ -423,7 +421,7 @@ test "encode multi-group 16-bit rgb round-trips" {
     let height: u64 = 3
     let samples: Vec<u32> = pattern_samples(width, height, 3, 16, 13)
     let encoded: Vec<u8> = encode_modular_lossless_samples(width, height, 3, samples.view_of(), 16)?
-    let img: TestImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_test_image(encoded.view_of(), width, height)? }
+    let img: TestImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_test_image(encoded.view_of())? }
     assert img.width == width && img.height == height
     assert img.channels == 3
     assert img.bit_depth == 16
@@ -437,7 +435,7 @@ test "encode accepts sizes over 1024" {
     let height: u64 = 3
     let samples: Vec<u32> = pattern_samples(width, height, 3, 8, 5)
     let encoded: Vec<u8> = encode_modular_lossless_samples(width, height, 3, samples.view_of(), 8)?
-    let img: TestImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_test_image(encoded.view_of(), width, height)? }
+    let img: TestImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_test_image(encoded.view_of())? }
     assert img.width == width && img.height == height
     assert samples_match_data(img.data.view_of(), samples.view_of(), 8)
     }
@@ -565,7 +563,7 @@ test "encode round-trips random sizes and bit depths" {
         let seed: u32 = t.draw<u32>()
         let samples: Vec<u32> = pattern_samples(width, height, channels, bits, seed)
         let encoded: Vec<u8> = encode_modular_lossless_samples(width, height, channels, samples.view_of(), bits)?
-        let img: TestImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_test_image(encoded.view_of(), width, height)? }
+        let img: TestImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_test_image(encoded.view_of())? }
         if img.width != width || img.height != height || img.channels != channels || img.bit_depth != bits {
             return false
         }
@@ -693,7 +691,7 @@ test "encode multi-group palette round-trips" {
         }
     }
     let encoded: Vec<u8> = encode_modular_lossless(width, height, 3, samples.view_of())?
-    let img: TestImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_test_image(encoded.view_of(), width, height)? }
+    let img: TestImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_test_image(encoded.view_of())? }
     assert img.width == width && img.height == height && img.channels == 3
     let wide: Vec<u32> = Vec.with_capacity(samples.len())
     for s in samples { wide.push(s.to_u32()) }
@@ -722,7 +720,7 @@ test "encode round-trips random palette images" {
             }
         }
         let encoded: Vec<u8> = encode_modular_lossless_samples(width, height, channels, samples.view_of(), bits)?
-        let img: TestImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_test_image(encoded.view_of(), width, height)? }
+        let img: TestImage = provide { std.tasks.Tasks = std.tasks.PoolTasks } { decode_test_image(encoded.view_of())? }
         if img.width != width || img.height != height || img.channels != channels || img.bit_depth != bits {
             return false
         }
@@ -826,9 +824,9 @@ test "ans writer round-trips through the decoder" {
     let lz77: Vec<u32> = Vec.new()
     let hist: Histograms = Histograms.decode(1, mut br, false, mut lz77)?
     let reader: SymbolReader = SymbolReader.new(hist, mut br, .None, mut lz77)?
-    for i in 0..expected.len() {
+    for expected_value in expected {
         let got: u32 = reader.read_unsigned(hist, mut br, 0)?
-        assert got == expected[i]
+        assert got == expected_value
     }
     reader.check_final_state(hist, mut br)?
 }
@@ -1272,7 +1270,7 @@ test "encode writes an explicit color encoding into the image header" {
         let br: BitReader = BitReader.new(encoded.view_of())
         let fh: FileHeader = read_file_header(mut br)?
         let ce: ColorEncoding = fh.image_metadata.color_encoding
-        assert ce.want_icc == false
+        assert !ce.want_icc
         assert ce.color_space is .RGB
         assert ce.white_point is .D65
         assert ce.primaries is .P3
@@ -1815,7 +1813,7 @@ test "encoder options wire modular tuning, vardct alpha options and jxlp output"
         let jxlp: Vec<u8> = wrap_jxl_container_jxlp(base.view_of(), Vec.new(), -1, header_len)
         assert is_container(jxlp.view_of())
         let parsed: File = parse_jxl_file(jxlp.view_of())?
-        assert option_bytes_differ(parsed.codestream, base) == false
+        assert !option_bytes_differ(parsed.codestream, base)
         assert max_abs_diff(base_img, decode_codestream_f32(parsed.codestream.view_of())?) == 0.0
 
         // VarDCT alpha extra channel options.

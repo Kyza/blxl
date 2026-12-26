@@ -1228,8 +1228,19 @@ tasks); `blood test`'s 30 s default timeout per test applies, so use `target`, `
       `finish_modular_image`, `modular_to_extra_planes`)
 - [x] Every lint-flagged file reviewed and rewritten; `bandage` stays at zero findings; all tests
       stay green
-- [ ] Full file-by-file idiomatic review beyond lint-flagged code (e.g. remaining indexed loops
-      that need an index, `match` with one arm, redundant annotations) — in progress
+- [x] Full file-by-file idiomatic review beyond lint-flagged code: reviewed all 176 `.blood`
+      sources (excluding `site/vendor` and `site/dist`) against the Blood style guide and
+      repo conventions. Fixed 118 index-only loops → direct iteration, 385 redundant `let`
+      annotations (138 `str`/119 `bool` literals, 128 direct `.len()`), all 10 `let _ = ident`
+      discards and 13 unused loop bindings, 41 `.view_of()[..]` → direct indexing, 64
+      `mut x.view_of_mut()` → `mut x`, 22 `x = x op y` → `x op= y`, 42 two-arm `match` guards →
+      `??`/`let .Some(x) = … else`/`if … is .Some(x)`, and 22 `== true`/`== false` assertions.
+      No single-arm `match`, empty statement blocks or `for _ in 0..0` placeholders were found;
+      131 indexed loops that genuinely need an index or a partial range were kept, and
+      `.len() == 0` checks were kept because that is the repo's pervasive convention. Gates:
+      `blood check` ok; `BLOOD_NO_VERDICT_CACHE=1 blood test` 664/664 passed; `bandage` and
+      `bandage complexity` no findings; `blood lint` 0 findings; 35-PNG cjxl output total
+      9,358,455 B and byte-identical to trunk
 - [x] Docs updated (`README.md`, `docs/PORT_MAP.md`, this checklist) — decode/encode benchmark tables refreshed to trunk `603789b`/`2795f0d` numbers
 
 ## GitHub issues

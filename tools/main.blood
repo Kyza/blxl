@@ -130,10 +130,10 @@ priv fn read_pnm_token(data: [u8], mut pos: u64) -> Option<str> {
 
 pub fn parse_pnm(data: [u8]) -> PnmHeader fails { jxl.Error } {
     let pos: u64 = 0
-    let magic_s: str = match read_pnm_token(data, mut pos) { .Some(s) => s, .None => fail jxl.Error.InvalidSignature }
-    let width_s: str = match read_pnm_token(data, mut pos) { .Some(s) => s, .None => fail jxl.Error.InvalidSignature }
-    let height_s: str = match read_pnm_token(data, mut pos) { .Some(s) => s, .None => fail jxl.Error.InvalidSignature }
-    let maxval_s: str = match read_pnm_token(data, mut pos) { .Some(s) => s, .None => fail jxl.Error.InvalidSignature }
+    let .Some(magic_s) = read_pnm_token(data, mut pos) else { fail jxl.Error.InvalidSignature }
+    let .Some(width_s) = read_pnm_token(data, mut pos) else { fail jxl.Error.InvalidSignature }
+    let .Some(height_s) = read_pnm_token(data, mut pos) else { fail jxl.Error.InvalidSignature }
+    let .Some(maxval_s) = read_pnm_token(data, mut pos) else { fail jxl.Error.InvalidSignature }
     let magic: u8 = magic_s.byte(0)
     let width: u64 = std.num.parse_u64(width_s) catch { _ => fail jxl.Error.InvalidSignature }
     let height: u64 = std.num.parse_u64(height_s) catch { _ => fail jxl.Error.InvalidSignature }
@@ -158,16 +158,15 @@ pub fn compare_command(path: str, djxl_path: str) -> u8 needs { std.sys.Stdio, s
         return 1
     } }
 
-    let ref_path: str = "/tmp/blxl_compare_ref.ppm"
+    let ref_path = "/tmp/blxl_compare_ref.ppm"
 
     let cmd: std.sys.Command = std.sys.command(djxl_path)
     std.sys.arg(mut cmd, path)
     std.sys.arg(mut cmd, ref_path)
-    let out: std.sys.Output = try { std.sys.Process.run(cmd)? } catch { e => {
+    let _ = try { std.sys.Process.run(cmd)? } catch { e => {
         std.sys.Stdio.eprintln("djxl failed")
         return 2
     } }
-    let _ = out
 
     let ref_data: Vec<u8> = try { std.sys.Fs.read(ref_path)? } catch { e => {
         std.sys.Stdio.eprintln("error: cannot read djxl output")
@@ -305,8 +304,8 @@ pub fn corpus_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, s
         return 1
     }
     let sub: str = args[1]
-    let cache_override: str = ""
-    let suite_filter: str = ""
+    let cache_override = ""
+    let suite_filter = ""
     let i: u64 = 2
     while i < args.len() {
         if args[i] == "--cache" {
@@ -328,10 +327,7 @@ pub fn corpus_command(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, s
             return 1
         }
     }
-    let manifest: CorpusManifest = match load_corpus_manifest(CORPUS_MANIFEST) {
-        .Some(m) => m,
-        .None => return 1,
-    }
+    let .Some(manifest) = load_corpus_manifest(CORPUS_MANIFEST) else { return 1 }
     let cache: str = resolve_corpus_cache(manifest, cache_override)
     if sub == "fetch" { return corpus_fetch(manifest, cache, suite_filter) }
     if sub == "verify" { return corpus_verify(manifest, cache) }
@@ -377,8 +373,7 @@ pub fn corpus_fetch(manifest: CorpusManifest, cache: str, suite_filter: str) -> 
     let n_suites: u64 = 0
     let total_files: u64 = 0
     let total_bytes: u64 = 0
-    for i in 0..manifest.suites.len() {
-        let suite: CorpusSuite = manifest.suites[i].clone()
+    for suite in manifest.suites {
         if suite_filter.len() > 0 && suite.name != suite_filter { continue }
         let suite_dir: str = std.path.join(cache, suite.name)
         let marker: str = std.path.join(suite_dir, ".complete")
@@ -407,7 +402,7 @@ priv fn fetch_suite(suite: CorpusSuite, cache: str) -> u8 needs { std.sys.Stdio,
     let archives_dir: str = std.path.join(cache, "archives")
     let suite_dir: str = std.path.join(cache, suite.name)
     let archive_path: str = std.path.join(archives_dir, suite.archive)
-    let part_path: str = "${archive_path}.part"
+    let part_path = "${archive_path}.part"
     try { std.sys.Fs.make_dir_all(archives_dir)? } catch { std.sys.IoError { kind, path } => {
         std.sys.Stdio.eprintln("error: cannot create ${archives_dir}: ${std.sys.IoKind.message(kind)}")
         return 1
@@ -427,10 +422,7 @@ priv fn fetch_suite(suite: CorpusSuite, cache: str) -> u8 needs { std.sys.Stdio,
     curl_args.push("-o")
     curl_args.push(part_path.clone())
     curl_args.push(suite.url.clone())
-    let curl_out: std.sys.Output = match run_tool("curl", curl_args) {
-        .Some(o) => o,
-        .None => return 1,
-    }
+    let .Some(curl_out) = run_tool("curl", curl_args) else { return 1 }
     if exit_code(curl_out.status) != 0 {
         std.sys.Stdio.eprintln("error: curl failed for ${suite.url} (${curl_out.status})")
         if curl_out.stderr.len() > 0 { std.sys.Stdio.eprintln(curl_out.stderr.trim()) }
@@ -458,10 +450,7 @@ priv fn fetch_suite(suite: CorpusSuite, cache: str) -> u8 needs { std.sys.Stdio,
     tar_args.push(archive_path.clone())
     tar_args.push("-C")
     tar_args.push(cache.clone())
-    let tar_out: std.sys.Output = match run_tool("tar", tar_args) {
-        .Some(o) => o,
-        .None => return 1,
-    }
+    let .Some(tar_out) = run_tool("tar", tar_args) else { return 1 }
     if exit_code(tar_out.status) != 0 {
         std.sys.Stdio.eprintln("error: tar failed to extract ${suite.archive} (${tar_out.status})")
         if tar_out.stderr.len() > 0 { std.sys.Stdio.eprintln(tar_out.stderr.trim()) }
@@ -474,7 +463,7 @@ priv fn fetch_suite(suite: CorpusSuite, cache: str) -> u8 needs { std.sys.Stdio,
         return 1
     }
     let marker: str = std.path.join(suite_dir, ".complete")
-    let marker_text: str = "suite=${suite.name}\narchive=${suite.archive}\nsha256=${suite.sha256}\nextracted_bytes=${stats.bytes}\nfiles=${stats.files}\n"
+    let marker_text = "suite=${suite.name}\narchive=${suite.archive}\nsha256=${suite.sha256}\nextracted_bytes=${stats.bytes}\nfiles=${stats.files}\n"
     try { std.sys.write_text(marker, marker_text)? } catch { std.sys.IoError { kind, path } => {
         std.sys.Stdio.eprintln("error: cannot write marker ${marker}: ${std.sys.IoKind.message(kind)}")
         return 1
@@ -485,9 +474,8 @@ priv fn fetch_suite(suite: CorpusSuite, cache: str) -> u8 needs { std.sys.Stdio,
 }
 
 pub fn corpus_verify(manifest: CorpusManifest, cache: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
-    let ok: bool = true
-    for i in 0..manifest.suites.len() {
-        let suite: CorpusSuite = manifest.suites[i].clone()
+    let ok = true
+    for suite in manifest.suites {
         let suite_dir: str = std.path.join(cache, suite.name)
         let marker: str = std.path.join(suite_dir, ".complete")
         if !path_exists(marker) {
@@ -551,8 +539,7 @@ pub fn corpus_status(manifest: CorpusManifest, cache: str) -> u8 needs { std.sys
     std.sys.Stdio.eprintln("corpus: ${manifest.source} ${manifest.release}")
     std.sys.Stdio.eprintln("cache: ${cache}")
     std.sys.Stdio.eprintln("suite   fetched  files  bytes      license      path")
-    for i in 0..manifest.suites.len() {
-        let suite: CorpusSuite = manifest.suites[i].clone()
+    for suite in manifest.suites {
         let suite_dir: str = std.path.join(cache, suite.name)
         let marker: str = std.path.join(suite_dir, ".complete")
         let fetched: bool = path_exists(marker)
@@ -603,8 +590,8 @@ priv fn image_kind(suite_name: str) -> str {
 
 priv fn hex_of(bytes: [u8]) -> str {
     let out: str = std.text.with_capacity(bytes.len() * 2)
-    for i in 0..bytes.len() {
-        out.push(std.text.fmt_hex_u64(bytes[i].to_u64(), 2))
+    for byte in bytes {
+        out.push(std.text.fmt_hex_u64(byte.to_u64(), 2))
     }
     out
 }

@@ -72,8 +72,8 @@ priv fn decode_channel_coeffs_ans(mut current_coeffs: [i32], permutation: [u32],
     let nz_ctx_var: u64 = histo_offset + COEFF_NUM_NONZERO_CONTEXT[shrc(nonzeros, log_num_blocks) & 63]
     let nz_left: u64 = nonzeros_in
     let state: u32 = reader.ans_reader.state
-    let cm_len: u64 = context_map.len()
-    let uc_len: u64 = uint_configs.len()
+    let cm_len = context_map.len()
+    let uc_len = uint_configs.len()
     let shift_i32: i32 = shift.to_i32()
     for k in num_blocks..num_coeffs {
         let ctx: u64 = nz_ctx_var + COEFF_FREQ_CONTEXT[(k >> log_num_blocks) & 63] + prev_var
@@ -144,7 +144,7 @@ pub fn decode_channel_coeffs(mut current_coeffs: [i32], permutation: [u32], num_
 @inline(always)
 @overflow(wrap)
 pub fn dequant_channel(scaled_dequant: f32, dequant_matrix: [f32], bias_c: f32, bias_num: f32, qblock_c: [i32], has_cfl: bool, cfl_mul: f32, block_y: [f32], mut block_c: [f32]) {
-    let n: u64 = dequant_matrix.len()
+    let n = dequant_matrix.len()
     let sdv = std.simd.f32x8.splat(scaled_dequant)
     let bcv = std.simd.f32x8.splat(bias_c)
     let lo = std.simd.i32x8.splat(-2)
@@ -289,8 +289,7 @@ pub fn dequant_and_transform_to_pixels(quant_biases: [f32; 4], x_dm_multiplier: 
     let xs: u64 = covered_blocks_x(transform_type).to_u64()
     let ys: u64 = covered_blocks_y(transform_type).to_u64()
     let order: [u64; 3] = [1, 0, 2]
-    for oi in 0..3 {
-        let c: u64 = order[oi]
+    for c in order {
         if !active[c] { continue }
         let ox: u64 = ((gx * 8) >> hshift[c].to_u32()) - ox_off[c]
         let oy: u64 = ((gy * 8) >> vshift[c].to_u32()) - oy_off[c]
@@ -319,7 +318,7 @@ pub fn dequant_and_transform_to_pixels(quant_biases: [f32; 4], x_dm_multiplier: 
             }
         }
         let tb: Vec<f32> = std.mem.replace(mut transform_buffer[c], Vec.new())
-        transform_to_pixels(transform_type, mut lf_buf.view_of_mut(), mut tb.view_of_mut())
+        transform_to_pixels(transform_type, mut lf_buf, mut tb)
         let bw: u64 = xs * 8
         let bh: u64 = ys * 8
         copy_pixels_row(mut pixels, c, tb.view_of(), bw, bh, ox, oy)
@@ -337,7 +336,7 @@ pub fn decode_vardct_group(group: u64, mut pass_bits: Vec<BitReader>, fh: FrameH
     let b_dm_multiplier: f32 = (1.0f32 / 1.25).pow(fh.b_qm_scale.to_f32() - 2.0)
 
     let block_group_rect: Rect = fh.block_group_rect(group)
-    let num_passes: u64 = pass_data.len()
+    let num_passes = pass_data.len()
     let num_histo_bits: u32 = ceil_log2_u64(num_histograms).to_u32()
 
     let pass_info: Vec<PassInfo> = Vec.with_capacity(num_passes)
@@ -419,8 +418,7 @@ pub fn decode_vardct_group(group: u64, mut pass_bits: Vec<BitReader>, fh: FrameH
             for p in 0..num_passes {
                 let context_offset: u64 = pass_info[p].histogram_index * bctx.num_ac_contexts()
                 let order_c: [u64; 3] = [1, 0, 2]
-                for oi in 0..3 {
-                    let c: u64 = order_c[oi]
+                for c in order_c {
                     if !active[c] { continue }
                     let predicted_nzeros: u64 = predict_num_nonzeros(num_nzeros[p * 3 + c], sbx[c], sby[c])
                     let block_context: u64 = bctx.block_context(quant_lf, raw_quant, shape_id, c)
@@ -433,7 +431,7 @@ pub fn decode_vardct_group(group: u64, mut pass_bits: Vec<BitReader>, fh: FrameH
                     block_nonzeros[c] += nonzeros
                     let histo_offset: u64 = bctx.zero_density_context_offset(block_context) + context_offset
                     let order_idx: u64 = shape_id * 3 + c
-                    decode_channel_coeffs(mut coeffs[c].view_of_mut(), pass_data[p].coeff_orders[order_idx].entries.view_of(), num_blocks, num_coeffs, log_num_blocks, histo_offset, pass_info[p].shift, nonzeros, mut pass_info[p].reader, pass_data[p].histograms, mut pass_bits[p])?
+                    decode_channel_coeffs(mut coeffs[c], pass_data[p].coeff_orders[order_idx].entries.view_of(), num_blocks, num_coeffs, log_num_blocks, histo_offset, pass_info[p].shift, nonzeros, mut pass_info[p].reader, pass_data[p].histograms, mut pass_bits[p])?
                 }
             }
 
@@ -524,6 +522,6 @@ pub fn decode_vardct_group_staged(group: u64, data: [u8], spans: Vec<SectionSpan
     let res: Result<(), Error> = try decode_vardct_group(group, mut pass_bits, fh, quant_params, color_correlation, bctx, hf_meta, lf_image, dequant_matrices, pass_data, num_histograms, quant_biases, mut planes, ox, oy)
     let err: Option<Error> = res.err()
     let pass_states: Vec<BitReaderState> = Vec.with_capacity(pass_bits.len())
-    for p in 0..pass_bits.len() { pass_states.push(pass_bits[p].state()) }
+    for pass_bit in pass_bits { pass_states.push(pass_bit.state()) }
     VardctGroupStaging { planes, pass_states, err, ox, oy }
 }
