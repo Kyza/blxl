@@ -1,0 +1,77 @@
+namespace jxl
+
+// Native Brotli compression shim (`jxl/native/brotli_shim.c`, links libbrotlienc).
+// `shortcut: keep this shim until Blood pkg/brotli v0.0.23 gains an encoder; tracked in
+// docs/CHECKLIST.md item B2`.
+
+// WASM builds compile the stub returning failure/0 so the cdylib needs no native library.
+shareable extern service BrotliNative {
+    fn max_compressed_size(input_size: u64) -> u64 = "blxl_brotli_max_compressed_size";
+    fn compress(data: [u8], quality: u32, oneshot: i32, mut out: [u8], @ptr mut out_len: [u64]) -> i32 = "blxl_brotli_compress";
+}
+
+/// Native Brotli encoder service.
+pub shareable service Brotli default BrotliLive {
+    fn compress(data: [u8], effort: i64, oneshot: bool) -> Option<Vec<u8>>;
+}
+
+pub layer BrotliLive: Brotli needs { BrotliNative } {
+    fn compress(data: [u8], effort: i64, oneshot: bool) -> Option<Vec<u8>> {
+        // libjxl encode.cc: `(brotli_effort >= 0 ? brotli_effort : 4)`.
+        let quality: u32 = if effort < 0 { 4u32 } else { effort.to_u32() }
+        let max_len: u64 = BrotliNative.max_compressed_size(data.len())
+        if max_len == 0 { return .None }
+        let out: Vec<u8> = Vec.filled(max_len, 0u8)
+        let out_len: Vec<u64> = Vec.with_capacity(1)
+        out_len.push(0u64)
+        let mode: i32 = if oneshot { 1i32 } else { 0i32 }
+        let ok: i32 = BrotliNative.compress(data, quality, mode, mut out, mut out_len)
+        if ok != 1 { return .None }
+        out.resize_u8(out_len[0], 0u8)
+        .Some(out)
+    }
+}
+
+/// Brotli-compresses `data` like libjxl's encoder (`BrotliCompress` in `lib/jxl/encode.cc`):
+/// quality from `effort` (negative -> 4) and the input length as size hint.
+pub fn brotli_compress(data: [u8], effort: i64) -> Option<Vec<u8>> needs { Brotli } {
+    Brotli.compress(data, effort, false)
+}
+
+/// Brotli-compresses `data` like the reference jxltran (`BrotliEncoderCompress` one-shot,
+/// called with `BROTLI_MAX_QUALITY`).
+pub fn brotli_compress_oneshot(data: [u8], quality: u32) -> Option<Vec<u8>> needs { Brotli } {
+    Brotli.compress(data, quality.to_i64(), true)
+}
+
+/// Brotli-compresses `payload` and prepends the 4-byte `inner_type`, returning the payload of
+/// a `brob` box.
+pub fn brotli_box_payload(inner_type: [u8; 4], payload: [u8], effort: i64) -> Option<Vec<u8>> needs { Brotli } {
+    let comp: Option<Vec<u8>> = brotli_compress(payload, effort)
+    if comp is .None { return .None }
+    let c: Vec<u8> = comp ?? Vec.new()
+    let out: Vec<u8> = Vec.with_capacity(4 + c.len())
+    for b in inner_type { out.push(b) }
+    out.push_bytes(c.view_of())
+    .Some(out)
+}
+
+/// 4-byte box type bytes, space-padded like `append_isobmff_box_header`.
+priv fn box_type_bytes(name: str) -> [u8; 4] {
+    let out: [u8; 4] = [32, 32, 32, 32]
+    for i in 0..4 {
+        if i < name.len() { out[i] = name.byte(i) }
+    }
+    out
+}
+
+/// Wraps metadata boxes into `brob` boxes with libjxl's encoder settings.
+pub fn brotli_wrap_metadata_boxes(boxes: Vec<MetadataBox>, effort: i64) -> Option<Vec<MetadataBox>> needs { Brotli } {
+    let out: Vec<MetadataBox> = Vec.with_capacity(boxes.len())
+    for b in boxes {
+        let payload: Option<Vec<u8>> = brotli_box_payload(box_type_bytes(b.box_type), b.data.view_of(), effort)
+        if payload is .None { return .None }
+        out.push(MetadataBox { box_type: "brob", data: payload ?? Vec.new() })
+    }
+    .Some(out)
+}

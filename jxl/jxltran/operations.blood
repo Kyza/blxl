@@ -354,6 +354,44 @@ pub fn jxt_decompress_brob_boxes(boxes: Vec<Box>) -> Option<Vec<Box>> needs { st
     .Some(out)
 }
 
+/// Compresses eligible metadata boxes into `brob` boxes (reference CompressMetadataBoxes).
+/// Empty `types` selects the default compressible types (Exif, xml , jumb). Prints the
+/// reference error message and returns None on failure.
+@overflow(wrap)
+pub fn jxt_compress_brob_boxes(boxes: Vec<Box>, types: Vec<[u8; 4]>) -> Option<Vec<Box>> needs { std.sys.Stdio, Brotli } {
+    let out: Vec<Box> = Vec.new()
+    for b in boxes {
+        if b.type_is("brob") {
+            out.push(b.clone_box())
+            continue
+        }
+        let eligible: bool = if types.len() == 0 {
+            b.type_is("Exif") || b.type_is("xml ") || b.type_is("jumb")
+        } else {
+            let found = false
+            for t in types {
+                if b.box_type == t { found = true }
+            }
+            found
+        }
+        if !eligible {
+            out.push(b.clone_box())
+            continue
+        }
+        let compressed: Option<Vec<u8>> = brotli_compress_oneshot(b.payload.view_of(), 11)
+        if compressed is .None {
+            std.sys.Stdio.eprintln("Brotli compression failed")
+            return .None
+        }
+        let c: Vec<u8> = compressed ?? Vec.new()
+        let payload: Vec<u8> = Vec.with_capacity(4 + c.len())
+        for x in b.box_type { payload.push(x) }
+        payload.push_bytes(c.view_of())
+        out.push(Box.new(box_type_from_str("brob"), payload))
+    }
+    .Some(out)
+}
+
 /// Effective metadata type of a box (`brob` unwraps its 4-byte inner type).
 pub fn jxt_effective_box_type(b: Box) -> [u8; 4] {
     if b.type_is("brob") && b.payload.len() >= 4 {

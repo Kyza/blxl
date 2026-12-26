@@ -151,7 +151,7 @@ priv fn check_cjxl_encoder_options(img: InputImage, options: blxl_cli.CjxlOption
 }
 
 @overflow(wrap)
-pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks, jxl.QuantBias } {
+pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks, jxl.QuantBias, jxl.Brotli } {
     let argv0: str = argv0_name()
     let options: blxl_cli.CjxlOptions = blxl_cli.CjxlOptions.default()
     if !parse_cjxl_args(args, mut options) {
@@ -437,13 +437,21 @@ priv fn append_jxli_box(mut out: Vec<u8>, header_len: u64) {
 /// Wraps (or keeps) the bare codestream according to container/output_mode and appends the
 /// frame index box when `--frame_indexing` starts with '1'.
 @overflow(wrap)
-priv fn finalize_cjxl_output(codestream: [u8], boxes: Vec<jxl.MetadataBox>, options: blxl_cli.CjxlOptions, use_container: bool, codestream_level: i64) -> Vec<u8> fails { jxl.Error } {
-    let want_container: bool = use_container || boxes.len() > 0 || codestream_level >= 0
+priv fn finalize_cjxl_output(codestream: [u8], boxes: Vec<jxl.MetadataBox>, options: blxl_cli.CjxlOptions, use_container: bool, codestream_level: i64) -> Vec<u8> needs { jxl.Brotli } fails { jxl.Error } {
+    // libjxl defaults --compress_boxes to -1 => enabled (`args->compress_boxes != kOff`).
+    let out_boxes: Vec<jxl.MetadataBox> = if options.compress_boxes != 0 && boxes.len() > 0 {
+        let wrapped: Option<Vec<jxl.MetadataBox>> = jxl.brotli_wrap_metadata_boxes(boxes, options.brotli_effort.to_i64())
+        if wrapped is .None { fail jxl.Error.Unsupported }
+        wrapped ?? Vec.new()
+    } else {
+        boxes
+    }
+    let want_container: bool = use_container || out_boxes.len() > 0 || codestream_level >= 0
     let header_len: u64 = jxl.codestream_header_size(codestream)?
     let out: Vec<u8> = if options.output_mode == 2 {
-        jxl.wrap_jxl_container_jxlp(codestream, boxes, codestream_level, header_len)
+        jxl.wrap_jxl_container_jxlp(codestream, out_boxes, codestream_level, header_len)
     } else if want_container {
-        jxl.wrap_jxl_container_with_boxes_and_level(codestream, boxes, codestream_level)
+        jxl.wrap_jxl_container_with_boxes_and_level(codestream, out_boxes, codestream_level)
     } else {
         let copy: Vec<u8> = Vec.with_capacity(codestream.len())
         for b in codestream { copy.push(b) }
@@ -507,7 +515,7 @@ priv fn cjxl_modular_options(options: blxl_cli.CjxlOptions, color: jxl.ColorEnco
 /// and prints the status lines. Animated inputs are always lossless; non-lossless requests
 /// fail with a clear message instead of dropping frames.
 @overflow(wrap)
-priv fn cjxl_run_animation(img: InputImage, options: blxl_cli.CjxlOptions) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+priv fn cjxl_run_animation(img: InputImage, options: blxl_cli.CjxlOptions) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, jxl.Brotli } {
     if !(options.distance == 0.0 || options.modular == 1) {
         std.sys.Stdio.eprintln("Animated input requires lossless modular encoding (-d 0 or --modular=1).")
         return 1
@@ -595,7 +603,7 @@ priv fn encode_cjxl_image(
     boxes: Vec<jxl.MetadataBox>,
     options: blxl_cli.CjxlOptions,
     use_container: bool,
-) -> Vec<u8> needs { std.tasks.Tasks } fails { jxl.Error } {
+) -> Vec<u8> needs { std.tasks.Tasks, jxl.Brotli } fails { jxl.Error } {
     let distance: f32 = options.distance.to_f32()
     let effort: u64 = options.effort
     let codestream_level: i64 = options.codestream_level
