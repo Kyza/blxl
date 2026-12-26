@@ -1,0 +1,315 @@
+namespace site.serve_impl
+
+// Static development server for the showcase site.
+//
+// `blood run site.serve [-- --root site/dist] [--port 8765]` or
+// `blood build site.serve -o ./bin/blxl-serve` then `./bin/blxl-serve`.
+// Serves files under --root on 127.0.0.1, never logs /__blxl_reload, and injects a tiny
+// hot-reload script into HTML that preserves window.scrollY across the automatic reload.
+// Request log lines go to stderr as `METHOD /path STATUS bytes`.
+
+const SERVE_DEFAULT_ROOT: str = "site/dist"
+const SERVE_DEFAULT_PORT: u16 = 8765
+const SERVE_RELOAD_PATH: str = "/__blxl_reload"
+const SERVE_RELOAD_KEY: str = "__blxl_reload_scroll"
+
+pub fn serve() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Net } {
+    let root: str = SERVE_DEFAULT_ROOT
+    let port: u16 = SERVE_DEFAULT_PORT
+    let args: Vec<str> = std.os.args()
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--root" && i + 1 < args.len() {
+            root = args[i + 1]
+            i += 2
+        } else if args[i] == "--port" && i + 1 < args.len() {
+            let parsed: Option<u16> = try {
+                let p: u64 = std.text.parse_u64(args[i + 1])?
+                if p > 65535u64 { .None } else { .Some(p.to_u16()) }
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            if parsed is .Some(value) {
+                port = value
+            } else {
+                std.sys.Stdio.eprintln("error: invalid --port: ${args[i + 1]}")
+                return 2
+            }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    let listener: std.os.Fd = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 128 })?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("error: cannot listen on 127.0.0.1:${port}: ${std.sys.IoKind.message(kind)}")
+            return 1
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("serving ${root} at http://127.0.0.1:${port}/ (hot reload enabled)")
+    while true {
+        let accepted: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept(listener)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        match accepted {
+            .None => (),
+            .Some { value: client } => serve_client(root, move client),
+        }
+    }
+    0
+}
+
+priv fn serve_client(root: str, move client: std.os.Fd) needs { std.sys.Stdio, std.sys.Fs, std.sys.Net } {
+    defer std.sys.Net.close_quiet(move client)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16384)
+    let n: u64 = try {
+        std.sys.Net.recv_upto(client, mut buf, 8192)?
+    } catch {
+        std.sys.IoError { .. } => 0u64,
+    }
+    if n == 0u64 { return }
+    let request: str = try {
+        std.bytes.to_str_ascii(buf.view_of())?
+    } catch {
+        std.Malformed { .. } => {
+            let body: Vec<u8> = std.bytes.of_str("bad request\n")
+            serve_write(client, "", "400 Bad Request", "text/plain", body.view_of())
+            serve_log("-", "/", "400", body.len())
+            return
+        },
+    }
+    let first: str = serve_request_line(request)
+    let method: str = serve_method(first)
+    let target: str = serve_target(first)
+    let url_path: str = serve_url_path(target)
+    let method_ok: bool = method == "GET" || method == "HEAD"
+
+    if method_ok && url_path == SERVE_RELOAD_PATH {
+        let token: str = serve_fingerprint_token(root)
+        let body: Vec<u8> = std.bytes.of_str(token)
+        serve_write(client, method, "200 OK", "text/plain", body.view_of())
+        return
+    }
+
+    if !method_ok {
+        let body: Vec<u8> = std.bytes.of_str("method not allowed\n")
+        serve_write(client, method, "405 Method Not Allowed", "text/plain", body.view_of())
+        serve_log(method, url_path, "405", body.len())
+        return
+    }
+
+    let rel_opt: Option<str> = serve_path_from_target(target)
+    if rel_opt is .None {
+        let body: Vec<u8> = std.bytes.of_str("not found\n")
+        serve_write(client, method, "404 Not Found", "text/plain", body.view_of())
+        serve_log(method, url_path, "404", body.len())
+        return
+    }
+    let rel: str = rel_opt ?? "index.html"
+    let full: str = std.path.join(root, rel)
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(full)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new(),
+    }
+    if raw.len() == 0u64 && serve_needs_404(full) {
+        let body: Vec<u8> = std.bytes.of_str("not found\n")
+        serve_write(client, method, "404 Not Found", "text/plain", body.view_of())
+        serve_log(method, url_path, "404", body.len())
+        return
+    }
+    let body_vec: Vec<u8> = if rel.ends_with(".html") || rel.ends_with(".htm") {
+        let html_opt: Option<str> = try {
+            .Some(std.bytes.to_str(raw.view_of())?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if html_opt is .Some(html) {
+            let token: str = serve_fingerprint_token(root)
+            let injected: str = serve_inject_reload(html, token)
+            std.bytes.of_str(injected)
+        } else {
+            raw
+        }
+    } else {
+        raw
+    }
+    let ctype: str = serve_mime_type(rel)
+    serve_write(client, method, "200 OK", ctype, body_vec.view_of())
+    serve_log(method, url_path, "200", body_vec.len())
+}
+
+priv fn serve_needs_404(full: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat(full)?
+        !(st.kind is .File)
+    } catch {
+        std.sys.IoError { .. } => true,
+    }
+}
+
+priv fn serve_write(client: std.os.Fd, method: str, status: str, ctype: str, body: [u8]) needs { std.sys.Net, std.sys.Stdio } {
+    let header: str = serve_header(status, ctype, body.len())
+    let head_res: Result<(), std.sys.IoError> = try { .Ok(std.sys.Net.send(client, header)?) } catch { e => .Err(e) }
+    if head_res is .Err(_) { return }
+    if method == "HEAD" || body.len() == 0u64 { return }
+    let _ = try { std.sys.Net.send(client, body)?; } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("error: response write failed: ${std.sys.IoKind.message(kind)}"),
+    }
+}
+
+priv fn serve_log(method: str, path: str, status: str, bytes: u64) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("${method} ${path} ${status} ${bytes}")
+}
+
+/// The first line of a raw HTTP request.
+pub fn serve_request_line(request: str) -> str {
+    for line in request.lines() {
+        return line.clone()
+    }
+    ""
+}
+
+/// The method token of a request line (`GET`, `HEAD`, …).
+pub fn serve_method(line: str) -> str {
+    let end: u64 = 0
+    while end < line.len {
+        let c: u8 = line.byte(end)
+        if c == 32u8 || c == 9u8 { break }
+        end += 1
+    }
+    line[0..end].clone()
+}
+
+/// The request target (second token) of a request line.
+pub fn serve_target(line: str) -> str {
+    let start: u64 = 0
+    while start < line.len && (line.byte(start) == 32u8 || line.byte(start) == 9u8) { start += 1 }
+    while start < line.len && line.byte(start) != 32u8 && line.byte(start) != 9u8 { start += 1 }
+    while start < line.len && (line.byte(start) == 32u8 || line.byte(start) == 9u8) { start += 1 }
+    let end: u64 = start
+    while end < line.len && line.byte(end) != 32u8 && line.byte(end) != 9u8 { end += 1 }
+    line[start..end].clone()
+}
+
+/// The request target with any query string or fragment removed; defaults to `/`.
+pub fn serve_url_path(target: str) -> str {
+    if target.len == 0u64 { return "/" }
+    let end_q: u64 = try { std.text.find(target, "?")? } catch { std.NotFound { .. } => target.len }
+    let end_h: u64 = try { std.text.find(target, "#")? } catch { std.NotFound { .. } => target.len }
+    let end: u64 = if end_q < end_h { end_q } else { end_h }
+    if end == 0u64 { "/" } else { target[0..end].clone() }
+}
+
+/// Maps a request target to a safe path relative to the served root.
+/// Rejects `..`, backslashes and NUL; `/` and directory paths map to `index.html`.
+pub fn serve_path_from_target(target: str) -> Option<str> {
+    let path: str = serve_url_path(target)
+    if path.contains("..") || path.contains("\\") {
+        return .None
+    }
+    let mut_i: u64 = 0
+    while mut_i < path.len && path.byte(mut_i) == 47u8 { mut_i += 1 }
+    let rel: str = path[mut_i..path.len].clone()
+    if rel.len == 0u64 { return .Some("index.html") }
+    if rel.ends_with("/") {
+        let out: str = rel.clone()
+        out.push("index.html")
+        return .Some(out)
+    }
+    .Some(rel)
+}
+
+/// Content-Type for a served file path (old query-stripped relative path).
+pub fn serve_mime_type(path: str) -> str {
+    std.mime.from_path(path) ?? "application/octet-stream"
+}
+
+/// HTTP/1.1 response headers with Content-Length, Connection: close and no-store caching.
+pub fn serve_header(status: str, content_type: str, content_length: u64) -> str {
+    "HTTP/1.1 ${status}\r\nContent-Type: ${content_type}\r\nContent-Length: ${content_length}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+}
+
+/// Inline hot-reload script: polls the reload token, remembers scrollY on change, restores it
+/// immediately and on the next animation frames after the automatic reload.
+pub fn serve_reload_script(token: str) -> str {
+    let out: str = "<script>(() => { const token = "
+    out.push(std.json.encode(token))
+    out.push("; const key = '")
+    out.push(SERVE_RELOAD_KEY)
+    out.push("'; const saved = sessionStorage.getItem(key); if (saved !== null) { sessionStorage.removeItem(key); const y = Number(saved) || 0; const restore = () => { const el = document.documentElement; const prev = el.style.scrollBehavior; el.style.scrollBehavior = 'auto'; window.scrollTo(0, y); requestAnimationFrame(() => { window.scrollTo(0, y); requestAnimationFrame(() => { window.scrollTo(0, y); el.style.scrollBehavior = prev }) }) }; restore(); window.addEventListener('load', restore); setTimeout(restore, 120) } let current = token; setInterval(() => { fetch('")
+    out.push(SERVE_RELOAD_PATH)
+    out.push("', { cache: 'no-store' }).then((r) => r.text()).then((next) => { if (next && next !== current) { sessionStorage.setItem(key, String(window.scrollY)); window.location.reload() } }).catch(() => {}) }, 500) })();</script>")
+    out
+}
+
+/// Injects the hot-reload script before `</body>` (or appends it when there is no body tag).
+pub fn serve_inject_reload(html: str, token: str) -> str {
+    let script: str = serve_reload_script(token)
+    let at_res: Option<u64> = try {
+        .Some(std.text.rfind(html, "</body>")?)
+    } catch {
+        std.NotFound { .. } => .None,
+    }
+    if at_res is .Some(at) {
+        let out: str = html[0..at].clone()
+        out.push(script)
+        out.push(html[at..html.len])
+        return out
+    }
+    let out: str = html.clone()
+    out.push(script)
+    out
+}
+
+priv fn serve_fnv_str(h: u64, text: str) -> u64 {
+    let acc: u64 = h
+    let i: u64 = 0
+    while i < text.len {
+        acc = (acc ^ text.byte(i).to_u64()).wrapping_mul(std.hash.FNV_PRIME)
+        i += 1
+    }
+    acc
+}
+
+priv fn serve_hash_dir(dir: str, rel: str, h: u64) -> u64 needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return h,
+    }
+    let acc: u64 = h
+    for e in entries {
+        let path: str = std.path.join(dir, e.name)
+        let child: str = if rel.len == 0u64 { e.name.clone() } else { "${rel}/${e.name}" }
+        let st: std.sys.Stat = try {
+            std.sys.Fs.stat(path)?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        acc = serve_fnv_str(acc, child)
+        acc = serve_fnv_str(acc, std.text.show(st.len))
+        acc = serve_fnv_str(acc, std.text.show(st.modified.ns))
+        if e.kind is .Dir {
+            acc = serve_hash_dir(path, child, acc)
+        }
+    }
+    acc
+}
+
+/// 64-bit FNV-1a fingerprint over every entry under `root`: relative path, byte length and
+/// modification timestamp (nanoseconds).
+pub fn serve_fingerprint(root: str) -> u64 needs { std.sys.Fs } {
+    serve_hash_dir(root, "", std.hash.FNV_BASIS)
+}
+
+/// Hex token exposed at `/__blxl_reload`.
+pub fn serve_fingerprint_token(root: str) -> str needs { std.sys.Fs } {
+    std.text.fmt_hex_u64(serve_fingerprint(root), 16u64)
+}

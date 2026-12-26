@@ -1223,9 +1223,9 @@ const ROADMAP = [
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=672 executed=672 passed=672 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
-  'bandage → no findings in 177 files · 1.9% duplicated, 59 suppressed',
-  'bandage complexity → no findings in 177 files · 8 suppressed',
+  'blood test → picked=673 executed=673 passed=673 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'bandage → no findings in 179 files · 1.9% duplicated, 59 suppressed',
+  'bandage complexity → no findings in 179 files · 8 suppressed',
   'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',
 ]
 
@@ -1290,6 +1290,7 @@ const ui = {
   benchReplay: state(0),
   corpusSelected: state(null),
   corpusFilter: state('all'),
+  corpusMetric: state('speed'),
   parityActive: state('djxl'),
   resultActive: state(0),
   blockedActive: state('brotli'),
@@ -1425,11 +1426,13 @@ function countToolWins(rows, modes, keys, valueOf) {
   return counts
 }
 
-function corpusWinnerCounts() {
+function corpusWinnerCounts(metric = 'speed') {
   const counts = {}
-  for (const k of TOOL_KEYS) counts[k] = 0
+  for (const t of CORPUS_TOOLS) counts[t.key] = 0
+  if (metric === 'size') return counts
   for (const r of corpusRows()) {
-    if (r.winner !== undefined && counts[r.winner] !== undefined) counts[r.winner] += 1
+    const result = corpusWinnerResult(r, metric)
+    if (result && counts[result.winner] !== undefined) counts[result.winner] += 1
   }
   return counts
 }
@@ -2011,17 +2014,57 @@ const CODEC_STAGES = [
   { key: 'pixels', label: 'Rendered pixels', note: 'rendered pixels · XYB → RGB · CMS · Rec.2408' },
 ]
 
-const codecView = { stage: 0, playing: false, frame: 0, reduced: false, width: 0, height: 0 }
+const codecView = { stage: 0, playing: false, frame: 0, stageFrame: 0, reduced: false, width: 0, height: 0 }
 let codecCanvasEl = null
 let codecRaf = 0
+
+function codecPhase() {
+  return codecView.frame / 60
+}
+
+function bloodHash(n) {
+  const x = Math.sin(n * 127.1 + 311.7) * 43758.5453
+  return x - Math.floor(x)
+}
+
+function bloodPalette(v) {
+  const t = Math.min(1, Math.max(0, v))
+  return [
+    Math.round(88 + 160 * t),
+    Math.round(10 + 74 * t * t),
+    Math.round(20 + 64 * t * t * t),
+  ]
+}
+
+function bloodGloss(ctx, x, y, w, h, alpha) {
+  ctx.save()
+  ctx.fillStyle = `rgba(255, 232, 220, ${alpha})`
+  ctx.beginPath()
+  ctx.ellipse(x + w * 0.3, y + h * 0.24, Math.max(0.6, w * 0.26), Math.max(0.5, h * 0.12), -0.35, 0, Math.PI * 2)
+  ctx.fill()
+  ctx.restore()
+}
+
+function bloodBlob(ctx, cx, cy, rx, ry, phase, seed) {
+  const lobes = 7
+  ctx.beginPath()
+  for (let k = 0; k < lobes; k++) {
+    const a = (k / lobes) * Math.PI * 2
+    const wobble = 1 + 0.14 * Math.sin(a * 3 + phase * 1.7 + seed * 2.3) + 0.08 * Math.cos(a * 5 - phase * 1.1 + seed)
+    const x = cx + Math.cos(a) * rx * wobble
+    const y = cy + Math.sin(a) * ry * wobble
+    if (k === 0) ctx.moveTo(x, y)
+    else ctx.lineTo(x, y)
+  }
+  ctx.closePath()
+  ctx.fill()
+}
 
 function codecPixelColor(i, j, t, smooth) {
   const v = 0.5 + 0.5 * Math.sin(i * 0.72 + j * 0.53 + t * 2.1)
   const w = 0.5 + 0.5 * Math.cos(i * 0.31 - j * 0.67 + t * 1.3)
-  const r = Math.round(smooth ? 170 + 55 * v : 190 + 50 * v)
-  const g = Math.round(smooth ? 36 + 80 * w : 28 + 70 * w)
-  const b = Math.round(smooth ? 48 + 95 * (1 - v) : 40 + 110 * (1 - v))
-  return `rgb(${r},${g},${b})`
+  const [r, g, b] = bloodPalette(smooth ? 0.35 + v * 0.55 : 0.25 + v * 0.65)
+  return `rgb(${r},${Math.round(g + w * 26)},${Math.round(b + w * 20)})`
 }
 
 function drawCodecCanvas(phase = 0.35) {
@@ -2041,18 +2084,23 @@ function drawCodecCanvas(phase = 0.35) {
   }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
   ctx.clearRect(0, 0, w, h)
-  ctx.fillStyle = '#0a0a0a'
+  const backdrop = ctx.createLinearGradient(0, 0, w, h)
+  backdrop.addColorStop(0, '#18050b')
+  backdrop.addColorStop(0.55, '#090204')
+  backdrop.addColorStop(1, '#120408')
+  ctx.fillStyle = backdrop
   ctx.fillRect(0, 0, w, h)
-  ctx.strokeStyle = 'rgba(255,255,255,.045)'
-  ctx.lineWidth = 1
-  for (let x = 0; x < w; x += 32) {
-    ctx.beginPath(); ctx.moveTo(x + .5, 0); ctx.lineTo(x + .5, h); ctx.stroke()
-  }
-  for (let y = 0; y < h; y += 32) {
-    ctx.beginPath(); ctx.moveTo(0, y + .5); ctx.lineTo(w, y + .5); ctx.stroke()
+  for (let k = 0; k < 80; k++) {
+    const gx = bloodHash(k) * w
+    const gy = bloodHash(k + 100) * h
+    const gr = 0.6 + bloodHash(k + 200) * 1.8
+    ctx.fillStyle = `rgba(220,31,58,${0.035 + bloodHash(k + 300) * 0.045})`
+    ctx.beginPath()
+    ctx.arc(gx, gy, gr, 0, Math.PI * 2)
+    ctx.fill()
   }
   const pad = 14
-  const gap = 12
+  const gap = 14
   const panelW = (w - pad * 2 - gap * (CODEC_STAGES.length - 1)) / CODEC_STAGES.length
   const panelH = h - 30
   const top = 12
@@ -2061,84 +2109,175 @@ function drawCodecCanvas(phase = 0.35) {
     const x = pad + s * (panelW + gap)
     const y = top
     ctx.save()
+    const panelGrad = ctx.createLinearGradient(x, y, x + panelW, y + panelH)
+    if (s === active) {
+      panelGrad.addColorStop(0, 'rgba(116,10,28,.72)')
+      panelGrad.addColorStop(0.48, 'rgba(52,6,16,.82)')
+      panelGrad.addColorStop(1, 'rgba(18,3,7,.94)')
+    } else {
+      panelGrad.addColorStop(0, 'rgba(38,8,14,.92)')
+      panelGrad.addColorStop(1, 'rgba(12,3,5,.96)')
+    }
     ctx.beginPath()
-    ctx.roundRect ? ctx.roundRect(x, y, panelW, panelH, 8) : ctx.rect(x, y, panelW, panelH)
-    ctx.fillStyle = s === active ? 'rgba(220,31,58,.10)' : 'rgba(17,17,17,.92)'
+    ctx.roundRect ? ctx.roundRect(x, y, panelW, panelH, 9) : ctx.rect(x, y, panelW, panelH)
+    ctx.fillStyle = panelGrad
     ctx.fill()
-    ctx.lineWidth = s === active ? 2 : 1
-    ctx.strokeStyle = s === active ? '#dc1f3a' : '#252525'
-    ctx.stroke()
     ctx.clip()
     const px = x + 12
     const py = y + 12
     const pw = panelW - 24
     const ph = panelH - 46
     if (s === 0) {
-      const cols = 12, rows = 8
+      const cols = 10, rows = 6
       const cw = pw / cols, ch = ph / rows
       for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
-        ctx.fillStyle = codecPixelColor(i, j, phase, false)
-        ctx.fillRect(px + i * cw + 1, py + j * ch + 1, Math.max(1, cw - 2), Math.max(1, ch - 2))
+        const v = 0.5 + 0.5 * Math.sin(i * 0.83 + j * 0.61 + phase * 1.9)
+        const swell = 0.78 + 0.2 * Math.sin(i * 1.7 - j * 1.3 + phase * 2.3)
+        const [r, g, b] = bloodPalette(0.22 + v * 0.68)
+        const cwid = Math.max(1, cw * swell - 2)
+        const chgt = Math.max(1, ch * swell - 2)
+        const cx = px + i * cw + (cw - cwid) / 2
+        const cy = py + j * ch + (ch - chgt) / 2
+        ctx.fillStyle = `rgba(${r},${g},${b},0.94)`
+        ctx.beginPath()
+        if (ctx.roundRect) ctx.roundRect(cx, cy, cwid, chgt, 3)
+        else ctx.rect(cx, cy, cwid, chgt)
+        ctx.fill()
+        if ((i * 5 + j * 3) % 7 === 0) bloodGloss(ctx, cx, cy, cwid, chgt, 0.24)
       }
     } else if (s === 1) {
       const n = 6
       const cw = pw / n, ch = ph / n
       for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
-        const amp = 0.5 + 0.5 * Math.sin(i * 1.1 + j * 0.8 + phase * 3)
-        ctx.fillStyle = `rgba(220,31,58,${0.12 + amp * 0.55})`
-        ctx.fillRect(px + i * cw + 2, py + j * ch + 2, cw - 4, ch - 4)
+        const amp = 0.5 + 0.5 * Math.sin(i * 1.1 + j * 0.8 + phase * 2.7)
+        const cx = px + (i + 0.5) * cw + Math.sin(phase * 1.3 + j) * 0.8
+        const cy = py + (j + 0.5) * ch + Math.cos(phase * 1.1 + i) * 0.8
+        const rx = cw * 0.36 * (0.65 + 0.5 * amp)
+        const ry = ch * 0.36 * (0.7 + 0.4 * amp)
+        const [r, g, b] = bloodPalette(0.28 + amp * 0.58)
+        ctx.fillStyle = `rgba(${r},${g},${b},0.9)`
+        bloodBlob(ctx, cx, cy, rx, ry, phase, i + j * 7)
+        bloodGloss(ctx, cx - rx, cy - ry, rx * 2, ry * 2, 0.2)
         if ((i + j) % 4 === 0) {
-          ctx.fillStyle = 'rgba(245,242,236,.7)'
-          ctx.fillRect(px + i * cw + 5, py + j * ch + 5, Math.max(2, (cw - 10) * amp), 2)
+          ctx.strokeStyle = 'rgba(255,214,194,.32)'
+          ctx.lineWidth = 1
+          ctx.beginPath()
+          ctx.moveTo(px + i * cw, cy)
+          ctx.quadraticCurveTo(cx, cy + Math.sin(phase * 2 + i) * 3, px + (i + 1) * cw, py + (j + 0.5) * ch)
+          ctx.stroke()
         }
       }
     } else if (s === 2) {
-      const cols = 10, rows = 9
+      const cols = 8, rows = 8
       const cw = pw / cols, ch = ph / rows
-      const shift = Math.floor(phase * 10)
+      const shift = phase * 3.2
       for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
-        const bit = (Math.sin((i + shift) * 12.9898 + j * 78.233) * 43758.5453) % 1
-        const on = Math.abs(bit) > 0.5
-        ctx.fillStyle = on ? 'rgba(220,31,58,.85)' : 'rgba(168,163,155,.25)'
-        if (on) ctx.fillRect(px + i * cw + 2, py + j * ch + 2, Math.max(1, cw - 4), Math.max(2, ch - 4))
-        else ctx.fillRect(px + i * cw + cw / 2 - 1, py + j * ch + ch / 2 - 1, 2, 2)
+        const bit = Math.abs(Math.sin((i + shift) * 12.9898 + j * 78.233)) % 1
+        const on = bit > 0.52
+        const swell = 0.55 + 0.45 * Math.sin((i + j) * 0.7 + phase * 2.1)
+        if (on) {
+          const hgt = Math.max(2, ch * (0.35 + 0.45 * swell) - 2)
+          const bx = px + i * cw + 2
+          const by = py + j * ch + (ch - hgt) / 2
+          const [r, g, b] = bloodPalette(0.45 + bit * 0.5)
+          ctx.fillStyle = `rgba(${r},${g},${b},0.92)`
+          ctx.beginPath()
+          if (ctx.roundRect) ctx.roundRect(bx, by, Math.max(1, cw - 4), hgt, 2)
+          else ctx.rect(bx, by, Math.max(1, cw - 4), hgt)
+          ctx.fill()
+          if ((i + j) % 5 === 0) bloodGloss(ctx, bx, by, cw - 4, hgt, 0.22)
+        } else {
+          ctx.fillStyle = 'rgba(190,70,84,.28)'
+          ctx.beginPath()
+          ctx.arc(px + i * cw + cw / 2, py + j * ch + ch / 2, 1.2 + swell, 0, Math.PI * 2)
+          ctx.fill()
+        }
       }
-      ctx.fillStyle = 'rgba(245,242,236,.35)'
-      ctx.fillRect(px + ((shift % cols) * cw), py, 1, ph)
+      const fx = px + (0.5 + 0.5 * Math.sin(phase * 1.6)) * pw
+      const front = ctx.createLinearGradient(fx - 22, 0, fx + 3, 0)
+      front.addColorStop(0, 'rgba(255,110,120,0)')
+      front.addColorStop(1, 'rgba(255,150,140,.5)')
+      ctx.fillStyle = front
+      ctx.fillRect(fx - 22, py, 24, ph)
+      ctx.fillStyle = 'rgba(255,228,214,.55)'
+      ctx.fillRect(fx, py, 1.5, ph)
     } else {
-      const cols = 12, rows = 8
+      const cols = 10, rows = 6
       const cw = pw / cols, ch = ph / rows
       for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
+        const v = 0.5 + 0.5 * Math.sin(i * 0.68 + j * 0.57 + phase * 2.0)
+        const swell = 0.82 + 0.16 * Math.cos(i * 1.4 + j * 1.1 + phase * 1.8)
+        const cwid = Math.max(1, cw * swell - 2)
+        const chgt = Math.max(1, ch * swell - 2)
+        const bx = px + i * cw + (cw - cwid) / 2
+        const by = py + j * ch + (ch - chgt) / 2
         ctx.fillStyle = codecPixelColor(i, j, phase, true)
-        ctx.fillRect(px + i * cw + 1, py + j * ch + 1, Math.max(1, cw - 2), Math.max(1, ch - 2))
+        ctx.beginPath()
+        if (ctx.roundRect) ctx.roundRect(bx, by, cwid, chgt, 3)
+        else ctx.rect(bx, by, cwid, chgt)
+        ctx.fill()
+        if ((i * 3 + j * 5) % 4 === 0) bloodGloss(ctx, bx, by, cwid, chgt, 0.3)
       }
-      const sx = px + ((0.5 + 0.5 * Math.sin(phase * 4)) * pw)
-      ctx.fillStyle = 'rgba(255,255,255,.35)'
-      ctx.fillRect(sx, py, 2, ph)
+      const sheen = (0.5 + 0.5 * Math.sin(phase * 2.2)) * pw
+      const sheenGrad = ctx.createLinearGradient(px + sheen - 22, 0, px + sheen + 8, 0)
+      sheenGrad.addColorStop(0, 'rgba(255,235,220,0)')
+      sheenGrad.addColorStop(0.5, 'rgba(255,235,220,.13)')
+      sheenGrad.addColorStop(1, 'rgba(255,235,220,0)')
+      ctx.fillStyle = sheenGrad
+      ctx.fillRect(px + sheen - 22, py, 30, ph)
     }
     ctx.restore()
-    ctx.fillStyle = s === active ? '#ff7a85' : '#a8a39b'
+    ctx.save()
+    ctx.beginPath()
+    ctx.roundRect ? ctx.roundRect(x + 0.5, y + 0.5, panelW - 1, panelH - 1, 9) : ctx.rect(x + 0.5, y + 0.5, panelW - 1, panelH - 1)
+    if (s === active) {
+      ctx.shadowColor = 'rgba(220,31,58,.6)'
+      ctx.shadowBlur = 10
+      ctx.strokeStyle = 'rgba(255,112,124,.9)'
+      ctx.lineWidth = 2
+    } else {
+      ctx.strokeStyle = 'rgba(122,36,48,.65)'
+      ctx.lineWidth = 1
+    }
+    ctx.stroke()
+    ctx.restore()
+    ctx.fillStyle = 'rgba(255,224,212,.07)'
+    ctx.fillRect(x + 2, y + 1.5, panelW - 4, 2)
+    ctx.fillStyle = s === active ? '#ff8a93' : '#c9a09a'
     ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace'
     ctx.textBaseline = 'bottom'
     ctx.fillText(['SRC', 'DCT', 'ANS', 'RGB'][s], x + 12, y + panelH - 8)
-    // data packet between stages
     if (s < CODEC_STAGES.length - 1) {
-      const t = (phase + s * 0.25) % 1
-      const cx = x + panelW + gap * t
+      const gx0 = x + panelW
+      const gx1 = x + panelW + gap
       const cy = y + panelH / 2
+      ctx.save()
+      ctx.strokeStyle = 'rgba(110,12,28,.65)'
+      ctx.lineWidth = 4
       ctx.beginPath()
-      ctx.arc(cx, cy, 3.5, 0, Math.PI * 2)
-      ctx.fillStyle = s === active ? '#dc1f3a' : 'rgba(220,31,58,.55)'
-      ctx.fill()
-      ctx.beginPath()
-      ctx.moveTo(x + panelW + 1, cy)
-      ctx.lineTo(x + panelW + gap - 1, cy)
-      ctx.strokeStyle = 'rgba(220,31,58,.35)'
-      ctx.lineWidth = 1
+      ctx.moveTo(gx0, cy)
+      ctx.quadraticCurveTo((gx0 + gx1) / 2, cy + Math.sin(phase * 2.4 + s) * 4, gx1, cy)
       ctx.stroke()
+      for (let k = 0; k < 4; k++) {
+        const t = ((k / 4) + phase * 0.35 + s * 0.21) % 1
+        const gx = gx0 + (gx1 - gx0) * t
+        const gy = cy + Math.sin(phase * 2.0 + k * 1.3 + s) * 3.5
+        const rad = 1.8 + 2.2 * Math.abs(Math.sin(phase * 2.1 + k * 1.3 + s))
+        const [r, g, b] = bloodPalette(0.4 + t * 0.55)
+        ctx.fillStyle = `rgba(${r},${g},${b},0.92)`
+        ctx.beginPath()
+        ctx.arc(gx, gy, rad, 0, Math.PI * 2)
+        ctx.fill()
+        ctx.fillStyle = 'rgba(255,228,214,.55)'
+        ctx.beginPath()
+        ctx.arc(gx - rad * 0.3, gy - rad * 0.35, Math.max(0.5, rad * 0.25), 0, Math.PI * 2)
+        ctx.fill()
+      }
+      ctx.restore()
     }
   }
   canvas.dataset.frame = String(codecView.frame)
+  canvas.dataset.phase = codecPhase().toFixed(4)
   canvas.dataset.playing = codecView.playing ? 'true' : 'false'
   canvas.dataset.stage = CODEC_STAGES[codecView.stage].key
 }
@@ -2165,11 +2304,13 @@ function syncCodecUi() {
 function codecLoop() {
   if (!codecView.playing) return
   codecView.frame += 1
-  if (codecView.frame % 90 === 0) {
+  codecView.stageFrame += 1
+  if (codecView.stageFrame >= 90) {
+    codecView.stageFrame = 0
     codecView.stage = (codecView.stage + 1) % CODEC_STAGES.length
     syncCodecUi()
   }
-  drawCodecCanvas((codecView.frame % 180) / 60)
+  drawCodecCanvas(codecPhase())
   codecRaf = requestAnimationFrame(codecLoop)
 }
 
@@ -2194,8 +2335,9 @@ function toggleCodecAnimation() {
 
 function selectCodecStage(i) {
   codecView.stage = ((i % CODEC_STAGES.length) + CODEC_STAGES.length) % CODEC_STAGES.length
+  codecView.stageFrame = 0
   syncCodecUi()
-  drawCodecCanvas((codecView.frame % 180) / 60)
+  drawCodecCanvas(codecPhase())
 }
 
 function stepCodecAnimation() {
@@ -2207,9 +2349,10 @@ function stepCodecAnimation() {
 function resetCodecAnimation() {
   stopCodecAnimation()
   codecView.frame = 0
+  codecView.stageFrame = 0
   codecView.stage = 0
   syncCodecUi()
-  drawCodecCanvas(0.35)
+  drawCodecCanvas(codecView.reduced ? 0.35 : codecPhase())
 }
 
 function initCodecVisual() {
@@ -2218,12 +2361,13 @@ function initCodecVisual() {
   codecView.reduced = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches)
   codecView.playing = false
   codecView.frame = 0
+  codecView.stageFrame = 0
   codecView.stage = 0
   codecCanvasEl.dataset.reduced = codecView.reduced ? 'true' : 'false'
-  drawCodecCanvas(0.35)
+  drawCodecCanvas(codecView.reduced ? 0.35 : codecPhase())
   syncCodecUi()
   if (!codecView.reduced) startCodecAnimation()
-  window.addEventListener('resize', () => drawCodecCanvas((codecView.frame % 180) / 60))
+  window.addEventListener('resize', () => drawCodecCanvas(codecPhase()))
 }
 
 function heroCodec() {
@@ -2390,6 +2534,7 @@ function parityGauge(e) {
     },
       svg.svg({ class: 'gauge-ring', viewBox: '0 0 80 80', 'aria-hidden': 'true' },
         svg.circle({ class: 'gauge-ring-bg', cx: 40, cy: 40, r, fill: 'none' }),
+        svg.circle({ class: 'gauge-ring-tex', cx: 40, cy: 40, r: 20, fill: 'none' }),
         svg.circle({
           class: 'gauge-ring-fg', cx: 40, cy: 40, r, fill: 'none',
           'stroke-dasharray': `${dash.toFixed(1)} ${(circ - dash).toFixed(1)}`,
@@ -2414,9 +2559,9 @@ function parityBand() {
     div({ class: 'parity-grid', id: 'parity-gauges', role: 'list', 'aria-label': 'JPEG XL CLI feature parity' },
       ...entries.map((e) => div({ class: 'parity-cell', role: 'listitem' }, parityGauge(e))),
     ),
-    div({ class: 'parity-live', id: 'parity-live', 'aria-live': 'polite' }, () => {
+    div({ class: 'parity-live sr-only', id: 'parity-live', 'aria-live': 'polite' }, () => {
       const e = entries.find((x) => x.key === ui.parityActive.val) || entries[0]
-      return `${e.key}: ${e.supported}/${e.total} supported · ${e.partial} partial · ${e.ignored} ignored · ${e.note}`
+      return `${e.key}: ${e.supported}/${e.total} supported · ${e.note}`
     }),
     p({ class: 'caption' }, 'blxl is the combined CLI of djxl, cjxl, jxltran and cjxl_tiny: no separate row. Full statuses in the option suites below.'),
   )
@@ -2797,6 +2942,7 @@ function resultRing(metric, i) {
   },
     svg.svg({ class: 'score-svg', viewBox: '0 0 84 84', 'aria-hidden': 'true' },
       svg.circle({ class: 'score-bg', cx: 42, cy: 42, r, fill: 'none' }),
+      svg.circle({ class: 'score-tex', cx: 42, cy: 42, r: 24, fill: 'none' }),
       svg.circle({
         class: 'score-fg', cx: 42, cy: 42, r, fill: 'none',
         'stroke-dasharray': `${dash.toFixed(1)} ${(circ - dash).toFixed(1)}`,
@@ -2891,6 +3037,29 @@ function toolCellText(tool) {
 function rssText(tool) {
   if (!tool || tool.rss_mean_mib === null || tool.rss_mean_mib === undefined) return NULL_CELL
   return `${fmt(tool.rss_mean_mib)} (max ${fmt(tool.rss_max_mib)})`
+}
+
+function toolStat(tool, meanKey, minKey, maxKey) {
+  if (!tool || tool[meanKey] === null || tool[meanKey] === undefined) return null
+  const mean = Number(tool[meanKey])
+  const minRaw = tool[minKey]
+  const maxRaw = tool[maxKey]
+  const min = minRaw === null || minRaw === undefined ? mean : Number(minRaw)
+  const max = maxRaw === null || maxRaw === undefined ? mean : Number(maxRaw)
+  return { mean, min, max }
+}
+
+function benchPct(value, blxlMean, maxMean) {
+  const pct = blxlMean > 0 ? (Number(value) / blxlMean) * 50 : (maxMean > 0 ? (Number(value) / maxMean) * 100 : 0)
+  return Math.min(Math.max(pct, 0), 100)
+}
+
+function benchRangeStyle(s, blxlMean, maxMean) {
+  const a = benchPct(s.min, blxlMean, maxMean)
+  const b = benchPct(s.max, blxlMean, maxMean)
+  const left = Math.min(a, b)
+  const width = Math.max(Math.abs(b - a), 0.5)
+  return `left: ${left.toFixed(2)}%; width: ${width.toFixed(2)}%;`
 }
 
 function sizeText(tool) {
@@ -3001,25 +3170,36 @@ function benchChart(mode) {
   if (!rows.length) return benchUnavailable()
   const maxMs = Math.max(...rows.flatMap((r) => {
     const m = r.modes[mode] || {}
-    return DECODE_TOOLS.map((t) => m[t.key]).filter(Boolean).map((t) => t.mean_ms)
+    return DECODE_TOOLS.map((t) => m[t.key]).filter(Boolean).map((t) => t.mean_ms || 0)
   }), 0.000001)
-  const bar = (name, nameCls, cls, tool, text) => div({ class: 'bench-line' },
-    span({ class: `name ${nameCls}` }, name),
-    div({ class: 'bench-track' },
-      div({
-        class: `bench-bar ${cls}`,
-        style: `--w: ${Math.max(((tool ? tool.mean_ms : 0) / maxMs) * 100, 1.5).toFixed(2)}%`,
-        title: text,
-      }),
-    ),
-    span({ class: 'bench-val' }, text.split(' · ')[0]),
-  )
+  const bar = (name, nameCls, cls, tool, text, blxlMean) => {
+    const s = toolStat(tool, 'mean_ms', 'min_ms', 'max_ms')
+    const mean = s ? s.mean : 0
+    const width = Math.min(Math.max(benchPct(mean, blxlMean, maxMs), s ? 1.5 : 0), 100)
+    const title = s ? `${text} · range ${fmt(s.min)}–${fmt(s.max)} ms` : text
+    return div({ class: 'bench-line' },
+      span({ class: `name ${nameCls}` }, name),
+      div({ class: 'bench-track', role: 'img', 'aria-label': `${name}: ${title}`, title },
+        s ? div({ class: `bench-range ${cls}`, style: benchRangeStyle(s, blxlMean, maxMs) }) : '',
+        div({
+          class: `bench-bar ${cls}`,
+          style: `--w: ${width.toFixed(2)}%`,
+          title,
+        }),
+      ),
+      span({ class: 'bench-val' },
+        span({ class: 'bench-mean' }, s ? `${fmt(s.mean)} ms` : NULL_CELL),
+        s ? span({ class: 'bench-range-text' }, ` · ${fmt(s.min)}–${fmt(s.max)}`) : '',
+      ),
+    )
+  }
   return div({ class: 'bench-list speed-list', 'data-threads': mode },
     ...rows.map((r) => {
       const m = r.modes[mode] || {}
+      const blxlMean = m.blxl && m.blxl.mean_ms > 0 ? Number(m.blxl.mean_ms) : 0
       return div({ class: 'bench-item' },
         div({ class: 'bench-file' }, r.name.replace(/^.*\//, ''), span(`  ${r.width}×${r.height}`)),
-        ...DECODE_TOOLS.filter((t) => m[t.key]).map((t) => bar(t.key, t.cls, t.bar, m[t.key], toolCellText(m[t.key]))),
+        ...DECODE_TOOLS.filter((t) => m[t.key]).map((t) => bar(t.key, t.cls, t.bar, m[t.key], toolCellText(m[t.key]), blxlMean)),
       )
     }),
   )
@@ -3034,24 +3214,35 @@ function benchMemoryChart(mode) {
     const m = r.modes[mode] || {}
     return DECODE_TOOLS.map((t) => m[t.key]).filter(Boolean).map((t) => t.rss_mean_mib || 0)
   }), 0.000001)
-  const bar = (name, nameCls, cls, tool, text) => div({ class: 'bench-line' },
-    span({ class: `name ${nameCls}` }, name),
-    div({ class: 'bench-track' },
-      div({
-        class: `bench-bar mem-bar ${cls}`,
-        style: `--w: ${Math.max(((tool && tool.rss_mean_mib ? tool.rss_mean_mib : 0) / maxRss) * 100, 1.5).toFixed(2)}%`,
-        title: text,
-      }),
-    ),
-    span({ class: 'bench-val' }, `${tool && tool.rss_mean_mib ? fmt(tool.rss_mean_mib) : NULL_CELL} MiB`),
-  )
+  const bar = (name, nameCls, cls, tool, text, blxlMean) => {
+    const s = toolStat(tool, 'rss_mean_mib', 'rss_min_mib', 'rss_max_mib')
+    const mean = s ? s.mean : 0
+    const width = Math.min(Math.max(benchPct(mean, blxlMean, maxRss), s ? 1.5 : 0), 100)
+    const title = s ? `${text} · range ${fmt(s.min)}–${fmt(s.max)} MiB` : text
+    return div({ class: 'bench-line' },
+      span({ class: `name ${nameCls}` }, name),
+      div({ class: 'bench-track', role: 'img', 'aria-label': `${name}: ${title}`, title },
+        s ? div({ class: `bench-range ${cls}`, style: benchRangeStyle(s, blxlMean, maxRss) }) : '',
+        div({
+          class: `bench-bar ${cls}`,
+          style: `--w: ${width.toFixed(2)}%`,
+          title,
+        }),
+      ),
+      span({ class: 'bench-val' },
+        span({ class: 'bench-mean' }, s ? `${fmt(s.mean)} MiB` : NULL_CELL),
+        s ? span({ class: 'bench-range-text' }, ` · ${fmt(s.min)}–${fmt(s.max)}`) : '',
+      ),
+    )
+  }
   return div({ class: 'bench-list mem-list', 'data-threads': mode },
     ...rows.map((r) => {
       const m = r.modes[mode] || {}
+      const blxlMean = m.blxl && m.blxl.rss_mean_mib > 0 ? Number(m.blxl.rss_mean_mib) : 0
       return div({ class: 'bench-item mem-item' },
         div({ class: 'bench-file' }, r.name.replace(/^.*\//, ''), span(`  ${r.width}×${r.height}`)),
-        ...DECODE_TOOLS.filter((t) => m[t.key] && m[t.key].rss_mean_mib !== null && m[t.key].rss_mean_mib !== undefined)
-          .map((t) => bar(t.key, t.cls, t.bar, m[t.key], rssText(m[t.key]))),
+        ...DECODE_TOOLS.filter((t) => m[t.key] && (m[t.key].rss_mean_mib !== null && m[t.key].rss_mean_mib !== undefined))
+          .map((t) => bar(t.key, t.cls, t.bar, m[t.key], rssText(m[t.key]), blxlMean)),
       )
     }),
   )
@@ -3134,12 +3325,117 @@ function binarySizeChart() {
   )
 }
 
+const CORPUS_TOOLS = [
+  { key: 'blxl', language: 'Blood', label: 'Blood (blxl)', cls: 'tool-blxl' },
+  { key: 'jxl_cli', language: 'Rust', label: 'Rust (jxl_cli)', cls: 'tool-jxlrs' },
+  { key: 'djxl', language: 'C++', label: 'C++ (djxl)', cls: 'tool-djxl' },
+]
+
 const CORPUS_FILTERS = [
   { key: 'all', label: 'All' },
-  { key: 'blxl', label: 'Blood' },
-  { key: 'jxl_cli', label: 'jxl_cli' },
-  { key: 'djxl', label: 'djxl' },
+  ...CORPUS_TOOLS.map((t) => ({ key: t.key, label: t.language })),
 ]
+
+const CORPUS_METRICS = [
+  { key: 'speed', label: 'Speed' },
+  { key: 'memory', label: 'Memory' },
+  { key: 'size', label: 'Compressed size' },
+]
+
+function corpusToolLabel(key) {
+  for (const t of CORPUS_TOOLS) {
+    if (t.key === key) return t.label
+  }
+  return key
+}
+
+function corpusToolLanguage(key) {
+  for (const t of CORPUS_TOOLS) {
+    if (t.key === key) return t.language
+  }
+  return key
+}
+
+function corpusToolMean(row, toolKey, metric) {
+  const tool = row ? row[toolKey] : null
+  if (!tool) return null
+  const raw = metric === 'memory' ? tool.rss_mean_mib : tool.mean_ms
+  if (raw === null || raw === undefined) return null
+  const value = Number(raw)
+  return Number.isFinite(value) ? value : null
+}
+
+function corpusWinnerResult(row, metric) {
+  if (metric === 'size') return null
+  let winner = ''
+  let best = Infinity
+  for (const t of CORPUS_TOOLS) {
+    const value = corpusToolMean(row, t.key, metric)
+    if (value !== null && value < best) {
+      best = value
+      winner = t.key
+    }
+  }
+  if (winner === '') return null
+  let runnerUp = ''
+  let second = Infinity
+  for (const t of CORPUS_TOOLS) {
+    if (t.key === winner) continue
+    const value = corpusToolMean(row, t.key, metric)
+    if (value !== null && value < second) {
+      second = value
+      runnerUp = t.key
+    }
+  }
+  const ratio = runnerUp !== '' && best > 0 ? second / best : 1
+  return {
+    winner,
+    winnerLabel: corpusToolLabel(winner),
+    winnerLanguage: corpusToolLanguage(winner),
+    winnerValue: best,
+    runnerUp,
+    runnerUpLabel: runnerUp ? corpusToolLabel(runnerUp) : 'no runner-up',
+    runnerUpLanguage: runnerUp ? corpusToolLanguage(runnerUp) : '',
+    runnerUpValue: runnerUp ? second : null,
+    ratio,
+    dominance: ratio,
+  }
+}
+
+function corpusSizeInfo(row) {
+  const width = Number(row.width) || 0
+  const height = Number(row.height) || 0
+  const bytes = Number(row.bytes) || 0
+  const pixels = width * height
+  const bpp = pixels > 0 ? (bytes * 8) / pixels : 0
+  const rawBytes = pixels * 3
+  const vsRaw = bytes > 0 ? rawBytes / bytes : 0
+  return { bytes, width, height, bpp, rawBytes, vsRaw }
+}
+
+function corpusSizeText(row) {
+  const s = corpusSizeInfo(row)
+  return `compressed size ${fmtInt(s.bytes)} B · ${s.width}×${s.height} · ${fmt(s.bpp)} bpp · ${fmt(s.vsRaw)}× vs raw`
+}
+
+function corpusMaxBpp() {
+  let maxBpp = 0
+  for (const row of corpusRows()) {
+    const bpp = corpusSizeInfo(row).bpp
+    if (bpp > maxBpp) maxBpp = bpp
+  }
+  return maxBpp
+}
+
+function corpusWinnerLine(result, metric) {
+  if (!result) return ''
+  const unit = metric === 'memory' ? 'MiB' : 'ms'
+  const verb = metric === 'memory' ? 'less memory' : 'faster'
+  const vs = result.runnerUp
+    ? `vs ${result.runnerUpLanguage} ${fmt(result.runnerUpValue)} ${unit}`
+    : 'vs no runner-up'
+  return `${result.winnerLanguage} ${fmt(result.winnerValue)} ${unit} ${vs} · ${fmt(result.ratio)}× ${verb}`
+}
 
 function corpusHeatmap() {
   return () => {
@@ -3148,27 +3444,58 @@ function corpusHeatmap() {
     }
     const rows = corpusRows()
     if (!rows.length) return benchUnavailable()
-    const filter = ui.corpusFilter.val
+    const metric = ui.corpusMetric.val
+    const filter = metric === 'size' ? 'all' : ui.corpusFilter.val
     const selected = ui.corpusSelected.val
-    return div({ class: 'heatmap', id: 'corpus-heatmap', role: 'grid', 'aria-label': `${rows.length}-file corpus decode winner heatmap` },
+    let maxBpp = 0.000001
+    if (metric === 'size') {
+      for (const row of rows) {
+        const info = corpusSizeInfo(row)
+        if (info.bpp > maxBpp) maxBpp = info.bpp
+      }
+    }
+    return div({ class: 'heatmap', id: 'corpus-heatmap', role: 'grid', 'aria-label': `${rows.length}-file corpus ${metric === 'size' ? 'compressed size' : metric + ' winner'} heatmap` },
       ...rows.map((r, i) => {
-        const times = DECODE_TOOLS.map((t) => {
-          const tool = r[t.key]
-          return `${t.key} ${tool && tool.mean_ms !== null && tool.mean_ms !== undefined ? `${fmt(tool.mean_ms)} ms` : NULL_CELL}`
-        }).join(' · ')
-        const dim = filter !== 'all' && r.winner !== filter
         const sel = selected && selected.name === r.name && selected.suite === r.suite
+        const selectCell = () => { ui.corpusSelected.val = r }
+        if (metric === 'size') {
+          const info = corpusSizeInfo(r)
+          const t = maxBpp > 0 ? Math.log1p(info.bpp) / Math.log1p(maxBpp) : 0
+          const text = corpusSizeText(r)
+          return button({
+            type: 'button',
+            class: `heat-cell heat-size${sel ? ' selected' : ''}`,
+            role: 'gridcell',
+            'data-index': String(i),
+            'data-file': r.name,
+            'data-winner': '',
+            'data-bpp': info.bpp.toFixed(3),
+            style: `--heat-t: ${(0.2 + 0.8 * t).toFixed(3)}`,
+            title: `${r.name} · ${text}`,
+            'aria-label': `${r.name}, ${text}`,
+            onclick: selectCell,
+          })
+        }
+        const result = corpusWinnerResult(r, metric)
+        const dim = filter !== 'all' && (!result || result.winner !== filter)
+        const leadPct = result ? Math.min(Math.max(result.dominance - 1, 0), 1) * 100 : 0
+        const title = result
+          ? `${r.name} · ${corpusWinnerLine(result, metric)}`
+          : `${r.name} · ${metric} data unavailable`
         return button({
           type: 'button',
-          class: `heat-cell heat-${r.winner || 'none'}${dim ? ' dimmed' : ''}${sel ? ' selected' : ''}`,
+          class: `heat-cell heat-${result ? result.winner : 'none'}${dim ? ' dimmed' : ''}${sel ? ' selected' : ''}`,
           role: 'gridcell',
           'data-index': String(i),
           'data-file': r.name,
-          'data-winner': r.winner || '',
-          title: `${r.name} · winner ${r.winner} · ${times}`,
-          'aria-label': `${r.name}, winner ${r.winner}, ${times}`,
-          onclick: () => { ui.corpusSelected.val = r },
-        })
+          'data-winner': result ? result.winner : '',
+          'data-dominance': result ? result.dominance.toFixed(3) : '',
+          'data-runner-up': result ? result.runnerUp : '',
+          style: `--lead: ${leadPct.toFixed(1)}%`,
+          title,
+          'aria-label': title,
+          onclick: selectCell,
+        }, result ? span({ class: 'heat-lead', 'aria-hidden': 'true' }) : '')
       }),
     )
   }
@@ -3181,13 +3508,24 @@ function corpusDetail() {
       return div({ class: 'corpus-detail', id: 'corpus-detail' },
         span({ class: 'corpus-detail-hint' }, 'hover or click a cell for the winner and times'))
     }
-    return div({ class: 'corpus-detail', id: 'corpus-detail', 'data-winner': r.winner || '' },
+    const metric = ui.corpusMetric.val
+    if (metric === 'size') {
+      return div({ class: 'corpus-detail', id: 'corpus-detail', 'data-winner': '' },
+        span({ class: 'corpus-detail-name' }, r.name),
+        span({ class: 'corpus-detail-size' }, corpusSizeText(r)),
+        span({ class: 'corpus-detail-hint' }, 'same .jxl input is shared by every decoder'),
+      )
+    }
+    const result = corpusWinnerResult(r, metric)
+    const unit = metric === 'memory' ? 'MiB' : 'ms'
+    return div({ class: 'corpus-detail', id: 'corpus-detail', 'data-winner': result ? result.winner : '' },
       span({ class: 'corpus-detail-name' }, r.name),
-      span({ class: 'corpus-detail-winner' }, `winner ${r.winner}`),
-      ...DECODE_TOOLS.map((t) => {
-        const tool = r[t.key]
+      span({ class: 'corpus-detail-winner' }, result ? `winner ${result.winnerLabel}` : `${metric} data unavailable`),
+      result ? span({ class: 'corpus-detail-lead' }, corpusWinnerLine(result, metric)) : '',
+      ...CORPUS_TOOLS.map((t) => {
+        const value = corpusToolMean(r, t.key, metric)
         return span({ class: `corpus-detail-time ${t.cls}` },
-          `${t.key} ${tool && tool.mean_ms !== null && tool.mean_ms !== undefined ? `${fmt(tool.mean_ms)} ms` : NULL_CELL}`)
+          `${t.label} ${value !== null ? `${fmt(value)} ${unit}` : NULL_CELL}`)
       }),
     )
   }
@@ -3279,23 +3617,53 @@ function benchmarksBand() {
     benchCockpit(),
     div({ class: 'heatmap-block', id: 'corpus-heatmap-block' },
       div({ class: 'heatmap-head' },
-        span({ class: 'mini-label' }, 'corpus winners'),
-        div({ class: 'heat-filters', role: 'group', 'aria-label': 'filter heatmap by winner' },
-          ...CORPUS_FILTERS.map((f) => button({
-            type: 'button',
-            class: () => `heat-filter${ui.corpusFilter.val === f.key ? ' active' : ''}`,
-            'data-filter': f.key,
-            'aria-pressed': () => ui.corpusFilter.val === f.key ? 'true' : 'false',
-            onclick: () => { ui.corpusFilter.val = f.key },
-          }, f.label)),
+        span({ class: 'mini-label' }, () => ui.corpusMetric.val === 'size' ? 'corpus compressed size' : 'corpus winners'),
+        div({ class: 'heat-toolbar' },
+          div({ class: 'heat-metrics', role: 'group', 'aria-label': 'corpus metric' },
+            ...CORPUS_METRICS.map((m) => button({
+              type: 'button',
+              class: () => `heat-metric${ui.corpusMetric.val === m.key ? ' active' : ''}`,
+              'data-metric': m.key,
+              'aria-pressed': () => ui.corpusMetric.val === m.key ? 'true' : 'false',
+              onclick: () => { ui.corpusMetric.val = m.key },
+            }, m.label)),
+          ),
+          div({
+            class: () => `heat-filters${ui.corpusMetric.val === 'size' ? ' hidden' : ''}`,
+            role: 'group',
+            'aria-label': 'filter heatmap by winner',
+          },
+            ...CORPUS_FILTERS.map((f) => button({
+              type: 'button',
+              class: () => `heat-filter${ui.corpusFilter.val === f.key ? ' active' : ''}`,
+              'data-filter': f.key,
+              'aria-pressed': () => ui.corpusFilter.val === f.key ? 'true' : 'false',
+              onclick: () => { ui.corpusFilter.val = f.key },
+            }, f.label)),
+          ),
         ),
       ),
       corpusHeatmap(),
       corpusDetail(),
       div({ class: 'heat-legend' },
-        span({ class: 'legend-item' }, span({ class: 'legend-swatch heat-swatch heat-blxl' }), 'Blood blxl'),
-        span({ class: 'legend-item' }, span({ class: 'legend-swatch heat-swatch heat-jxl_cli' }), 'Rust jxl_cli'),
-        span({ class: 'legend-item' }, span({ class: 'legend-swatch heat-swatch heat-djxl' }), 'C++ libjxl djxl'),
+        () => ui.corpusMetric.val === 'size'
+          ? span({ class: 'legend-item' }, span({ class: 'legend-swatch heat-swatch heat-size', style: '--heat-t: .8' }), `bpp 0–${fmtInt(Math.ceil(corpusMaxBpp()))}`)
+          : '',
+        () => ui.corpusMetric.val === 'size'
+          ? span({ class: 'legend-item' }, 'same .jxl input is shared by every decoder')
+          : '',
+        ...CORPUS_TOOLS.map((t) => () => ui.corpusMetric.val === 'size'
+          ? ''
+          : span({ class: 'legend-item' },
+            span({ class: `legend-swatch heat-swatch heat-${t.key}` }),
+            `${t.label} ${corpusWinnerCounts(ui.corpusMetric.val)[t.key]}`)),
+      ),
+      () => ui.corpusMetric.val === 'size' ? '' : div({ class: 'heat-dominance-legend', 'aria-label': 'dominance reference' },
+        span({ class: 'legend-item' }, 'lead'),
+        span({ class: 'legend-item' }, span({ class: 'heat-dominance-swatch', style: '--lead: 0%' }), '1.0× tie'),
+        span({ class: 'legend-item' }, span({ class: 'heat-dominance-swatch', style: '--lead: 25%' }), '1.25×'),
+        span({ class: 'legend-item' }, span({ class: 'heat-dominance-swatch', style: '--lead: 50%' }), '1.5×'),
+        span({ class: 'legend-item' }, span({ class: 'heat-dominance-swatch', style: '--lead: 100%' }), '2.0×+'),
       ),
     ),
     details({ class: 'bench-details', id: 'bench-data-source' },
@@ -3414,9 +3782,12 @@ function benchmarksBand() {
         benchSizesBlock(),
       )
     },
-    () => codePanel('bench suite', benchCommands()),
-    () => statusPanel('bench modes', modesLines()),
-    () => codePanel('binary sizes', sizesLines()),
+    details({ class: 'bench-details', id: 'bench-raw' },
+      summary({ class: 'opt-group-summary' }, span('raw bench commands & output'), span({ class: 'opt-count' }, 'commands · modes · binaries')),
+      () => codePanel('bench suite', benchCommands()),
+      () => statusPanel('bench modes', modesLines()),
+      () => codePanel('binary sizes', sizesLines()),
+    ),
     corpusBrowser(),
   )
 }
@@ -4168,7 +4539,7 @@ function provenanceDetails() {
 
 function limitsDetails() {
   return details({ class: 'reference-details', id: 'limits-reference' },
-    summary({ class: 'opt-group-summary' }, span('Limits &amp; roadmap'), span({ class: 'opt-count' }, 'what blxl does not do yet')),
+    summary({ class: 'opt-group-summary' }, span('Limits & roadmap'), span({ class: 'opt-count' }, 'what blxl does not do yet')),
     div({ class: 'feature-grid' },
       ...LIMITATIONS.map(([name, text]) => div({ class: 'feature-card' },
         div({ class: 'feature-name' }, name),
@@ -4963,7 +5334,13 @@ function mount() {
       if (!res.ok) throw new Error(String(res.status))
       return res.json()
     })
-    .then((data) => { ui.benchData.val = data })
+    .then((data) => {
+      ui.benchData.val = data
+      if (ui.corpusSelected.val === null) {
+        const rows = corpusRows()
+        if (rows.length) ui.corpusSelected.val = rows[0]
+      }
+    })
     .catch(() => { ui.benchError.val = true })
   fetch('./corpus.json')
     .then((res) => {

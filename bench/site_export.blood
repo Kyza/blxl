@@ -209,10 +209,12 @@ pub fn tool_json(label: str, stats: Option<Stats>, memory: Option<Stats>, megapi
     out.push(",\"rss_mean_mib\":")
     if memory is .Some(m) {
         out.push(std.json.encode(bytes_to_mib(m.mean)))
+        out.push(",\"rss_min_mib\":")
+        out.push(std.json.encode(bytes_to_mib(m.min)))
         out.push(",\"rss_max_mib\":")
         out.push(std.json.encode(bytes_to_mib(m.max)))
     } else {
-        out.push("null,\"rss_max_mib\":null")
+        out.push("null,\"rss_min_mib\":null,\"rss_max_mib\":null")
     }
     if output_bytes is .Some(sz) {
         out.push(",\"output_bytes\":")
@@ -230,14 +232,24 @@ pub fn tool_json(label: str, stats: Option<Stats>, memory: Option<Stats>, megapi
     out
 }
 
-/// Writes one full-corpus tool cell: mean ms and MP/s only (`null` when unavailable).
-pub fn corpus_tool_json(stats: Option<Stats>, megapixels: f64) -> str {
+/// Writes one full-corpus tool cell: mean ms, MP/s and optional RSS stats (`null` when unavailable).
+pub fn corpus_tool_json(stats: Option<Stats>, megapixels: f64, memory: Option<Stats> = .None) -> str {
     if stats is .None { return "null" }
     let s: Stats = stats ?? Stats { mean: 0.0, stddev: 0.0, min: 0.0, max: 0.0, median: 0.0 }
     let out = "{\"mean_ms\":"
     out.push(std.json.encode(s.mean * 1000.0))
     out.push(",\"mps\":")
     out.push(std.json.encode(speed_mps(megapixels, s.mean)))
+    if memory is .Some(m) {
+        out.push(",\"rss_min_mib\":")
+        out.push(std.json.encode(bytes_to_mib(m.min)))
+        out.push(",\"rss_mean_mib\":")
+        out.push(std.json.encode(bytes_to_mib(m.mean)))
+        out.push(",\"rss_max_mib\":")
+        out.push(std.json.encode(bytes_to_mib(m.max)))
+    } else {
+        out.push(",\"rss_min_mib\":null,\"rss_mean_mib\":null,\"rss_max_mib\":null")
+    }
     out.push("}")
     out
 }
@@ -525,20 +537,17 @@ priv fn corpus_file_row(path: str, root: str, config_base: CompareConfig, tmp_di
     let measured: Option<DecodeTriple> = measure_decode_triple(config, .One, tmp_dir, tag, have_blxl, have_djxl, have_jxl_cli)
     if measured is .None { return .None }
     let t: DecodeTriple = measured ?? DecodeTriple { rows: Vec.new(), run: HyperfineRun { stats: Vec.new(), memory: Vec.new(), missing_memory: Vec.new() }, blxl: .None, djxl: .None, jxl_cli: .None }
-    let b: Option<Stats> = t.blxl
-    let d: Option<Stats> = t.djxl
-    let j: Option<Stats> = t.jxl_cli
     let rel: str = corpus_relative(root, path)
     let out = "{"
     push_image_row_head(mut out, "jxl", rel, path, width, height, size)
     out.push(",\"blxl\":")
-    out.push(corpus_tool_json(b, megapixels))
+    out.push(corpus_tool_json(t.blxl, megapixels, memory_of(t.run, t.rows.view_of(), "blxl")))
     out.push(",\"djxl\":")
-    out.push(corpus_tool_json(d, megapixels))
+    out.push(corpus_tool_json(t.djxl, megapixels, memory_of(t.run, t.rows.view_of(), "djxl")))
     out.push(",\"jxl_cli\":")
-    out.push(corpus_tool_json(j, megapixels))
+    out.push(corpus_tool_json(t.jxl_cli, megapixels, memory_of(t.run, t.rows.view_of(), "jxl_cli")))
     out.push(",\"winner\":")
-    out.push(std.json.encode(winner_of([b, d, j], ["blxl", "djxl", "jxl_cli"])))
+    out.push(std.json.encode(winner_of([t.blxl, t.djxl, t.jxl_cli], ["blxl", "djxl", "jxl_cli"])))
     out.push("}")
     .Some(out)
 }
