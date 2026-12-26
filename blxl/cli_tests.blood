@@ -2558,3 +2558,88 @@ test "cjxl_run writes the Exif orientation of a JPEG input and decoders apply it
         assert png[19] == 2 && png[23] == 4
     }
 }
+
+// ── cjxl animated GIF path ─────────────────────────────────────────────────────────────────────
+
+test "cjxl_run encodes animated GIF as multi-frame JXL and rejects lossy animation" {
+    let gif: Vec<u8> = anim_gif_build()
+    provide { jxl.QuantBiasLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/anim.gif", gif) ?? ()
+        assert cjxl_run(["/anim.gif", "/anim.jxl"]) == 0
+        let encoded: Vec<u8> = std.sys.Fs.read("/anim.jxl") ?? Vec.new()
+        assert encoded.len() > 0
+        let jf: jxl.File = jxl.parse_jxl_file(encoded.view_of())?
+        let br: jxl.BitReader = jxl.BitReader.new(jf.codestream.view_of())
+        let file: jxl.FileHeader = jxl.read_file_header(mut br)?
+        assert file.image_metadata.have_animation
+        assert file.image_metadata.animation.tps_numerator == 100
+        assert file.image_metadata.animation.tps_denominator == 1
+        assert file.image_metadata.animation.num_loops == 3
+        assert file.image_metadata.extra_channel_info.len() == 1
+        assert file.image_metadata.extra_channel_info[0].ec_type is .Alpha
+        let frames: Vec<jxl.DecodedImageF32> = jxl.decode_codestream_frames_f32(jf.codestream.view_of(), jxl.DecodeOptions.default())?
+        assert frames.len() == 3
+        let durations: [u32; 3] = [5u32, 12u32, 1u32]
+        for fi in 0..3u64 {
+            let img: jxl.DecodedImageF32 = frames[fi]
+            assert img.width == 4 && img.height == 2 && img.channels == 4
+            assert img.frames.len() == 1
+            assert img.frames[0].duration == durations[fi]
+        }
+        let f0: jxl.DecodedImageF32 = frames[0]
+        assert f0.data[0] > 0.99 && f0.data[1] < 0.01 && f0.data[2] < 0.01 && f0.data[3] > 0.99
+        let f1: jxl.DecodedImageF32 = frames[1]
+        assert f1.data[3] < 0.01 // pixel 0 transparent
+        assert f1.data[4] < 0.01 && f1.data[5] > 0.99 && f1.data[6] < 0.01 && f1.data[7] > 0.99 // pixel 1 green
+        let f2: jxl.DecodedImageF32 = frames[2]
+        assert f2.data[0] < 0.01 && f2.data[1] < 0.01 && f2.data[2] > 0.99 && f2.data[3] > 0.99
+        // Explicit container wraps the animation and still decodes to 3 frames.
+        assert cjxl_run(["--container=1", "/anim.gif", "/anim_cont.jxl"]) == 0
+        let cont: Vec<u8> = std.sys.Fs.read("/anim_cont.jxl") ?? Vec.new()
+        let cjf: jxl.File = jxl.parse_jxl_file(cont.view_of())?
+        let cframes: Vec<jxl.DecodedImageF32> = jxl.decode_codestream_frames_f32(cjf.codestream.view_of(), jxl.DecodeOptions.default())?
+        assert cframes.len() == 3
+        // Non-lossless requests fail clearly instead of dropping frames.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["-d", "1", "/anim.gif", "/lossy.jxl"]) == 1
+        let err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("Animated input requires lossless modular encoding")
+        assert !(std.sys.Fs.exists("/lossy.jxl") ?? false)
+    }
+}
+
+test "cjxl_run encodes animated APNG with -d 0 and rejects default lossy" {
+    let f0: Vec<u8> = Vec.new()
+    let f1: Vec<u8> = Vec.new()
+    for i in 0..8u64 {
+        f0.push(255)
+        f0.push(0)
+        f0.push(0)
+        f0.push(255)
+        f1.push(0)
+        f1.push(255)
+        f1.push(0)
+        f1.push(if i % 2 == 0 { 0u8 } else { 255u8 })
+    }
+    let frames: Vec<PngFrame> = Vec.new()
+    frames.push(PngFrame { width: 4, height: 2, pixels: f0, delay_num: 5, delay_den: 100 })
+    frames.push(PngFrame { width: 4, height: 2, pixels: f1, delay_num: 12, delay_den: 100 })
+    let apng: Vec<u8> = png_encode_animated(frames, 8, 6, .Some(jxl.ColorEncoding.default()), [], 255.0f32, [], [], 3)
+    provide { jxl.QuantBiasLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/anim.png", apng) ?? ()
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/anim.png", "/apng_default.jxl"]) == 1
+        let err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert err.contains("Animated input requires lossless modular encoding")
+        assert !(std.sys.Fs.exists("/apng_default.jxl") ?? false)
+        assert cjxl_run(["-d", "0", "/anim.png", "/apng.jxl"]) == 0
+        let encoded: Vec<u8> = std.sys.Fs.read("/apng.jxl") ?? Vec.new()
+        let jf: jxl.File = jxl.parse_jxl_file(encoded.view_of())?
+        let frames_out: Vec<jxl.DecodedImageF32> = jxl.decode_codestream_frames_f32(jf.codestream.view_of(), jxl.DecodeOptions.default())?
+        assert frames_out.len() == 2
+        assert frames_out[0].frames[0].duration == 5
+        assert frames_out[1].frames[0].duration == 12
+        assert frames_out[1].data[3] < 0.01 // alternating transparent pixel
+        assert frames_out[1].data[7] > 0.99
+    }
+}

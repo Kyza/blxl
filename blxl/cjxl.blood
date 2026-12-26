@@ -253,6 +253,11 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         return 1
     }
 
+    // Multi-frame animated input: lossless modular animation with per-frame alpha.
+    if img.animation_frames.len() > 1 {
+        return cjxl_run_animation(img, options)
+    }
+
     let width: u64 = img.width
     let height: u64 = img.height
     let channels: u64 = img.channels
@@ -450,6 +455,127 @@ priv fn finalize_cjxl_output(codestream: [u8], boxes: Vec<jxl.MetadataBox>, opti
     out
 }
 
+/// libjxl `SetIntensityTarget`: explicit --intensity_target, else PQ 10000, HLG 1000,
+/// SDR 255 (0 keeps the library's all-default metadata).
+priv fn cjxl_intensity_target(options: blxl_cli.CjxlOptions, color: jxl.ColorEncoding) -> f32 {
+    if options.intensity_target > 0.0 {
+        options.intensity_target.to_f32()
+    } else if color.tf.transfer_function is .PQ {
+        10000.0
+    } else if color.tf.transfer_function is .HLG {
+        1000.0
+    } else {
+        0.0
+    }
+}
+
+/// Builds the modular `EncodeOptions` shared by the single-frame and animation paths.
+priv fn cjxl_modular_options(options: blxl_cli.CjxlOptions, color: jxl.ColorEncoding, resampling: u64, intensity_target: f32, orientation: u32) -> jxl.EncodeOptions {
+    jxl.EncodeOptions {
+        container: false,
+        squeeze: false,
+        color_encoding: color,
+        use_color_encoding: true,
+        alpha_associated: options.premultiply == 1,
+        codestream_level: -1,
+        intensity_target: intensity_target,
+        orientation: orientation,
+        resampling: resampling,
+        already_downsampled: options.already_downsampled,
+        progressive_ac: options.progressive_ac,
+        qprogressive_ac: options.qprogressive_ac,
+        group_order: options.group_order,
+        center_x: options.center_x,
+        center_y: options.center_y,
+        modular_predictor: options.modular_predictor,
+        modular_palette_colors: options.modular_palette_colors,
+        modular_group_size: options.modular_group_size,
+        modular_nb_prev_channels: options.modular_nb_prev_channels,
+        modular_colorspace: options.modular_colorspace,
+        iterations: options.iterations,
+        responsive: options.responsive,
+        upsampling_mode: options.upsampling_mode,
+        ec_resampling: options.ec_resampling,
+        keep_invisible: resolved_keep_invisible(options),
+        photon_noise_iso: options.photon_noise_iso.to_f32(),
+        noise: options.noise,
+    }
+}
+
+/// Encodes a multi-frame animated GIF-style input as a modular lossless animated JPEG XL
+/// codestream with per-frame alpha and durations (in 10 ms ticks). Writes the output file
+/// and prints the status lines. Animated inputs are always lossless; non-lossless requests
+/// fail with a clear message instead of dropping frames.
+@overflow(wrap)
+priv fn cjxl_run_animation(img: InputImage, options: blxl_cli.CjxlOptions) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    if !(options.distance == 0.0 || options.modular == 1) {
+        std.sys.Stdio.eprintln("Animated input requires lossless modular encoding (-d 0 or --modular=1).")
+        return 1
+    }
+    let width: u64 = img.width
+    let height: u64 = img.height
+    let channels: u64 = img.channels
+    let bits: u32 = img.bits
+    if channels < 1 || channels > 4 || bits != 8 {
+        std.sys.Stdio.eprintln("Error: unsupported animated input format.")
+        return 1
+    }
+    let color: jxl.ColorEncoding = img.color_encoding
+    let orientation: u32 = img.orientation
+    let metadata_present: bool = img.exif.len() > 0 || img.xmp.len() > 0 || img.jumbf.len() > 0
+    let use_container: bool = options.container == 1 || (options.container == -1 && metadata_present)
+    let boxes: Vec<jxl.MetadataBox> = if options.container == 0 { Vec.new() } else { build_cjxl_boxes(img) }
+    let intensity_target: f32 = cjxl_intensity_target(options, color)
+    let num_frames: u64 = img.animation_frames.len()
+    let frames: Vec<jxl.AnimationFrame> = Vec.with_capacity(num_frames)
+    for i in 0..num_frames {
+        let src: [u8] = img.animation_frames[i].samples.view_of()
+        let wide: Vec<u32> = Vec.with_capacity(src.len())
+        for s in src { wide.push(s.to_u32()) }
+        let ms: u32 = img.animation_frames[i].duration_ms
+        let ticks: u32 = if ms < 10 { 1 } else { (ms + 5) / 10 }
+        frames.push(jxl.AnimationFrame { samples: wide, duration: ticks, name: Vec.new() })
+    }
+    let enc_options: jxl.EncodeOptions = cjxl_modular_options(options, color, 1, intensity_target, orientation)
+    let t0: u64 = std.perf.now_ns()
+    let codestream: Vec<u8> = try {
+        if options.num_threads >= 0 {
+            let limit: u64 = jxl.effective_worker_limit(options.num_threads, std.tasks.Tasks.width())
+            provide { jxl.LimitedTasks(limit) } {
+                jxl.encode_modular_animation(width, height, channels, frames, bits, img.animation_loops, enc_options, img.icc, Vec.new())?
+            }
+        } else {
+            jxl.encode_modular_animation(width, height, channels, frames, bits, img.animation_loops, enc_options, img.icc, Vec.new())?
+        }
+    } catch { e => {
+        std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
+        return 1
+    } }
+    let t1: u64 = std.perf.now_ns()
+    let encoded: Vec<u8> = try { finalize_cjxl_output(codestream.view_of(), boxes, options, use_container, options.codestream_level)? } catch { e => {
+        std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
+        return 1
+    } }
+    if options.have_out && !options.disable_output {
+        try { std.sys.Fs.write(options.file_out, encoded)? } catch { e => {
+            std.sys.Stdio.eprintln("Could not write jxl file.")
+            return 1
+        } }
+    }
+    if !options.quiet {
+        let container_note: str = if use_container { " including container" } else { "" }
+        let total_pixels: u64 = width * height * num_frames
+        std.sys.Stdio.eprintln("Compressed to ${encoded.len()} bytes${container_note} (${fmt_f3(encoded.len().to_f64() * 8.0 / total_pixels.to_f64())} bpp).")
+        let elapsed: Vec<f64> = Vec.new()
+        elapsed.push(if t1 > t0 { (t1 - t0).to_f64() * 1e-9 } else { 0.0 })
+        let stats_line: str = speed_stats_line(width, height, elapsed, jxl.reported_threads(options.num_threads, std.tasks.Tasks.width()))
+        if stats_line.len() > 0 {
+            std.sys.Stdio.eprintln(stats_line)
+        }
+    }
+    0
+}
+
 /// Encodes one image as modular lossless (`lossless`) or lossy VarDCT. Grayscale input stays
 /// Gray color space on both paths; alpha (channels 2/4) is written as a modular extra channel
 /// on the VarDCT path too.
@@ -475,17 +601,7 @@ priv fn encode_cjxl_image(
     let codestream_level: i64 = options.codestream_level
     let alpha_associated: bool = options.premultiply == 1
     let keep_invisible: i64 = resolved_keep_invisible(options)
-    // libjxl `SetIntensityTarget`: explicit --intensity_target, else PQ 10000, HLG 1000,
-    // SDR 255 (0 keeps the library's all-default metadata).
-    let intensity_target: f32 = if options.intensity_target > 0.0 {
-        options.intensity_target.to_f32()
-    } else if color.tf.transfer_function is .PQ {
-        10000.0
-    } else if color.tf.transfer_function is .HLG {
-        1000.0
-    } else {
-        0.0
-    }
+    let intensity_target: f32 = cjxl_intensity_target(options, color)
     let codestream: Vec<u8> = if lossless {
         let modular_resampling: u64 = if options.resampling > 0 {
             options.resampling.to_u64()
@@ -494,35 +610,7 @@ priv fn encode_cjxl_image(
         } else {
             1
         }
-        let enc_options: jxl.EncodeOptions = jxl.EncodeOptions {
-            container: false,
-            squeeze: false,
-            color_encoding: color,
-            use_color_encoding: true,
-            alpha_associated: alpha_associated,
-            codestream_level: -1,
-            intensity_target: intensity_target,
-            orientation: orientation,
-            resampling: modular_resampling,
-            already_downsampled: options.already_downsampled,
-            progressive_ac: options.progressive_ac,
-            qprogressive_ac: options.qprogressive_ac,
-            group_order: options.group_order,
-            center_x: options.center_x,
-            center_y: options.center_y,
-            modular_predictor: options.modular_predictor,
-            modular_palette_colors: options.modular_palette_colors,
-            modular_group_size: options.modular_group_size,
-            modular_nb_prev_channels: options.modular_nb_prev_channels,
-            modular_colorspace: options.modular_colorspace,
-            iterations: options.iterations,
-            responsive: options.responsive,
-            upsampling_mode: options.upsampling_mode,
-            ec_resampling: options.ec_resampling,
-            keep_invisible: keep_invisible,
-            photon_noise_iso: options.photon_noise_iso.to_f32(),
-            noise: options.noise,
-        }
+        let enc_options: jxl.EncodeOptions = cjxl_modular_options(options, color, modular_resampling, intensity_target, orientation)
         if floating {
             jxl.encode_modular_lossless_float32(width, height, channels, data_f32, enc_options, Vec.new())?
         } else {
