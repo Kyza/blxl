@@ -1061,6 +1061,7 @@ test "site document JSON has every benchmark section" {
         warmup: 3,
         modes,
         hyperfine: "hyperfine 2.0.0",
+        host: HostInfo { cpu_model: "Intel(R) Core(TM) Ultra 9 290HX Plus", logical_cpus: 24, os: "linux" },
         corpus_root: "testdata/corpus",
         tools,
         decode_rows,
@@ -1083,6 +1084,8 @@ test "site document JSON has every benchmark section" {
     assert root.get_view("warmup") is .Some(_)
     assert root.get_view("threads") is .Some(_)
     assert root.get_view("hyperfine") is .Some(_)
+    assert root.get_view("host") is .Some(_)
+    assert doc.contains("\"host\":{\"cpu_model\":\"Intel(R) Core(TM) Ultra 9 290HX Plus\",\"logical_cpus\":24,\"os\":\"linux\"}")
     assert root.get_view("corpus_root") is .Some(_)
     assert root.get_view("corpus_runs") is .Some(_)
     assert root.get_view("tools") is .Some(_)
@@ -1149,6 +1152,20 @@ test "site export JSON helpers emit stats, winners, tools and corpus cells" {
     assert tools_root.get_view("cjxl_tiny") is .Some(_)
     assert SITE_FEATURED_JXL.len() == 10
     assert SITE_ENCODE_PNGS.len() == 4
+}
+
+test "host metadata parses /proc/cpuinfo and renders JSON" {
+    let cpuinfo: str = "processor : 0\nvendor_id : GenuineIntel\nmodel name : Intel(R) Core(TM) Ultra 9 290HX Plus\n\nprocessor : 1\nmodel name : Second CPU\n"
+    assert parse_cpuinfo_model_name(cpuinfo) == "Intel(R) Core(TM) Ultra 9 290HX Plus"
+    assert parse_cpuinfo_model_name("processor : 0\nvendor_id : GenuineIntel\n") == "unknown"
+    assert parse_cpuinfo_model_name("model name :   \n") == "unknown"
+    let host: str = host_json(HostInfo { cpu_model: "Intel(R) Core(TM) Ultra 9 290HX Plus", logical_cpus: 24, os: "linux" })
+    assert host == "{\"cpu_model\":\"Intel(R) Core(TM) Ultra 9 290HX Plus\",\"logical_cpus\":24,\"os\":\"linux\"}"
+    let root: std.json.Value = std.json.Value.parse(host)?
+    assert root.get_view("cpu_model") is .Some(_)
+    assert root.get_view("logical_cpus") is .Some(_)
+    assert root.get_view("os") is .Some(_)
+    assert host_os_name() == "linux" || host_os_name() == "macos" || host_os_name() == "windows" || host_os_name() == "wasm"
 }
 
 test "winner_of picks the fastest among every decoder and encoder row" {

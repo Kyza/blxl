@@ -49,6 +49,86 @@ pub struct SiteTools {
     pub hyperfine: str,
 }
 
+/// Machine metadata recorded in the export's `host` block.
+pub struct HostInfo {
+    pub cpu_model: str,
+    pub logical_cpus: u64,
+    pub os: str,
+}
+
+/// The first `model name` value in /proc/cpuinfo text, trimmed; `"unknown"` when absent.
+pub fn parse_cpuinfo_model_name(text: str) -> str {
+    for line in text.lines() {
+        let colon: u64 = std.text.find_byte_in(line, 0, line.len, 58u8)
+        if colon >= line.len { continue }
+        let key: str = line[0..colon].clone().trim()
+        if key == "model name" {
+            let value: str = line[colon + 1..line.len].clone().trim()
+            if value.len > 0 { return value }
+        }
+    }
+    "unknown"
+}
+
+/// The host OS tag stored in the export (`linux`, `macos`, `windows` or `wasm`).
+pub fn host_os_name() -> str {
+    match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "macos",
+        .Windows => "windows",
+        .Wasm => "wasm",
+    }
+}
+
+priv fn linux_cpu_model() -> str needs { std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text("/proc/cpuinfo")? } catch {
+        std.sys.IoError { .. } => return "unknown",
+        std.Malformed { .. } => return "unknown",
+    }
+    parse_cpuinfo_model_name(text)
+}
+
+priv fn sysctl_cpu_model() -> str needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("sysctl")
+    std.sys.arg(mut cmd, "-n")
+    std.sys.arg(mut cmd, "machdep.cpu.brand_string")
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => {
+        return "unknown"
+    } }
+    let ok: bool = match out.status {
+        std.sys.Exit.Code { code } => code == 0,
+        _ => false,
+    }
+    let model: str = out.stdout.trim()
+    if ok && model.len > 0 { model } else { "unknown" }
+}
+
+/// Reads the host CPU model, logical CPU count and OS for the site export.
+pub fn collect_host_info() -> HostInfo needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let cpu_model: str = match std.os.target() {
+        .Linux => linux_cpu_model(),
+        .MacOs => sysctl_cpu_model(),
+        _ => "unknown",
+    }
+    HostInfo {
+        cpu_model,
+        logical_cpus: std.os.cpu_count(),
+        os: host_os_name(),
+    }
+}
+
+/// The `host` object of the site export.
+pub fn host_json(host: HostInfo) -> str {
+    let out = "{\"cpu_model\":"
+    out.push(std.json.encode(host.cpu_model))
+    out.push(",\"logical_cpus\":")
+    out.push(std.text.show(host.logical_cpus))
+    out.push(",\"os\":")
+    out.push(std.json.encode(host.os))
+    out.push("}")
+    out
+}
+
 /// Fastest tool name among `stats` (`""` when all are missing).
 pub fn winner_of(stats: [Option<Stats>], names: [str]) -> str {
     let best = ""
@@ -254,6 +334,7 @@ pub struct SiteExportDocument {
     pub warmup: u64,
     pub modes: Vec<str>,
     pub hyperfine: str,
+    pub host: HostInfo,
     pub corpus_root: str,
     pub tools: SiteTools,
     pub decode_rows: Vec<str>,
@@ -286,6 +367,8 @@ pub fn site_document_json(doc: SiteExportDocument) -> str {
     out.push("]")
     out.push(",\"hyperfine\":")
     out.push(std.json.encode(doc.hyperfine))
+    out.push(",\"host\":")
+    out.push(host_json(doc.host))
     out.push(",\"corpus_root\":")
     out.push(std.json.encode(doc.corpus_root))
     out.push(",\"corpus_runs\":${SITE_CORPUS_RUNS},\"corpus_warmup\":${SITE_CORPUS_WARMUP}")
@@ -523,7 +606,7 @@ priv fn encode_file_row(rel: str, root: str, config_base: EncodeConfig, modes: [
 }
 
 /// Runs `bench --site-json OUT` and writes the complete benchmark document.
-pub fn run_site_export(options: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+pub fn run_site_export(options: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, std.tasks.Tasks } {
     let corpus_root: str = if options.corpus_dir.len() > 0 { expand_home(options.corpus_dir) } else { "testdata/corpus" }
     let jxl_dir: str = std.path.join(corpus_root, "jxl")
     if !is_directory(jxl_dir) {
@@ -738,6 +821,7 @@ pub fn run_site_export(options: Options) -> u8 needs { std.sys.Stdio, std.sys.Fs
         warmup: options.warmup,
         modes: mode_keys,
         hyperfine: hyperfine_ver,
+        host: collect_host_info(),
         corpus_root,
         tools,
         decode_rows: featured_rows,
