@@ -10,16 +10,16 @@ A Blood implementation of JPEG XL (ISO/IEC 18181): the codec library, drop-in co
 
 ## CLI feature parity
 
-`parity = fully supported options / documented reference options · partial options are not counted`
+`parity = fully supported options / documented reference options · partial options are not counted · partial = option works with reduced semantics, restricted values or as an accepted hint · ignored = parsed and validated but has no effect`
 
 | Tool | Parity | Fully supported | Not counted | Details |
 |---|---|---|---|---|
-| `djxl` | 86% | 24/28 | 4 partial | — |
-| `cjxl` | 61% | 37/61 | 9 partial, 15 ignored | — |
+| `djxl` | 86% | 24/28 | 4 partial | 4 partial: `--output_format` rejects EXR (no EXR encoder yet); `--use_sjpeg` accepted, Blood pkg/image has no sjpeg path so the normal JPEG encoder is used; `--preview_out` and `--metadata_out` only write for `.npy` output |
+| `cjxl` | 61% | 37/61 | 9 partial, 15 ignored | 9 partial: `--distance`/`--quality` (0 = lossless modular; >0 uses libjxl-tiny-derived VarDCT, not full libjxl quality; quality maps to distance, 100 = lossless); `--modular` (1 forces modular lossless; 0 lets encoder choose); `--dec-hints` (only color_space, icc_pathname, exif, xmp, jumbf, strip); `--buffering` (hint only; output always buffered); `--streaming_input` (PPM/PGM accepted; other inputs fall back; input read in full); `--streaming_output` (accepted; buffered, byte-identical); `--output_mode` (-1/0/1 buffered jxlc; 2 jxlp container); `--allow_expert_options` (only unlocks `--effort=11`). Blocked on Blood: `--compress_boxes`, `--brotli_effort` (pkg/brotli has no encoder); `--lossless_jpeg`, `--allow_jpeg_reconstruction`, `--jpeg_reconstruction_lfs`, `--jpeg_reconstruction_cfl` (pkg/image decodes pixels only, no JPEG DCT coefficients/reconstruction). Not implemented yet: `--photon_noise_iso`, `--noise`, `--dots`, `--patches`, `--modular_lossy_palette`, `--pre-compact`, `--post-compact`, `--disable_perceptual_optimizations`, `--override_bitdepth` (parsed and validated, no effect) |
 | `jxltran` | 99% | 67/68 | 1 partial | `--brob=compress` blocked on Blood pkg/brotli encoder, all other options implemented |
-| `cjxl_tiny` | 100% | 1/1 | none | `-d` |
+| `cjxl_tiny` | 100% | 1/1 | none | 100% = 1/1 because the reference `cjxl_tiny` documents only one option, `-d DISTANCE` (distance; 0 = lossless, >0 VarDCT tiny encoder) |
 
-`blxl` is the project's own combined CLI and is intentionally not compared. Full details and statuses for every `cjxl` and `djxl` option are in the option suites on the showcase site.
+`blxl` is the combined CLI: its `djxl`, `cjxl`, `jxltran` and `cjxl_tiny` subcommands are the same implementations as the four rows above, so it has no separate row or parity figure. Full details and statuses for every `cjxl` and `djxl` option are in the option suites on the showcase site.
 
 ## Blocked on Blood (0.0.23)
 

@@ -206,21 +206,42 @@ provenance → limits → footer.
 - CLI feature parity card grid (`#hero-parity`, `.hero-parity`), directly after the hero
   tool chips and before the benchmark wins row: exactly four cards, one per drop-in CLI tool
   with a reference counterpart (`djxl`, `cjxl`, `jxltran`, `cjxl_tiny`). There is no `blxl`
-  parity card: `blxl` stays in `.hero-tools` as the project's own combined CLI and is
-  intentionally not compared. Each card shows `<tool> <N>% parity` and
+  parity card: `blxl` stays in `.hero-tools` as the combined CLI of those same four
+  implementations, so its parity is the four compared tools combined and it gets no separate
+  card or parity figure. Each card shows `<tool> <N>% parity` and
   `<supported>/<total> supported` plus partial/ignored as secondary detail:
   `djxl 86% parity 24/28 supported · 4 partial`,
   `cjxl 61% parity 37/61 supported · 9 partial · 15 ignored`,
-  `jxltran 99% parity 67/68 supported · 1 partial` (detail
-  `--brob=compress blocked on Blood pkg/brotli encoder, all other options implemented`) and
+  `jxltran 99% parity 67/68 supported · 1 partial` and
   `cjxl_tiny 100% parity 1/1 supported`. Parity is the fully supported percentage only:
   `parity = supported`, `parityPct = parityPercent(supported, total)` (`round(supported /
   total * 100)`); partial and ignored options are rendered with `parityDetailLabel()` and
-  explicitly do not count. It carries the note
+  explicitly do not count. Below that label, `heroParityStrip()` renders each card's `detail`
+  in `.hero-parity-note-item`, so the reasons are visible instead of hidden on hover:
+  - `djxl`: `Partial: --output_format rejects EXR (no EXR encoder yet); --use_sjpeg falls
+    back to normal JPEG (Blood pkg/image has no sjpeg path); --preview_out and --metadata_out
+    only write for .npy output`.
+  - `cjxl`: `Partial: --distance/--quality (0 = lossless modular; >0 libjxl-tiny-derived
+    VarDCT, not full libjxl quality; quality maps to distance, 100 = lossless), --modular,
+    --dec-hints (only color_space, icc_pathname, exif, xmp, jumbf, strip), --buffering (hint;
+    output always buffered), --streaming_input (PPM/PGM accepted; other inputs fall back;
+    input read in full), --streaming_output (buffered, byte-identical), --output_mode
+    (-1/0/1 buffered jxlc; 2 jxlp), --allow_expert_options (only unlocks --effort=11).
+    Blocked on Blood: --compress_boxes, --brotli_effort (no brotli encoder);
+    --lossless_jpeg, --allow_jpeg_reconstruction, --jpeg_reconstruction_lfs,
+    --jpeg_reconstruction_cfl (pixels only, no JPEG reconstruction). Not implemented yet:
+    --photon_noise_iso, --noise, --dots, --patches, --modular_lossy_palette, --pre-compact,
+    --post-compact, --disable_perceptual_optimizations, --override_bitdepth.`
+  - `jxltran`: `--brob=compress blocked on Blood pkg/brotli encoder, all other options
+    implemented`.
+  - `cjxl_tiny`: `Only documented option: -d DISTANCE (0 = lossless, >0 VarDCT tiny
+    encoder)`.
+  It carries the note
   `parity = fully supported options / documented reference options · partial options are not
   counted · full details and statuses are in the option suites below`. `cjxl` and `djxl` are
-  computed live from `CJXL_OPTIONS` / `DJXL_OPTIONS` via `parityCounts` / `parityPercent`;
-  `jxltran` and `cjxl_tiny` come from `CLI_PARITY_FIXED` with source comments.
+  computed live from `CJXL_OPTIONS` / `DJXL_OPTIONS` via `parityCounts` / `parityPercent`
+  and get their `detail` in `cliParityEntries()`; `jxltran` and `cjxl_tiny` come from
+  `CLI_PARITY_FIXED` with source comments.
   `.hero-parity` is a CSS
   grid: `grid-template-columns: repeat(4, minmax(0, 1fr))` on desktop, 2 columns at
   ≤999px and 1 column at ≤520px. Each `.hero-parity-item` is a flex-column card with
@@ -1562,9 +1583,12 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   Blood</title>`, `CLI_PARITY_FIXED` (only `jxltran` and `cjxl_tiny`), `djxl`/`cjxl` counts
   computed from `CJXL_OPTIONS`/`DJXL_OPTIONS`, `parity = e.supported` and
   `parityPercent` rounding, `parityDetailLabel` partial/ignored detail strings, the
-  definition note, `heroToolChips(), heroParityStrip(),` placement, 4-card grid CSS
-  (`repeat(4, minmax(0, 1fr))`, `6px` radius, no `100% parity` for djxl or `75%` for cjxl),
-  no `blxl` parity card, and the README title/parity table/order before `Blocked on Blood`.
+  `djxl`/`cjxl` `detail` strings in `cliParityEntries()` (partial reasons, EXR not
+  implemented yet, cjxl `Blocked on Blood:` vs `Not implemented yet:` groups), the
+  `cjxl_tiny` single `-d DISTANCE` explanation, the definition note, `heroToolChips(),
+  heroParityStrip(),` placement, 4-card grid CSS (`repeat(4, minmax(0, 1fr))`, `6px` radius,
+  no `100% parity` for djxl or `75%` for cjxl), no `blxl` parity card, and the README title/
+  parity definitions/table/order before `Blocked on Blood`.
 - `converter flag selectors cover the wasm-applied flags`: default encode/decode commands,
   the exact `WASM_ENCODE_FLAGS` / `WASM_DECODE_FLAGS` lists, all eleven control ids and
   defaults, command-builder tokens, distance/quality mutual exclusion, debounced auto-rerun,
@@ -1656,8 +1680,8 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 
 - Initial load: `index.html` + `style.css` + `site.js` + `vendor/van-1.5.2.js`, then the
   two runtime data fetches `bench.json` and `corpus.json`. Measured: `index.html` 1,907 B,
-  `style.css` 48,910 B, `site.js` 182,738 B, `van-1.5.2.js` 4,864 B → 238,419 B
-  (~232.8 KiB) of code; `bench.json` 118,041 B (corpus.json 268 B when `testdata/corpus`
+  `style.css` 48,910 B, `site.js` 183,966 B, `van-1.5.2.js` 4,864 B → 239,647 B
+  (~234.0 KiB) of code; `bench.json` 118,041 B (corpus.json 268 B when `testdata/corpus`
   is absent, 31,331 B with the full corpus) fetched at mount. `codec.wasm` is fetched only
   inside the worker on first conversion.
 - `codec.wasm` is ~2.79 MB (2,789,524 B), lazy-loaded in the worker only; no codec call on
@@ -1870,16 +1894,27 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 - B26. Title and up-front parity: `document.title` is exactly `blxl: JPEG XL in Blood`;
   `#hero-parity` sits after `.hero-tools` and before `#hero-wins`, and renders exactly four
   cards with `data-tool` values `djxl`, `cjxl`, `jxltran`, `cjxl_tiny` and zero `blxl`
-  items: `djxl 86% parity 24/28 supported · 4 partial`,
-  `cjxl 61% parity 37/61 supported · 9 partial · 15 ignored`,
-  `jxltran 99% parity 67/68 supported · 1 partial` and
-  `cjxl_tiny 100% parity 1/1 supported`. Computed style: `.hero-parity` is a
+  items: `djxl 86% parity 24/28 supported · 4 partial` (detail `Partial: --output_format
+  rejects EXR (no EXR encoder yet); --use_sjpeg falls back to normal JPEG (Blood pkg/image
+  has no sjpeg path); --preview_out and --metadata_out only write for .npy output`),
+  `cjxl 61% parity 37/61 supported · 9 partial · 15 ignored` (detail covering the partial
+  options, `Blocked on Blood:` for `--compress_boxes`/`--brotli_effort` and the four JPEG
+  reconstruction flags, and `Not implemented yet:` for `--photon_noise_iso`, `--noise`,
+  `--dots`, `--patches`, `--modular_lossy_palette`, `--pre-compact`, `--post-compact`,
+  `--disable_perceptual_optimizations`, `--override_bitdepth`),
+  `jxltran 99% parity 67/68 supported · 1 partial` (detail `--brob=compress blocked on
+  Blood pkg/brotli encoder, all other options implemented`) and
+  `cjxl_tiny 100% parity 1/1 supported` (detail `Only documented option: -d DISTANCE (0 =
+  lossless, >0 VarDCT tiny encoder)`). Computed style: `.hero-parity` is a
   grid with four columns on desktop (`repeat(4, minmax(0, 1fr))`), `.hero-parity-item`
   `border-radius` is `6px` (`var(--radius-md)`), not `999px`, with `background:
   var(--surface)`, `border: 1px solid var(--border)` and a `3px` tool-colour left accent.
   README starts with `# blxl: JPEG XL in Blood` and has the same four-row table before
-  `Blocked on Blood`, plus the note that `blxl` is the project's own combined CLI and is
-  intentionally not compared.
+  `Blocked on Blood`, defining `partial` and `ignored` above the table, filling the Details
+  cell for all four rows, and the note that `blxl` is the combined CLI whose
+  `djxl`/`cjxl`/`jxltran`/`cjxl_tiny` subcommands are the same implementations as the four
+  rows, so it has no separate row or parity figure (not "not compared" as if its parity were
+  unknown).
 - B27. Converter flag selectors: `#converter-flags` renders inside `#converter` before
   `#dropzone`; the default commands are `./cjxl photo.png photo.jxl -d 0` and
   `./djxl in.jxl out.png`; the eleven controls `#flag-distance`, `#flag-quality`,

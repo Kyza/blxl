@@ -1102,12 +1102,13 @@ const DJXL_OPTIONS = [
 ]
 
 // Documented reference option counts for the drop-in CLI tools whose option data is not
-// embedded in this file (blxl is our own combined CLI and is intentionally not compared):
+// embedded in this file (blxl is the combined CLI of these four tools, so it has no
+// separate parity card):
 // - jxltran: 68 documented options; 1 partial (--brob=compress blocked on Blood pkg/brotli encoder)
 // - cjxl_tiny: 1 documented option (-d)
 const CLI_PARITY_FIXED = {
   jxltran: { supported: 67, partial: 1, ignored: 0, total: 68, detail: '--brob=compress blocked on Blood pkg/brotli encoder, all other options implemented' },
-  cjxl_tiny: { supported: 1, partial: 0, ignored: 0, total: 1, detail: '1/1 documented option: -d' },
+  cjxl_tiny: { supported: 1, partial: 0, ignored: 0, total: 1, detail: 'Only documented option: -d DISTANCE (0 = lossless, >0 VarDCT tiny encoder)' },
 }
 
 function parityCounts(options) {
@@ -1126,8 +1127,16 @@ function parityPercent(value, total) {
 // cjxl and djxl come from CJXL_OPTIONS / DJXL_OPTIONS so they never drift from the option suites.
 function cliParityEntries() {
   const raw = [
-    { key: 'djxl', ...parityCounts(DJXL_OPTIONS) },
-    { key: 'cjxl', ...parityCounts(CJXL_OPTIONS) },
+    {
+      key: 'djxl',
+      ...parityCounts(DJXL_OPTIONS),
+      detail: 'Partial: --output_format rejects EXR (no EXR encoder yet); --use_sjpeg falls back to normal JPEG (Blood pkg/image has no sjpeg path); --preview_out and --metadata_out only write for .npy output',
+    },
+    {
+      key: 'cjxl',
+      ...parityCounts(CJXL_OPTIONS),
+      detail: 'Partial: --distance/--quality (0 = lossless modular; >0 libjxl-tiny-derived VarDCT, not full libjxl quality; quality maps to distance, 100 = lossless), --modular, --dec-hints (only color_space, icc_pathname, exif, xmp, jumbf, strip), --buffering (hint; output always buffered), --streaming_input (PPM/PGM accepted; other inputs fall back; input read in full), --streaming_output (buffered, byte-identical), --output_mode (-1/0/1 buffered jxlc; 2 jxlp), --allow_expert_options (only unlocks --effort=11). Blocked on Blood: --compress_boxes, --brotli_effort (no brotli encoder); --lossless_jpeg, --allow_jpeg_reconstruction, --jpeg_reconstruction_lfs, --jpeg_reconstruction_cfl (pixels only, no JPEG reconstruction). Not implemented yet: --photon_noise_iso, --noise, --dots, --patches, --modular_lossy_palette, --pre-compact, --post-compact, --disable_perceptual_optimizations, --override_bitdepth.',
+    },
     { key: 'jxltran', ...CLI_PARITY_FIXED.jxltran },
     { key: 'cjxl_tiny', ...CLI_PARITY_FIXED.cjxl_tiny },
   ]
