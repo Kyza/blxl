@@ -579,6 +579,11 @@ rare.
 
 ### B. Blocked only by Blood packages
 
+> kyza, 2026-12-26: "If you really need to, to implement things that are blocked by Blood, you can
+> link libraries for that. Just make sure they're noted and tracked for when Blood adds them
+> itself." External-library offsets allowed for B items; each must be tracked in the
+> `External-library offsets` list below with its Blood replacement.
+
 - [ ] **B1. JPEG lossless transcode and `jbrd` generation** (`cjxl --lossless_jpeg=1`,
       `--allow_jpeg_reconstruction`, `--jpeg_reconstruction_lfs`, `--jpeg_reconstruction_cfl`).
       - Current behavior: flags are parsed/validated only (`cli/cjxl.blood:19-23, 50, 67, 83-84,
@@ -636,6 +641,25 @@ rare.
       - Blocked by: Blood 0.0.23 wasm runtime (no threads / shared memory).
       - Verdict: **blocked on Blood**. Size: **M** (once available). Priority: **P3**
         (performance, not a codec feature).
+
+### External-library offsets (kyza, 2026-12-26)
+
+Linked libraries used to implement a feature before Blood packages provide it. Each entry must be
+removed when Blood ships the replacement:
+
+- **libbrotlienc / libbrotlidec** (`pkg-config libbrotlienc` → `1.2.1`, `-lbrotlienc`;
+  headers `/usr/include/brotli/encode.h`, `decode.h`): enables Brotli compression for
+  `cjxl --compress_boxes` / `--brotli_effort`, `jbrd` writing and `jxltran --brob=compress`.
+  Blood replacement: `pkg/brotli` encoder (Blood issue `#2490`, PR `#3136`).
+- **libjpeg / libjpeg-turbo** (`pkg-config libjpeg` → `3.2.1`, `-ljpeg`; `/usr/include/jpeglib.h`)
+  or a vendored JPEG coefficient parser: enables JPEG lossless transcode (`jbrd`) and rich JPEG
+  metadata extraction if the pure-Blood scanner is insufficient. Blood replacement: `pkg/image`
+  JPEG DCT coefficients / markers (Blood issue `#6064`).
+- **OpenEXR** (`pkg-config OpenEXR` → `3.5.5`): candidate for `djxl --output_format=exr`
+  (B4); a minimal pure-Blood EXR writer may be smaller. Blood replacement: `pkg/image` EXR
+  encoder.
+- **sjpeg** (B3): link only if present; otherwise keep the exact accepted-but-ignored behavior.
+  Blood replacement: `pkg/image` sjpeg path.
 
 ### C. External / reference-only (not blxl codec gaps)
 
