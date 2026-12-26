@@ -1153,7 +1153,7 @@ function cliParityEntries() {
     {
       key: 'cjxl',
       ...parityCounts(CJXL_OPTIONS),
-      detail: '9 partial (reduced semantics: --distance/--quality tiny-derived VarDCT, --modular, --dec-hints, --buffering, --streaming_input/--streaming_output, --output_mode, --allow_expert_options); 15 ignored: 6 blocked on Blood (pkg/brotli encoder: --compress_boxes, --brotli_effort; pkg/image: --lossless_jpeg, --allow_jpeg_reconstruction, --jpeg_reconstruction_lfs, --jpeg_reconstruction_cfl), 9 not implemented yet',
+      detail: '9 partial (reduced semantics: --distance/--quality tiny-derived VarDCT, --modular, --dec-hints, --buffering, --streaming_input/--streaming_output, --output_mode, --allow_expert_options); 13 ignored: 6 blocked on Blood (pkg/brotli encoder: --compress_boxes, --brotli_effort; pkg/image: --lossless_jpeg, --allow_jpeg_reconstruction, --jpeg_reconstruction_lfs, --jpeg_reconstruction_cfl), 7 not implemented yet',
     },
     { key: 'jxltran', ...CLI_PARITY_FIXED.jxltran },
     { key: 'cjxl_tiny', ...CLI_PARITY_FIXED.cjxl_tiny },
@@ -1223,9 +1223,9 @@ const ROADMAP = [
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=680 executed=680 passed=680 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
-  'bandage → no findings in 179 files · 2.2% duplicated, 61 suppressed',
-  'bandage complexity → no findings in 179 files · 8 suppressed',
+  'blood test → picked=689 executed=689 passed=689 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'bandage → no findings in 180 files · 2.1% duplicated, 61 suppressed',
+  'bandage complexity → no findings in 180 files · 8 suppressed',
   'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',
 ]
 
@@ -2697,7 +2697,7 @@ const HERO_WIN_TOOLS = [
 ]
 
 // Compiled test count recorded by the last full `blood test` run of this branch.
-const VERIFIED_TEST_COUNT = 686
+const VERIFIED_TEST_COUNT = 689
 
 function heroStats() {
   return div({ class: 'hero-stats', id: 'hero-stats', 'aria-label': 'blxl results at a glance' },
