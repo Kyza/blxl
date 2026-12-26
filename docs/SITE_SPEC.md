@@ -251,7 +251,7 @@ Page order: hero → blocked → parity → converter → results → benchmarks
 - Hero wins strip (`heroWins()` / `#hero-wins`): `Speed Wins` (`Blood 93 / Rust 91 / C++
   0`), `Memory Wins` (`Blood 48 / Rust 136 / C++ 0`), `Binary Size` (`8.48×` plus
   `{ours B} vs {ref B} = {ours_count} vs {ref_count} binaries / {jxl_cli B} Rust jxl_cli`),
-  and `Tests` (`751/751`, `all suites · 0 failed` from `VERIFIED_TEST_COUNT`). The hero runs
+  and `Tests` (`764/764`, `all suites · 0 failed` from `VERIFIED_TEST_COUNT`). The hero runs
   the Blood `hero-stats` / `hero-wins` grid; cell sizes and spacing were increased for
   legibility.
 - Build commands live in `<details class="hero-build" open>` (`Build And Run`, 6 commands,
@@ -521,8 +521,8 @@ A compact panel `div#converter-flags.converter-flags` is rendered **inside the i
 preview card** (`#dropzone`), below the preview frame, stats panel and download row, in
 both the empty state and the loaded state, so flags can be set before choosing a file. It
 is never a separate card below the converter and never appears above the image. It shows
-only flags the wasm converter actually applies (`jxl_wasm/main.blood`); the full option
-suites remain below in the reference band.
+a subset of the flags the wasm converter applies (the UI controls; the ABI forwards many
+more, see `jxl_wasm/main.blood`); the full option suites remain below in the reference band.
 
 - Header: `.code-title` `Converter Flags`, caption
   `only flags applied by the wasm converter are shown · full option suites are below`,
@@ -704,7 +704,7 @@ is true it has class `preview-gauge-loading` with `measuring…` placeholders an
   both native `djxl` and the wasm converter (`blxl_decode_args` sets
   `DecodeOptions.output_color`/`use_output_color` and `desired_intensity_target`; an invalid
   color space is status 3 with `Failed to parse color space <x>.`). `--allow_partial_files`
-  is wired in native `djxl` only; the wasm converter parses and ignores it.
+  and `--no_coalescing` are wired in both native `djxl` and the wasm converter.
 
 #### Revealer (normative)
 
@@ -901,58 +901,58 @@ Statuses are rendered as badges in every option row and in the suite header coun
   effective count), `--codestream_level` (native cjxl: `-1` default, `5` or `10`; 5/10 force
   a container with a `jxll` box, 10 writes level 10; invalid values print
   `Setting --codestream_level failed.` / `EncodeImageJXL() failed.` and exit 1; the wasm
-  converter parses and ignores it), `--premultiply` (native cjxl: `1` = associated alpha,
+  converter applies it), `--premultiply` (native cjxl: `1` = associated alpha,
   `0` or `-1` = non-premultiplied; validated only for alpha input, invalid values print
   `premultiply must be one of: -1, 0, 1.` / `EncodeImageJXL() failed.` and exit 1; the wasm
-  converter parses and ignores it), `-e/--effort` (validated 1..10, 11 with
+  converter applies it), `-e/--effort` (validated 1..10, 11 with
   `--allow_expert_options`; honored by VarDCT: quant field, CfL at effort >= 5, AQ at
   effort >= 7, gaborish default at effort >= 5 and distance-based EPF; native and wasm),
   `--strip_alpha` (native cjxl: `-1` encoder chooses (strip opaque on lossy, keep on
   lossless), `0` keep, `1` strip, `2` strip if fully opaque; both paths; wasm converter
-  ignores), `--intensity_target` (native cjxl: `>0` writes tone-mapping metadata and scales
+  forwards explicit 0/1/2, default preserves alpha), `--intensity_target` (native cjxl: `>0` writes tone-mapping metadata and scales
   opsin absorbance; `0` uses PQ 10000, HLG 1000, SDR default; both paths; wasm converter
-  ignores), `--faster_decoding` (native cjxl VarDCT: 0..4; tier 2 drops EPF pass 0, tier
-  3+ drops EPF, tier 4 disables gaborish; wasm converter ignores), `--resampling` (native
+  applies), `--faster_decoding` (native cjxl VarDCT: 0..4; tier 2 drops EPF pass 0, tier
+  3+ drops EPF, tier 4 disables gaborish; wasm converter applies), `--resampling` (native
   cjxl: 1/2/4/8 box downsample + signal upsampling on VarDCT and modular; default `-1`
-  uses 2 for distance >= 10; wasm converter ignores), `--already_downsampled` (native cjxl:
+  uses 2 for distance >= 10; wasm converter applies), `--already_downsampled` (native cjxl:
   input is already downsampled, display size is width*resampling x height*resampling;
-  requires `--resampling >= 0`; wasm converter ignores), `--epf` (native cjxl VarDCT: `-1`
-  derives from distance, `0..3` explicit EPF iterations; wasm converter ignores),
+  requires `--resampling >= 0`; wasm converter applies), `--epf` (native cjxl VarDCT: `-1`
+  derives from distance, `0..3` explicit EPF iterations; wasm converter applies),
   `--gaborish` (native cjxl VarDCT: `-1` libjxl default, `0` off, `1` on (inverse gaborish
-  in XYB); wasm converter ignores), `-p/--progressive` (native cjxl: implies
+  in XYB); wasm converter applies), `-p/--progressive` (native cjxl: implies
   `--progressive_ac`, `--progressive_dc=1` and `--group_order=1` when unset; wasm converter
-  ignores), `--progressive_ac` (native cjxl: 3 AC passes (2x2, 3x3, full; shift 0;
-  downsampling 4, 2) for VarDCT and modular; wasm converter ignores), `--qprogressive_ac`
+  applies), `--progressive_ac` (native cjxl: 3 AC passes (2x2, 3x3, full; shift 0;
+  downsampling 4, 2) for VarDCT and modular; wasm converter applies), `--qprogressive_ac`
   (native cjxl: 2 AC passes (shift 1 then 0; downsampling 2) for VarDCT and modular; wasm
-  converter ignores), `--progressive_dc` (native cjxl VarDCT: `1` = one modular LF frame at
+  converter applies), `--progressive_dc` (native cjxl VarDCT: `1` = one modular LF frame at
   `lf_level` 1, `2` = two modular LF frames at `lf_level` 2 then 1; ignored for modular per
-  libjxl; `>2` or with resampling rejected; wasm converter ignores), `--group_order` (native
+  libjxl; `>2` or with resampling rejected; wasm converter applies), `--group_order` (native
   cjxl: `1` = center-first TOC group permutation, `0` = scanline order; wasm converter
-  ignores), `--center_x` / `--center_y` (native cjxl: center for center-first group
-  ordering; require `--group_order=1`; `-1` = image center; wasm converter ignores),
+  applies), `--center_x` / `--center_y` (native cjxl: center for center-first group
+  ordering; require `--group_order=1`; `-1` = image center; wasm converter applies),
   `-a/--alpha_distance` (native cjxl VarDCT alpha: `0` = lossless alpha, `-1` follows the
   frame distance, `0..25` explicit; negative or >25 fails `Setting alpha distance failed.` /
-  `EncodeImageJXL() failed.` and exits 1; wasm converter ignores), `--keep_invisible` (native
+  `EncodeImageJXL() failed.` and exits 1; wasm converter applies), `--keep_invisible` (native
   cjxl: `0` zeroes RGB where alpha is 0, `1` preserves it; `-1` default preserves for
-  lossless and zeroes for lossy; wasm converter ignores), `--ec_resampling` (native cjxl:
+  lossless and zeroes for lossy; wasm converter forwards explicit 0/1, default preserves alpha), `--ec_resampling` (native cjxl:
   `-1/1/2/4/8` extra-channel resampling for VarDCT and modular alpha; defaults to the
   colour resampling and clamps up to it; writes frame-header `ec_upsampling` and codes the
-  extra channel at `ceil(display / ec_resampling)`; wasm converter ignores),
+  extra channel at `ceil(display / ec_resampling)`; wasm converter applies),
   `--upsampling_mode` (native cjxl: `-1` default kernels, `0` nearest neighbour, `1` pixel
   dots (custom 5x5 weights at 2x/4x/8x); mode `2` is accepted only at factor 1 and rejected
-  at 2/4/8 with `JxlEncoderSetUpsamplingMode() failed.`; wasm converter ignores),
+  at 2/4/8 with `JxlEncoderSetUpsamplingMode() failed.`; wasm converter applies),
   `-P/--modular_predictor` (native cjxl modular: `-1` automatic, `0..13` fixed, `14` best of
-  5/6, `15` variable per context leaf; wasm converter ignores),
+  5/6, `15` variable per context leaf; wasm converter applies),
   `-C/--modular_colorspace` (native cjxl modular: `-1` automatic, `0` no RCT, `1..41` forced
-  RCT; wasm converter ignores), `-g/--modular_group_size` (native cjxl modular: `-1`
-  automatic, `0..3` `group_size_shift` (`128 << shift`); wasm converter ignores),
+  RCT; wasm converter applies), `-g/--modular_group_size` (native cjxl modular: `-1`
+  automatic, `0..3` `group_size_shift` (`128 << shift`); wasm converter applies),
   `-E/--modular_nb_prev_channels` (native cjxl modular: `-1` default, `0` none, `1` one,
-  `2..11` two previous-channel properties; wasm converter ignores),
+  `2..11` two previous-channel properties; wasm converter applies),
   `--modular_palette_colors` (native cjxl modular: `-1` default, `0` disables the palette,
-  `N` caps the palette at N colours; wasm converter ignores), `-I/--iterations` (native cjxl
+  `N` caps the palette at N colours; wasm converter applies), `-I/--iterations` (native cjxl
   modular: `-1` automatic, `0` disables the MA tree, `1..100` percent of pixels sampled for
-  tree learning; wasm converter ignores), `-R/--responsive` (native cjxl modular: `1`
-  enables squeeze and default RCT 6, `0` disables, `-1` default; wasm converter ignores),
+  tree learning; wasm converter applies), `-R/--responsive` (native cjxl modular: `1`
+  enables squeeze and default RCT 6, `0` disables, `-1` default; wasm converter applies),
   `--num_reps` (native cjxl: repeats encoding and reports libjxl-style min/second/geomean
   stats; `0` non-quiet prints `JPEGXL_TOOLS_CHECK: stats.Print(num_worker_threads)` and exits
   1, quiet writes 0 bytes and exits 0; wasm converter ignores), `--frame_indexing` (native
@@ -965,15 +965,15 @@ Statuses are rendered as badges in every option row and in the suite header coun
   ignores), `--photon_noise_iso`
   (native cjxl + library API: libjxl SimulatePhotonNoise 8x10-bit LUT at start of LfGlobal +
   FLAG_ENABLE_NOISE on VarDCT/modular regular frames (LF/DC frames unflagged); wasm converter
-  ignores), `--noise` (native cjxl + library API: 0 = disable, 1 = libjxl adaptive noise model
+  applies), `--noise` (native cjxl + library API: 0 = disable, 1 = libjxl adaptive noise model
   on VarDCT (modular clears non-photon noise like libjxl); default -1 stays off; wasm converter
-  ignores).
+  applies).
 - partial: `-d/--distance` (0 = lossless modular; >0 VarDCT lossy; the wasm converter
   follows the same rule: empty args/default distance 1.0 -> VarDCT, while the site's default
   encode command passes `-d 0`), `-q/--quality` (mapped
   to distance; 100 = lossless), `-m/--modular` (1 = force modular lossless; 0 = encoder
   chooses), `-x/--dec-hints` (`-x key=value` supports `color_space`, `icc_pathname`,
-  `exif`, `xmp`, `jumbf`, `strip`), `--allow_expert_options` (allows effort 11),
+  `exif`, `xmp`, `jumbf`, `strip`), `--allow_expert_options` (allows effort 11; native and wasm validation),
   `--buffering` (native cjxl: `-1..3` accepted as a buffering hint; output is always
   buffered; wasm converter ignores), `--streaming_input` (native cjxl: PPM/PGM accepted;
   other inputs print `Warning PPM/PGM streaming decoding failed, trying non-streaming
@@ -1007,14 +1007,14 @@ Statuses are rendered as badges in every option row and in the suite header coun
   original ICC profile), `--background`, `--alpha_blend`, `--print_read_bytes`,
   `--num_reps` (decodes N times, default 1), `--norender_spotcolors` (disables spot-colour
   rendering; native and wasm), `--no_coalescing` (writes one output per layer with libjxl
-  names), `--num_threads` (honored: caps decode/render workers; `-1` default, `0` = 1
+  names; native and wasm), `--num_threads` (honored: caps decode/render workers; `-1` default, `0` = 1
   worker/no multithreading, `N` = min(N, pool width); the decode status line prints the
   effective count), `--display_nits` (Rec.2408 tone map to peak nits; `0` = off; native and
   wasm), `--color_space` (matrix/TRC and LUT-based ICC transforms (`mft1`/`mft2`/`mft3`/`mAB`/
   `mBA` in `A2B0`/`B2A0`, PCS `XYZ`/`Lab`, including CMYK with `ExtraChannel.Black`); invalid
   description fails with `Failed to parse color space <x>.`; native and wasm), `--allow_partial_files` (native djxl: partial progressive decode; truncated
   non-progressive files still error with `Input file is truncated and there is no preview
-  available yet.`; the wasm converter parses and ignores it), `-j/--pixels_to_jpeg`
+  available yet.`; the wasm converter applies it), `-j/--pixels_to_jpeg`
   (native djxl: decodes to pixels and writes a lossy JPEG via `pkg/image.jpeg_encode`,
   baseline 4:4:4, default quality 95; skips the fallback warning; the wasm converter
   ignores it), `-q N/--jpeg_quality=N` (native djxl: JPEG quality 1..100, `0` clamps to
@@ -1265,7 +1265,7 @@ When `testdata/corpus` is absent, `corpus/**` is omitted and `corpus.json` conta
   the default vs `--norender_spotcolors` decoded pixels differ (FNV-1a digests differ, max
   Δ 255). `--color_space` and `--display_nits` are wired in `blxl_decode_args`; invalid
   `--color_space` returns status 3 with `Failed to parse color space <x>.`; `--allow_partial_files`
-  is accepted by the parser but not wired in the wasm path.
+  and `--no_coalescing` are wired in `blxl_decode_args` too.
 - Encode: `readPixels()` first tries WebCodecs `ImageDecoder` + `VideoFrame.copyTo(pixels, { format: 'RGBA' })`
   (`readPixelsExact()`, with magic-byte type sniffing) so the encoder receives the exact
   source pixels with no canvas color-management rounding. It copies the CODED frame
@@ -1291,9 +1291,9 @@ When `testdata/corpus` is absent, `corpus/**` is omitted and `corpus.json` conta
   RGBA input with VarDCT writes the alpha channel as a modular extra channel (lossless by
   default, matching native cjxl's `--alpha_distance=0`); the decoded image has 4 channels
   and the RGB pixels match the same image encoded without alpha. The legacy
-  `blxl_encode` export stays modular lossless. `--codestream_level` and `--premultiply` are
-  parsed but not applied by the wasm encoder (like all other recognized cjxl flags not listed
-  above); native `cjxl` applies them. After timing and freeing buffers, decode the
+  `blxl_encode` export stays modular lossless. The wasm encoder applies the single-output
+  cjxl options listed in the `jxl_wasm/main.blood` header (including `--codestream_level`
+  and `--premultiply`); multi-output and metadata flags remain parsed and ignored. After timing and freeing buffers, decode the
   produced codestream back through the wasm decoder with default options (`const roundtrip
   = decode(ex, output, '')`); a failed round-trip returns `the encoder could not encode this
   image`. `elapsedMs` spans the first `blxl_encode_args_cached` call through the call that
@@ -1460,17 +1460,19 @@ blood build site.serve -o ./bin/blxl-serve
   not implemented yet, cjxl_tiny 100% = 1/1 explanation), no `blxl` parity row, and the
   README disclaimer that `blxl` is the combined CLI.
 - `converter flag selectors cover the wasm-applied flags`: default encode/decode commands,
-  the exact `WASM_ENCODE_FLAGS` / `WASM_DECODE_FLAGS` lists, all eleven control ids and
+  the `WASM_ENCODE_FLAGS` / `WASM_DECODE_FLAGS` UI control lists (the ABI forwards more, see `jxl_wasm/main.blood`), all eleven control ids and
   defaults, command-builder tokens, distance/quality mutual exclusion, debounced auto-rerun,
   `Apply & Convert`, caption text and the flag CSS classes.
 - `parity FAIL renders a prefilled GitHub issue report button`: `URL_ISSUE_NEW`, title and
   body fields, `encodeURIComponent` URL construction, button id/class/text, `passed`
   gating, gauge update call sites, `ui.issueUrl.val = ''` clears, and `.report-issue` CSS.
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
-  absence of the old benchmark numbers in `site.js`, current gates (`picked=751`, `no
-  findings in 185 files`, `2.0% duplicated, 60 suppressed`, `bandage complexity → no findings
-  in 185 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
-  cjxl_tiny`), negative assertions for `picked=743`, `picked=736`, `no findings in 184 files`,
+  absence of the old benchmark numbers in `site.js`, current gates (`picked=764`, `no
+  findings in 186 files`, `2.1% duplicated, 63 suppressed`, `bandage complexity → no findings
+  in 186 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
+  cjxl_tiny`), negative assertions for `picked=751`, `executed=751`, `passed=751`, `no
+  findings in 185 files`, `2.0% duplicated, 60 suppressed`, `2.0% duplicated`,
+  `const VERIFIED_TEST_COUNT = 751`, `picked=743`, `picked=736`, `no findings in 184 files`,
   `2.0% duplicated, 61 suppressed`, `picked=670` and `no findings in 175 files`,
   `--num_threads is honored by djxl and cjxl`, and sa-4 features. It also
   asserts the upfront `blockedBand()` (`blocked`/`BLOCKED ON BLOOD`, mounted between
@@ -1588,11 +1590,11 @@ blood build site.serve -o ./bin/blxl-serve
 ### 8.7 Performance budgets
 
 Measured asset byte sizes (final build):
-`index.html` 1,907 B, `style.css` 110,328 B, `site.js` 271,914 B, `codec-worker.js`
-14,529 B, `vendor/van-1.5.2.js` 4,864 B → 403,542 B (~394.1 KiB) of code;
+`index.html` 1,907 B, `style.css` 110,328 B, `site.js` 273,339 B, `codec-worker.js`
+14,529 B, `vendor/van-1.5.2.js` 4,864 B → 404,967 B (~395.5 KiB) of code;
 `bench.json` 164,875 B (corpus rows now carry RSS fields),
 `corpus.json` 31,331 B with the full corpus (268 B when
-`testdata/corpus` is absent), `codec.wasm` 2,856,069 B (lazy-loaded in the worker only).
+`testdata/corpus` is absent), `codec.wasm` 2,932,387 B (lazy-loaded in the worker only).
 The page fetches `bench.json` and `corpus.json` at mount; no UI wasm and no codec call on
 the main thread. One worker and one wasm instance for the page lifetime; object URLs are
 revoked; one conversion is in flight at a time. Zero network requests for user file data;
@@ -1603,11 +1605,11 @@ only local static assets are requested.
 ### Build/artifacts
 
 - A1. `blood check` → `ok: check`.
-- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=751
-  executed=751 passed=751 failed=0 skipped=0 refused=0` (includes the
+- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=764
+  executed=764 passed=764 failed=0 skipped=0 refused=0` (includes the
   site/bench tests and the merged VarDCT/parity/CMS/G18/G4/G19/G20/JPEG-output/JPEG-reconstruction tests).
-- A3. `bandage` → `no findings in 185 files` / `2.0% duplicated, 60 suppressed`;
-  `bandage complexity` → `no findings in 185 files` / `8 suppressed`;
+- A3. `bandage` → `no findings in 186 files` / `2.1% duplicated, 63 suppressed`;
+  `bandage complexity` → `no findings in 186 files` / `8 suppressed`;
   `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` →
   `ok: 0 lint findings`.
 - A4. `blood run site.main -- --codec ./bin/codec.wasm --out site/dist` creates the files
@@ -1695,8 +1697,8 @@ only local static assets are requested.
   dragenter puts `dragging` on the whole card with the accent border and dragleave removes
   it.
 - B15. Colour coding in the DOM: recorded-outcomes tokens `.tok-good` for `ok: check`,
-  `picked=751`, `executed=751`, `passed=751`, `failed=0`, `no findings in 185 files`,
-  `2.0% duplicated, 60 suppressed`, `bandage complexity → no findings in 185 files · 8
+  `picked=764`, `executed=764`, `passed=764`, `failed=0`, `no findings in 186 files`,
+  `2.1% duplicated, 63 suppressed`, `bandage complexity → no findings in 186 files · 8
   suppressed`, `ok: 0 lint findings`;
   `.tok-bad` for `conformance=fail` and `10 failed`; `.tok-warn`
   for `4 skipped`; conformance pills 10 PASS / 10 FAIL / 4 SKIP with 17 `.conf-over` and
