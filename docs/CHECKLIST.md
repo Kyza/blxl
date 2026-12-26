@@ -23,13 +23,13 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-image compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-26, trunk `b6129a8`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes, all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
+Last measured state (2026-12-26, trunk `ac075f5`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish, all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=680 executed=680 passed=680 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 179 files` (`2.2% duplicated, 61 suppressed`); `bandage complexity` → `no findings in 179 files` (`8 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=689 executed=689 passed=689 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 180 files` (`2.1% duplicated, 61 suppressed`); `bandage complexity` → `no findings in 180 files` (`8 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
-- `blood test site/site_tests.blood` → `ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=0 refused=0`
+- `blood test site/site_tests.blood` → `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0`
 - Blood toolchain: `workspace.blood` pins `toolchain: "0.0.23"`, CI (`.github/workflows/site.yml`)
   installs Blood 0.0.23, and `package.lock` pins `brotli`, `image` and `verify` at `v0.0.23`.
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
@@ -527,8 +527,8 @@ than `jxl_cli`'s.
       `b6129a8`, generated `2026-12-26T08:23:34.378852374Z` (164,875 B), with host metadata
       (`host: { cpu_model: "Intel(R) Core(TM) Ultra 9 290HX Plus", logical_cpus: 24, os:
       "linux" }`);
-      current gates on trunk `b6129a8` are 680 tests, `bandage` no findings in 179 files
-      (`2.2% duplicated, 61 suppressed`), `bandage complexity` 8 suppressed and 0 lint
+      current gates on trunk `ac075f5` are 689 tests, `bandage` no findings in 180 files
+      (`2.1% duplicated, 61 suppressed`), `bandage complexity` 8 suppressed and 0 lint
       findings (host metadata `host: { cpu_model, logical_cpus, os }` was added in `64788a7`,
       merged `5fb793a`); decode winners `jxl_cli` 15 / `blxl` 5 / `djxl` 0, corpus winners
       `blxl` 93 / `jxl_cli` 91 / `djxl` 0, size totals 15,823,462 B / 8.48x.
@@ -666,15 +666,15 @@ than `jxl_cli`'s.
 - [x] Title, up-front CLI parity, converter flag selectors, lossless converter default and
       GitHub issue report button: site title and README H1 are `blxl: JPEG XL in Blood`;
       hero parity card grid and README table have exactly four cards/rows (no blxl card):
-      djxl 86% parity (24/28 supported · 4 partial), cjxl 61% parity (37/61 supported ·
-      9 partial · 15 ignored), jxltran 99% parity (67/68 supported · 1 partial), cjxl_tiny
+      djxl 86% parity (24/28 supported · 4 partial), cjxl 64% parity (39/61 supported ·
+      9 partial · 13 ignored), jxltran 99% parity (67/68 supported · 1 partial), cjxl_tiny
       100% parity (1/1 supported); `parity = fully supported options / documented reference
       options · partial options are not counted`; converter flag
       selectors in `#converter-flags` map the wasm-applied encode/decode flags with a live
       command and `Apply & Convert`; default encode command is `./cjxl photo.png photo.jxl
       -d 0`; parity FAIL shows `Report Issue on GitHub` linking to
       `https://github.com/Kyza/blxl/issues/new` with prefilled title/body. Docs:
-      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (680 total tests).
+      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (26 site tests among 689 total).
 
 - [x] Blood static site generator (`site/main.blood` → `site/dist/`)
 - [x] Showcase page rebuilt as plain HTML/CSS/JS driven by vendored VanJS 1.5.2

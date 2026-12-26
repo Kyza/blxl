@@ -15,7 +15,7 @@ A Blood implementation of JPEG XL (ISO/IEC 18181): the codec library, drop-in co
 | Tool | Parity | Fully supported | Not counted | Details |
 |---|---|---|---|---|
 | `djxl` | 86% | 24/28 | 4 partial | 4 partial: `--use_sjpeg` blocked on Blood pkg/image (no sjpeg path); EXR output and .npy-only `--preview_out`/`--metadata_out` not implemented yet |
-| `cjxl` | 61% | 37/61 | 9 partial, 15 ignored | 9 partial (reduced semantics); 15 ignored: 6 blocked on Blood (pkg/brotli encoder, pkg/image JPEG reconstruction); 9 not implemented yet. Full statuses in the option suites. |
+| `cjxl` | 64% | 39/61 | 9 partial, 13 ignored | 9 partial (reduced semantics); 13 ignored: 6 blocked on Blood (pkg/brotli encoder, pkg/image JPEG reconstruction); 7 not implemented yet. Full statuses in the option suites. |
 | `jxltran` | 99% | 67/68 | 1 partial | `--brob=compress` blocked on Blood pkg/brotli encoder, all other options implemented |
 | `cjxl_tiny` | 100% | 1/1 | none | 100% = 1/1 because the reference `cjxl_tiny` documents only `-d DISTANCE` (0 = lossless, >0 VarDCT tiny encoder); implemented |
 
