@@ -510,16 +510,131 @@ priv fn cjxl_modular_options(options: blxl_cli.CjxlOptions, color: jxl.ColorEnco
     }
 }
 
-/// Encodes a multi-frame animated GIF-style input as a modular lossless animated JPEG XL
-/// codestream with per-frame alpha and durations (in 10 ms ticks). Writes the output file
-/// and prints the status lines. Animated inputs are always lossless; non-lossless requests
-/// fail with a clear message instead of dropping frames.
+/// Splits interleaved samples into VarDCT RGB (gray replicated to RGB) and an optional
+/// alpha plane.
+priv fn cjxl_vardct_rgb_alpha(samples32: [u32], channels: u64, num_pixels: u64) -> (Vec<u32>, Vec<u32>) {
+    let rgb32: Vec<u32> = Vec.with_capacity(num_pixels * 3)
+    if channels == 3 || channels == 4 {
+        if channels == 3 {
+            for i in 0..(num_pixels * 3) { rgb32.push(samples32[i]) }
+        } else {
+            for i in 0..num_pixels {
+                let base: u64 = i * 4
+                rgb32.push(samples32[base])
+                rgb32.push(samples32[base + 1])
+                rgb32.push(samples32[base + 2])
+            }
+        }
+    } else {
+        // Grayscale (1 channel) or gray+alpha (2 channels): replicate the sample to RGB for
+        // the XYB transform.
+        for i in 0..num_pixels {
+            let v: u32 = samples32[i * channels]
+            rgb32.push(v)
+            rgb32.push(v)
+            rgb32.push(v)
+        }
+    }
+    let alpha_values: Vec<u32> = if channels == 2 || channels == 4 {
+        let out: Vec<u32> = Vec.with_capacity(num_pixels)
+        for i in 0..num_pixels {
+            out.push(samples32[i * channels + (channels - 1)])
+        }
+        out
+    } else {
+        Vec.new()
+    }
+    (rgb32, alpha_values)
+}
+
+/// Builds the VarDCT options and effective distance used by both the single-frame and
+/// animation cjxl paths.
+priv fn cjxl_vardct_options(
+    channels: u64,
+    bits: u32,
+    color: jxl.ColorEncoding,
+    orientation: u32,
+    distance_in: f32,
+    alpha_values: Vec<u32>,
+    options: blxl_cli.CjxlOptions,
+) -> (jxl.VardctOptions, f32) {
+    // Grayscale (or gray+alpha) input stays Gray color space in the codestream; it feeds all
+    // three XYB inputs (libjxl `ToXYB` on replicated gray planes).
+    let use_vardct_color: bool = if channels == 1 || channels == 2 {
+        color.color_space is .Gray
+    } else {
+        channels == 3 && color.color_space is .RGB
+    }
+    // XYB decoders fall back to linear sRGB when the codestream embeds an ICC profile
+    // (want_icc), which darkens the output; keep the colour encoding fields instead and
+    // drop the ICC, matching libjxl cjxl (no ICC in its VarDCT output).
+    let vardct_color: jxl.ColorEncoding = color
+    if vardct_color.want_icc { vardct_color.want_icc = false }
+    let vardct_icc: Vec<u8> = Vec.new()
+    let distance: f32 = distance_in
+    // --resampling default (-1 / 0): for distance >= 10 and not --already_downsampled,
+    // libjxl uses 2x2 resampling and maps the distance to distance * 0.25 + 0.25.
+    let resampling: u64 = if options.resampling > 0 {
+        options.resampling.to_u64()
+    } else if options.distance >= 10.0 && !options.already_downsampled {
+        distance = options.distance.to_f32() * 0.25 + 0.25
+        2
+    } else {
+        1
+    }
+    let vardct_options: jxl.VardctOptions = jxl.VardctOptions {
+        effort: options.effort,
+        container: false,
+        bits_per_sample: bits,
+        srgb: true,
+        color_encoding: vardct_color,
+        use_color_encoding: use_vardct_color,
+        icc: vardct_icc,
+        codestream_level: -1,
+        epf: options.epf,
+        gaborish: options.gaborish,
+        faster_decoding: options.faster_decoding,
+        resampling: resampling,
+        already_downsampled: options.already_downsampled,
+        alpha: alpha_values.clone(),
+        alpha_associated: options.premultiply == 1,
+        intensity_target: cjxl_intensity_target(options, color),
+        orientation: orientation,
+        progressive_ac: options.progressive_ac,
+        qprogressive_ac: options.qprogressive_ac,
+        group_order: options.group_order,
+        center_x: options.center_x,
+        center_y: options.center_y,
+        progressive_dc: options.progressive_dc,
+        ec_resampling: options.ec_resampling,
+        alpha_distance: options.alpha_distance.to_f32(),
+        upsampling_mode: options.upsampling_mode,
+        keep_invisible: resolved_keep_invisible(options),
+        photon_noise_iso: options.photon_noise_iso.to_f32(),
+        noise: options.noise,
+    }
+    (vardct_options, distance)
+}
+
+/// Reads one frame of an animated input as u32 samples (`samples16` for 16-bit, widened
+/// `samples` for 8-bit).
+priv fn cjxl_animation_frame_samples(img: InputImage, index: u64, bits: u32) -> Vec<u32> {
+    if bits > 8 {
+        img.animation_frames[index].samples16.clone()
+    } else {
+        let src: [u8] = img.animation_frames[index].samples.view_of()
+        let converted: Vec<u32> = Vec.with_capacity(src.len())
+        for s in src { converted.push(s.to_u32()) }
+        converted
+    }
+}
+
+/// Encodes a multi-frame animated GIF-style input as an animated JPEG XL codestream:
+/// modular lossless for `-d 0`/`--modular=1`, VarDCT for lossy distances. Each frame gets
+/// its own duration (in 10 ms ticks) and alpha plane. Writes the output file and prints the
+/// status lines.
 @overflow(wrap)
 priv fn cjxl_run_animation(img: InputImage, options: blxl_cli.CjxlOptions) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, jxl.Brotli } {
-    if !(options.distance == 0.0 || options.modular == 1) {
-        std.sys.Stdio.eprintln("Animated input requires lossless modular encoding (-d 0 or --modular=1).")
-        return 1
-    }
     let width: u64 = img.width
     let height: u64 = img.height
     let channels: u64 = img.channels
@@ -535,30 +650,44 @@ priv fn cjxl_run_animation(img: InputImage, options: blxl_cli.CjxlOptions) -> u8
     let boxes: Vec<jxl.MetadataBox> = if options.container == 0 { Vec.new() } else { build_cjxl_boxes(img) }
     let intensity_target: f32 = cjxl_intensity_target(options, color)
     let num_frames: u64 = img.animation_frames.len()
-    let frames: Vec<jxl.AnimationFrame> = Vec.with_capacity(num_frames)
-    for i in 0..num_frames {
-        let wide: Vec<u32> = if bits > 8 {
-            img.animation_frames[i].samples16.clone()
-        } else {
-            let src: [u8] = img.animation_frames[i].samples.view_of()
-            let converted: Vec<u32> = Vec.with_capacity(src.len())
-            for s in src { converted.push(s.to_u32()) }
-            converted
-        }
-        let ms: u32 = img.animation_frames[i].duration_ms
-        let ticks: u32 = if ms < 10 { 1 } else { (ms + 5) / 10 }
-        frames.push(jxl.AnimationFrame { samples: wide, duration: ticks, name: Vec.new() })
-    }
-    let enc_options: jxl.EncodeOptions = cjxl_modular_options(options, color, 1, intensity_target, orientation)
+    let lossless: bool = options.distance == 0.0 || options.modular == 1
     let t0: u64 = std.perf.now_ns()
     let codestream: Vec<u8> = try {
-        if options.num_threads >= 0 {
-            let limit: u64 = jxl.effective_worker_limit(options.num_threads, std.tasks.Tasks.width())
-            provide { jxl.LimitedTasks(limit) } {
+        if lossless {
+            let frames: Vec<jxl.AnimationFrame> = Vec.with_capacity(num_frames)
+            for i in 0..num_frames {
+                let wide: Vec<u32> = cjxl_animation_frame_samples(img, i, bits)
+                let ms: u32 = img.animation_frames[i].duration_ms
+                let ticks: u32 = if ms < 10 { 1 } else { (ms + 5) / 10 }
+                frames.push(jxl.AnimationFrame { samples: wide, duration: ticks, name: Vec.new() })
+            }
+            let enc_options: jxl.EncodeOptions = cjxl_modular_options(options, color, 1, intensity_target, orientation)
+            if options.num_threads >= 0 {
+                let limit: u64 = jxl.effective_worker_limit(options.num_threads, std.tasks.Tasks.width())
+                provide { jxl.LimitedTasks(limit) } {
+                    jxl.encode_modular_animation(width, height, channels, frames, bits, img.animation_loops, enc_options, img.icc, Vec.new())?
+                }
+            } else {
                 jxl.encode_modular_animation(width, height, channels, frames, bits, img.animation_loops, enc_options, img.icc, Vec.new())?
             }
         } else {
-            jxl.encode_modular_animation(width, height, channels, frames, bits, img.animation_loops, enc_options, img.icc, Vec.new())?
+            let frames: Vec<jxl.VardctAnimationFrame> = Vec.with_capacity(num_frames)
+            for i in 0..num_frames {
+                let wide: Vec<u32> = cjxl_animation_frame_samples(img, i, bits)
+                let (rgb32, alpha_values) = cjxl_vardct_rgb_alpha(wide.view_of(), channels, width * height)
+                let ms: u32 = img.animation_frames[i].duration_ms
+                let ticks: u32 = if ms < 10 { 1 } else { (ms + 5) / 10 }
+                frames.push(jxl.VardctAnimationFrame { rgb: rgb32, alpha: alpha_values, duration: ticks, name: Vec.new() })
+            }
+            let (vardct_options, vardct_distance) = cjxl_vardct_options(channels, bits, color, orientation, options.distance.to_f32(), Vec.new(), options)
+            if options.num_threads >= 0 {
+                let limit: u64 = jxl.effective_worker_limit(options.num_threads, std.tasks.Tasks.width())
+                provide { jxl.LimitedTasks(limit) } {
+                    jxl.encode_vardct_animation_srgb(width, height, frames, bits, vardct_distance, img.animation_loops, vardct_options)?
+                }
+            } else {
+                jxl.encode_vardct_animation_srgb(width, height, frames, bits, vardct_distance, img.animation_loops, vardct_options)?
+            }
         }
     } catch { e => {
         std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
@@ -609,11 +738,7 @@ priv fn encode_cjxl_image(
     options: blxl_cli.CjxlOptions,
     use_container: bool,
 ) -> Vec<u8> needs { std.tasks.Tasks, jxl.Brotli } fails { jxl.Error } {
-    let distance: f32 = options.distance.to_f32()
-    let effort: u64 = options.effort
     let codestream_level: i64 = options.codestream_level
-    let alpha_associated: bool = options.premultiply == 1
-    let keep_invisible: i64 = resolved_keep_invisible(options)
     let intensity_target: f32 = cjxl_intensity_target(options, color)
     let codestream: Vec<u8> = if lossless {
         let modular_resampling: u64 = if options.resampling > 0 {
@@ -630,98 +755,10 @@ priv fn encode_cjxl_image(
             jxl.encode_modular_lossless_with_metadata(width, height, channels, samples32, bits, enc_options, icc, Vec.new())?
         }
     } else {
-        // Grayscale (or gray+alpha) input stays Gray color space in the codestream; it feeds all
-        // three XYB inputs (libjxl `ToXYB` on replicated gray planes).
-        let use_vardct_color: bool = if channels == 1 || channels == 2 {
-            color.color_space is .Gray
-        } else {
-            channels == 3 && color.color_space is .RGB
-        }
-        // XYB decoders fall back to linear sRGB when the codestream embeds an ICC profile
-        // (want_icc), which darkens the output; keep the colour encoding fields instead and
-        // drop the ICC, matching libjxl cjxl (no ICC in its VarDCT output).
-        let vardct_color: jxl.ColorEncoding = color
-        if vardct_color.want_icc { vardct_color.want_icc = false }
-        let vardct_icc: Vec<u8> = Vec.new()
-        // --resampling default (-1 / 0): for distance >= 10 and not --already_downsampled,
-        // libjxl uses 2x2 resampling and maps the distance to distance * 0.25 + 0.25.
-        let resampling: u64 = if options.resampling > 0 {
-            options.resampling.to_u64()
-        } else if options.distance >= 10.0 && !options.already_downsampled {
-            distance = options.distance.to_f32() * 0.25 + 0.25
-            2
-        } else {
-            1
-        }
         let num_pixels: u64 = width * height
-        let rgb32: Vec<u32> = if channels == 3 || channels == 4 {
-            if channels == 3 {
-                let out: Vec<u32> = Vec.with_capacity(num_pixels * 3)
-                for i in 0..(num_pixels * 3) { out.push(samples32[i]) }
-                out
-            } else {
-                let out: Vec<u32> = Vec.with_capacity(num_pixels * 3)
-                for i in 0..num_pixels {
-                    let base: u64 = i * 4
-                    out.push(samples32[base])
-                    out.push(samples32[base + 1])
-                    out.push(samples32[base + 2])
-                }
-                out
-            }
-        } else {
-            // Grayscale (1 channel) or gray+alpha (2 channels): replicate the sample to RGB for
-            // the XYB transform.
-            let out: Vec<u32> = Vec.with_capacity(num_pixels * 3)
-            for i in 0..num_pixels {
-                let v: u32 = samples32[i * channels]
-                out.push(v)
-                out.push(v)
-                out.push(v)
-            }
-            out
-        }
-        let alpha_values: Vec<u32> = if channels == 2 || channels == 4 {
-            let out: Vec<u32> = Vec.with_capacity(num_pixels)
-            for i in 0..num_pixels {
-                out.push(samples32[i * channels + (channels - 1)])
-            }
-            out
-        } else {
-            Vec.new()
-        }
-        let vardct_options: jxl.VardctOptions = jxl.VardctOptions {
-            effort: effort,
-            container: false,
-            bits_per_sample: bits,
-            srgb: true,
-            color_encoding: vardct_color,
-            use_color_encoding: use_vardct_color,
-            icc: vardct_icc,
-            codestream_level: -1,
-            epf: options.epf,
-            gaborish: options.gaborish,
-            faster_decoding: options.faster_decoding,
-            resampling: resampling,
-            already_downsampled: options.already_downsampled,
-            alpha: alpha_values,
-            alpha_associated: alpha_associated,
-            intensity_target: intensity_target,
-            orientation: orientation,
-            progressive_ac: options.progressive_ac,
-            qprogressive_ac: options.qprogressive_ac,
-            group_order: options.group_order,
-            center_x: options.center_x,
-            center_y: options.center_y,
-            progressive_dc: options.progressive_dc,
-            ec_resampling: options.ec_resampling,
-            alpha_distance: options.alpha_distance.to_f32(),
-            upsampling_mode: options.upsampling_mode,
-            keep_invisible: keep_invisible,
-            photon_noise_iso: options.photon_noise_iso.to_f32(),
-            noise: options.noise,
-        }
-        jxl.encode_vardct_srgb(width, height, rgb32.view_of(), bits, distance, vardct_options)?
+        let (rgb32, alpha_values) = cjxl_vardct_rgb_alpha(samples32, channels, num_pixels)
+        let (vardct_options, vardct_distance) = cjxl_vardct_options(channels, bits, color, orientation, options.distance.to_f32(), alpha_values, options)
+        jxl.encode_vardct_srgb(width, height, rgb32.view_of(), bits, vardct_distance, vardct_options)?
     }
     finalize_cjxl_output(codestream.view_of(), boxes, options, use_container, codestream_level)?
 }
