@@ -13,7 +13,8 @@ Read for this spec:
   `docs/reference/cjxl_tiny-help.txt`, and `blxl/cjxl_help.blood` (`CJXL_HELP_4` for the
   `-v -v -v -v` modular group)
 - `site/main.blood`, `site/package.blood`, `site/index.html`, `site/style.css`, `site/site.js`,
-  `site/codec-worker.js`, `site/site_tests.blood`, `site/site_crip_tests.blood`
+  `site/codec-worker.js`, `site/serve.blood`, `site/serve_impl.blood`,
+  `site/site_tests.blood`, `site/site_crip_tests.blood`
 - `jxl_wasm/main.blood` (the wasm ABI), `jxl/api/decoder.blood`, `jxl/encode/modular.blood`,
   `blxl/output.blood`, `blxl/cjxl.blood`, `blxl/djxl.blood`
 - `testdata/` (bundled samples)
@@ -52,20 +53,23 @@ VarDCT; RGBA with VarDCT is rejected). Nothing is uploaded.
 ## 2. Word budget and visual principles
 
 The page is a visual presentation, not a documentation book. Measured in headless Chromium
-over CDP on the final build at 1280×900: **1,149 total visible words**
-(`document.body.innerText`) and **384 visible prose words** (excluding `<pre>`, `<code>`,
+over CDP on the final build at 1280×900: **853 total visible words**
+(`document.body.innerText`) and **448 visible prose words** (excluding `<pre>`, `<code>`,
 `<svg>`, `<script>`, `<style>` and closed `<details>`). The target is ≤ 1,500 total visible
-words. Per band: hero 54, blocked 20, parity 129, converter 183, results 37, benchmarks 629,
-codec 53, reference 24, footer 20. Only benchmarks exceeds 250 visible words because the
-speed cockpit renders all 10 featured images × 3 decoders at once. At 390×844 the same
-1,149 total visible words are measured with no horizontal overflow.
+words; the pre-polish baseline was 1,149 total / 384 prose. Per band: hero 51, blocked 20,
+parity 123, converter 183, results 37, benchmarks 342, codec 53, reference 24, footer 20.
+Only benchmarks exceeds 250 visible words because the speed cockpit renders all 10 featured
+images × 3 decoders at once; the raw bench commands, modes and binary sizes are folded into
+one closed `<details id="bench-raw">`. At 390×844 the same 853 total visible words are
+measured with no horizontal overflow.
 
 How the budget is kept: all reference tables, option suites, commands, ABI code, worker
 boundary, gates and limits live in closed `<details>`; the visible page is visual-first:
 an animated hero codec canvas, radial parity gauges, big result score rings, an interactive
 benchmark cockpit (Speed / Memory / Encode size / Binary size tabs, threads 1/max toggle,
-race replay), a 184-cell corpus winner heatmap and an interactive codec map. Every chart
-renders from `site/bench.json` at runtime (no hardcoded benchmark numbers) and keeps
+race replay), a 184-cell corpus winner heatmap with Speed / Memory / Compressed size
+metrics and a 20-column grid, and an interactive codec map. Every chart renders from
+`site/bench.json` at runtime (no hardcoded benchmark numbers) and keeps
 loading/`benchmark data unavailable` states.
 
 ## 3. Visual system
@@ -149,7 +153,7 @@ grain at 4% opacity; it causes no layout and no DOM mutations.
   Wordmark 72 px (52 px ≤760, 42 px ≤520).
 - Focus ring: `:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }`.
 - Links: global `a { color: var(--accent-ink); text-decoration: none; }`, `a:hover { color: var(--white); text-decoration: underline; text-underline-offset: 3px; }`. `.btn` links keep their button colour (`--text`, `--white` for `.btn.primary`) and no underline on hover; `.corpus-link` stays `--accent-ink` with `--text` hover.
-- Painted-red stamp highlight (Blood's `BloodStamp`): `.stamp` is black `#0a0a0a` bold uppercase type (`padding: 0 calc(0.5ch - 0.04em) 0 0.5ch`, `letter-spacing: .04em`, `white-space: nowrap`, `isolation: isolate`) over `.stamp::before` (`position: absolute; z-index: -1; inset: -1px 0; border-radius: 2px; background: var(--accent); filter: var(--stamp-ink); transition: background-color .15s ease; pointer-events: none;`). Four SVG wear cuts (`--stamp-ink: url(#blxl-stamp-ink)`, with `-2`/`-3`/`-4` via `.stamp:nth-of-type(4n + 2/3/4)`), defined by the hidden `.stamp-defs` SVG in `index.html` (never `display: none`; `.stamp-defs { position: absolute; width: 0; height: 0; overflow: hidden; pointer-events: none; }`).
+- Painted-red stamp highlight (Blood's `BloodStamp`): `.stamp` is black `#0a0a0a` bold uppercase type (`padding: 0 0.15ch 0 0.5ch`, `letter-spacing: .04em`, `white-space: nowrap`, `isolation: isolate`) over `.stamp::before` (`position: absolute; z-index: -1; inset: -1px 0; border-radius: 2px; background: var(--accent); filter: var(--stamp-ink); transition: background-color .15s ease; pointer-events: none;`). Four SVG wear cuts (`--stamp-ink: url(#blxl-stamp-ink)`, with `-2`/`-3`/`-4` via `.stamp:nth-of-type(4n + 2/3/4)`), defined by the hidden `.stamp-defs` SVG in `index.html` (never `display: none`; `.stamp-defs { position: absolute; width: 0; height: 0; overflow: hidden; pointer-events: none; }`).
 
 ### 3.2 Layout
 
@@ -158,11 +162,15 @@ Page order: hero → blocked → parity → converter → results → benchmarks
 
 - Desktop (≥1000 px): hero is a single ~980 px column with the codec canvas above the fold;
   bands use the 220 px sticky rail + body grid; parity and result rings are 4-column;
-  heatmap is a 23-column grid (23 × 8 = 184 cells).
-- 760–999 px: single column, rail stacked above body; parity/result/chip grids 2 columns.
-- ≤760 px: 16 px gutters, 32 px band padding, benchmark value under bar.
+  heatmap is a 20-column grid (184 cells, 20 per row; `.heatmap` uses the real corpus rows).
+- 760–999 px: single column, rail stacked above body; parity/result/chip grids 2 columns,
+  heatmap 16 columns.
+- ≤760 px: 16 px gutters, 32 px band padding, benchmark value under bar; touch-friendly
+  controls (`.btn.sm`, `.codec-stage`, `.bench-tab`, `.mode-btn`, `.heat-filter`,
+  `.heat-metric`, `.parity-gauge`, `.sample-btn`) have `min-height: 38px`.
 - ≤520 px: wordmark 42 px, parity/result/chip grids 1 column, hero canvas 220 px tall,
-  buttons full width except chips/tabs, tables become stacked blocks, option rows wrap.
+  heatmap 10 columns, buttons full width except chips/tabs, tables become stacked blocks,
+  option rows wrap.
 - Hero canvas 330 px tall at 1280×900 (top 303 px, above the fold) and 220 px at 390×844.
 - No horizontal overflow at 1280×900 or 390×844 (`documentElement.scrollWidth <= innerWidth`).
 
@@ -189,13 +197,20 @@ Page order: hero → blocked → parity → converter → results → benchmarks
     `pixels` → `Rendered pixels` (`rendered pixels · XYB → RGB · CMS · Rec.2408`).
     Active state is `.active` plus `aria-selected`.
   - `.codec-buttons`: `#codec-toggle` (`Pause`/`Play`), `#codec-step`, `#codec-reset`.
-  - Canvas 2D drawing (native browser APIs, no external library): four panels
-    SRC / DCT / ANS / RGB; active panel has a crimson border/glow; pixel/block/bitstream
-    patterns animate with time; data packets travel between panels. A `requestAnimationFrame`
-    loop increments `canvas.dataset.frame`; every 90 frames the active stage advances. The
-    canvas records `data-playing`, `data-stage` and `data-reduced`.
-  - Clicking a stage selects it, updates the label and redraws. Pause stops the rAF loop and
-    freezes the frame; Step pauses and advances one stage; Reset returns to stage 0 / frame 0.
+  - Canvas 2D drawing (native browser APIs, no external library): four viscous Blood
+    panels SRC / DCT / ANS / RGB (layered deep-maroon → crimson → plasma gradients,
+    congealing blobs, wet gloss highlights, stippled backdrop, uneven serum droplets that
+    swell and travel between panels). The animation phase is continuous and monotonic:
+    `codecPhase()` returns `codecView.frame / 60`; `canvas.dataset.phase` records it, and
+    stage dwell is tracked separately by `codecView.stageFrame` (advance when
+    `stageFrame >= 90`). A `requestAnimationFrame` loop increments
+    `canvas.dataset.frame`; the canvas records `data-playing`, `data-stage` and
+    `data-reduced`. Phase never resets at 90/180/360 frames or when cycling
+    Rendered pixels → Source pixels.
+  - Clicking a stage selects it, updates the label and redraws at the current phase; it
+    resets only the stage dwell timer so the next advance is not immediate and does not
+    jump the canvas. Pause stops the rAF loop and freezes the frame; Step pauses and
+    advances one stage; Reset returns to stage 0 / frame 0 / dwell 0.
   - `prefers-reduced-motion: reduce`: the loop does not auto-start, `data-reduced="true"`,
     `data-playing="false"`, toggle reads `Play`, and a meaningful static frame (phase 0.35)
     is drawn. Pressing Play is explicit opt-in.
@@ -218,7 +233,9 @@ Page order: hero → blocked → parity → converter → results → benchmarks
   `data-parity-pct`). Each has an inline `<svg class="gauge-ring">` with `.gauge-ring-bg`
   and `.gauge-ring-fg` (dash array from the live percentage), `.gauge-pct`, `.gauge-tool`,
   `.gauge-count`, and a one-line `.gauge-note`. Clicking sets `ui.parityActive` and updates
-  `#parity-live`.
+  `#parity-live`, which is visually hidden (`.parity-live.sr-only`, 1×1 px clipped) with
+  `aria-live="polite"` and the exact text
+  `${e.key}: ${e.supported}/${e.total} supported · ${e.note}` (no duplicated counts).
   - `djxl` 86% (`24/28`) note: `4 partial · EXR + .npy-only flags not implemented yet ·
     --use_sjpeg blocked on Blood pkg/image`.
   - `cjxl` 61% (`37/61`) note: `${partial} partial · 6 blocked on Blood (pkg/brotli,
@@ -566,16 +583,36 @@ before it resolves they show `loading benchmarks…`.
     plus Blood/reference bars driven by `sizes.totals` (`Blood 6 binaries 15,820,396 B`
     vs `References 4 binaries 1,866,328 B` = `8.48x` on current data).
 - **Corpus winner heatmap** (`#corpus-heatmap-block`): `.heatmap` renders one button per corpus
-  file (184 cells) with class `heat-<winner>` (`heat-blxl` crimson, `heat-jxl_cli` Rust
-  orange, `heat-djxl` C++ pink) plus `data-index`, `data-file`, `data-winner`, `title` and
-  `aria-label` containing file, winner and all three mean ms values. Clicking a cell sets
-  `ui.corpusSelected` and fills `#corpus-detail` with the file name, winner and per-tool
-  ms. Filter buttons (`All`, `Blood`, `jxl_cli`, `djxl`) dim non-matching cells
-  (`.dimmed`). Legend shows the three winner colours.
+  file (184 cells) in a 20-column grid (16 at ≤999 px, 10 at ≤520 px). The first corpus
+  row is preselected when bench data loads (when `ui.corpusSelected.val === null`) so
+  `#corpus-detail` is populated on first render. Metric buttons (`.heat-metric`, `data-metric`)
+  switch `ui.corpusMetric`:
+  - `Speed` (default): lowest decode `mean_ms`; filter pills are `All`, `Blood`, `Rust`, `C++`
+    (`data-filter` = `all`, `blxl`, `jxl_cli`, `djxl`).
+  - `Memory`: lowest corpus tool `rss_mean_mib`; if an older `bench.json` has no corpus RSS
+    the cells are `heat-none`, the detail says `memory data unavailable`, and the legend counts
+    are 0.
+  - `Compressed size`: the shared input `.jxl` has no per-language winner; cells are
+    `heat-size` scaled by `log1p(bpp)` (bpp = bytes × 8 / (width × height)), winner filters
+    are hidden, the legend shows the bpp range and `same .jxl input is shared by every decoder`,
+    and the detail shows `compressed size X B · W×H · Y bpp · Z× vs raw`.
+  - Cells carry `data-index`, `data-file`, `data-winner`, `data-dominance`, `data-runner-up`,
+    `style="--lead: N%"` and `title`/`aria-label` with the exact ratio, runner-up and winner
+    line (e.g. `Rust 41.14 ms vs Blood 47.30 ms · 1.15× faster`). A `.heat-lead` inner meter
+    is proportional to dominance (`second_best / winner`, mapped 1.0 → 0 and 2.0 → 1) for
+    Speed/Memory. The dominance reference legend shows `1.0× tie`, `1.25×`, `1.5×`, `2.0×+`.
+  - Clicking a cell sets `ui.corpusSelected` and fills `#corpus-detail` with the file name,
+    `winner <Language> (<tool>)`, the winner line and per-language times (`Blood (blxl)`,
+    `Rust (jxl_cli)`, `C++ (djxl)`). Filter buttons (`.heat-filter`) dim non-matching cells
+    (`.dimmed`). Legend shows per-winner counts computed from the real corpus rows
+    (`Blood (blxl) 57`, `Rust (jxl_cli) 127`, `C++ (djxl) 0` on current data).
+- **Raw bench reference** (`#bench-raw`, closed by default): one `<details class="bench-details">`
+  with summary `raw bench commands & output` / `commands · modes · binaries` containing the
+  `bench suite` command panel, `bench modes` status panel and `binary sizes` code panel.
 - Closed `<details>` reference blocks keep the full data source/implementation legend,
   featured speed/memory charts and tables (both thread modes), full 184-row corpus table,
   encode speed/memory/output-size tables, tiny/transcode/conformance tables, the binary
-  size matrix (`benchSizesBlock`), bench commands, bench modes status and raw binary sizes.
+  size matrix (`benchSizesBlock`).
 - Corpus browser stays as its own closed details.
 
 ### 4.6 Codec map
@@ -810,10 +847,16 @@ grayscale inputs are written as valid 3-component RGB JPEGs (the libjxl referenc
 
 ## 7. Motion and accessibility
 
-- **Hero codec canvas** is the one deliberate ambient showcase animation: `requestAnimationFrame`
-  loop, `canvas.dataset.frame` advances while `data-playing="true"`, `#codec-toggle`
-  pauses/resumes, `#codec-step` pauses and advances a stage, `#codec-reset` returns to
-  stage 0/frame 0.
+- **Hero codec canvas** is the one deliberate ambient showcase animation:
+  `requestAnimationFrame` loop, `canvas.dataset.frame` and monotonic `canvas.dataset.phase`
+  advance while `data-playing="true"`, `#codec-toggle` pauses/resumes, `#codec-step` pauses
+  and advances a stage, `#codec-reset` returns to stage 0/frame 0/dwell 0. Stage dwell is a
+  separate counter (`stageFrame >= 90`), so stage cycling never resets the visual phase.
+- **Blood visual language:** layered deep-maroon → crimson → plasma gradients, glossy inner
+  highlights, stippled/clotted grain, translucent serum range bands, drip/hatch textures on
+  bench bars, heatmap cells (`heat-lead` inner dominance meter), gauges/rings and active
+  tabs/buttons. Active states stay ≤ 200 ms (`.18s` ease-out) and reduced motion keeps
+  static states.
 - **Reduced motion:** under `prefers-reduced-motion: reduce` the canvas does not auto-start,
   draws the phase 0.35 static frame, `data-reduced="true"`, `data-playing="false"`, and the
   button reads `Play`. CSS `@media (prefers-reduced-motion: reduce)` disables transitions
@@ -828,16 +871,19 @@ grayscale inputs are written as valid 3-component RGB JPEGs (the libjxl referenc
 - **Accessibility:** all interactive visuals are native `<button>`/tabs with
   `aria-label`/`aria-pressed`/`aria-selected` (`codec-stage`, `parity-gauge`, `score-ring`,
   `bench-tab`, `mode-btn`, `heat-cell`, `codec-map-stage`, `blocked-chip`); heat cells carry
-  file + winner + times in `aria-label`; `#codec-label`, `#parity-live`, `#result-live`,
-  `#codec-map-label`, `#size-meter` are `aria-live="polite"`. Focus ring is
-  `2px solid var(--text)` offset 2 px. No colour-only information.
+  file + winner + exact ratio + runner-up in `aria-label`; `#codec-label`, `#parity-live`
+  (`.sr-only`, visually hidden), `#result-live`, `#codec-map-label`, `#size-meter` are
+  `aria-live="polite"`. Focus ring is `2px solid var(--text)` offset 2 px. No colour-only
+  information. At ≤760 px small interactive controls have a 38 px minimum height.
 ## 8. Technical architecture
 
 ### 8.1 Files
 
 | Path | Role |
 |---|---|
-| `site/package.blood` | Package `site`, entry `site.main`; deps `jxl` and `blxl` (`.Path`), caps/test_caps `[.Fs, .Env, .Stdio, .Scheduler]`, batches `site` (`site/main.blood`) and `tests` (`site/site_tests.blood`, `site/site_crip_tests.blood`), test_dep crip v0.6.0 (`caps: [.Fs]`). |
+| `site/package.blood` | Package `site`, entry `site.main`; deps `jxl` and `blxl` (`.Path`), caps/test_caps `[.Fs, .Env, .Stdio, .Scheduler, .Net]`, batches `site` (`site/main.blood`), `serve` (`site/serve.blood`, `site/serve_impl.blood`) and `tests` (`site/site_tests.blood`, `site/site_crip_tests.blood`), test_dep crip v0.6.0 (`caps: [.Fs]`). |
+| `site/serve.blood` | `namespace site.serve`; the single `pub fn main() -> u8` root shim for `blood run site.serve` / `blood build site.serve`, delegating to `site.serve_impl.serve()`. |
+| `site/serve_impl.blood` | `namespace site.serve_impl`; Blood static development server (`pub fn serve() -> u8`, root `site/dist`, port `8765`, `--root`/`--port`, HTTP/1.1 GET/HEAD, Content-Type by extension, `Cache-Control: no-store`, log to stderr `METHOD /path STATUS bytes`, `/__blxl_reload` fingerprint, HTML hot-reload injection preserving `scrollY` in `sessionStorage`). |
 | `site/main.blood` | Native Blood site generator. Reads `site/*` assets and `site/bench.json`; copies `testdata/` samples; scans `testdata/corpus/{jxl,gb82,gb82-sc}`, copies images + LICENSE into `out/corpus/<suite>/...` and emits `out/corpus.json`; decodes each sample with `jxl.parse_jxl_file` + `jxl.decode_codestream` and writes `samples/<base>.png` via `blxl.png_bytes` / `png_bytes_rgb` / `png_bytes_gray_alpha` / `png_bytes_gray`; writes `.nojekyll` and `codec.wasm`. Exits 1 with an `error: ...` stderr line on failure. |
 | `site/bench.json` | Tracked `bench --site-json` export: every benchmark number and command the page shows (see Section 4.5). |
 | `site/index.html` | HTML shell: title `blxl: JPEG XL in Blood`, description, stylesheet, module script, hidden `<svg class="stamp-defs" width="0" height="0" aria-hidden="true">` with the four `blxl-stamp-ink`/`-2`/`-3`/`-4` SVG wear filters (`feTurbulence` seed 7/19/31/43 + `feDisplacementMap`, not `display: none`), `<div id="app">`, hidden file input. |
@@ -987,7 +1033,11 @@ blood run site.main -- --codec ./bin/codec.wasm --out site/dist
 ./bin/bench --site-json site/dist/bench.json --runs 20 --warmup 3 --threads both
 # or pick another bench export (default is site/bench.json; missing prints a note and skips)
 blood run site.main -- --codec ./bin/codec.wasm --out site/dist --bench site/bench.json
-cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
+# dev server (Blood, hot reload preserving scrollY)
+blood run site.serve -- --root site/dist --port 8765
+# or build the binary
+blood build site.serve -o ./bin/blxl-serve
+./bin/blxl-serve --root site/dist --port 8765
 ```
 
 ### 8.5 Tests (`site/site_tests.blood`)
@@ -1121,9 +1171,9 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   body fields, `encodeURIComponent` URL construction, button id/class/text, `passed`
   gating, gauge update call sites, `ui.issueUrl.val = ''` clears, and `.report-issue` CSS.
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
-  absence of the old benchmark numbers in `site.js`, current gates (`picked=672`, `no
-  findings in 177 files`, `1.9% duplicated, 59 suppressed`, `bandage complexity → no findings
-  in 177 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
+  absence of the old benchmark numbers in `site.js`, current gates (`picked=673`, `no
+  findings in 179 files`, `1.9% duplicated, 59 suppressed`, `bandage complexity → no findings
+  in 179 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
   cjxl_tiny`), negative assertions for `picked=670` and `no findings in 175 files`,
   `--num_threads is honored by djxl and cjxl`, and sa-4 features. It also
   asserts the upfront `blockedBand()` (`blocked`/`BLOCKED ON BLOOD`, mounted between
@@ -1200,13 +1250,41 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   `corpus_tool_json`, `tools_json`, `site_mode_key`, `corpus_relative` and
   `site_document_json` root/field shape.
 
-### 8.6 Performance budgets
+### 8.6 Dev server (`site/serve.blood`, `site/serve_impl.blood`)
+
+- `blood run site.serve -- --root site/dist --port 8765` or
+  `blood build site.serve -o ./bin/blxl-serve` then
+  `./bin/blxl-serve --root site/dist --port 8765`.
+- Defaults: root `site/dist`, port `8765`, bind address `127.0.0.1`; `--root DIR` and
+  `--port N` override (invalid port prints an error and exits 2).
+- HTTP/1.1, one request per connection, `Connection: close`, `Content-Length`,
+  `Cache-Control: no-store`. GET and HEAD are supported; any other method gets
+  `405 Method Not Allowed` (`method not allowed\n`). Missing files get
+  `404 Not Found` (`not found\n`); there is no directory listing. Content-Type comes from
+  `std.mime.from_path` (fallback `application/octet-stream`).
+- `/` and directory paths map to `index.html`; query strings/fragments are stripped; paths
+  containing `..`, `\` or NUL are rejected with 404 (traversal is blocked before reading).
+- `GET /__blxl_reload` returns a plain-text 64-bit FNV-1a fingerprint token
+  (16 lowercase hex digits) computed over every entry under the served root from relative
+  path, byte length and modification time in nanoseconds. It is never request-logged.
+- HTML responses get an inline `<script>` injected before `</body>` (or appended if absent).
+  The script polls `/__blxl_reload` every 500 ms with `cache: 'no-store'`; when the token
+  changes it saves `String(window.scrollY)` under `sessionStorage` key `__blxl_reload_scroll`,
+  reloads the page, and after reload restores the saved position immediately and on the next
+  animation frames with `window.scrollTo(0, y)` (then removes the key). The token is embedded
+  with `std.json.encode` so it is safe as a JS string literal.
+- Every non-reload request logs one stderr line: `METHOD /path STATUS bytes` (query stripped,
+  status numeric, e.g. `GET / 200 1907`, `GET /missing 404 10`, `POST / 405 19`).
+- Startup logs `serving <root> at http://127.0.0.1:<port>/ (hot reload enabled)` and the
+  listener is closed via `defer` if the function exits.
+
+### 8.7 Performance budgets
 
 Measured asset byte sizes (final build):
-`index.html` 1,907 B, `style.css` 63,588 B, `site.js` 209,094 B, `codec-worker.js`
-12,575 B, `vendor/van-1.5.2.js` 4,864 B → 292,028 B (~285.2 KiB) of code;
+`index.html` 1,907 B, `style.css` 72,265 B, `site.js` 223,910 B, `codec-worker.js`
+12,575 B, `vendor/van-1.5.2.js` 4,864 B → 315,521 B (~308.1 KiB) of code;
 `bench.json` 118,041 B, `corpus.json` 31,331 B with the full corpus (268 B when
-`testdata/corpus` is absent), `codec.wasm` 2,789,524 B (lazy-loaded in the worker only).
+`testdata/corpus` is absent), `codec.wasm` 2,779,746 B (lazy-loaded in the worker only).
 The page fetches `bench.json` and `corpus.json` at mount; no UI wasm and no codec call on
 the main thread. One worker and one wasm instance for the page lifetime; object URLs are
 revoked; one conversion is in flight at a time. Zero network requests for user file data;
@@ -1217,11 +1295,11 @@ only local static assets are requested.
 ### Build/artifacts
 
 - A1. `blood check` → `ok: check`.
-- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=672
-  executed=672 passed=672 failed=0 skipped=0 refused=0` (includes the
+- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=673
+  executed=673 passed=673 failed=0 skipped=0 refused=0` (includes the
   site/bench tests and the merged VarDCT/parity/CMS/G18/G4/G19/G20/JPEG-output/JPEG-reconstruction tests).
-- A3. `bandage` → `no findings in 177 files` / `1.9% duplicated, 59 suppressed`;
-  `bandage complexity` → `no findings in 177 files` / `8 suppressed`;
+- A3. `bandage` → `no findings in 179 files` / `1.9% duplicated, 59 suppressed`;
+  `bandage complexity` → `no findings in 179 files` / `8 suppressed`;
   `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` →
   `ok: 0 lint findings`.
 - A4. `blood run site.main -- --codec ./bin/codec.wasm --out site/dist` creates the files
@@ -1282,10 +1360,11 @@ only local static assets are requested.
 - B9. `prefers-reduced-motion: reduce` disables non-essential motion, still reveals all
   content, and leaves the hero canvas static at frame 0 (`data-reduced="true"`,
   `data-playing="false"`, toggle `Play`).
-- B10. Visible word count at 1280×900: **1,149 total** and **384 prose** (excluding
-  pre/code/svg/script/style/closed details); per band: hero 54, blocked 20, parity 129,
-  converter 183, results 37, benchmarks 629, codec 53, reference 24, footer 20. At
-  390×844 the same 1,149 total words with no horizontal overflow. (Target ≤ 1,500.)
+- B10. Visible word count at 1280×900: **853 total** and **448 prose** (excluding
+  pre/code/svg/script/style/closed details); per band: hero 51, blocked 20, parity 123,
+  converter 183, results 37, benchmarks 342, codec 53, reference 24, footer 20. At
+  390×844 the same 853 total words with no horizontal overflow.
+  (Pre-polish baseline: 1,149 total / 384 prose, benchmarks 629. Target ≤ 1,500.)
 - B11. Corpus browser renders 219 rows and 219 download links plus 3 LICENSE links; all
   222 hrefs return HTTP 200; every row's suite/name/dimensions/bytes and href matches
   `site/dist/corpus.json`; counts per suite are 184 jxl / 25 gb82 / 10 gb82-sc and the
@@ -1307,8 +1386,8 @@ only local static assets are requested.
   dragenter puts `dragging` on the whole card with the accent border and dragleave removes
   it.
 - B15. Colour coding in the DOM: recorded-outcomes tokens `.tok-good` for `ok: check`,
-  `picked=672`, `executed=672`, `passed=672`, `failed=0`, `no findings in 177 files`,
-  `1.9% duplicated, 59 suppressed`, `bandage complexity → no findings in 177 files · 8
+  `picked=673`, `executed=673`, `passed=673`, `failed=0`, `no findings in 179 files`,
+  `1.9% duplicated, 59 suppressed`, `bandage complexity → no findings in 179 files · 8
   suppressed`, `ok: 0 lint findings`;
   `.tok-bad` for `conformance=fail` and `10 failed`; `.tok-warn`
   for `4 skipped`; conformance pills 10 PASS / 10 FAIL / 4 SKIP with 17 `.conf-over` and
@@ -1325,17 +1404,32 @@ only local static assets are requested.
   + Blood 6 binaries 15,820,396 B vs references 4 binaries 1,866,328 B = 8.48x); clicking
   `1 thread`/`max threads` changes `.bench-list[data-threads]`; `Replay race` increments
   `#bench-panel[data-replay]` and re-animates bars. The 184-cell corpus heatmap is visible
-  (not in details): 184 `.heat-cell` buttons with `heat-blxl`/`heat-jxl_cli`/`heat-djxl`,
-  `data-file`, `data-winner`, titles and aria-labels; clicking fills `#corpus-detail` with
-  file, winner and all three ms; winner filter dims non-matching cells (Blood filter dims
-  127 of 184 on current data). Full tables and the size matrix remain inside closed details.
+  (not in details): 184 `.heat-cell` buttons in a 20-column grid with
+  `heat-blxl`/`heat-jxl_cli`/`heat-djxl` (or `heat-size` in compressed-size mode),
+  `data-file`, `data-winner`, `data-dominance`, `data-runner-up`, `--lead`, exact-title and
+  aria-label including ratio + runner-up, and a `.heat-lead` inner dominance meter. The first
+  cell is preselected on load (`conformance/alpha_nonpremultiplied.jxl`, winner
+  `Rust (jxl_cli)`), `#corpus-detail` is populated on first render, and clicking fills it
+  with file, `winner <Language> (<tool>)`, the winner line and all three language times.
+  Legend counts are computed from the real rows: `Blood (blxl) 57`, `Rust (jxl_cli) 127`,
+  `C++ (djxl) 0`; filters `All`/`Blood`/`Rust`/`C++` dim non-matching cells (Blood dims 127
+  of 184 on current data). Metric buttons `Speed`/`Memory`/`Compressed size` switch the
+  heatmap; `Compressed size` hides the winner filters and shows bpp plus the shared-input
+  note; `Memory` falls back gracefully to `memory data unavailable` on old `bench.json`
+  without corpus RSS. Dominance legend shows `1.0× tie`, `1.25×`, `1.5×`, `2.0×+`. Full
+  tables and the size matrix remain inside closed details, and `#bench-raw` is a closed
+  details holding the raw bench commands, modes and binary sizes.
 - B17. Hero: `#hero-codec` sits above the fold with a non-zero canvas
   (`#codec-canvas`, 948×330 CSS px at 1280×900, 326×220 at 390×844) and zero old
   `.hero-tools`/`.hero-wins`/hero parity markup. Four stage buttons
   (`source`/`blocks`/`bitstream`/`pixels`) update `#codec-label`, canvas `data-stage` and
   `aria-selected`; `#codec-toggle` flips `data-playing` and the button text (`Pause`/`Play`);
-  `#codec-step` pauses and advances; `#codec-reset` returns to `source`/frame 0. The build
-  commands live in closed `<details class="hero-build">`.
+  `#codec-step` pauses and advances; `#codec-reset` returns to `source`/frame 0. `data-phase`
+  is continuous/monotonic across 90/180/360-frame boundaries and stage cycles (measured 45
+  samples over 5.4 s: 0 resets, 3 stage changes, phase 1.5667 → 6.9), and manual stage
+  selection resets only the dwell timer: after selecting `bitstream`, 150 ms and 650 ms later
+  the stage is still `bitstream` with increasing phase. The build commands live in closed
+  `<details class="hero-build">`.
 - B18. Loading state: clicking a sample (e.g. `has_permutation.jxl`) shows
   `.preview-loading` inside `.preview-frame` while the job is in flight (label
   `decoding…`/`rendering preview…`, `.preview-progress`, phase stepper with one
@@ -1426,9 +1520,13 @@ only local static assets are requested.
   cjxl `9 partial · 6 blocked on Blood (pkg/brotli, pkg/image) · 9 not implemented yet`;
   jxltran `--brob=compress blocked on Blood pkg/brotli`; cjxl_tiny
   `100% = 1/1: only -d DISTANCE (0 = lossless, >0 VarDCT tiny)`. The old long cjxl paragraph
-  is absent. Clicking a gauge updates `#parity-live`. README has the same four-row table with
-  short Details cells and the note that `blxl` is the combined CLI with no separate row or
-  parity figure.
+  is absent. Clicking a gauge updates `#parity-live`, which is `.parity-live.sr-only` (1×1 px,
+  clipped) and reads `${e.key}: ${e.supported}/${e.total} supported · ${e.note}` (e.g.
+  `djxl: 24/28 supported · 4 partial · EXR + .npy-only flags not implemented yet ·
+  --use_sjpeg blocked on Blood pkg/image` then
+  `cjxl: 37/61 supported · 9 partial · 6 blocked on Blood (pkg/brotli, pkg/image) · 9 not
+  implemented yet`). README has the same four-row table with short Details cells and the
+  note that `blxl` is the combined CLI with no separate row or parity figure.
 - B27. Converter flag selectors: `#converter-flags` renders inside `#converter` before
   `#dropzone`; the default commands are `./cjxl photo.png photo.jxl -d 0` and
   `./djxl in.jxl out.png`; the eleven controls `#flag-distance`, `#flag-quality`,
@@ -1443,3 +1541,19 @@ only local static assets are requested.
   where the decoded title is `Converter parity FAIL: <file> (<encode|decode>)` and the body
   includes converter, command, file, dimensions, input size, output size, conversion
   quality, parity gap, speed, user agent and the public-sharing line, with no image bytes.
+- B29. Polish: `#bench-raw` is one closed `<details>` containing the bench suite commands,
+  bench modes and binary sizes panels (3 panels); opening it exposes the commands and sizes
+  and closing restores the default view. No literal `&amp;`/`&mdash;` appears in the DOM;
+  the limits summary is `LIMITS & ROADMAP`. `#parity-live` has class
+  `parity-live sr-only`, computed `1px × 1px` clipped: `rect(0px, 0px, 0px, 0px)`, and
+  updates after clicking a gauge. At 390×844: no horizontal overflow (`scrollWidth = 390`),
+  total visible words 853, and `.btn.sm`, `.codec-stage`, `.bench-tab`, `.mode-btn`,
+  `.heat-filter`, `.heat-metric`, `.sample-btn` all measure 38 px high; the stamp computed
+  padding is tight (`0px 1.41819px 0px 4.72729px`, JPEG XL right edge 113 vs text 111, BLOOD
+  right edge 311 vs text 310).
+- B30. Dev server: `blood run site.serve -- --root site/dist --port 8765` (or
+  `./bin/blxl-serve`) serves `GET /` as 200 `text/html` with the reload script injected
+  before `</body>`, `GET /style.css` as 200 `text/css`, `GET /__blxl_reload` as 200
+  `text/plain` with a 16-hex token and `Cache-Control: no-store`, a missing file as 404, and
+  `POST /` as 405. Changing a file under the served root changes the reload token; `/__blxl_reload`
+  never appears in the request log and raw `../` traversal returns 404.
