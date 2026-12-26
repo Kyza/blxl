@@ -492,6 +492,38 @@ test "read_png composes 16-bit APNG subframes with dispose_op and blend_op" {
     assert fr2.samples16[3] == 65535 && fr2.samples16[4] == 0 && fr2.samples16[5] == 0
 }
 
+test "read png inflates more than 64 MiB of IDAT" {
+    // 4096x4096 RGBA: (4096*4+1)*4096 = 67,112,960 bytes > 64 MiB default deflate cap.
+    let width: u64 = 4096
+    let height: u64 = 4096
+    let raw: Vec<u8> = Vec.filled<u8>((width * 4 + 1) * height, 0)
+    let compressed: Vec<u8> = std.compress.deflate.deflate_zlib_level(raw.view_of(), 1)
+    let ihdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(13)
+    push_u32_be(mut ihdr, width.to_u32())
+    push_u32_be(mut ihdr, height.to_u32())
+    ihdr.push_byte(8)
+    ihdr.push_byte(6)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(compressed.len() + 96)
+    out.push_bytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    png_chunk(mut out, "IHDR", ihdr.view_of())
+    png_chunk(mut out, "IDAT", compressed.view_of())
+    png_chunk(mut out, "IEND", [])
+    let png: Vec<u8> = out.into_vec()
+    let img: InputImage = read_png(png.view_of())?
+    assert img.width == width && img.height == height && img.channels == 4
+    assert img.samples.len() == width * height * 4
+    assert img.samples[0] == 0
+}
+
+test "image decode caps allow the maximum raster size" {
+    let caps: image.Caps = image_decode_caps()
+    assert caps.max_pixels == image.MAX_RASTER_PIXELS
+    assert caps.max_pixels > 32_000_000
+}
+
 // ── JPEG / GIF metadata passthrough (Exif, XMP, ICC) ─────────────────────────────────────────
 
 /// Builds a tiny 2x2 JPEG through the Blood image package.
