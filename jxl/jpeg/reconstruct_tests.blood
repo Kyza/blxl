@@ -117,6 +117,32 @@ test "jbrd reconstruction restores ICC and XMP metadata" {
 
 priv const META_JXL_HEX: str = "0000000c4a584c200d0a870a00000014667479706a786c20000000006a786c20000000ff6a786c7000000000ff0a4340086f0d669030162c284c1ca4403cb60407e70d805fab303f6b9a810651d686186039e697c7b27fa711c18244969829eb5e992947b4c6de9256ab35f496c3b1375e7bb30300807fd49a260d596d2f5c0000000000000000000000802b530100f03475998c32ec8ccc897850584d32e9b74907b83215000000789aba4c163ac6f91e1c3ea15969f288a4cf0f56a7e541a3b4586466c43ecb834cbfbd66047ef3f6efdffcc5bf13d22f94fffeed0df3dfbfbe22751c02d4e1de82589c3ab51096f4a35f02b16de0c45ec8ad0783cb54281a0d22ef493719338368653b444a1b504146bb38ca8d63d620996aacd1a01f0e000001e66a627264c050dc3680200842cb8000b040405c02a1468190ab4a000040c851d982a138ff27888c11ca38a714b41f214398a50e32cc40e90e35581f329c7ccc80430e2a2c72d0b003db470dfdfb23cb1c76dc8186a2fb5f8c71c624976cf2c928a73c33cd35db7c33ce390b3d34d1451b7d34d2494b3d35d5555b7d35d6598b3d36d9659b7d36da69cb3d37dd75db7d37de790b3e38e1851b7e38e289472ef9e494576ef9e598671ebae8a3935ebae9a7a39e7aecb2cf4e7bedb6df8e7beec10b3f3cf1c51b7f3cf2c9472ffdf4d4576ffdf5d8670f7ef8e28f4f7ef9e69f8f7efaf0c72ffffcf4d76ffffdf8e7ffaf60aaaa040040c851d982a138ff2f8884524659a71489f18090cda841864975a0a17ab0e1dc438e1950900f1a72d06107361659e6a8dfedc38e1b5ad11f7966f04986f7bf18e38c4b36f9649453a6b9669b6fc63967a18726ba68a38f463a69a9a7a6ba6aabafc63a6bb1c726bb6cb3cf463b6db9e7a6bb6ebbefc63befc0051f9cf0c20d3f1cf1c423977c72ca2bb7fc72cc330f5df4d1492fddf4d3514f3d76d967a7bd76db6fc73df7e0851f9ef8e28d3f1ef9e4a3977e7aeaabb7fe7aecb30f5ffcf1c92fdffcf3d14f3f7ef9e7a7bf7efbefc73fff7f811f00a82c000b0880e000104a46494600010100000100010000030000009262726f62786d6c201be2000064dc5cea3ca35113639dd03ce1f7a7871c80b6050512d482e2d3216d3bd8d1d3cd15b1182c2ac3a1bc9cc32ff9f1afcd171af3afa8f629b0afcc0d531b065aee54b833b6eaec541438c57168af8b044018660c6ef0fcfbe53fd8cf03641224304d516adebb6aa4883924a68876e0297246edcae72571e82731347973c66a89b98906000000cf6a786c7080000001e05b021000f0020c640c640c64feff0e80c8040085c6c66e000000050000f0030000000000000010b02451641c3b21cd1d0620a4c006146cf439322a2a46c5e0e1eee23124d433000464bf0e3e0bc907269a6cca092066d19d00e07b9df6d2c39155ace5722f54fff6942203924d06fc7c87f91ddae0bc1bddbb62511d9448206a0917d2d9aaf88c356f0ed4fbd8c5135a1a000000000040492235c12ebce65b206c807cb97b0e4d81383fdf788873cd2d78c9dc3d87a640e4ee3934052277cfa12910"
 
+test "jbrd reconstruction matches reference djxl for a resampled JPEG transcode" {
+    provide { std.sys.SystemFs } {
+        // site/fixtures/girl-lossless.jpg transcoded by reference `/usr/sbin/cjxl --quiet
+        // --resampling=2`; `/usr/sbin/djxl --quiet` produces the expected 288x288 JPEG below.
+        let path: str = jpeg_recon_testdata_path("girl-lossless-resampling2.jxl")
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        assert exists
+        let data: Vec<u8> = std.sys.Fs.read(path)?
+        let file: File = parse_jxl_file(data.view_of())?
+        assert file.jbrd.len() > 0
+        let out: Vec<u8> = reconstruct_jpeg_file(file)?
+        assert out.len() == 4849
+        assert out[0] == 0xFF && out[1] == 0xD8
+        assert std.enc.hex_str(std.crypto.sha256(out.view_of())) == "da3e5e7529529e1d1c9c93ceec974469b71bd17c23fd805b3526c4af2b611895"
+        // Reconstructed JPEG carries the post-upsampling frame dimensions (288x288).
+        let sof_pos: i64 = -1
+        for i in 0..out.len() - 1 {
+            if sof_pos < 0 && out[i] == 0xFF && out[i + 1] == 0xC0 { sof_pos = i.to_i64() }
+        }
+        assert sof_pos >= 0
+        let pos: u64 = sof_pos.to_u64()
+        assert out[pos + 5] == 1 && out[pos + 6] == 0x20
+        assert out[pos + 7] == 1 && out[pos + 8] == 0x20
+    }
+}
+
 test "jbrd reconstruction matches live reference djxl when available" {
     provide { std.sys.Host } {
         let ref_path = "/usr/sbin/djxl"
@@ -125,8 +151,11 @@ test "jbrd reconstruction matches live reference djxl when available" {
             let _ = dbg("skipping live reference djxl comparison: ${ref_path} not found")
             return
         }
-        for i in 0..CORPUS_JBRD_FILES.len() {
-            let path: str = jpeg_recon_testdata_path(CORPUS_JBRD_FILES[i])
+        let paths: Vec<str> = Vec.new()
+        for f in CORPUS_JBRD_FILES { paths.push(f.clone()) }
+        paths.push("girl-lossless-resampling2.jxl")
+        for i in 0..paths.len() {
+            let path: str = jpeg_recon_testdata_path(paths[i])
             let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
             if !exists { continue }
             let data: Vec<u8> = std.sys.Fs.read(path)?
