@@ -1196,7 +1196,7 @@ const ENCODER_FACTS = [
   'streaming hints: --streaming_input (PPM/PGM, fallback warning) · --streaming_output (buffered) · --buffering (-1..3 hint)',
   'encode speed: encoder pass 2 (cdbc078, merged a0a642e): 35 PNGs 20,491.7 ms → 8.718 s ± 0.047 s default threads (5.36x vs original 46,729.1 ms), peak RSS 830.2 → 563.9 MiB; BLOOD_THREADS=1 39,285.9 → 23.692 s; 4-sample max ms flowers 199.7 → 180.82, night 363.2 → 169.93, codec_wiki 1601.3 → 642.90, gui 925.7 → 307.26; codec_wiki max RSS 707.8 → 438.70 MiB; output byte-identical 9,358,455 B vs libjxl 9,459,644 B (0.9893x)',
   'VarDCT alpha: modular extra channel · Gray and Gray+alpha stay Gray; --strip_alpha on both paths (native and wasm cjxl; wasm uses the default --alpha_distance=0)',
-  'ANS entropy · MA-tree contexts · 14 predictors · RCT · palette · squeeze',
+  'ANS entropy · MA-tree contexts · 14 predictors · RCT · palette · squeeze · modular LZ77 encoding',
   'ISOBMFF container · --container=0|1',
   'input formats: PNG 1/2/4/8/16-bit, interlaced, tRNS, metadata · PNM · PAM · PFM · PGX · JPEG · GIF · APNG (multi-frame animation, 8-bit and 16-bit) · JXL',
   'animation: multi-frame GIF/APNG input (8-bit and 16-bit APNG) with per-frame alpha, durations and loop count on both modular lossless (-d 0/--modular=1) and VarDCT lossy paths',
@@ -1225,9 +1225,9 @@ const ROADMAP = [
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=791 executed=791 passed=791 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
-  'bandage → no findings in 191 files · 2.2% duplicated, 66 suppressed',
-  'bandage complexity → no findings in 191 files · 8 suppressed',
+  'blood test → picked=794 executed=794 passed=794 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'bandage → no findings in 192 files · 2.2% duplicated, 66 suppressed',
+  'bandage complexity → no findings in 192 files · 8 suppressed',
   'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',
 ]
 
@@ -2699,7 +2699,7 @@ const HERO_WIN_TOOLS = [
 ]
 
 // Compiled test count recorded by the last full `blood test` run of this branch.
-const VERIFIED_TEST_COUNT = 791
+const VERIFIED_TEST_COUNT = 794
 
 function heroStats() {
   return div({ class: 'hero-stats', id: 'hero-stats', 'aria-label': 'blxl results at a glance' },
