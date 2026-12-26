@@ -98,14 +98,14 @@ pub fn decode_command(input: str, output: str) -> u8 needs { std.sys.Stdio, std.
             std.sys.Stdio.eprintln("error: ${jxl.Error.message(e)}")
             return 1
         } }
-        // Simple single-frame XYB images stream rows straight to the file, avoiding a full
-        // interleaved copy of the decoded image.
-        let sinfo: (bool, u64, u64) = try { jxl.stream_xyb_info(jf0.codestream.view_of())? } catch { e => {
+        // Simple single-visible-frame images stream rows straight to the file, avoiding a
+        // full interleaved copy of the decoded image.
+        let sinfo: jxl.StreamRowsInfo = try { jxl.stream_rows_info(jf0.codestream.view_of())? } catch { e => {
             std.sys.Stdio.eprintln("error: ${jxl.Error.message(e)}")
             return 1
         } }
-        if sinfo.0 {
-            let hdr: Vec<u8> = npy_header(sinfo.1, sinfo.2, 3, 1)
+        if sinfo.streamable {
+            let hdr: Vec<u8> = npy_header(sinfo.width, sinfo.height, sinfo.channels, 1)
             let fd: std.os.Fd = try { std.sys.Fs.open(output, std.sys.OpenHow.Truncate)? } catch { std.sys.IoError { .. } => {
                 std.sys.Stdio.eprintln("error: cannot write ${output}")
                 return 1
@@ -117,7 +117,7 @@ pub fn decode_command(input: str, output: str) -> u8 needs { std.sys.Stdio, std.
             } catch { std.sys.IoError { .. } => false }
             let buf: Vec<u8> = Vec.new()
             try {
-                jxl.decode_codestream_f32_xyb_rows(jf0.codestream.view_of(), |_y: u64, row: [f32]| {
+                jxl.decode_codestream_f32_rows(jf0.codestream.view_of(), |_y: u64, row: [f32]| {
                     if !write_ok { return }
                     let need: u64 = row.len() * 4
                     if buf.len() < need { buf = Vec.filled(need, 0) }
