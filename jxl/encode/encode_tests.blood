@@ -129,7 +129,7 @@ priv struct TestImage {
 
 /// Decodes any encoder output: single-group frames through the one-shot decoder, frames
 /// above 1024x1024 through the per-group assembler.
-priv fn decode_test_image(codestream: [u8]) -> TestImage needs { std.tasks.Tasks } fails { Error } {
+priv fn decode_test_image(codestream: [u8]) -> TestImage needs { std.tasks.Tasks, QuantBias } fails { Error } {
     let img: DecodedImageF32 = decode_codestream_f32(codestream)?
     TestImage { width: img.width, height: img.height, channels: img.channels, bit_depth: img.bit_depth, data: img.data }
 }
@@ -196,7 +196,7 @@ priv fn four_color_rgb(width: u64, height: u64) -> Vec<u8> {
 
 // ── Round-trips ────────────────────────────────────────────────────────────────────────────────
 
-priv fn check_roundtrip(width: u64, height: u64, channels: u64, samples: Vec<u8>) -> () needs { std.tasks.Tasks } fails { Error } {
+priv fn check_roundtrip(width: u64, height: u64, channels: u64, samples: Vec<u8>) -> () needs { std.tasks.Tasks, QuantBias } fails { Error } {
     let encoded: Vec<u8> = encode_modular_lossless(width, height, channels, samples.view_of())?
     let img: DecodedImage = decode_codestream(encoded.view_of())?
     assert img.width == width
@@ -210,15 +210,15 @@ priv fn check_roundtrip(width: u64, height: u64, channels: u64, samples: Vec<u8>
 
 test "encode 1x1 rgb round-trips" {
     let samples: Vec<u8> = [12u8, 34, 56]
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } { check_roundtrip(1, 1, 3, samples)? }
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } { check_roundtrip(1, 1, 3, samples)? }
 }
 
 test "encode 8x8 rgb gradient round-trips" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } { check_roundtrip(8, 8, 3, rgb_gradient(8, 8))? }
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } { check_roundtrip(8, 8, 3, rgb_gradient(8, 8))? }
 }
 
 test "encode 64x48 rgb gradient round-trips" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } { check_roundtrip(64, 48, 3, rgb_gradient(64, 48))? }
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } { check_roundtrip(64, 48, 3, rgb_gradient(64, 48))? }
 }
 
 test "encode 8x8 gray round-trips" {
@@ -228,7 +228,7 @@ test "encode 8x8 gray round-trips" {
             samples.push(((x * 17 + y * 23) % 256).to_u8())
         }
     }
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } { check_roundtrip(8, 8, 1, samples)? }
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } { check_roundtrip(8, 8, 1, samples)? }
 }
 
 test "encode 16x16 rgba round-trips" {
@@ -243,7 +243,7 @@ test "encode 16x16 rgba round-trips" {
             samples.push(((x * 4 + y * 4 + 17) % 256).to_u8())
         }
     }
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } { check_roundtrip(w, h, 4, samples)? }
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } { check_roundtrip(w, h, 4, samples)? }
 }
 
 test "encode 16x16 gray+alpha round-trips" {
@@ -256,11 +256,11 @@ test "encode 16x16 gray+alpha round-trips" {
             samples.push(((x * 3 + y * 5 + 91) % 256).to_u8())
         }
     }
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } { check_roundtrip(w, h, 2, samples)? }
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } { check_roundtrip(w, h, 2, samples)? }
 }
 
 test "encode 64x48 rgb matches f32 samples" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
     let width: u64 = 64
     let height: u64 = 48
     let samples: Vec<u8> = rgb_gradient(width, height)
@@ -276,7 +276,7 @@ test "encode 64x48 rgb matches f32 samples" {
 }
 
 test "encode 16-bit rgb round-trips" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
     let width: u64 = 32
     let height: u64 = 24
     let samples: Vec<u32> = pattern_samples(width, height, 3, 16, 7)
@@ -290,7 +290,7 @@ test "encode 16-bit rgb round-trips" {
 }
 
 test "encode 10-bit rgba round-trips" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
     let width: u64 = 17
     let height: u64 = 9
     let samples: Vec<u32> = pattern_samples(width, height, 4, 10, 3)
@@ -304,7 +304,7 @@ test "encode 10-bit rgba round-trips" {
 }
 
 test "encode 1-bit gray round-trips" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
     let width: u64 = 9
     let height: u64 = 7
     let samples: Vec<u32> = pattern_samples(width, height, 1, 1, 1)
@@ -346,7 +346,7 @@ test "forward rct is the inverse of decoder rct_pixel" {
 }
 
 test "squeeze option round-trips" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
     let width: u64 = 37
     let height: u64 = 29
     let samples: Vec<u32> = pattern_samples(width, height, 3, 8, 3)
@@ -359,7 +359,7 @@ test "squeeze option round-trips" {
 }
 
 test "encode multi-group rgb round-trips" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
     let width: u64 = 1500
     let height: u64 = 1200
     let samples: Vec<u8> = rgb_gradient(width, height)
@@ -413,7 +413,7 @@ test "multi-group rct writes the ANS initial state in an empty LfGlobal" {
 }
 
 test "encode multi-group 16-bit gray round-trips" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
     let width: u64 = 1030
     let height: u64 = 1030
     let samples: Vec<u32> = pattern_samples(width, height, 1, 16, 11)
@@ -427,7 +427,7 @@ test "encode multi-group 16-bit gray round-trips" {
 }
 
 test "encode multi-group 16-bit rgb round-trips" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
     let width: u64 = 1025
     let height: u64 = 3
     let samples: Vec<u32> = pattern_samples(width, height, 3, 16, 13)
@@ -441,7 +441,7 @@ test "encode multi-group 16-bit rgb round-trips" {
 }
 
 test "encode accepts sizes over 1024" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
     let width: u64 = 1025
     let height: u64 = 3
     let samples: Vec<u32> = pattern_samples(width, height, 3, 8, 5)
@@ -453,7 +453,7 @@ test "encode accepts sizes over 1024" {
 }
 
 test "encode container wraps codestream" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
     let width: u64 = 8
     let height: u64 = 8
     let samples: Vec<u8> = rgb_gradient(width, height)
@@ -477,7 +477,7 @@ test "encode container wraps codestream" {
 }
 
 test "encode container writes metadata boxes" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
     let width: u64 = 8
     let height: u64 = 8
     let samples: Vec<u8> = rgb_gradient(width, height)
@@ -536,7 +536,7 @@ test "encode rejects invalid bit depths and samples" {
     }
 }
 
-priv fn encode_decode_matches(width: u64, height: u64, channels: u64, samples: [u8]) -> bool needs { std.tasks.Tasks } fails { Error } {
+priv fn encode_decode_matches(width: u64, height: u64, channels: u64, samples: [u8]) -> bool needs { std.tasks.Tasks, QuantBias } fails { Error } {
     let encoded: Vec<u8> = encode_modular_lossless(width, height, channels, samples)?
     let img: DecodedImage = decode_codestream(encoded.view_of())?
     if img.width != width || img.height != height || img.channels != channels || img.data.len() != samples.len() {
@@ -549,21 +549,23 @@ priv fn encode_decode_matches(width: u64, height: u64, channels: u64, samples: [
 }
 
 test "encode round-trips random images" {
-    verify.property(name: "encode_modular_roundtrip", seed: 0x454e_434f_4445u64, trials: 32u64, shrink_replays: 64u64) { mut t =>
-        let channels: u64 = [1u64, 3u64, 4u64][t.pick(3u64)]
-        let width: u64 = t.uint_span(1u64, 32u64)
-        let height: u64 = t.uint_span(1u64, 32u64)
-        let need: u64 = width * height * channels
-        let samples: Vec<u8> = Vec.with_capacity(need)
-        for _ in 0..need {
-            samples.push(t.draw<u8>())
+    provide { QuantBiasLive } {
+        verify.property(name: "encode_modular_roundtrip", seed: 0x454e_434f_4445u64, trials: 32u64, shrink_replays: 64u64) { mut t =>
+            let channels: u64 = [1u64, 3u64, 4u64][t.pick(3u64)]
+            let width: u64 = t.uint_span(1u64, 32u64)
+            let height: u64 = t.uint_span(1u64, 32u64)
+            let need: u64 = width * height * channels
+            let samples: Vec<u8> = Vec.with_capacity(need)
+            for _ in 0..need {
+                samples.push(t.draw<u8>())
+            }
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } { encode_decode_matches(width, height, channels, samples.view_of()) ?? false }
         }
-        provide { std.tasks.Tasks = std.tasks.PoolTasks } { encode_decode_matches(width, height, channels, samples.view_of()) ?? false }
     }
 }
 
 test "encode round-trips random sizes and bit depths" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
     verify.property(name: "encode_modular_roundtrip_sizes", seed: 0x424a584c_454e43u64, trials: 32u64, shrink_replays: 64u64) { mut t =>
         let channels: u64 = [1u64, 3u64, 4u64][t.pick(3u64)]
         let bits: u32 = [1u32, 8u32, 10u32, 12u32, 16u32][t.pick(5u64)]
@@ -617,7 +619,7 @@ test "multi-group single-threaded and parallel encode outputs are byte-identical
 // ── Predictor selection and palette ───────────────────────────────────────────────────────────
 
 test "encode selects best predictor for constant rows" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
     let width: u64 = 16
     let height: u64 = 16
     let samples: Vec<u8> = Vec.with_capacity(width * height)
@@ -633,7 +635,7 @@ test "encode selects best predictor for constant rows" {
 }
 
 test "encode uses palette for few-color image" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
     let width: u64 = 32
     let height: u64 = 32
     let samples: Vec<u8> = four_color_rgb(width, height)
@@ -652,7 +654,7 @@ test "encode uses palette for few-color image" {
 }
 
 test "encode 16-bit palette round-trips" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
     let width: u64 = 24
     let height: u64 = 16
     let colors: [u32; 9] = [0u32, 65535, 1234, 40000, 300, 60000, 777, 32768, 51000]
@@ -675,7 +677,7 @@ test "encode 16-bit palette round-trips" {
 }
 
 test "encode multi-group palette round-trips" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
     let width: u64 = 1025
     let height: u64 = 3
     let samples: Vec<u8> = Vec.with_capacity(width * height * 3)
@@ -711,7 +713,7 @@ test "encode multi-group palette round-trips" {
 }
 
 test "encode round-trips random palette images" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
     verify.property(name: "encode_modular_palette_roundtrip", seed: 0x5041_4c45_5454_45u64, trials: 32u64, shrink_replays: 64u64) { mut t =>
         let channels: u64 = [1u64, 3u64, 4u64][t.pick(3u64)]
         let bits: u32 = [1u32, 8u32, 10u32, 12u32, 16u32][t.pick(5u64)]
@@ -924,7 +926,7 @@ priv struct VardctRoundtrip {
 
 /// Encodes a smooth 8-bit sRGB image with `encode_vardct_srgb`, checks the frame is VarDCT,
 /// decodes it and measures the per-sample error against the original samples.
-priv fn vardct_roundtrip(width: u64, height: u64, distance: f32, effort: u64) -> VardctRoundtrip needs { std.tasks.Tasks } fails { Error } {
+priv fn vardct_roundtrip(width: u64, height: u64, distance: f32, effort: u64) -> VardctRoundtrip needs { std.tasks.Tasks, QuantBias } fails { Error } {
     let samples: Vec<u32> = vardct_smooth_srgb(width, height, 8)
     let encoded: Vec<u8> = encode_vardct_srgb(width, height, samples.view_of(), 8, distance, VardctOptions {
         effort: effort,
@@ -951,7 +953,7 @@ priv fn vardct_roundtrip(width: u64, height: u64, distance: f32, effort: u64) ->
 }
 
 test "vardct encoder round-trips 1x1, 8x8, 64x48 and non-multiple-of-8 sizes" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let one: VardctRoundtrip = vardct_roundtrip(1, 1, 1.0, 7)?
         assert one.max_err <= 0.1
         let eight: VardctRoundtrip = vardct_roundtrip(8, 8, 1.0, 7)?
@@ -969,7 +971,7 @@ test "vardct encoder round-trips 1x1, 8x8, 64x48 and non-multiple-of-8 sizes" {
 }
 
 test "vardct encoder distance trades size for error" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let low: VardctRoundtrip = vardct_roundtrip(64, 48, 0.5, 7)?
         let mid: VardctRoundtrip = vardct_roundtrip(64, 48, 1.0, 7)?
         let high: VardctRoundtrip = vardct_roundtrip(64, 48, 2.0, 7)?
@@ -981,7 +983,7 @@ test "vardct encoder distance trades size for error" {
 }
 
 test "vardct encoder effort changes quant field and epf iterations" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let samples: Vec<u32> = vardct_smooth_srgb(64, 48, 8)
         let low: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
             effort: 1,
@@ -1011,7 +1013,7 @@ test "vardct encoder effort changes quant field and epf iterations" {
 }
 
 /// Appends a deterministic alpha plane to the smooth RGB test pattern and encodes it.
-priv fn vardct_alpha_roundtrip(width: u64, height: u64, associated: bool) needs { std.tasks.Tasks } fails { Error } {
+priv fn vardct_alpha_roundtrip(width: u64, height: u64, associated: bool) needs { std.tasks.Tasks, QuantBias } fails { Error } {
     let rgb: Vec<u32> = vardct_smooth_srgb(width, height, 8)
     let alpha: Vec<u32> = Vec.with_capacity(width * height)
     for y in 0..height {
@@ -1040,7 +1042,7 @@ priv fn vardct_alpha_roundtrip(width: u64, height: u64, associated: bool) needs 
 }
 
 test "vardct encoder writes an alpha extra channel for small and multi-group images" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         vardct_alpha_roundtrip(16, 12, false)?
         vardct_alpha_roundtrip(64, 48, false)?
         vardct_alpha_roundtrip(300, 260, false)?
@@ -1057,7 +1059,7 @@ test "vardct encoder writes an alpha extra channel for small and multi-group ima
 }
 
 test "vardct encoder honors resampling, epf, gaborish and faster_decoding" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let samples: Vec<u32> = vardct_smooth_srgb(64, 48, 8)
         let base: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
             effort: 7, container: false, bits_per_sample: 8, srgb: true,
@@ -1119,7 +1121,7 @@ test "vardct encoder honors resampling, epf, gaborish and faster_decoding" {
 }
 
 test "vardct encoder effort adds CfL and adaptive quantization" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let samples: Vec<u32> = vardct_smooth_srgb(64, 48, 8)
         let e1: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
             effort: 1, container: false, bits_per_sample: 8, srgb: true,
@@ -1144,7 +1146,7 @@ test "vardct encoder effort adds CfL and adaptive quantization" {
 }
 
 test "vardct and modular encoders write a custom intensity target" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let samples: Vec<u32> = vardct_smooth_srgb(16, 12, 8)
         let default_enc: Vec<u8> = encode_vardct_srgb(16, 12, samples.view_of(), 8, 1.0, VardctOptions {
             effort: 7, container: false, bits_per_sample: 8, srgb: true,
@@ -1171,7 +1173,7 @@ test "vardct and modular encoders write a custom intensity target" {
 }
 
 test "vardct encoder wraps containers and writes 16-bit metadata" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let samples: Vec<u32> = vardct_smooth_srgb(64, 48, 8)
         let bare: Vec<u8> = encode_vardct_srgb(64, 48, samples.view_of(), 8, 1.0, VardctOptions {
             effort: 7,
@@ -1263,7 +1265,7 @@ test "vardct encoder rejects invalid inputs and clamps small distances" {
 // ── Color encoding, ICC, metadata and float32 encoding ───────────────────────────────────────
 
 test "encode writes an explicit color encoding into the image header" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let enc: ColorEncoding = parse_color_space_description("DisplayP3") ?? ColorEncoding.default()
         assert enc.color_space is .RGB
         assert enc.white_point is .D65
@@ -1309,7 +1311,7 @@ test "parse_color_space_description handles shorthands, custom primaries and gam
 }
 
 test "encode writes an ICC profile and round-trips it" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let icc: Vec<u8> = Vec.with_capacity(140)
         for i in 0..140u64 { icc.push((i * 7 % 256).to_u8()) }
         icc[0] = 0
@@ -1366,7 +1368,7 @@ test "encode writes color encoding and metadata boxes together" {
 }
 
 test "VarDCT writes an explicit color encoding and ICC" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let samples: Vec<u8> = rgb_gradient(8, 8)
         let wide: Vec<u32> = Vec.with_capacity(samples.len())
         for s in samples { wide.push(s.to_u32()) }
@@ -1429,7 +1431,7 @@ test "write_bytes round-trips read_bytes length selectors" {
 }
 
 test "encode writes frame name and alpha extra channel name/associated" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let samples: Vec<u32> = Vec.with_capacity(16)
         for i in 0..16u64 { samples.push((i * 17).to_u32()) }
         let options: EncodeOptions = EncodeOptions {
@@ -1465,7 +1467,7 @@ test "encode writes frame name and alpha extra channel name/associated" {
 }
 
 test "encode writes jxll codestream level box and rejects invalid levels" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let samples: Vec<u32> = [0u32, 128, 255]
         let xmp: Vec<u8> = std.bytes.of_str("<x/>")
         let boxes: Vec<MetadataBox> = Vec.with_capacity(1)
@@ -1582,7 +1584,7 @@ priv fn same_decoded_pixels(a: DecodedImageF32, b: DecodedImageF32) -> bool {
 }
 
 test "vardct encoder progressive AC passes and center-first group order" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let width: u64 = 300
         let height: u64 = 260
         let samples: Vec<u32> = vardct_smooth_srgb(width, height, 8)
@@ -1636,7 +1638,7 @@ test "vardct encoder progressive AC passes and center-first group order" {
 }
 
 test "modular encoder progressive passes and center-first group order" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
     let width: u64 = 1100
     let height: u64 = 260
     let samples: Vec<u32> = vardct_smooth_srgb(width, height, 8)
@@ -1714,7 +1716,7 @@ priv fn max_abs_diff(a: DecodedImageF32, b: DecodedImageF32) -> f32 {
 }
 
 test "vardct encoder writes progressive DC LF frames" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let width: u64 = 300
         let height: u64 = 260
         let samples: Vec<u32> = vardct_smooth_srgb(width, height, 8)
@@ -1780,7 +1782,7 @@ priv fn option_bytes_differ(a: [u8], b: [u8]) -> bool {
 }
 
 test "encoder options wire modular tuning, vardct alpha options and jxlp output" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let w: u64 = 64
         let h: u64 = 64
         let samples: Vec<u32> = Vec.with_capacity(w * h * 3)

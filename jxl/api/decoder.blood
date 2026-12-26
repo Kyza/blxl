@@ -542,7 +542,7 @@ pub struct DecodeState {
 }
 
 /// Decodes a bare JPEG XL codestream into 8-bit samples (first visible frame).
-pub fn decode_codestream(data: [u8]) -> DecodedImage needs { std.tasks.Tasks } fails { Error } {
+pub fn decode_codestream(data: [u8]) -> DecodedImage needs { std.tasks.Tasks, QuantBias } fails { Error } {
     let br: BitReader = BitReader.new(data)
     let file: FileHeader = read_file_header(mut br)?
     let embedded_icc: Vec<u8> = read_embedded_icc(mut br, file)?
@@ -554,19 +554,19 @@ pub fn decode_codestream(data: [u8]) -> DecodedImage needs { std.tasks.Tasks } f
 }
 
 /// Decodes a bare JPEG XL codestream into 16-bit samples (all frames, frame-major).
-pub fn decode_codestream16(data: [u8]) -> DecodedImage16 needs { std.tasks.Tasks } fails { Error } {
+pub fn decode_codestream16(data: [u8]) -> DecodedImage16 needs { std.tasks.Tasks, QuantBias } fails { Error } {
     let f32img: DecodedImageF32 = decode_codestream_f32(data)?
     decoded_f32_to_u16(f32img, 16)
 }
 
 /// Decodes a bare JPEG XL codestream into 16-bit samples with explicit options.
-pub fn decode_codestream16_with_options(data: [u8], options: DecodeOptions) -> DecodedImage16 needs { std.tasks.Tasks } fails { Error } {
+pub fn decode_codestream16_with_options(data: [u8], options: DecodeOptions) -> DecodedImage16 needs { std.tasks.Tasks, QuantBias } fails { Error } {
     let f32img: DecodedImageF32 = decode_codestream_f32_with_options(data, options)?
     decoded_f32_to_u16(f32img, 16)
 }
 
 /// Decodes every visible frame of a bare JPEG XL codestream into coalesced float samples.
-pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+pub fn decode_codestream_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks, QuantBias } fails { Error } {
     decode_codestream_f32_shifted_ex(data, 0, true, true, false, DecodeColorSettings.default(), false, 0)?
 }
 
@@ -618,7 +618,7 @@ priv fn skip_preview_frame(data: [u8], file: FileHeader, mut br: BitReader, allo
 /// Decodes a streamable single-frame XYB codestream directly to 8-bit output, converting each
 /// interleaved row chunk in place instead of materializing the full float image.
 @overflow(wrap)
-priv fn decode_codestream_u8_streamed(data: [u8], file: FileHeader, embedded_icc: Vec<u8>, mut br: BitReader) -> Option<DecodedImage> needs { std.tasks.Tasks } fails { Error } {
+priv fn decode_codestream_u8_streamed(data: [u8], file: FileHeader, embedded_icc: Vec<u8>, mut br: BitReader) -> Option<DecodedImage> needs { std.tasks.Tasks, QuantBias } fails { Error } {
     let _ = skip_preview_frame(data, file, mut br, false)?
     let ctx: FrameHeaderContext = frame_header_context(file, false)
     let fh: FrameHeader = read_frame_header(mut br, ctx)?
@@ -675,7 +675,7 @@ priv fn decode_codestream_u8_streamed(data: [u8], file: FileHeader, embedded_icc
     })
 }
 
-priv fn decode_codestream_f32_shifted_ex(data: [u8], downsampling_shift: u64, render_spotcolors: bool, coalescing: bool, keep_orientation: bool, color_settings: DecodeColorSettings, allow_partial: bool, progressive_downsampling: u32) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+priv fn decode_codestream_f32_shifted_ex(data: [u8], downsampling_shift: u64, render_spotcolors: bool, coalescing: bool, keep_orientation: bool, color_settings: DecodeColorSettings, allow_partial: bool, progressive_downsampling: u32) -> DecodedImageF32 needs { std.tasks.Tasks, QuantBias } fails { Error } {
     let br: BitReader = BitReader.new(data)
     let file: FileHeader = read_file_header(mut br)?
     let embedded_icc: Vec<u8> = read_embedded_icc(mut br, file)?
@@ -687,7 +687,7 @@ priv fn decode_codestream_f32_shifted_ex(data: [u8], downsampling_shift: u64, re
 /// `Error.SectionTooShort`. `progressive_downsampling` limits the decoded VarDCT passes like
 /// libjxl's `djxl --downsampling=N`.
 @overflow(wrap)
-priv fn decode_codestream_f32_from_start(data: [u8], file: FileHeader, embedded_icc: Vec<u8>, mut br: BitReader, downsampling_shift: u64, render_spotcolors: bool, coalescing: bool, keep_orientation: bool, color_settings: DecodeColorSettings, allow_partial: bool, progressive_downsampling: u32) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+priv fn decode_codestream_f32_from_start(data: [u8], file: FileHeader, embedded_icc: Vec<u8>, mut br: BitReader, downsampling_shift: u64, render_spotcolors: bool, coalescing: bool, keep_orientation: bool, color_settings: DecodeColorSettings, allow_partial: bool, progressive_downsampling: u32) -> DecodedImageF32 needs { std.tasks.Tasks, QuantBias } fails { Error } {
     let settings: DecodeColorSettings = DecodeColorSettings {
         use_output_color: color_settings.use_output_color,
         output_color: color_settings.output_color,
@@ -813,7 +813,7 @@ pub fn unpremultiply_alpha_image(move img: DecodedImageF32, color_channels: u64,
 /// worker limit like `--num_threads`, output downsampling by 2^`downsampling_shift`, and
 /// spot-colour rendering like `--norender_spotcolors`).
 @overflow(wrap)
-pub fn decode_codestream_f32_with_options(data: [u8], options: DecodeOptions) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+pub fn decode_codestream_f32_with_options(data: [u8], options: DecodeOptions) -> DecodedImageF32 needs { std.tasks.Tasks, QuantBias } fails { Error } {
     if options.downsampling_shift > 3 { fail Error.DownsampleTooHigh }
     let settings: DecodeColorSettings = DecodeColorSettings {
         use_output_color: options.use_output_color,
@@ -840,7 +840,7 @@ pub fn decode_codestream_f32_with_options(data: [u8], options: DecodeOptions) ->
 /// frame order and geometry of the non-coalesced decode (`DecodeOptions.coalescing = false`).
 /// Each returned image holds one frame's samples and a single FrameMetadata entry.
 @overflow(wrap)
-pub fn decode_codestream_frames_f32(data: [u8], options: DecodeOptions) -> Vec<DecodedImageF32> needs { std.tasks.Tasks } fails { Error } {
+pub fn decode_codestream_frames_f32(data: [u8], options: DecodeOptions) -> Vec<DecodedImageF32> needs { std.tasks.Tasks, QuantBias } fails { Error } {
     let frame_options: DecodeOptions = DecodeOptions {
         unpremultiply_alpha: options.unpremultiply_alpha,
         num_threads: options.num_threads,
@@ -890,7 +890,7 @@ pub fn decode_codestream_frames_f32(data: [u8], options: DecodeOptions) -> Vec<D
 /// Decodes a bare JPEG XL codestream with partial-input support: a truncated input whose
 /// frame/TOC has complete data for at least DC/LF decodes the available complete sections
 /// and leaves missing progressive passes at zero. Fails when not even DC is available.
-pub fn decode_codestream_f32_partial(data: [u8], options: DecodeOptions) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+pub fn decode_codestream_f32_partial(data: [u8], options: DecodeOptions) -> DecodedImageF32 needs { std.tasks.Tasks, QuantBias } fails { Error } {
     let opts: DecodeOptions = options.clone()
     opts.allow_partial_files = true
     decode_codestream_f32_with_options(data, opts)?
@@ -899,7 +899,7 @@ pub fn decode_codestream_f32_partial(data: [u8], options: DecodeOptions) -> Deco
 /// Decodes only the preview frame of a codestream (fails when the file has no preview).
 /// Preview pixel data follows the same rendering path as a full-frame image frame.
 @overflow(wrap)
-pub fn decode_preview_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+pub fn decode_preview_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks, QuantBias } fails { Error } {
     let br: BitReader = BitReader.new(data)
     let file: FileHeader = read_file_header(mut br)?
     if file.image_metadata.color_encoding.want_icc {
@@ -999,7 +999,7 @@ pub fn stream_xyb_info(data: [u8]) -> (bool, u64, u64) fails { Error } {
 /// Decodes a streamable single-frame XYB codestream and feeds interleaved RGB rows to `sink`
 /// as `sink(row0, rows)`, matching `decode_codestream_f32` bit for bit.
 @overflow(wrap)
-pub fn decode_codestream_f32_xyb_rows(data: [u8], sink: |u64, [f32]| -> ()) -> () needs { std.tasks.Tasks } fails { Error } {
+pub fn decode_codestream_f32_xyb_rows(data: [u8], sink: |u64, [f32]| -> ()) -> () needs { std.tasks.Tasks, QuantBias } fails { Error } {
     let br: BitReader = BitReader.new(data)
     let (file, fh) = read_first_frame_header(data, mut br)?
     if !is_streamable_xyb(file, fh) { fail Error.Unsupported }
@@ -1202,7 +1202,7 @@ priv fn stream_frame_planes(file: FileHeader, fh: FrameHeader, mut planes: Frame
 /// (`sink(row0, rows)`), without materializing the full interleaved image. Matches
 /// `decode_codestream_f32` bit for bit; the caller must have checked `stream_rows_info`.
 @overflow(wrap)
-pub fn decode_codestream_f32_rows(data: [u8], sink: |u64, [f32]| -> ()) -> () needs { std.tasks.Tasks } fails { Error } {
+pub fn decode_codestream_f32_rows(data: [u8], sink: |u64, [f32]| -> ()) -> () needs { std.tasks.Tasks, QuantBias } fails { Error } {
     let br: BitReader = BitReader.new(data)
     let file: FileHeader = read_file_header(mut br)?
     if file.image_metadata.color_encoding.want_icc {
@@ -1271,7 +1271,7 @@ pub fn decode_codestream_f32_rows(data: [u8], sink: |u64, [f32]| -> ()) -> () ne
 /// unlike libjxl this callback is a parameter of a decode entry point rather than a
 /// `Decoder` setting. The full decoded image is materialized before the rows are delivered.
 @overflow(wrap)
-pub fn decode_codestream_f32_with_callback(data: [u8], options: DecodeOptions, sink: |u64, [f32]| -> ()) -> () needs { std.tasks.Tasks } fails { Error } {
+pub fn decode_codestream_f32_with_callback(data: [u8], options: DecodeOptions, sink: |u64, [f32]| -> ()) -> () needs { std.tasks.Tasks, QuantBias } fails { Error } {
     let img: DecodedImageF32 = decode_codestream_f32_with_options(data, options)?
     let row_index: u64 = 0
     for f in 0..img.num_frames {
@@ -1307,7 +1307,7 @@ priv fn limit_frame_passes(spans: Vec<SectionSpan>, fh: FrameHeader, limit: u32)
 /// Decodes one frame's planes (after filters, before the colour transform) and dispatches on
 /// the frame encoding and the number of sections.
 @overflow(wrap)
-pub fn decode_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32), downsampling_shift: u64) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
+pub fn decode_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32), downsampling_shift: u64) -> FramePlanes needs { std.tasks.Tasks, QuantBias } fails { Error } {
     if fh.encoding is .Modular {
         return decode_modular_frame_planes(data, file, fh, spans, reference_frames, lf_frames, frame_counters, downsampling_shift)?
     }
@@ -1954,7 +1954,7 @@ priv fn initial_lf_image(fh: FrameHeader, lf_frames: Vec<Vec<ImageF32>>) -> Vec<
 
 /// Decodes a single-section VarDCT frame to frame planes.
 @overflow(wrap)
-pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, fh: FrameHeader, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32), downsampling_shift: u64) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
+pub fn decode_single_section_vardct_planes(mut br: BitReader, file: FileHeader, fh: FrameHeader, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32), downsampling_shift: u64) -> FramePlanes needs { std.tasks.Tasks, QuantBias } fails { Error } {
     if fh.num_groups() != 1 { fail Error.Unsupported }
 
     let metadata: ImageMetadata = file.image_metadata
@@ -2147,7 +2147,7 @@ priv fn vardct_group_pass_bits(data: [u8], spans: Vec<SectionSpan>, num_lf_group
 /// Like `decode_vardct_group_staged`, but decodes only the leading passes whose sections
 /// are present, so a truncated progressive frame renders the available passes.
 @overflow(wrap)
-priv fn decode_vardct_group_staged_available(group: u64, data: [u8], spans: Vec<SectionSpan>, num_lf_groups: u64, num_groups: u64, fh: FrameHeader, quant_params: QuantizerParams, color_correlation: ColorCorrelationParams, bctx: BlockContextMap, hf_meta: HfMetadata, lf_image: Vec<ImageF32>, dequant_matrices: DequantMatrices, pass_data: Vec<PassDecodeData>, num_histograms: u64, quant_biases: [f32; 4]) -> VardctGroupStaging {
+priv fn decode_vardct_group_staged_available(group: u64, data: [u8], spans: Vec<SectionSpan>, num_lf_groups: u64, num_groups: u64, fh: FrameHeader, quant_params: QuantizerParams, color_correlation: ColorCorrelationParams, bctx: BlockContextMap, hf_meta: HfMetadata, lf_image: Vec<ImageF32>, dequant_matrices: DequantMatrices, pass_data: Vec<PassDecodeData>, num_histograms: u64, quant_biases: [f32; 4]) -> VardctGroupStaging needs { QuantBias } {
     let pass_bits: Vec<BitReader> = vardct_group_pass_bits(data, spans, num_lf_groups, num_groups, fh, group)
     let avail = pass_bits.len()
     let used_data: Vec<PassDecodeData> = pass_data.slice(0, avail)
@@ -2191,7 +2191,7 @@ priv fn draw_vardct_dc_only_group(group: u64, fh: FrameHeader, dc_upsampled: Vec
 
 /// Decodes a multi-section VarDCT frame (single pass) to frame planes.
 @overflow(wrap)
-pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32), downsampling_shift: u64) -> FramePlanes needs { std.tasks.Tasks } fails { Error } {
+pub fn decode_vardct_frame_planes(data: [u8], file: FileHeader, fh: FrameHeader, spans: Vec<SectionSpan>, reference_frames: Vec<ReferenceFrameInfo>, lf_frames: Vec<Vec<ImageF32>>, frame_counters: (u32, u32), downsampling_shift: u64) -> FramePlanes needs { std.tasks.Tasks, QuantBias } fails { Error } {
 
     let metadata: ImageMetadata = file.image_metadata
     let num_lf_groups: u64 = fh.num_lf_groups()

@@ -32,7 +32,7 @@ priv fn tiny_gray_pfm_bytes(w: u64, h: u64) -> Vec<u8> {
 }
 
 /// Decodes a codestream written by `cjxl_tiny_run` and checks dimensions and gradient error.
-priv fn check_tiny_output(path: str, w: u64, h: u64, max_allowed: f32, mean_allowed: f64) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn check_tiny_output(path: str, w: u64, h: u64, max_allowed: f32, mean_allowed: f64) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks, jxl.QuantBias } {
     let data: Vec<u8> = std.sys.Fs.read(path) ?? Vec.new()
     if data.len() < 2 { return .Some("missing or empty output ${path}") }
     if data[0] != 0xff || data[1] != 0x0a { return .Some("output is not a bare codestream") }
@@ -148,7 +148,7 @@ test "cjxl_tiny_run reports -d parse errors like the reference" {
 // ── Encode + round-trip ──────────────────────────────────────────────────────────────────────
 
 test "cjxl_tiny_run writes a decodable bare codestream" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+    provide { jxl.QuantBiasLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         std.sys.Fs.write("in.pfm", tiny_pfm_bytes(64, 48)) ?? ()
         assert cjxl_tiny_run(["in.pfm", "out.jxl"]) == 0
         let out: Vec<u8> = std.sys.Fs.read("out.jxl") ?? Vec.new()
@@ -219,7 +219,7 @@ test "cjxl_tiny distance forms and defaults select the same encoding" {
 }
 
 test "cjxl_tiny_run rejects zero and negative distances and clamps <= 0.03" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+    provide { jxl.QuantBiasLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         std.sys.Fs.write("in.pfm", tiny_pfm_bytes(32, 24)) ?? ()
         for d in ["0", "-1", "-0.0", "1e-400"] {
             std.sys.Stdio.Capture.clear_stderr()
@@ -270,7 +270,7 @@ test "cjxl_tiny_run reports output open errors like the reference" {
 @derive(Copy, crip.FsRival)
 priv struct TinyFoe {}
 
-priv fn tiny_fault_scene() -> Option<str> needs { crip.Plot, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } {
+priv fn tiny_fault_scene() -> Option<str> needs { crip.Plot, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, jxl.QuantBias } {
     let rc: u8 = cjxl_tiny_run(["/in/in.pfm", "/out/out.jxl"])
     crip.Plot.restart()
     let attacked: bool = crip.Plot.plan() != "no attack"
@@ -283,7 +283,7 @@ priv fn tiny_fault_scene() -> Option<str> needs { crip.Plot, std.sys.Fs, std.sys
 }
 
 test "a fault at cjxl_tiny_run never traps and a successful output decodes back" {
-    provide { crip.Plot.Live } {
+    provide { jxl.QuantBiasLive, crip.Plot.Live } {
         let report = crip.assault("cjxl_tiny_run", .{ max_runs: 200 }) {
             provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.tasks.PoolTasks } {
                 std.sys.Fs.make_dir_all("/in") ?? ()

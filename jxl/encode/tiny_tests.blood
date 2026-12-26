@@ -41,7 +41,7 @@ priv struct RoundtripStats {
     mean_err: f64,
 }
 
-priv fn roundtrip(w: u64, h: u64, rgb: [f32], distance: f32) -> RoundtripStats needs { std.tasks.Tasks } fails { Error } {
+priv fn roundtrip(w: u64, h: u64, rgb: [f32], distance: f32) -> RoundtripStats needs { std.tasks.Tasks, QuantBias } fails { Error } {
     let encoded: Vec<u8> = encode_tiny_f32(w, h, rgb, distance)?
     assert encoded.len() >= 2
     assert encoded[0] == 0xff
@@ -61,7 +61,7 @@ priv fn roundtrip(w: u64, h: u64, rgb: [f32], distance: f32) -> RoundtripStats n
     RoundtripStats { bytes: encoded.len(), max_err: max_err, mean_err: sum_err / rgb.len().to_f64() }
 }
 
-priv fn check_gradient(w: u64, h: u64, max_allowed: f32, mean_allowed: f64, distance: f32) -> RoundtripStats needs { std.tasks.Tasks } fails { Error } {
+priv fn check_gradient(w: u64, h: u64, max_allowed: f32, mean_allowed: f64, distance: f32) -> RoundtripStats needs { std.tasks.Tasks, QuantBias } fails { Error } {
     let rgb: Vec<f32> = gradient_rgb(w, h)
     let s: RoundtripStats = roundtrip(w, h, rgb.view_of(), distance)?
     assert s.max_err <= max_allowed
@@ -69,7 +69,7 @@ priv fn check_gradient(w: u64, h: u64, max_allowed: f32, mean_allowed: f64, dist
     s
 }
 
-priv fn check_photo(w: u64, h: u64, max_allowed: f32, mean_allowed: f64, distance: f32) -> RoundtripStats needs { std.tasks.Tasks } fails { Error } {
+priv fn check_photo(w: u64, h: u64, max_allowed: f32, mean_allowed: f64, distance: f32) -> RoundtripStats needs { std.tasks.Tasks, QuantBias } fails { Error } {
     let rgb: Vec<f32> = photo_rgb(w, h)
     let s: RoundtripStats = roundtrip(w, h, rgb.view_of(), distance)?
     assert s.max_err <= max_allowed
@@ -80,13 +80,13 @@ priv fn check_photo(w: u64, h: u64, max_allowed: f32, mean_allowed: f64, distanc
 // ── Round-trips ────────────────────────────────────────────────────────────────────────────────
 
 test "tiny encoder round-trips 1x1" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let _ = check_gradient(1, 1, 0.01, 0.005, 1.0)?
     }
 }
 
 test "tiny encoder round-trips tiny and odd sizes" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let _ = check_gradient(3, 5, 0.2, 0.05, 1.0)?
         let _ = check_gradient(8, 8, 0.15, 0.03, 1.0)?
         let _ = check_gradient(17, 9, 0.1, 0.02, 1.0)?
@@ -95,21 +95,21 @@ test "tiny encoder round-trips tiny and odd sizes" {
 }
 
 test "tiny encoder round-trips multi-group images" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let _ = check_gradient(300, 260, 0.04, 0.006, 1.0)?
         let _ = check_gradient(512, 300, 0.04, 0.005, 1.0)?
     }
 }
 
 test "tiny encoder round-trips a photo-like image" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let _ = check_photo(128, 96, 0.1, 0.01, 1.0)?
         let _ = check_photo(63, 47, 0.12, 0.015, 1.0)?
     }
 }
 
 test "tiny encoder distance trades size for error" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let low: RoundtripStats = check_photo(64, 64, 0.1, 0.01, 0.5)?
         let mid: RoundtripStats = check_photo(64, 64, 0.15, 0.015, 1.0)?
         let high: RoundtripStats = check_photo(64, 64, 0.2, 0.03, 2.0)?
@@ -137,7 +137,7 @@ test "tiny encoder output is deterministic" {
 }
 
 test "tiny encoder rejects invalid inputs" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
         let rgb: Vec<f32> = gradient_rgb(4, 4)
         let zero_w: bool = try {
             let _ = encode_tiny_f32(0, 4, rgb.view_of(), 1.0)?
@@ -183,36 +183,38 @@ test "tiny encoder rejects invalid inputs" {
 }
 
 test "tiny encoder round-trips random smooth images" {
-    verify.property(name: "encode_tiny_roundtrip", seed: 0x5449_4e59u64, trials: 12u64, shrink_replays: 32u64) { mut t =>
-        let width: u64 = t.uint_span(1u64, 32u64)
-        let height: u64 = t.uint_span(1u64, 32u64)
-        let r0: f32 = t.pick(64u64).to_f32() / 64.0
-        let g0: f32 = t.pick(64u64).to_f32() / 64.0
-        let b0: f32 = t.pick(64u64).to_f32() / 64.0
-        let distance: f32 = 0.5 + t.pick(4u64).to_f32() * 0.5
-        let rgb: Vec<f32> = Vec.with_capacity(width * height * 3)
-        for y in 0..height {
-            for x in 0..width {
-                let fx: f32 = if width > 1 { x.to_f32() / (width - 1).to_f32() } else { 0.0 }
-                let fy: f32 = if height > 1 { y.to_f32() / (height - 1).to_f32() } else { 0.0 }
-                rgb.push(r0 + (1.0 - r0) * fx)
-                rgb.push(g0 + (1.0 - g0) * fy)
-                rgb.push(b0)
-            }
-        }
-        let res: Option<RoundtripStats> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-            try {
-                .Some(roundtrip(width, height, rgb.view_of(), distance)?)
-            } catch {
-                e => {
-                    let _ = Error.message(e)
-                    .None
+    provide { QuantBiasLive } {
+        verify.property(name: "encode_tiny_roundtrip", seed: 0x5449_4e59u64, trials: 12u64, shrink_replays: 32u64) { mut t =>
+            let width: u64 = t.uint_span(1u64, 32u64)
+            let height: u64 = t.uint_span(1u64, 32u64)
+            let r0: f32 = t.pick(64u64).to_f32() / 64.0
+            let g0: f32 = t.pick(64u64).to_f32() / 64.0
+            let b0: f32 = t.pick(64u64).to_f32() / 64.0
+            let distance: f32 = 0.5 + t.pick(4u64).to_f32() * 0.5
+            let rgb: Vec<f32> = Vec.with_capacity(width * height * 3)
+            for y in 0..height {
+                for x in 0..width {
+                    let fx: f32 = if width > 1 { x.to_f32() / (width - 1).to_f32() } else { 0.0 }
+                    let fy: f32 = if height > 1 { y.to_f32() / (height - 1).to_f32() } else { 0.0 }
+                    rgb.push(r0 + (1.0 - r0) * fx)
+                    rgb.push(g0 + (1.0 - g0) * fy)
+                    rgb.push(b0)
                 }
             }
+            let res: Option<RoundtripStats> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                try {
+                    .Some(roundtrip(width, height, rgb.view_of(), distance)?)
+                } catch {
+                    e => {
+                        let _ = Error.message(e)
+                        .None
+                    }
+                }
+            }
+            if res is .None { return false }
+            let s: RoundtripStats = res ?? RoundtripStats { bytes: 0, max_err: 0.0, mean_err: 0.0 }
+            s.bytes > 0 && s.mean_err < 0.1 && s.max_err < 0.6
         }
-        if res is .None { return false }
-        let s: RoundtripStats = res ?? RoundtripStats { bytes: 0, max_err: 0.0, mean_err: 0.0 }
-        s.bytes > 0 && s.mean_err < 0.1 && s.max_err < 0.6
     }
 }
 
@@ -240,7 +242,7 @@ priv fn pfm_roundtrip_bytes(w: u64, h: u64, rgb: [f32]) -> Vec<u8> {
     b.into_vec()
 }
 
-priv fn tiny_pfm_scene() -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, crip.Plot } {
+priv fn tiny_pfm_scene() -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, crip.Plot, QuantBias } {
     let rgb: Vec<f32> = photo_rgb(16, 12)
     let file_bytes: Vec<u8> = pfm_roundtrip_bytes(16, 12, rgb.view_of())
     let setup: bool = try {
@@ -317,7 +319,7 @@ priv fn tiny_pfm_scene() -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.t
 }
 
 test "tiny encoder encodes a PFM read under filesystem faults" {
-    provide { std.tasks.Tasks.Deterministic } {
+    provide { QuantBiasLive, std.tasks.Tasks.Deterministic } {
         provide { crip.Plot.Live } {
             crip.assault("tiny_pfm_encode", .{}) {
                 provide { std.sys.MemFs, std.sys.Stdio.Capture } {

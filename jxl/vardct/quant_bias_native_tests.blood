@@ -1,0 +1,39 @@
+namespace jxl
+
+priv fn check_native_matches_scalar(q: [i32], bias_c: f32, bias_num: f32) needs { QuantBias } {
+    let out: [f32; 8] = [0.0; 8]
+    QuantBias.adjust8(q, bias_c, bias_num, mut out)
+    for i in 0..8u64 {
+        let expected: f32 = adjust_quant_bias(q[i], bias_c, bias_num)
+        assert out[i].to_bits() == expected.to_bits()
+    }
+}
+
+test "native quant bias small lanes match scalar" {
+    provide { QuantBiasLive } {
+        assert QuantBias.platform() >= 0 && QuantBias.platform() <= 9
+        let q: [i32; 8] = [-1, 0, 1, 0, -1, 1, 1, -1]
+        let out: [f32; 8] = [0.0; 8]
+        QuantBias.adjust8(q, 1.5, 0.25, mut out)
+        for i in 0..8u64 {
+            let expected: f32 = q[i].to_f32() * 1.5
+            assert out[i].to_bits() == expected.to_bits()
+        }
+    }
+}
+
+test "native quant bias large lanes match adjust_quant_bias on x86 avx2" {
+    provide { QuantBiasLive } {
+        if QuantBias.platform() != 1 { return }
+        let bias_c: f32 = 0.65625
+        let bias_num: f32 = 0.0546875
+        // Mixed small and large lanes, including -2/2 boundaries and a large positive integer.
+        let q0: [i32; 8] = [-2, 2, -1, 0, 1, -3, 3, 2147483647]
+        check_native_matches_scalar(q0, bias_c, bias_num)
+        // All-large lanes: both signs, fractional-step and >2^24 integers.
+        let q1: [i32; 8] = [-2147483647, 1000000, -1000000, 16777217, -16777217, 4096, -4096, 5]
+        check_native_matches_scalar(q1, bias_c, bias_num)
+        // Negative bias values.
+        check_native_matches_scalar(q0, -0.65625, -0.0546875)
+    }
+}

@@ -348,7 +348,7 @@ priv fn Decoder.announce_jpeg_reconstruction(mut d: Decoder) {
 /// When `progressive` is true and EVENT_FRAME_PROGRESSION is subscribed, queues a
 /// FrameProgression event between the Frame events and FullImage.
 @overflow(wrap)
-priv fn Decoder.announce_image_events(mut d: Decoder, progressive: bool) needs { std.tasks.Tasks } {
+priv fn Decoder.announce_image_events(mut d: Decoder, progressive: bool) needs { std.tasks.Tasks, QuantBias } {
     if !d.announced_full && (d.events & EVENT_FULL_IMAGE) != 0 {
         d.announced_full = true
         d.queue_event(DecoderStatus.FullImage)
@@ -386,7 +386,7 @@ priv fn Decoder.announce_image_events(mut d: Decoder, progressive: bool) needs {
 }
 
 /// Stores a decoded image, queues its events and returns the next status.
-priv fn Decoder.finish_image(mut d: Decoder, move img: DecodedImageF32, progressive: bool) -> DecoderStatus needs { std.tasks.Tasks } {
+priv fn Decoder.finish_image(mut d: Decoder, move img: DecodedImageF32, progressive: bool) -> DecoderStatus needs { std.tasks.Tasks, QuantBias } {
     d.image = .Some(img)
     d.announce_image_events(progressive)
     d.done = true
@@ -476,7 +476,7 @@ priv fn Decoder.ensure_header(mut d: Decoder) -> bool {
 
 /// Decodes the current codestream with the option set. Returns None on failure (the error is
 /// stored only when `fatal` is true).
-priv fn Decoder.try_decode(mut d: Decoder, allow_partial: bool, fatal: bool) -> Option<DecodedImageF32> needs { std.tasks.Tasks } {
+priv fn Decoder.try_decode(mut d: Decoder, allow_partial: bool, fatal: bool) -> Option<DecodedImageF32> needs { std.tasks.Tasks, QuantBias } {
     if d.codestream.len() == 0 { return .None }
     let opts: DecodeOptions = DecodeOptions.default()
     opts.allow_partial_files = allow_partial
@@ -497,7 +497,7 @@ priv fn Decoder.try_decode(mut d: Decoder, allow_partial: bool, fatal: bool) -> 
 /// - FullImage/events and then Success once the image was decoded;
 /// - Error after a fatal parse/decode failure.
 /// Call repeatedly until NeedMoreInput, Success or Error.
-pub fn Decoder.process_input(mut d: Decoder) -> DecoderStatus needs { std.tasks.Tasks } {
+pub fn Decoder.process_input(mut d: Decoder) -> DecoderStatus needs { std.tasks.Tasks, QuantBias } {
     let first: Option<DecoderStatus> = d.pop_pending()
     if first is .Some(st) {
         return st
@@ -550,7 +550,7 @@ pub fn Decoder.process_input(mut d: Decoder) -> DecoderStatus needs { std.tasks.
 /// hold a file signature, `.Error` when partial decoding is disabled or the available data is
 /// not enough to decode even DC/LF. Does not poison the decoder on failure, so more input can
 /// still be provided.
-pub fn Decoder.flush_image(mut d: Decoder) -> DecoderStatus needs { std.tasks.Tasks } {
+pub fn Decoder.flush_image(mut d: Decoder) -> DecoderStatus needs { std.tasks.Tasks, QuantBias } {
     if !d.allow_partial { return DecoderStatus.Error }
     if d.error is .Some { return DecoderStatus.Error }
     if d.image is .Some {
