@@ -1405,3 +1405,151 @@ test "decode callback applies decode options" {
         for i in 0..expected.data.len() { assert collected[i] == expected.data[i] }
     }
 }
+
+// ── Streaming output-buffer statuses (G19 / A15) ──────────────────────────────────────────────
+
+test "streaming output buffers emit NeedImageOutBuffer until it fits" {
+    provide { QuantBiasLive, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let data: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("gradient_lossless.jxl"))?
+        let expected: DecodedImage = decoded_f32_to_u8(decode_codestream_f32(data.view_of())?)
+        let needed: u64 = expected.data.len()
+        assert needed > 16
+
+        let dec: Decoder = Decoder.new()
+        dec.use_output_buffers(true)
+        dec.set_input(data.view_of())
+        dec.close_input()
+        let st: DecoderStatus = dec.process_input()
+        while !(st is .NeedImageOutBuffer) && !(st is .Success) && !(st is .Error) && !(st is .NeedMoreInput) {
+            st = dec.process_input()
+        }
+        assert st is .NeedImageOutBuffer
+        assert dec.get_image_out_buffer().len() == 0
+
+        // Too-small buffer: still asks for the image output buffer and writes nothing.
+        dec.set_image_out_buffer(16)
+        assert dec.process_input() is .NeedImageOutBuffer
+        assert dec.get_image_out_buffer().len() == 0
+
+        // Large enough buffer: writes the interleaved 8-bit image and completes.
+        dec.set_image_out_buffer(needed)
+        assert dec.process_input() is .FullImage
+        let out: Vec<u8> = dec.get_image_out_buffer()
+        assert out.len() == needed
+        for i in 0..needed { assert out[i] == expected.data[i] }
+        assert dec.process_input() is .Success
+    }
+}
+
+test "streaming output buffers emit NeedPreviewOutBuffer until it fits" {
+    provide { QuantBiasLive, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let data: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("jxl-rs/with_preview.jxl"))?
+        let jf: File = parse_jxl_file(data.view_of())?
+        let expected: DecodedImage = decoded_f32_to_u8(decode_preview_f32(jf.codestream.view_of())?)
+        let needed: u64 = expected.data.len()
+        assert needed > 1
+
+        let dec: Decoder = Decoder.new()
+        dec.use_output_buffers(true)
+        dec.subscribe_events(EVENT_BASIC_INFO | EVENT_COLOR_ENCODING | EVENT_PREVIEW_IMAGE)
+        dec.set_input(data.view_of())
+        dec.close_input()
+        let st: DecoderStatus = dec.process_input()
+        while !(st is .NeedPreviewOutBuffer) && !(st is .Success) && !(st is .Error) && !(st is .NeedMoreInput) {
+            st = dec.process_input()
+        }
+        assert st is .NeedPreviewOutBuffer
+        dec.set_preview_out_buffer(1)
+        assert dec.process_input() is .NeedPreviewOutBuffer
+        assert dec.get_preview_out_buffer().len() == 0
+
+        dec.set_preview_out_buffer(needed)
+        assert dec.process_input() is .PreviewImage
+        let out: Vec<u8> = dec.get_preview_out_buffer()
+        assert out.len() == needed
+        for i in 0..needed { assert out[i] == expected.data[i] }
+        assert dec.process_input() is .Success
+    }
+}
+
+test "streaming output buffers emit BoxNeedMoreOutput and grow" {
+    provide { QuantBiasLive, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let cs: Vec<u8> = std.sys.Fs.read(decoder_testdata_path("jxl-rs/3x3_srgb_lossless.jxl"))?
+        let data: Vec<u8> = streaming_container(cs.view_of())
+        let dec: Decoder = Decoder.new()
+        dec.use_output_buffers(true)
+        dec.set_image_out_buffer(1024)
+        dec.subscribe_events(DEFAULT_EVENTS | EVENT_BOX | EVENT_BOX_COMPLETE)
+        dec.set_input(data.view_of())
+        dec.close_input()
+        let boxes_seen: u64 = 0
+        let completes: u64 = 0
+        let box_need_more: u64 = 0
+        let exif_bytes: Vec<u8> = Vec.new()
+        let status: DecoderStatus = dec.process_input()
+        while true {
+            if status is .Box {
+                boxes_seen += 1
+                if (dec.get_box_type_name() ?? "") == "Exif" {
+                    // 5-byte payload; a 2-byte buffer must ask for more output.
+                    dec.set_box_buffer(2)
+                } else {
+                    dec.set_box_buffer(1024)
+                }
+            } else if status is .BoxNeedMoreOutput {
+                box_need_more += 1
+                assert (dec.get_box_type_name() ?? "") == "Exif"
+                let partial: Vec<u8> = dec.get_box_buffer()
+                assert partial.len() == 2
+                assert std.text.from_utf8_lossy(partial.view_of()) == "He"
+                // Buffer for the remaining 3 bytes completes the box.
+                dec.set_box_buffer(3)
+            } else if status is .BoxComplete {
+                completes += 1
+                if (dec.get_box_type_name() ?? "") == "Exif" {
+                    exif_bytes = dec.get_box_buffer()
+                }
+            }
+            if status is .Success || status is .Error { break }
+            status = dec.process_input()
+        }
+        assert boxes_seen == 3
+        assert box_need_more == 1
+        assert completes == 3
+        assert std.text.from_utf8_lossy(exif_bytes.view_of()) == "Hello"
+        assert dec.get_image() is .Some
+    }
+}
+
+// Synthetic progressive/restart JPEG XL container with a jbrd box (780 bytes, reconstructed
+// JPEG is 911 bytes); same fixture as reconstruct_tests.blood.
+priv const STREAMING_JBRD_JXL_HEX: str = "0000000c4a584c200d0a870a00000014667479706a786c20000000006a786c20000000116a786c7000000000ff0a474024000000ec6a627264c06d1308a2d3088dd0088dd0084d23344223b40c088050a304240100000091ff2b180100000046f2ff092601000000c834c8ff4b0200000002fe5f102601000000210f620ef37f821100000080380cfd9f2052420100009039c830030d260e35e4a0c3febf6012000000408398c3fcbf04d22400002030071966a0c1861b72e8417fff3f898c4a29000032619061861a6cc0417f1f68d881071f6ee8e1ff170002804882a0100020f8030c08fe80028c5f0080e00f01100020804080e0873020f8210a087e080001000000000000000b0880e000104a4649460001010000010001000003000001ef6a786c7080000001e05b02100070070e6e0c6c0e6efeff0e80800150686cec060000500000003f0000000000000000014b12a788bb793da06ccee10728144a490a0a0af39103f6181b2fc6c8c8ebc518691633ff2633b165595c460b78d0629c84762d45773921e02b11702759fb810ab727770288610e9325f415559c5ba5dde0ba2a7aaca5817c7a020dc21da09960561bc0f48f0a392bae6fb1f40243138327dc913dbc039193227556b3e45740ed4746b680e28ee0c0090000000000402105920048ba8b176f6e463aea063458d600fc2537061361f03a403c617b7af16beb85f187c33de7860def328a3ac3722d15956985aca1c15f16b000df4bd520fad4614a1b6879be9936f0f7fd188c1614aa2118829bb217c396549059b8a844341d320cf067be2d6722ef4c8896b290245bc9139afddd4d7d236422b388224cabbc461b1ef4044ea06dd97e72078bfcf3a4fc9ddcb05cbf24aa1b139835bb26c3cd67b7f3f5832756a92290e53149624f5b6370660cb90625dea628c77dce26ddb2c3d18c189604d340218182e643ff2b76add85ab6931546c291870041486bed1a93a35e0e33f07715553ebdf9114b41ddcb6d186818441ca6fb9f05a4fb72381cb7d5469af479ffbaffce31609c1b93a66906e1e7b4da66ce05493d750deee024d6bc1e79ce3ac1f81600"
+
+test "streaming output buffers emit JpegNeedMoreOutput and grow" {
+    provide { QuantBiasLive, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let data: Vec<u8> = std.text.from_hex(STREAMING_JBRD_JXL_HEX) ?? Vec.new()
+        assert data.len() == 780
+        let file: File = parse_jxl_file(data.view_of())?
+        let expected: Vec<u8> = reconstruct_jpeg_file(file)?
+        assert expected.len() == 911
+
+        let dec: Decoder = Decoder.new()
+        dec.use_output_buffers(true)
+        dec.subscribe_events(EVENT_JPEG_RECONSTRUCTION)
+        dec.set_input(data.view_of())
+        dec.close_input()
+        assert dec.process_input() is .JpegReconstruction
+
+        dec.set_jpeg_buffer(100)
+        assert dec.process_input() is .JpegNeedMoreOutput
+        assert dec.get_jpeg_buffer().len() == 100
+        dec.set_jpeg_buffer(200)
+        assert dec.process_input() is .JpegNeedMoreOutput
+        assert dec.get_jpeg_buffer().len() == 300
+        dec.set_jpeg_buffer(1000)
+        assert dec.process_input() is .Success
+        let out: Vec<u8> = dec.get_jpeg_buffer()
+        assert out.len() == expected.len()
+        for i in 0..expected.len() { assert out[i] == expected[i] }
+    }
+}
