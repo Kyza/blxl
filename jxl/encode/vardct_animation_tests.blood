@@ -1,0 +1,314 @@
+namespace jxl
+
+// Tests for VarDCT (lossy) multi-frame animation encoding.
+
+/// Smooth sRGB RGB samples of `width` x `height` at `bits` bits; `variant` shifts the
+/// pattern so consecutive frames differ.
+priv fn vardct_anim_srgb(width: u64, height: u64, bits: u32, variant: u32) -> Vec<u32> {
+    let maxv: u64 = (1u64 << bits) - 1
+    let denom: u64 = if width + height > 2 { width + height - 2 } else { 1 }
+    let out: Vec<u32> = Vec.with_capacity(width * height * 3)
+    for y in 0..height {
+        for x in 0..width {
+            let r: u64 = if width > 1 { x * maxv / (width - 1) } else { maxv / 2 }
+            let g: u64 = if height > 1 { y * maxv / (height - 1) } else { maxv / 4 }
+            let b: u64 = (x + y) * maxv / denom
+            if variant == 0 {
+                out.push(r.to_u32())
+                out.push(g.to_u32())
+                out.push(b.to_u32())
+            } else {
+                out.push((maxv - g).to_u32())
+                out.push((maxv - b).to_u32())
+                out.push((maxv - r).to_u32())
+            }
+        }
+    }
+    out
+}
+
+priv fn vardct_anim_alpha(width: u64, height: u64, bits: u32, variant: u32) -> Vec<u32> {
+    let maxv: u64 = (1u64 << bits) - 1
+    let out: Vec<u32> = Vec.with_capacity(width * height)
+    for y in 0..height {
+        for x in 0..width {
+            if variant == 0 {
+                out.push(maxv.to_u32())
+            } else if (x + y) % 2 == 0 {
+                out.push(0)
+            } else {
+                out.push(((maxv / 2)).to_u32())
+            }
+        }
+    }
+    out
+}
+
+priv fn vardct_anim_max_err(img: DecodedImageF32, samples: [u32], bits: u32) -> f32 {
+    let maxv: f32 = ((1u64 << bits) - 1).to_f32()
+    let pixels: u64 = img.width * img.height
+    let max_err: f32 = 0.0
+    for i in 0..pixels {
+        for c in 0..3u64 {
+            let si: u64 = i * 3 + c
+            let di: u64 = i * img.channels + c
+            let expected: f32 = samples[si].to_f32() / maxv
+            let e: f32 = (img.data[di] - expected).abs()
+            if e > max_err { max_err = e }
+        }
+    }
+    max_err
+}
+
+test "vardct animation encodes two RGB frames with per-frame durations" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 16
+        let h: u64 = 12
+        let f0: Vec<u32> = vardct_anim_srgb(w, h, 8, 0)
+        let f1: Vec<u32> = vardct_anim_srgb(w, h, 8, 1)
+        let src0: Vec<u32> = f0.clone()
+        let src1: Vec<u32> = f1.clone()
+        let frames: Vec<VardctAnimationFrame> = Vec.with_capacity(2)
+        frames.push(VardctAnimationFrame { rgb: f0, duration: 5, name: Vec.new() })
+        frames.push(VardctAnimationFrame { rgb: f1, duration: 12, name: Vec.new() })
+        let options: VardctOptions = VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true }
+        let encoded: Vec<u8> = encode_vardct_animation_srgb(w, h, frames, 8, 1.0, 3, options)?
+        let br: BitReader = BitReader.new(encoded.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        assert file.image_metadata.have_animation
+        assert file.image_metadata.animation.tps_numerator == 100
+        assert file.image_metadata.animation.tps_denominator == 1
+        assert file.image_metadata.animation.num_loops == 3
+        assert !file.image_metadata.animation.have_timecodes
+        assert file.image_metadata.extra_channel_info.len() == 0
+        let decoded: Vec<DecodedImageF32> = decode_codestream_frames_f32(encoded.view_of(), DecodeOptions.default())?
+        assert decoded.len() == 2
+        let durations: [u32; 2] = [5u32, 12u32]
+        for fi in 0..2u64 {
+            let img: DecodedImageF32 = decoded[fi]
+            assert img.width == w && img.height == h && img.channels == 3 && img.num_frames == 1
+            assert img.bit_depth == 8
+            assert img.frames.len() == 1
+            assert img.frames[0].duration == durations[fi]
+            let src: [u32] = if fi == 0 { src0.view_of() } else { src1.view_of() }
+            assert vardct_anim_max_err(img, src, 8) <= 0.4
+        }
+        let all: DecodedImageF32 = decode_codestream_f32(encoded.view_of())?
+        assert all.num_frames == 2
+        assert all.frames.len() == 2
+        assert all.frames[0].duration == 5 && all.frames[1].duration == 12
+        // Container wrapping produces the same two frames on the VarDCT path.
+        let frames2: Vec<VardctAnimationFrame> = Vec.with_capacity(2)
+        frames2.push(VardctAnimationFrame { rgb: src0.clone(), duration: 5, name: Vec.new() })
+        frames2.push(VardctAnimationFrame { rgb: src1.clone(), duration: 12, name: Vec.new() })
+        let cont: Vec<u8> = encode_vardct_animation_srgb(w, h, frames2, 8, 1.0, 3, VardctOptions { effort: 7, container: true, bits_per_sample: 8, srgb: true })?
+        let jf: File = parse_jxl_file(cont.view_of())?
+        assert jf.is_container
+        let cframes: Vec<DecodedImageF32> = decode_codestream_frames_f32(jf.codestream.view_of(), DecodeOptions.default())?
+        assert cframes.len() == 2
+    }
+}
+
+test "vardct animation encodes two RGBA frames and preserves alpha" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 16
+        let h: u64 = 12
+        let f0: Vec<u32> = vardct_anim_srgb(w, h, 8, 0)
+        let f1: Vec<u32> = vardct_anim_srgb(w, h, 8, 1)
+        let a0: Vec<u32> = vardct_anim_alpha(w, h, 8, 0)
+        let a1: Vec<u32> = vardct_anim_alpha(w, h, 8, 1)
+        let frames: Vec<VardctAnimationFrame> = Vec.with_capacity(2)
+        frames.push(VardctAnimationFrame { rgb: f0, alpha: a0, duration: 5, name: Vec.new() })
+        frames.push(VardctAnimationFrame { rgb: f1, alpha: a1, duration: 12, name: Vec.new() })
+        let options: VardctOptions = VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true, keep_invisible: 1 }
+        let encoded: Vec<u8> = encode_vardct_animation_srgb(w, h, frames, 8, 1.0, 0, options)?
+        let br: BitReader = BitReader.new(encoded.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        assert file.image_metadata.have_animation
+        assert file.image_metadata.animation.num_loops == 0
+        assert file.image_metadata.extra_channel_info.len() == 1
+        assert file.image_metadata.extra_channel_info[0].ec_type is .Alpha
+        let decoded: Vec<DecodedImageF32> = decode_codestream_frames_f32(encoded.view_of(), DecodeOptions.default())?
+        assert decoded.len() == 2
+        let durations: [u32; 2] = [5u32, 12u32]
+        for fi in 0..2u64 {
+            let img: DecodedImageF32 = decoded[fi]
+            assert img.width == w && img.height == h && img.channels == 4 && img.num_frames == 1
+            assert img.frames.len() == 1
+            assert img.frames[0].duration == durations[fi]
+            // Build interleaved RGBA to measure RGB and alpha error together.
+            let rgb: Vec<u32> = if fi == 0 { vardct_anim_srgb(w, h, 8, 0) } else { vardct_anim_srgb(w, h, 8, 1) }
+            let alpha: Vec<u32> = if fi == 0 { vardct_anim_alpha(w, h, 8, 0) } else { vardct_anim_alpha(w, h, 8, 1) }
+            let max_err_rgb: f32 = vardct_anim_max_err(img, rgb.view_of(), 8)
+            assert max_err_rgb <= 0.4
+            let max_alpha_err: f32 = 0.0
+            let pixels: u64 = w * h
+            for i in 0..pixels {
+                let expected: f32 = alpha[i].to_f32() / 255.0
+                let e: f32 = (img.data[i * 4 + 3] - expected).abs()
+                if e > max_alpha_err { max_alpha_err = e }
+            }
+            assert max_alpha_err <= 0.02
+        }
+    }
+}
+
+test "vardct animation validates frame count, lengths, durations and alpha consistency" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 8
+        let h: u64 = 8
+        let rgb: Vec<u32> = vardct_anim_srgb(w, h, 8, 0)
+        let options: VardctOptions = VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true }
+        let empty: Vec<VardctAnimationFrame> = Vec.new()
+        let r0: Result<Vec<u8>, Error> = try encode_vardct_animation_srgb(w, h, empty, 8, 1.0, 0, options)
+        assert r0 is .Err
+        let zero_dur: Vec<VardctAnimationFrame> = Vec.new()
+        zero_dur.push(VardctAnimationFrame { rgb: rgb.clone(), duration: 0 })
+        let r1: Result<Vec<u8>, Error> = try encode_vardct_animation_srgb(w, h, zero_dur, 8, 1.0, 0, options)
+        assert r1 is .Err
+        let short_rgb: Vec<VardctAnimationFrame> = Vec.new()
+        short_rgb.push(VardctAnimationFrame { rgb: Vec.new(), duration: 1 })
+        let r2: Result<Vec<u8>, Error> = try encode_vardct_animation_srgb(w, h, short_rgb, 8, 1.0, 0, options)
+        assert r2 is .Err
+        let missing_alpha: Vec<VardctAnimationFrame> = Vec.new()
+        missing_alpha.push(VardctAnimationFrame { rgb: rgb.clone(), alpha: vardct_anim_alpha(w, h, 8, 0), duration: 1 })
+        missing_alpha.push(VardctAnimationFrame { rgb: rgb.clone(), duration: 1 })
+        let r3: Result<Vec<u8>, Error> = try encode_vardct_animation_srgb(w, h, missing_alpha, 8, 1.0, 0, options)
+        assert r3 is .Err
+        let stray_alpha: Vec<VardctAnimationFrame> = Vec.new()
+        stray_alpha.push(VardctAnimationFrame { rgb: rgb.clone(), duration: 1 })
+        stray_alpha.push(VardctAnimationFrame { rgb: rgb.clone(), alpha: vardct_anim_alpha(w, h, 8, 0), duration: 1 })
+        let r4: Result<Vec<u8>, Error> = try encode_vardct_animation_srgb(w, h, stray_alpha, 8, 1.0, 0, options)
+        assert r4 is .Err
+        let bad_bits: Vec<VardctAnimationFrame> = Vec.new()
+        bad_bits.push(VardctAnimationFrame { rgb: rgb.clone(), duration: 1 })
+        let r5: Result<Vec<u8>, Error> = try encode_vardct_animation_srgb(w, h, bad_bits, 0, 1.0, 0, options)
+        assert r5 is .Err
+    }
+}
+
+priv fn npy_data_offset(data: [u8]) -> u64 {
+    10 + data[8].to_u64() + (data[9].to_u64() << 8)
+}
+
+priv fn npy_f32_value(data: [u8], index: u64) -> f32 {
+    let o: u64 = npy_data_offset(data) + index * 4
+    let bits: u32 = data[o].to_u32() | (data[o + 1].to_u32() << 8) | (data[o + 2].to_u32() << 16) | (data[o + 3].to_u32() << 24)
+    std.f32.from_bits(bits)
+}
+
+/// Runs /usr/sbin/djxl on `encoded`, returning (metadata JSON, npy bytes).
+priv fn run_ref_djxl(tag: str, encoded: Vec<u8>) -> (str, Vec<u8>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let tmp_dir: str = match std.sys.Env.var("TMPDIR") {
+        .Some(v) => v,
+        .None => ".",
+    }
+    let in_path: str = std.path.join(tmp_dir, "blxl_vardct_anim_${tag}.jxl")
+    let meta_path: str = std.path.join(tmp_dir, "blxl_vardct_anim_${tag}.json")
+    let npy_path: str = std.path.join(tmp_dir, "blxl_vardct_anim_${tag}.npy")
+    std.sys.Fs.write(in_path, encoded)?
+    let cmd: std.sys.Command = std.sys.command("/usr/sbin/djxl")
+    std.sys.arg(mut cmd, "--quiet")
+    std.sys.arg(mut cmd, "--metadata_out=${meta_path}")
+    std.sys.arg(mut cmd, in_path)
+    std.sys.arg(mut cmd, npy_path)
+    let out: std.sys.Output = std.sys.Process.run(cmd)?
+    assert out.status is .Code { code: 0 }
+    let meta: str = std.sys.Fs.read_text(meta_path) ?? ""
+    let npy: Vec<u8> = std.sys.Fs.read(npy_path)?
+    std.sys.Fs.remove(in_path)?
+    std.sys.Fs.remove(meta_path)?
+    std.sys.Fs.remove(npy_path)?
+    (meta, npy)
+}
+
+test "vardct animation is decoded by reference djxl when available" {
+    provide { std.sys.Host } {
+        let ref_path = "/usr/sbin/djxl"
+        let has_ref: bool = try { std.sys.Fs.exists(ref_path)? } catch { std.sys.IoError { .. } => false }
+        if !has_ref {
+            let _ = dbg("skipping live reference djxl comparison: ${ref_path} not found")
+            return
+        }
+        provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+            let w: u64 = 16
+            let h: u64 = 12
+            let pixels: u64 = w * h
+            // RGB
+            let f0: Vec<u32> = vardct_anim_srgb(w, h, 8, 0)
+            let f1: Vec<u32> = vardct_anim_srgb(w, h, 8, 1)
+            let rgb_frames: Vec<VardctAnimationFrame> = Vec.with_capacity(2)
+            rgb_frames.push(VardctAnimationFrame { rgb: f0.clone(), duration: 5 })
+            rgb_frames.push(VardctAnimationFrame { rgb: f1.clone(), duration: 12 })
+            let rgb_jxl: Vec<u8> = encode_vardct_animation_srgb(w, h, rgb_frames, 8, 1.0, 3, VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true })?
+            let (rgb_meta, rgb_npy) = run_ref_djxl("rgb", rgb_jxl)?
+            assert rgb_meta.contains("\"duration\": 0.050000")
+            assert rgb_meta.contains("\"duration\": 0.120000")
+            assert rgb_meta.contains("\"extra_channel_type\": []")
+            let rgb_hdr: str = std.text.from_utf8_lossy(rgb_npy[0..npy_data_offset(rgb_npy.view_of())])
+            assert rgb_hdr.contains("'shape': (2, 12, 16, 3)")
+            let max_rgb_err: f32 = 0.0
+            for fi in 0..2u64 {
+                for i in 0..pixels {
+                    for c in 0..3u64 {
+                        let src: u32 = if fi == 0 { f0[i * 3 + c] } else { f1[i * 3 + c] }
+                        let v: f32 = npy_f32_value(rgb_npy.view_of(), (fi * pixels + i) * 3 + c)
+                        let e: f32 = (v - src.to_f32() / 255.0).abs()
+                        if e > max_rgb_err { max_rgb_err = e }
+                    }
+                }
+            }
+            assert max_rgb_err <= 0.4
+            // RGBA
+            let a0: Vec<u32> = vardct_anim_alpha(w, h, 8, 0)
+            let a1: Vec<u32> = vardct_anim_alpha(w, h, 8, 1)
+            let rgba_frames: Vec<VardctAnimationFrame> = Vec.with_capacity(2)
+            rgba_frames.push(VardctAnimationFrame { rgb: f0.clone(), alpha: a0.clone(), duration: 5 })
+            rgba_frames.push(VardctAnimationFrame { rgb: f1.clone(), alpha: a1.clone(), duration: 12 })
+            let rgba_jxl: Vec<u8> = encode_vardct_animation_srgb(w, h, rgba_frames, 8, 1.0, 3, VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true, keep_invisible: 1 })?
+            let (rgba_meta, rgba_npy) = run_ref_djxl("rgba", rgba_jxl)?
+            assert rgba_meta.contains("\"duration\": 0.050000")
+            assert rgba_meta.contains("\"duration\": 0.120000")
+            assert rgba_meta.contains("\"Alpha\"")
+            let rgba_hdr: str = std.text.from_utf8_lossy(rgba_npy[0..npy_data_offset(rgba_npy.view_of())])
+            assert rgba_hdr.contains("'shape': (2, 12, 16, 4)")
+            let max_rgba_err: f32 = 0.0
+            let max_alpha_err: f32 = 0.0
+            for fi in 0..2u64 {
+                for i in 0..pixels {
+                    for c in 0..3u64 {
+                        let src: u32 = if fi == 0 { f0[i * 3 + c] } else { f1[i * 3 + c] }
+                        let v: f32 = npy_f32_value(rgba_npy.view_of(), (fi * pixels + i) * 4 + c)
+                        let e: f32 = (v - src.to_f32() / 255.0).abs()
+                        if e > max_rgba_err { max_rgba_err = e }
+                    }
+                    let src_a: u32 = if fi == 0 { a0[i] } else { a1[i] }
+                    let va: f32 = npy_f32_value(rgba_npy.view_of(), (fi * pixels + i) * 4 + 3)
+                    let ea: f32 = (va - src_a.to_f32() / 255.0).abs()
+                    if ea > max_alpha_err { max_alpha_err = ea }
+                }
+            }
+            assert max_rgba_err <= 0.4
+            assert max_alpha_err <= 0.02
+        }
+    }
+}
+
+test "vardct single-frame output is unchanged by animation support" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 64
+        let h: u64 = 48
+        let samples: Vec<u32> = vardct_anim_srgb(w, h, 8, 0)
+        let encoded: Vec<u8> = encode_vardct_srgb(w, h, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7,
+            container: false,
+            bits_per_sample: 8,
+            srgb: true,
+        })?
+        let br: BitReader = BitReader.new(encoded.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        assert !file.image_metadata.have_animation
+        assert encoded.len() == 469
+        assert std.enc.hex_str(std.crypto.sha256(encoded.view_of())) == "6fc8b6263a12f6b57fd1a5691faa3bc171fc71c7dcb62ff3642e948e5447f30d"
+    }
+}

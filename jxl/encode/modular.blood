@@ -790,6 +790,22 @@ pub fn write_bytes(mut w: BitWriter, data: [u8]) {
     }
 }
 
+/// Writes a frame duration with the U32Coder used by the FrameHeader: constants 0 and 1,
+/// Bits(8) below 256, Bits(32) otherwise.
+pub fn write_animation_duration(mut w: BitWriter, duration: u32) -> () {
+    if duration == 0 {
+        w.write(0, 2)
+    } else if duration == 1 {
+        w.write(1, 2)
+    } else if duration < 256 {
+        w.write(2, 2)
+        w.write(duration.to_u64(), 8)
+    } else {
+        w.write(3, 2)
+        w.write(duration.to_u64(), 32)
+    }
+}
+
 /// Writes the AnimationHeader (ISO/IEC 18181-1 A.4) mirroring `read_animation_header`:
 /// tps_numerator, tps_denominator, num_loops and have_timecodes with their U32 selectors.
 @overflow(wrap)
@@ -854,6 +870,13 @@ priv fn write_metadata_extra_fields_animation(mut w: BitWriter, orientation: u32
 /// intrinsic-size/preview/animation fields (all zero).
 pub fn write_metadata_extra_fields(mut w: BitWriter, orientation: u32, extra_fields: bool) -> () {
     write_metadata_extra_fields_animation(mut w, orientation, extra_fields, false, 100, 1, 0, false)
+}
+
+/// Writes the `extra_fields` bit of ImageMetadata with orientation and an AnimationHeader
+/// (`100` ticks/s, denominator 1, `num_loops`; 0 = loop forever), matching
+/// `write_metadata_extra_fields` plus `have_animation = 1`.
+pub fn write_metadata_extra_fields_with_animation(mut w: BitWriter, orientation: u32, num_loops: u32) -> () {
+    write_metadata_extra_fields_animation(mut w, orientation, true, true, 100, 1, num_loops, false)
 }
 
 /// Writes a non-default ToneMapping block (ISO/IEC 18181-1 A.8): intensity_target,
@@ -1009,18 +1032,7 @@ priv fn write_frame_header(mut w: BitWriter, channels: u64, frame_name: [u8], up
             w.write(0, 2) // ec_blending_info[0] mode selector 0 -> Replace
         }
         if meta.have_animation {
-            // duration: U32Coder constants 0, 1, Bits(8), Bits(32).
-            if meta.duration == 0 {
-                w.write(0, 2)
-            } else if meta.duration == 1 {
-                w.write(1, 2)
-            } else if meta.duration < 256 {
-                w.write(2, 2)
-                w.write(meta.duration.to_u64(), 8)
-            } else {
-                w.write(3, 2)
-                w.write(meta.duration.to_u64(), 32)
-            }
+            write_animation_duration(mut w, meta.duration)
             if meta.have_timecodes {
                 w.write(0, 32) // timecode (encoder API never enables have_timecodes)
             }
