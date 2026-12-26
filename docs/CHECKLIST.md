@@ -216,7 +216,7 @@ rare.
 
 ### A. Implementable in blxl
 
-- [ ] **A1. Multi-frame animation encoding (the encoder writes a single frame).**
+- [x] **A1. Multi-frame animation encoding (the encoder writes a single frame).**
       - Feature: encode an animated JPEG XL file: `ImageMetadata.animation` (`have_animation`,
         `tps_numerator`, `tps_denominator`, `num_loops`, `have_timecodes`), multiple regular
         frames with per-frame `duration`, optional crop/region, `blending_info` /
@@ -266,8 +266,18 @@ rare.
         animation, so round-trip tests are possible immediately. GIF frames come from `pkg/image`
         (A3); APNG frames from our own parser (A4).
       - Size/priority: **L**, **P0** (user's explicit first ask).
+      - **Status: done for the modular lossless path** (commit `4dafb8f`, merged `fce44de`):
+        `AnimationHeader` writing (100 ticks/s, loop count), per-frame duration/is_last/save-as-reference,
+        `AnimationFrame { samples, duration, name }`, `encode_modular_animation(...)`, multi-frame
+        codestream writing after one ImageMetadata, and `blxl/cjxl.blood` animation dispatch. Tests:
+        `jxl/encode/encode_tests.blood` animation round-trip, `blxl/cli_tests.blood` animated GIF/APNG
+        `cjxl` tests, plus 7 tests total across animation/APNG/GIF/CLI. Parent verification on
+        `fce44de`: 714/714 tests; synthetic 2-frame APNG (RGBA, 50/120 ms, loop 3) → 143 B JXL
+        with `animation: true`, `extra channels: 1`, decoded by both `./bin/djxl` and `/usr/sbin/djxl`
+        to APNG byte-identical (`2` frames, durations `[50.0, 120.0]`, loop `3`, alpha preserved).
+        VarDCT/lossy animation remains open as A21.
 
-- [ ] **A2. Per-frame alpha consistency and per-frame blending in animated output.**
+- [x] **A2. Per-frame alpha consistency and per-frame blending in animated output.**
       - Feature: every animated frame carries the same extra-channel layout; each frame has its
         own `blending_info` / `ec_blending_info` (`Replace` / `Add` / `Blend` /
         `AlphaWeightedAdd` / `Mul`, `alpha_channel`, `clamp`, `source`).
@@ -289,8 +299,13 @@ rare.
         (1341-1451); `jxl/render/downsample.blood` `needs_full_resolution_blending` (24-31).
       - Blood: implementable in blxl together with A1.
       - Size/priority: **M** (part of the animation API), **P0**.
+      - **Status: done** (commit `4dafb8f`, merged `fce44de`): every frame in an animated input carries
+        the same channel/alpha layout (GIF via the image package canvas, APNG via composed RGBA
+        canvas); each frame header writes color and EC blending info, duration and `is_last`; parent
+        verification confirmed the alpha pixels survive the full APNG → JXL → APNG round trip in both
+        our decoder and system `djxl`.
 
-- [ ] **A3. Multi-frame GIF animation input (via the existing Blood `pkg/image` GIF reader).**
+- [x] **A3. Multi-frame GIF animation input (via the existing Blood `pkg/image` GIF reader).**
       - Current behavior: `blxl/input.blood` `read_gif` (456-459) calls `read_via_image_package`
         (334-375), which uses `image.decode` (335): first frame only, no frame delays, disposal,
         loop count or animation alpha consistency.
@@ -307,8 +322,13 @@ rare.
       - Blood: implementable in blxl; the package already exposes the frame reader, so no Blood
         change is needed.
       - Size/priority: **M**, **P0** (directly feeds A1).
+      - **Status: done** (commit `4dafb8f`, merged `fce44de`): `blxl/input.blood` reads all frames
+        with `image.gif_open`/`image.gif_next`/`GifReader.frame()` and parses GCE delays from the raw
+        GIF bytes (clamping to at least 10 ms). Parent verification: synthetic 2-frame GIF (50/120 ms,
+        loop 3) → 135 B JXL decoded by both `./bin/djxl` and `/usr/sbin/djxl` to APNG identical to the
+        source (2 frames, loop 3, durations `[50, 120]`, pixels equal).
 
-- [ ] **A4. Multi-frame APNG animation input.**
+- [x] **A4. Multi-frame APNG animation input.**
       - Current behavior: `blxl/input.blood` `read_png` (1016-1020) doc says "Reads a PNG (or
         APNG, first frame)"; `png_apply_chunk` (736-797) handles IHDR/IDAT/PLTE/tRNS/iCCP/sRGB/
         gAMA/cHRM/eXIf/tEXt/zTXt/iTXt only — there is no `acTL`/`fcTL`/`fdAT` branch, so only the
@@ -321,6 +341,11 @@ rare.
         delay_den : 100)` (1288-1289).
       - Blood: implementable in blxl (extend our own `png_read_chunks`; pkg/image not needed).
       - Size/priority: **M–L**, **P1**.
+      - **Status: done for 1/2/4/8-bit APNG** (commit `4dafb8f`, merged `fce44de`):
+        `acTL`/`fcTL`/`fdAT`/default-frame parsing, per-frame decode, and composition with
+        `dispose_op`/`blend_op`. Parent verification: synthetic 2-frame RGBA APNG (50/120 ms, loop 3,
+        with transparent and semi-transparent pixels) → 143 B JXL with `extra channels: 1` decoded by
+        both decoders to APNG byte-identical to source. 16-bit APNG animation remains open as A22.
 
 - [ ] **A5. JPEG/GIF metadata passthrough (ICC / Exif / XMP).**
       - Current behavior: PNG metadata is parsed (`blxl/input.blood` `png_apply_chunk` 757-796:
@@ -523,6 +548,34 @@ rare.
       - Blood: implementable in blxl.
       - Size/priority: the remaining tiny gaps are the shared A1/A6/A7 items, **P2–P3** by
         themselves.
+
+- [ ] **A21. VarDCT (lossy) multi-frame animation.**
+      - Feature: encode animated JPEG XL files with `distance > 0` / VarDCT frames (lossy animation),
+        including `have_animation`, animation header, per-frame durations, loop count,
+        `is_last = 0`, per-frame alpha/blending. Reference libjxl encodes animated GIF/APNG with
+        VarDCT (`lib/extras/dec/gif.cc`, `apng.cc`, `lib/jxl/encode.cc`).
+      - Current behavior: animation is implemented only on the modular lossless path
+        (`jxl.encode_modular_animation`, commit `4dafb8f`, merged `fce44de`). `blxl/cjxl.blood`
+        (`cjxl_run_animation`, line ~512) rejects non-lossless animated input with
+        `Animated input requires lossless modular encoding (-d 0 or --modular=1).`;
+        `jxl/encode/vardct.blood` `tiny_write_frame_header` (line 1635) has no duration and writes
+        Replace + `is_last = 1`; `vardct_write_image_metadata` (line 1815) calls the static
+        `write_metadata_extra_fields` with `have_animation = false`; `VardctOptions` has no animation
+        fields.
+      - Blood: implementable in blxl.
+      - Size/priority: **M–L**, **P0** (explicitly requested: all JXL features).
+
+- [ ] **A22. 16-bit APNG animation input.**
+      - Feature: multi-frame APNG with 16-bit samples, preserving 16-bit samples through
+        `InputAnimationFrame` and the animation encoder.
+      - Current behavior: `blxl/input.blood` `png_apng_frame_rgba` (lines 1214-1221) returns
+        `jxl.Error.Unsupported` when `chunks.bit_depth == 16`. Animated APNG works for 1/2/4/8-bit
+        (commit `4dafb8f`, merged `fce44de`); single-frame 16-bit PNG works. `InputAnimationFrame`
+        (`blxl/input.blood` lines 45-49) stores only 8-bit `samples: Vec<u8>`, and
+        `cjxl_run_animation` rejects `bits != 8` with `Error: unsupported animated input format.`
+      - Blood: implementable in blxl (extend the APNG frame composer to 16-bit and carry 16-bit
+        frames through `encode_modular_animation`, which already takes `bits_per_sample`).
+      - Size/priority: **S–M**, **P0** (explicitly requested: all JXL features).
 
 ### B. Blocked only by Blood packages
 
