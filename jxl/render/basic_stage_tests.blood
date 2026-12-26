@@ -38,12 +38,41 @@ test "gaborish checkerboard" {
         img.data[3] = 0.0
         channels.push(img)
     }
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } { gaborish(mut channels, [0.115169525, 0.115169525, 0.115169525], [0.061248592, 0.061248592, 0.061248592])? }
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } { gaborish(mut channels, [0.115169525, 0.115169525, 0.115169525], [0.061248592, 0.061248592, 0.061248592])? }
     for channel in channels {
         assert_close_f32(channel.data[0], 0.20686048, 1e-6)
         assert_close_f32(channel.data[1], 0.7931395, 1e-6)
         assert_close_f32(channel.data[2], 0.7931395, 1e-6)
         assert_close_f32(channel.data[3], 0.20686048, 1e-6)
+    }
+}
+
+test "gaborish parallel matches serial" {
+    let w: u64 = 257
+    let h: u64 = 257
+    let weight1: [f32; 3] = [0.115169525, 0.115169525, 0.115169525]
+    let weight2: [f32; 3] = [0.061248592, 0.061248592, 0.061248592]
+    let input: Vec<ImageF32> = Vec.with_capacity(3)
+    for c in 0..3 {
+        let plane: ImageF32 = ImageF32.new(w, h)
+        for i in 0..w * h {
+            let r: i32 = ((i * 7919 + c * 104729) % 2001).to_i32() - 1000
+            plane.data[i] = r.to_f32() / 1000.0
+        }
+        input.push(plane)
+    }
+    let serial: Vec<ImageF32> = Vec.with_capacity(3)
+    let parallel: Vec<ImageF32> = Vec.with_capacity(3)
+    for channel in input {
+        serial.push(channel.clone())
+        parallel.push(channel.clone())
+    }
+    provide { QuantBiasLive, std.tasks.Tasks.Deterministic } { gaborish(mut serial, weight1, weight2)? }
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } { gaborish(mut parallel, weight1, weight2)? }
+    for c in 0..3 {
+        for i in 0..w * h {
+            assert(parallel[c].data[i].to_bits() == serial[c].data[i].to_bits())
+        }
     }
 }
 
@@ -114,7 +143,7 @@ test "vertical chroma upsample" {
 test "render stages reject invalid channels" {
     let channels: Vec<ImageF32> = Vec.new()
     let failed: bool = try {
-        provide { std.tasks.Tasks = std.tasks.PoolTasks } { gaborish(mut channels, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0])? }
+        provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } { gaborish(mut channels, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0])? }
         false
     } catch {
         Error.InvalidChannelCount => true,
@@ -156,7 +185,7 @@ test "gaborish simd matches scalar across widths" {
         }
         let actual: Vec<ImageF32> = Vec.with_capacity(3)
         for channel in input { actual.push(channel.clone()) }
-        provide { std.tasks.Tasks = std.tasks.PoolTasks } { gaborish(mut actual, weight1, weight2)? }
+        provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } { gaborish(mut actual, weight1, weight2)? }
         for c in 0..3 {
             for i in 0..w * h {
                 if actual[c].data[i].to_bits() != expected[c].data[i].to_bits() { return false }
