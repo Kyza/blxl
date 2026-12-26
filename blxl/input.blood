@@ -41,9 +41,12 @@ pub struct InputImage {
     pub animation_loops: u32 = 0,
 }
 
-/// One frame of an animated input: interleaved 8-bit samples plus display duration in ms.
+/// One frame of an animated input: interleaved 8-bit or 16-bit samples plus display
+/// duration in ms.
 pub struct InputAnimationFrame {
     pub samples: Vec<u8>
+    /// Interleaved 16-bit samples (empty when the source animation is 8-bit).
+    pub samples16: Vec<u32> = Vec.new()
     pub duration_ms: u32 = 0
 }
 
@@ -1315,6 +1318,78 @@ priv fn png_apng_frame_rgba(chunks: PngChunks, frame: PngApngFrame) -> Vec<u8> f
     rgba
 }
 
+priv fn be16(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() * 256 + data[at + 1].to_u32()
+}
+
+/// Decodes one 16-bit APNG frame to full-frame RGBA16 (no composition; frame size only).
+@overflow(wrap)
+priv fn png_apng_frame_rgba16(chunks: PngChunks, frame: PngApngFrame) -> Vec<u32> fails { jxl.Error } {
+    let width: u64 = frame.width
+    let height: u64 = frame.height
+    let color_type: u64 = chunks.color_type
+    let raw_channels: u64 = if color_type == 0 {
+        1
+    } else if color_type == 2 {
+        3
+    } else if color_type == 4 {
+        2
+    } else if color_type == 6 {
+        4
+    } else {
+        fail jxl.Error.Unsupported
+    }
+    let full_stride: u64 = width * raw_channels * 2
+    let temp: PngChunks = PngChunks {
+        width,
+        height,
+        bit_depth: 16,
+        color_type,
+        interlace: chunks.interlace,
+        idat: frame.data.clone(),
+        palette: chunks.palette.clone(),
+        trns: chunks.trns.clone(),
+    }
+    let out: Vec<u8> = png_decode_raw(temp, raw_channels, full_stride)?
+    let bytes: [u8] = out.view_of()
+    let trns: [u8] = chunks.trns.view_of()
+    let kr: u32 = if trns.len() >= 2 { be16(trns, 0) } else { 0 }
+    let kg: u32 = if trns.len() >= 6 { be16(trns, 2) } else { 0 }
+    let kb: u32 = if trns.len() >= 6 { be16(trns, 4) } else { 0 }
+    let n: u64 = width * height
+    let rgba: Vec<u32> = Vec.with_capacity(n * 4)
+    for i in 0..n {
+        let base: u64 = i * raw_channels * 2
+        if raw_channels == 1 {
+            let v: u32 = be16(bytes, base)
+            let a: u32 = if trns.len() >= 2 && v == kr { 0 } else { 65535 }
+            rgba.push(v)
+            rgba.push(v)
+            rgba.push(v)
+            rgba.push(a)
+        } else if raw_channels == 2 {
+            let v: u32 = be16(bytes, base)
+            rgba.push(v)
+            rgba.push(v)
+            rgba.push(v)
+            rgba.push(be16(bytes, base + 2))
+        } else if raw_channels == 3 {
+            let r: u32 = be16(bytes, base)
+            let g: u32 = be16(bytes, base + 2)
+            let b: u32 = be16(bytes, base + 4)
+            rgba.push(r)
+            rgba.push(g)
+            rgba.push(b)
+            rgba.push(if trns.len() >= 6 && r == kr && g == kg && b == kb { 0 } else { 65535 })
+        } else {
+            for c in 0..4u64 {
+                rgba.push(be16(bytes, base + c * 2))
+            }
+        }
+    }
+    rgba
+}
+
 priv fn png_apng_copy_region(canvas: [u8], cw: u64, ch: u64, x0: u64, y0: u64, rw: u64, rh: u64, mut dst: Vec<u8>) {
     for y in 0..rh {
         let cy: u64 = y0 + y
@@ -1403,10 +1478,184 @@ priv fn png_apng_draw_frame(mut canvas: Vec<u8>, cw: u64, ch: u64, src: [u8], x0
     }
 }
 
+/// Blends one 16-bit RGBA pixel onto the canvas using APNG blend_op (0 = SOURCE, 1 = OVER).
+priv fn png_apng_blend_pixel16(mut canvas: Vec<u32>, di: u64, src: [u32], si: u64, blend_op: u8) {
+    let sa: u64 = src[si + 3].to_u64()
+    if blend_op == 0 || sa == 65535 {
+        for c in 0..4u64 { canvas[di + c] = src[si + c] }
+        return
+    }
+    if sa == 0 { return }
+    let da: u64 = canvas[di + 3].to_u64()
+    let out_a: u64 = sa + (da * (65535 - sa) + 32767) / 65535
+    if out_a == 0 {
+        for c in 0..4u64 { canvas[di + c] = 0 }
+        return
+    }
+    for c in 0..3u64 {
+        let sc: u64 = src[si + c].to_u64()
+        let dc: u64 = canvas[di + c].to_u64()
+        let num: u64 = sc * sa + (dc * da * (65535 - sa) + 32767) / 65535
+        canvas[di + c] = ((num + out_a / 2) / out_a).to_u32()
+    }
+    canvas[di + 3] = out_a.to_u32()
+}
+
+/// Draws one decoded RGBA16 frame onto the canvas using APNG blend_op (0 = SOURCE, 1 = OVER).
+priv fn png_apng_draw_frame16(mut canvas: Vec<u32>, cw: u64, ch: u64, src: [u32], x0: u64, y0: u64, fw: u64, fh: u64, blend_op: u8) {
+    for fy in 0..fh {
+        if y0 + fy >= ch { continue }
+        for fx in 0..fw {
+            if x0 + fx >= cw { continue }
+            let si: u64 = (fy * fw + fx) * 4
+            let di: u64 = ((y0 + fy) * cw + (x0 + fx)) * 4
+            png_apng_blend_pixel16(mut canvas, di, src, si, blend_op)
+        }
+    }
+}
+
+priv fn png_apng_copy_region16(canvas: [u32], cw: u64, ch: u64, x0: u64, y0: u64, rw: u64, rh: u64, mut dst: Vec<u32>) {
+    for y in 0..rh {
+        let cy: u64 = y0 + y
+        for x in 0..rw {
+            let cx: u64 = x0 + x
+            if cy < ch && cx < cw {
+                let si: u64 = (cy * cw + cx) * 4
+                let di: u64 = (y * rw + x) * 4
+                for c in 0..4u64 { dst[di + c] = canvas[si + c] }
+            }
+        }
+    }
+}
+
+priv fn png_apng_restore_region16(mut canvas: Vec<u32>, cw: u64, ch: u64, x0: u64, y0: u64, rw: u64, rh: u64, src: [u32]) {
+    for y in 0..rh {
+        let cy: u64 = y0 + y
+        for x in 0..rw {
+            let cx: u64 = x0 + x
+            if cy < ch && cx < cw {
+                let si: u64 = (y * rw + x) * 4
+                let di: u64 = (cy * cw + cx) * 4
+                for c in 0..4u64 { canvas[di + c] = src[si + c] }
+            }
+        }
+    }
+}
+
+priv fn png_apng_clear_region16(mut canvas: Vec<u32>, cw: u64, ch: u64, x0: u64, y0: u64, rw: u64, rh: u64) {
+    for y in 0..rh {
+        let cy: u64 = y0 + y
+        for x in 0..rw {
+            let cx: u64 = x0 + x
+            if cy < ch && cx < cw {
+                let di: u64 = (cy * cw + cx) * 4
+                for c in 0..4u64 { canvas[di + c] = 0 }
+            }
+        }
+    }
+}
+
+/// Frame delay in ms from an APNG `fcTL` numerator/denominator, clamped to >= 10 ms.
+priv fn png_apng_delay_ms(frame: PngApngFrame) -> u32 {
+    let num: u32 = frame.delay_num
+    let den: u32 = if frame.delay_den == 0 { 100 } else { frame.delay_den }
+    if num == 0 { return 10 }
+    let raw: u32 = ((num.to_u64() * 1000 + den.to_u64() / 2) / den.to_u64()).to_u32()
+    if raw < 10 { 10 } else { raw }
+}
+
+/// Frame region and composition operators of one APNG `fcTL`.
+priv fn png_apng_frame_rect(frame: PngApngFrame) -> (u64, u64, u64, u64, u8, u8) {
+    (frame.width, frame.height, frame.x_offset, frame.y_offset, frame.blend_op, frame.dispose_op)
+}
+
+/// Assembles an animated PNG InputImage from composed frames and shared metadata.
+priv fn png_make_animation_input(chunks: PngChunks, channels: u64, move frames: Vec<InputAnimationFrame>, bits: u32, is_gray: bool) -> InputImage fails { jxl.Error } {
+    let ce: jxl.ColorEncoding = png_color_encoding(chunks, is_gray)?
+    let first_samples: Vec<u8> = if bits == 8 { frames[0].samples.clone() } else { Vec.new() }
+    let first_samples16: Vec<u32> = if bits == 16 { frames[0].samples16.clone() } else { Vec.new() }
+    InputImage {
+        width: chunks.width,
+        height: chunks.height,
+        channels,
+        samples: first_samples,
+        samples16: first_samples16,
+        bits,
+        icc: chunks.icc.clone(),
+        exif: chunks.exif.clone(),
+        xmp: chunks.xmp.clone(),
+        color_encoding: ce,
+        color_from_file: chunks.color_info != 0,
+        animation_frames: frames,
+        animation_loops: chunks.apng_num_plays,
+    }
+}
+
+/// Decodes a 16-bit animated APNG into an InputImage with `animation_frames` composed per
+/// dispose_op/blend_op at 16-bit precision.
+@overflow(wrap)
+priv fn png_read_animation16(chunks: PngChunks) -> InputImage fails { jxl.Error } {
+    let width: u64 = chunks.width
+    let height: u64 = chunks.height
+    let canvas: Vec<u32> = Vec.filled(width * height * 4, 0)
+    let frames_rgba: Vec<Vec<u32>> = Vec.with_capacity(chunks.apng_frames.len())
+    let durations: Vec<u32> = Vec.with_capacity(chunks.apng_frames.len())
+    for fi in 0..chunks.apng_frames.len() {
+        let frame: PngApngFrame = chunks.apng_frames[fi]
+        let (fw, fh, fx, fy, blend, dispose) = png_apng_frame_rect(frame)
+        let src: Vec<u32> = png_apng_frame_rgba16(chunks, frame)?
+        let saved: Vec<u32> = Vec.new()
+        if dispose == 2 {
+            let tmp: Vec<u32> = Vec.filled(fw * fh * 4, 0)
+            png_apng_copy_region16(canvas.view_of(), width, height, fx, fy, fw, fh, mut tmp)
+            saved = tmp
+        }
+        png_apng_draw_frame16(mut canvas, width, height, src.view_of(), fx, fy, fw, fh, blend)
+        frames_rgba.push(canvas.clone())
+        durations.push(png_apng_delay_ms(frame))
+        if dispose == 1 {
+            png_apng_clear_region16(mut canvas, width, height, fx, fy, fw, fh)
+        } else if dispose == 2 {
+            png_apng_restore_region16(mut canvas, width, height, fx, fy, fw, fh, saved.view_of())
+        }
+    }
+    let npix: u64 = width * height
+    let has_alpha: bool = for fi in 0..frames_rgba.len() {
+        let rgba: [u32] = frames_rgba[fi].view_of()
+        let found: bool = for i in 0..npix {
+            if rgba[i * 4 + 3] != 65535 { break true }
+        } else { false }
+        if found { break true } else { false }
+    } else { false }
+    let is_gray: bool = chunks.color_type == 0 || chunks.color_type == 4
+    let channels: u64 = (if is_gray { 1 } else { 3 }) + (if has_alpha { 1 } else { 0 })
+    let frames: Vec<InputAnimationFrame> = Vec.with_capacity(frames_rgba.len())
+    for fi in 0..frames_rgba.len() {
+        let rgba: [u32] = frames_rgba[fi].view_of()
+        let samples16: Vec<u32> = Vec.with_capacity(npix * channels)
+        for i in 0..npix {
+            let at: u64 = i * 4
+            if is_gray {
+                samples16.push(rgba[at])
+                if has_alpha { samples16.push(rgba[at + 3]) }
+            } else {
+                samples16.push(rgba[at])
+                samples16.push(rgba[at + 1])
+                samples16.push(rgba[at + 2])
+                if has_alpha { samples16.push(rgba[at + 3]) }
+            }
+        }
+        frames.push(InputAnimationFrame { samples: Vec.new(), samples16, duration_ms: durations[fi] })
+    }
+    png_make_animation_input(chunks, channels, move frames, 16, is_gray)?
+}
+
 /// Decodes an animated APNG into an InputImage with `animation_frames` composed per
-/// dispose_op/blend_op. Supports 1/2/4/8-bit color types with 8-bit output samples.
+/// dispose_op/blend_op. Supports 1/2/4/8-bit color types with 8-bit output samples and
+/// 16-bit color types with 16-bit output samples.
 @overflow(wrap)
 priv fn png_read_animation(chunks: PngChunks) -> InputImage fails { jxl.Error } {
+    if chunks.bit_depth == 16 { return png_read_animation16(chunks)? }
     let width: u64 = chunks.width
     let height: u64 = chunks.height
     let canvas: Vec<u8> = Vec.filled(width * height * 4, 0)
@@ -1414,12 +1663,7 @@ priv fn png_read_animation(chunks: PngChunks) -> InputImage fails { jxl.Error } 
     let durations: Vec<u32> = Vec.with_capacity(chunks.apng_frames.len())
     for fi in 0..chunks.apng_frames.len() {
         let frame: PngApngFrame = chunks.apng_frames[fi]
-        let fw: u64 = frame.width
-        let fh: u64 = frame.height
-        let fx: u64 = frame.x_offset
-        let fy: u64 = frame.y_offset
-        let blend: u8 = frame.blend_op
-        let dispose: u8 = frame.dispose_op
+        let (fw, fh, fx, fy, blend, dispose) = png_apng_frame_rect(frame)
         let src: Vec<u8> = png_apng_frame_rgba(chunks, frame)?
         let saved: Vec<u8> = Vec.new()
         if dispose == 2 {
@@ -1429,15 +1673,7 @@ priv fn png_read_animation(chunks: PngChunks) -> InputImage fails { jxl.Error } 
         }
         png_apng_draw_frame(mut canvas, width, height, src.view_of(), fx, fy, fw, fh, blend)
         frames_rgba.push(canvas.clone())
-        let num: u32 = chunks.apng_frames[fi].delay_num
-        let den: u32 = if chunks.apng_frames[fi].delay_den == 0 { 100 } else { chunks.apng_frames[fi].delay_den }
-        let delay_ms: u32 = if num == 0 {
-            10
-        } else {
-            let raw: u32 = ((num.to_u64() * 1000 + den.to_u64() / 2) / den.to_u64()).to_u32()
-            if raw < 10 { 10 } else { raw }
-        }
-        durations.push(delay_ms)
+        durations.push(png_apng_delay_ms(frame))
         if dispose == 1 {
             png_apng_clear_region(mut canvas, width, height, fx, fy, fw, fh)
         } else if dispose == 2 {
@@ -1472,23 +1708,7 @@ priv fn png_read_animation(chunks: PngChunks) -> InputImage fails { jxl.Error } 
         }
         frames.push(InputAnimationFrame { samples, duration_ms: durations[fi] })
     }
-    let ce: jxl.ColorEncoding = png_color_encoding(chunks, is_gray)?
-    let first_samples: Vec<u8> = frames[0].samples.clone()
-    InputImage {
-        width,
-        height,
-        channels,
-        samples: first_samples,
-        samples16: Vec.new(),
-        bits: 8,
-        icc: chunks.icc.clone(),
-        exif: chunks.exif.clone(),
-        xmp: chunks.xmp.clone(),
-        color_encoding: ce,
-        color_from_file: chunks.color_info != 0,
-        animation_frames: frames,
-        animation_loops: chunks.apng_num_plays,
-    }
+    png_make_animation_input(chunks, channels, move frames, 8, is_gray)?
 }
 
 /// Reads a PNG (or APNG, first frame for static/single-frame; every frame for animated APNG):
