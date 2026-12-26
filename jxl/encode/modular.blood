@@ -723,7 +723,7 @@ priv fn write_size_value(mut w: BitWriter, value: u64) {
 }
 
 @overflow(wrap)
-priv fn write_size_header(mut w: BitWriter, width: u64, height: u64) {
+pub fn write_size_header(mut w: BitWriter, width: u64, height: u64) {
     let small: bool = (width % 8) == 0 && (height % 8) == 0 && width >= 8 && width <= 256 && height >= 8 && height <= 256
     if small {
         w.write(1, 1)
@@ -848,15 +848,20 @@ pub fn write_animation_header(mut w: BitWriter, tps_numerator: u32, tps_denomina
 }
 
 /// Writes the `extra_fields` bit of ImageMetadata and, when set, the 3-bit orientation
-/// (`orientation - 1`, 1..8; default Identity), intrinsic-size/preview flags (all zero)
-/// and the optional AnimationHeader.
+/// (`orientation - 1`, 1..8; default Identity), the intrinsic-size flag (and SizeHeader when
+/// `intrinsic_xsize`/`intrinsic_ysize` are non-zero), the preview flag and the optional
+/// AnimationHeader.
 @overflow(wrap)
-priv fn write_metadata_extra_fields_animation(mut w: BitWriter, orientation: u32, extra_fields: bool, have_animation: bool, tps_numerator: u32, tps_denominator: u32, num_loops: u32, have_timecodes: bool) -> () {
+priv fn write_metadata_extra_fields_animation(mut w: BitWriter, orientation: u32, extra_fields: bool, intrinsic_xsize: u64, intrinsic_ysize: u64, have_animation: bool, tps_numerator: u32, tps_denominator: u32, num_loops: u32, have_timecodes: bool) -> () {
     w.write(if extra_fields { 1u64 } else { 0u64 }, 1) // extra_fields
     if extra_fields {
         let o: u32 = if orientation >= 1 && orientation <= 8 { orientation } else { 1 }
         w.write((o - 1).to_u64(), 3) // orientation
-        w.write(0, 1) // have_intrinsic_size
+        let have_intrinsic_size: bool = intrinsic_xsize > 0 && intrinsic_ysize > 0
+        w.write(if have_intrinsic_size { 1u64 } else { 0u64 }, 1) // have_intrinsic_size
+        if have_intrinsic_size {
+            write_size_header(mut w, intrinsic_xsize, intrinsic_ysize)
+        }
         w.write(0, 1) // have_preview
         w.write(if have_animation { 1u64 } else { 0u64 }, 1) // have_animation
         if have_animation {
@@ -869,14 +874,27 @@ priv fn write_metadata_extra_fields_animation(mut w: BitWriter, orientation: u32
 /// (`orientation - 1`, 1..8; default Identity) plus the default
 /// intrinsic-size/preview/animation fields (all zero).
 pub fn write_metadata_extra_fields(mut w: BitWriter, orientation: u32, extra_fields: bool) -> () {
-    write_metadata_extra_fields_animation(mut w, orientation, extra_fields, false, 100, 1, 0, false)
+    write_metadata_extra_fields_animation(mut w, orientation, extra_fields, 0, 0, false, 100, 1, 0, false)
 }
 
 /// Writes the `extra_fields` bit of ImageMetadata with orientation and an AnimationHeader
 /// (`100` ticks/s, denominator 1, `num_loops`; 0 = loop forever), matching
 /// `write_metadata_extra_fields` plus `have_animation = 1`.
 pub fn write_metadata_extra_fields_with_animation(mut w: BitWriter, orientation: u32, num_loops: u32) -> () {
-    write_metadata_extra_fields_animation(mut w, orientation, true, true, 100, 1, num_loops, false)
+    write_metadata_extra_fields_animation(mut w, orientation, true, 0, 0, true, 100, 1, num_loops, false)
+}
+
+/// Writes the `all_default = 0` bit and ImageMetadata extra fields for both encoders,
+/// including `have_intrinsic_size` plus the SizeHeader when the given intrinsic dimensions
+/// are non-zero. Returns `(has_tone_mapping, extra_fields)` so callers can write the
+/// remaining metadata (tone mapping) in the same shape as the reader expects.
+pub fn write_image_metadata_prefix(mut w: BitWriter, intensity_target: f32, orientation: u32, have_animation: bool, num_loops: u32, intrinsic_xsize: u64, intrinsic_ysize: u64) -> (bool, bool) {
+    let has_tone_mapping: bool = intensity_target > 0.0 && intensity_target != 255.0
+    let has_intrinsic_size: bool = intrinsic_xsize > 0 && intrinsic_ysize > 0
+    let extra_fields: bool = has_tone_mapping || orientation != 1 || have_animation || has_intrinsic_size
+    w.write(0, 1) // all_default = 0
+    write_metadata_extra_fields_animation(mut w, orientation, extra_fields, intrinsic_xsize, intrinsic_ysize, have_animation, 100, 1, num_loops, false)
+    (has_tone_mapping, extra_fields)
 }
 
 /// Writes a non-default ToneMapping block (ISO/IEC 18181-1 A.8): intensity_target,
@@ -911,6 +929,9 @@ priv struct FrameEncodingMeta {
     pub is_last: bool = true
     pub save_as_reference: u32 = 0
     pub write_header: bool = true
+    /// Intrinsic size written in the ImageMetadata when `write_header` is true (0 = none).
+    pub intrinsic_xsize: u64 = 0
+    pub intrinsic_ysize: u64 = 0
 }
 
 /// Writes the ImageMetadata: samples of `bits_per_sample` bits (32 = float32), the given
@@ -918,11 +939,8 @@ priv struct FrameEncodingMeta {
 /// writes ExtraChannel::Black for CMYK instead of Alpha) with its name and `alpha_associated` flag.
 /// A non-default `intensity_target` (not 255.0), a non-Identity `orientation` or animation sets the
 /// extra-fields bit; the tone mapping block is written when needed.
-priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u32, color_encoding: ColorEncoding, extra_channel_name: [u8], alpha_associated: bool, extra_channel_black: bool, intensity_target: f32, orientation: u32, modular_16bit_sufficient: bool, have_animation: bool, num_loops: u32) {
-    let has_tone_mapping: bool = intensity_target > 0.0 && intensity_target != 255.0
-    let extra_fields: bool = has_tone_mapping || orientation != 1 || have_animation
-    w.write(0, 1) // all_default = 0
-    write_metadata_extra_fields_animation(mut w, orientation, extra_fields, have_animation, 100, 1, num_loops, false)
+priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u32, color_encoding: ColorEncoding, extra_channel_name: [u8], alpha_associated: bool, extra_channel_black: bool, intensity_target: f32, orientation: u32, modular_16bit_sufficient: bool, have_animation: bool, num_loops: u32, intrinsic_xsize: u64, intrinsic_ysize: u64) {
+    let (has_tone_mapping, extra_fields) = write_image_metadata_prefix(mut w, intensity_target, orientation, have_animation, num_loops, intrinsic_xsize, intrinsic_ysize)
     if bits_per_sample == 32 {
         write_bit_depth_float32(mut w)
     } else {
@@ -4299,7 +4317,7 @@ priv fn encode_codestream_with_layout(width: u64, height: u64, channels: u64, sa
         w.write(0x0a, 8)
         write_size_header(mut w, display_w, display_h)
         let modular_16bit_sufficient: bool = bits_per_sample <= 8 && !(layout.palette && layout.num_colors > 32768)
-        write_image_metadata(mut w, channels, bits_per_sample, color_encoding, extra_channel_name, alpha_associated, extra_channel_black, intensity_target, orientation, modular_16bit_sufficient, meta.have_animation, meta.num_loops)
+        write_image_metadata(mut w, channels, bits_per_sample, color_encoding, extra_channel_name, alpha_associated, extra_channel_black, intensity_target, orientation, modular_16bit_sufficient, meta.have_animation, meta.num_loops, meta.intrinsic_xsize, meta.intrinsic_ysize)
         write_custom_transform_data(mut w, false, tuning.upsampling_factor, tuning.upsampling_mode)
         if color_encoding.want_icc {
             write_icc_profile(mut w, icc)
@@ -4534,6 +4552,11 @@ pub struct EncodeOptions {
     pub intensity_target: f32 = 0.0,
     /// Exif orientation (1..8) written in the ImageMetadata extra fields; 1 = Identity.
     pub orientation: u32 = 1,
+    /// Intrinsic display width/height written in the ImageMetadata (0,0 = no intrinsic
+    /// size). When either is non-zero both must be 1..=2^30 with product <= 2^40, and the
+    /// SizeHeader is written only when the pair differs from the image's display size.
+    pub intrinsic_xsize: u64 = 0,
+    pub intrinsic_ysize: u64 = 0,
     /// `--resampling`: 1, 2, 4 or 8. The samples are box-downsampled and the frame header
     /// signals upsampling.
     pub resampling: u64 = 1,
@@ -4589,6 +4612,21 @@ pub fn encode_modular_lossless_container(
     use_container: bool,
 ) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     encode_modular_lossless_options(width, height, channels, samples, bits_per_sample, EncodeOptions { container: use_container, squeeze: false })?
+}
+
+/// Validates requested intrinsic dimensions and returns the `(xsize, ysize)` to write in
+/// ImageMetadata: `(0, 0)` when unset or equal to the image's display size (libjxl
+/// `JxlEncoderSetBasicInfo` only sets `have_intrinsic_size` when the requested size is
+/// non-zero and differs from the image size). Fails with `Error.InvalidImageSize` when only
+/// one dimension is set and `Error.ImageDimensionTooLarge` when a dimension exceeds 2^30 or
+/// their product exceeds 2^40 (ISO/IEC 18181-1 SizeHeader limits).
+pub fn resolve_intrinsic_size(intrinsic_xsize: u64, intrinsic_ysize: u64, display_w: u64, display_h: u64) -> (u64, u64) fails { Error } {
+    if intrinsic_xsize == 0 && intrinsic_ysize == 0 { return (0, 0) }
+    if intrinsic_xsize == 0 || intrinsic_ysize == 0 { fail Error.InvalidImageSize }
+    if intrinsic_xsize > (1u64 << 30) || intrinsic_ysize > (1u64 << 30) { fail Error.ImageDimensionTooLarge }
+    if intrinsic_xsize * intrinsic_ysize > (1u64 << 40) { fail Error.ImageDimensionTooLarge }
+    if intrinsic_xsize == display_w && intrinsic_ysize == display_h { return (0, 0) }
+    (intrinsic_xsize, intrinsic_ysize)
 }
 
 @overflow(wrap)
@@ -4666,6 +4704,7 @@ priv fn validate_encode_options(options: EncodeOptions) -> () fails { Error } {
     if options.keep_invisible < -1 || options.keep_invisible > 1 {
         fail Error.Unsupported
     }
+    let _ = resolve_intrinsic_size(options.intrinsic_xsize, options.intrinsic_ysize, 0, 0)?
 }
 
 /// Box-averages one channel over `[x0,x1) x [y0,y1)` of an interleaved sample plane,
@@ -4873,7 +4912,8 @@ pub fn encode_modular_lossless_with_metadata(
     }
     let coded_view: [u32] = if split_or_downsample { coded_samples.view_of() } else { src }
     let spec: ProgressiveSpec = progressive_spec(options.progressive_ac, options.qprogressive_ac)
-    let codestream: Vec<u8> = encode_codestream(coded_w, coded_h, channels, coded_view, bits_per_sample, options.squeeze, color, icc, options.frame_name.view_of(), options.extra_channel_name.view_of(), options.alpha_associated, options.extra_channel_black, options.intensity_target, options.orientation, display_w, display_h, rs, spec, options.group_order, options.center_x, options.center_y, tuning, FrameEncodingMeta {})
+    let (intrinsic_xsize, intrinsic_ysize) = resolve_intrinsic_size(options.intrinsic_xsize, options.intrinsic_ysize, display_w, display_h)?
+    let codestream: Vec<u8> = encode_codestream(coded_w, coded_h, channels, coded_view, bits_per_sample, options.squeeze, color, icc, options.frame_name.view_of(), options.extra_channel_name.view_of(), options.alpha_associated, options.extra_channel_black, options.intensity_target, options.orientation, display_w, display_h, rs, spec, options.group_order, options.center_x, options.center_y, tuning, FrameEncodingMeta { intrinsic_xsize, intrinsic_ysize })
     if options.container || boxes.len() > 0 || options.codestream_level >= 0 {
         wrap_jxl_container_with_boxes_and_level(codestream.view_of(), boxes, options.codestream_level)
     } else {
@@ -4916,6 +4956,7 @@ pub fn encode_modular_animation(
     let tuning: ModularTuning = modular_tuning_from_options(options, rs, width, height, channels)
     let has_alpha: bool = channels == 2 || channels == 4
     let spec: ProgressiveSpec = progressive_spec(options.progressive_ac, options.qprogressive_ac)
+    let (intrinsic_xsize, intrinsic_ysize) = resolve_intrinsic_size(options.intrinsic_xsize, options.intrinsic_ysize, width, height)?
     let out: Vec<u8> = Vec.new()
     let total: u64 = frames.len()
     for fi in 0..total {
@@ -4936,6 +4977,8 @@ pub fn encode_modular_animation(
             is_last: fi + 1 == total,
             save_as_reference: 0,
             write_header: fi == 0,
+            intrinsic_xsize: if fi == 0 { intrinsic_xsize } else { 0 },
+            intrinsic_ysize: if fi == 0 { intrinsic_ysize } else { 0 },
         }
         let frame_bytes: Vec<u8> = encode_codestream(width, height, channels, src, bits_per_sample, options.squeeze, color, icc, frames[fi].name.view_of(), options.extra_channel_name.view_of(), options.alpha_associated, options.extra_channel_black, options.intensity_target, options.orientation, width, height, rs, spec, options.group_order, options.center_x, options.center_y, tuning, meta)
         for b in frame_bytes { out.push(b) }
@@ -4979,7 +5022,8 @@ pub fn encode_modular_lossless_float32(
         downsample_modular_float32(data, width, height, channels, rs)
     }
     let spec: ProgressiveSpec = progressive_spec(options.progressive_ac, options.qprogressive_ac)
-    let codestream: Vec<u8> = encode_codestream(coded_w, coded_h, channels, samples.view_of(), 32, false, color, [], options.frame_name.view_of(), options.extra_channel_name.view_of(), options.alpha_associated, options.extra_channel_black, options.intensity_target, options.orientation, display_w, display_h, rs, spec, options.group_order, options.center_x, options.center_y, tuning, FrameEncodingMeta {})
+    let (intrinsic_xsize, intrinsic_ysize) = resolve_intrinsic_size(options.intrinsic_xsize, options.intrinsic_ysize, display_w, display_h)?
+    let codestream: Vec<u8> = encode_codestream(coded_w, coded_h, channels, samples.view_of(), 32, false, color, [], options.frame_name.view_of(), options.extra_channel_name.view_of(), options.alpha_associated, options.extra_channel_black, options.intensity_target, options.orientation, display_w, display_h, rs, spec, options.group_order, options.center_x, options.center_y, tuning, FrameEncodingMeta { intrinsic_xsize, intrinsic_ysize })
     if options.container || boxes.len() > 0 || options.codestream_level >= 0 {
         wrap_jxl_container_with_boxes_and_level(codestream.view_of(), boxes, options.codestream_level)
     } else {

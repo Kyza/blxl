@@ -119,6 +119,11 @@ pub struct VardctOptions {
     pub intensity_target: f32 = 0.0,
     /// Exif orientation (1..8) written in the ImageMetadata extra fields; 1 = Identity.
     pub orientation: u32 = 1,
+    /// Intrinsic display width/height written in the ImageMetadata (0,0 = no intrinsic
+    /// size). When either is non-zero both must be 1..=2^30 with product <= 2^40, and the
+    /// SizeHeader is written only when the pair differs from the image's display size.
+    pub intrinsic_xsize: u64 = 0,
+    pub intrinsic_ysize: u64 = 0,
     /// `--progressive_ac`: split AC coefficients into libjxl's 3 progressive passes.
     pub progressive_ac: bool = false,
     /// `--qprogressive_ac`: split AC coefficients into libjxl's 2 quantized-progressive passes.
@@ -2348,17 +2353,12 @@ priv fn vardct_srgb_lut() -> Vec<f32> {
 /// writes libjxl-tiny's 32-bit float / linear encoding; integer depths write sRGB or
 /// linear transfer function according to `srgb` unless `use_color_encoding` supplies an
 /// explicit color encoding. When `has_alpha` is true one Alpha extra channel is declared
-/// with the image bit depth. A non-default `intensity_target`, non-Identity `orientation`
-/// or animation sets the extra-fields bit; the tone mapping block is written when needed,
-/// and animation writes the AnimationHeader (`100` ticks/s, `num_loops`).
-priv fn vardct_write_image_metadata(mut w: BitWriter, bits_per_sample: u32, srgb: bool, color_encoding: ColorEncoding, use_color_encoding: bool, has_alpha: bool, alpha_associated: bool, intensity_target: f32, orientation: u32, upsampling_mode: i64, upsampling_factor: u64, have_animation: bool, num_loops: u32) {
-    let has_tone_mapping: bool = intensity_target > 0.0 && intensity_target != 255.0
-    w.write(0, 1) // not all default image metadata
-    if have_animation {
-        write_metadata_extra_fields_with_animation(mut w, orientation, num_loops)
-    } else {
-        write_metadata_extra_fields(mut w, orientation, has_tone_mapping || orientation != 1)
-    }
+/// with the image bit depth. A non-default `intensity_target`, non-Identity `orientation`,
+/// animation or non-zero intrinsic size sets the extra-fields bit; the tone mapping block
+/// is written when needed, the intrinsic SizeHeader when given, and animation writes the
+/// AnimationHeader (`100` ticks/s, `num_loops`).
+priv fn vardct_write_image_metadata(mut w: BitWriter, bits_per_sample: u32, srgb: bool, color_encoding: ColorEncoding, use_color_encoding: bool, has_alpha: bool, alpha_associated: bool, intensity_target: f32, orientation: u32, upsampling_mode: i64, upsampling_factor: u64, have_animation: bool, num_loops: u32, intrinsic_xsize: u64, intrinsic_ysize: u64) {
+    let (has_tone_mapping, extra_fields) = write_image_metadata_prefix(mut w, intensity_target, orientation, have_animation, num_loops, intrinsic_xsize, intrinsic_ysize)
     if bits_per_sample == 0 {
         w.write(1, 1) // floating point samples
         w.write(0, 2) // 32 bits per sample
@@ -2400,7 +2400,7 @@ priv fn vardct_write_image_metadata(mut w: BitWriter, bits_per_sample: u32, srgb
     }
     if has_tone_mapping {
         write_tone_mapping(mut w, intensity_target)
-    } else if orientation != 1 || have_animation {
+    } else if extra_fields {
         w.write(1, 1) // tone mapping all default
     }
     w.write(0, 2) // no extensions
@@ -2784,6 +2784,7 @@ priv fn encode_vardct_frame(width: u64, height: u64, rgb: [f32], distance: f32, 
     if coded_w == 0 || coded_h == 0 {
         fail Error.InvalidImageSize
     }
+    let (intrinsic_xsize, intrinsic_ysize) = resolve_intrinsic_size(options.intrinsic_xsize, options.intrinsic_ysize, display_w, display_h)?
     let alpha_plane: Vec<i32> = build_vardct_alpha_plane(options, width, height, display_w, display_h, rs, ec_rs, dist)
     let (alpha_w, alpha_h) = vardct_alpha_dims(has_alpha, display_w, display_h, ec_rs)
     let alpha_shift: u32 = vardct_alpha_shift(has_alpha, ec_rs, rs)
@@ -2991,7 +2992,7 @@ priv fn encode_vardct_frame(width: u64, height: u64, rgb: [f32], distance: f32, 
         out_w.write(0xff, 8)
         out_w.write(0x0a, 8)
         tiny_write_size_header(mut out_w, display_w, display_h)
-        vardct_write_image_metadata(mut out_w, options.bits_per_sample, options.srgb, options.color_encoding, options.use_color_encoding, has_alpha, options.alpha_associated, intensity_target, options.orientation, options.upsampling_mode, upsampling_factor, meta.have_animation, meta.num_loops)
+        vardct_write_image_metadata(mut out_w, options.bits_per_sample, options.srgb, options.color_encoding, options.use_color_encoding, has_alpha, options.alpha_associated, intensity_target, options.orientation, options.upsampling_mode, upsampling_factor, meta.have_animation, meta.num_loops, intrinsic_xsize, intrinsic_ysize)
         if options.use_color_encoding && options.color_encoding.want_icc {
             write_icc_profile(mut out_w, options.icc.view_of())
         }
@@ -3082,6 +3083,8 @@ priv fn vardct_frame_options(options: VardctOptions, bits_per_sample: u32, srgb:
         alpha_associated: options.alpha_associated,
         intensity_target: options.intensity_target,
         orientation: options.orientation,
+        intrinsic_xsize: options.intrinsic_xsize,
+        intrinsic_ysize: options.intrinsic_ysize,
         progressive_ac: options.progressive_ac,
         qprogressive_ac: options.qprogressive_ac,
         group_order: options.group_order,

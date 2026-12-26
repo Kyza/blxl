@@ -29,6 +29,7 @@ pub struct DecodedImage {
     pub data: Vec<u8>,
     /// ICC profile for the output colour encoding (embedded when the file's
     /// colour encoding is preserved, otherwise synthesized like libjxl's `--icc_out`).
+// bandage-ignore-next-line code-duplication -- DecodedImage/16/F32 expose the same output metadata fields
     pub icc: Vec<u8>,
     /// ICC profile for the file's original colour encoding (embedded when present,
     /// otherwise synthesized like libjxl's `--orig_icc_out`).
@@ -37,6 +38,10 @@ pub struct DecodedImage {
     pub frames: Vec<FrameMetadata>,
     /// True when the first alpha extra channel is marked premultiplied (alpha_associated).
     pub alpha_premultiplied: bool,
+    /// Intrinsic width from ImageMetadata (0 when `have_intrinsic_size` is false).
+    pub intrinsic_width: u64 = 0,
+    /// Intrinsic height from ImageMetadata (0 when `have_intrinsic_size` is false).
+    pub intrinsic_height: u64 = 0,
     /// Bytes of the codestream consumed by decoding (through the end of the last frame).
     pub bytes_read: u64,
 }
@@ -50,6 +55,7 @@ pub struct DecodedImage16 {
     pub bit_depth: u32,
     pub data: Vec<u16>,
     /// ICC profile for the output colour encoding (see `DecodedImage.icc`).
+// bandage-ignore-next-line code-duplication -- DecodedImage/16/F32 expose the same output metadata fields
     pub icc: Vec<u8>,
     /// ICC profile for the file's original colour encoding (see `DecodedImage.orig_icc`).
     pub orig_icc: Vec<u8> = Vec.new(),
@@ -57,6 +63,10 @@ pub struct DecodedImage16 {
     pub frames: Vec<FrameMetadata>,
     /// True when the first alpha extra channel is marked premultiplied (alpha_associated).
     pub alpha_premultiplied: bool,
+    /// Intrinsic width from ImageMetadata (0 when `have_intrinsic_size` is false).
+    pub intrinsic_width: u64 = 0,
+    /// Intrinsic height from ImageMetadata (0 when `have_intrinsic_size` is false).
+    pub intrinsic_height: u64 = 0,
     /// Bytes of the codestream consumed by decoding (through the end of the last frame).
     pub bytes_read: u64,
 }
@@ -71,6 +81,7 @@ pub struct DecodedImageF32 {
     pub bit_depth: u32,
     pub data: Vec<f32>,
     /// ICC profile for the output colour encoding (see `DecodedImage.icc`).
+// bandage-ignore-next-line code-duplication -- DecodedImage/16/F32 expose the same output metadata fields
     pub icc: Vec<u8>,
     /// ICC profile for the file's original colour encoding (see `DecodedImage.orig_icc`).
     pub orig_icc: Vec<u8> = Vec.new(),
@@ -78,8 +89,22 @@ pub struct DecodedImageF32 {
     pub frames: Vec<FrameMetadata>,
     /// True when the first alpha extra channel is marked premultiplied (alpha_associated).
     pub alpha_premultiplied: bool,
+    /// Intrinsic width from ImageMetadata (0 when `have_intrinsic_size` is false).
+    pub intrinsic_width: u64 = 0,
+    /// Intrinsic height from ImageMetadata (0 when `have_intrinsic_size` is false).
+    pub intrinsic_height: u64 = 0,
     /// Bytes of the codestream consumed by decoding (through the end of the last frame).
     pub bytes_read: u64,
+}
+
+/// Intrinsic display size from ImageMetadata: `(xsize, ysize)` when `have_intrinsic_size`
+/// is true, otherwise `(0, 0)`.
+pub fn intrinsic_size(metadata: ImageMetadata) -> (u64, u64) {
+    if metadata.have_intrinsic_size {
+        (metadata.intrinsic_size.xsize.to_u64(), metadata.intrinsic_size.ysize.to_u64())
+    } else {
+        (0, 0)
+    }
 }
 
 /// Output dimensions of frame `f` (falls back to the image dimensions when the
@@ -308,11 +333,14 @@ pub fn decoded_f32_to_u8(img: DecodedImageF32) -> DecodedImage needs { std.tasks
         height: img.height,
         channels: img.channels,
         bit_depth: img.bit_depth,
+// bandage-ignore-next-line code-duplication -- 8/16-bit converters copy the same output metadata
         data: out,
         icc: img.icc.clone(),
         orig_icc: img.orig_icc.clone(),
         frames: img.frames.clone(),
         alpha_premultiplied: img.alpha_premultiplied,
+        intrinsic_width: img.intrinsic_width,
+        intrinsic_height: img.intrinsic_height,
         bytes_read: img.bytes_read,
     }
 }
@@ -336,11 +364,14 @@ pub fn decoded_f32_to_u16(img: DecodedImageF32, bits_per_sample: u32) -> Decoded
         height: img.height,
         channels: img.channels,
         bit_depth: bits,
+// bandage-ignore-next-line code-duplication -- 8/16-bit converters copy the same output metadata
         data: out,
         icc: img.icc.clone(),
         orig_icc: img.orig_icc.clone(),
         frames: img.frames.clone(),
         alpha_premultiplied: img.alpha_premultiplied,
+        intrinsic_width: img.intrinsic_width,
+        intrinsic_height: img.intrinsic_height,
         bytes_read: img.bytes_read,
     }
 }
@@ -664,6 +695,7 @@ priv fn decode_codestream_u8_streamed(data: [u8], file: FileHeader, embedded_icc
         x0: fh.x0.to_i64(),
         y0: fh.y0.to_i64(),
     })
+    let (intrinsic_width, intrinsic_height) = intrinsic_size(file.image_metadata)
     return .Some(DecodedImage {
         width: w,
         height: h,
@@ -674,6 +706,8 @@ priv fn decode_codestream_u8_streamed(data: [u8], file: FileHeader, embedded_icc
         orig_icc,
         frames,
         alpha_premultiplied: alpha_premultiplied_in(file.image_metadata),
+        intrinsic_width,
+        intrinsic_height,
         bytes_read,
     })
 }
@@ -774,6 +808,7 @@ priv fn decode_codestream_f32_from_start(data: [u8], file: FileHeader, embedded_
         if saw_truncated { fail Error.SectionTooShort }
         fail Error.Unsupported
     }
+    let (intrinsic_width, intrinsic_height) = intrinsic_size(file.image_metadata)
     DecodedImageF32 {
         width: st.width,
         height: st.height,
@@ -785,6 +820,8 @@ priv fn decode_codestream_f32_from_start(data: [u8], file: FileHeader, embedded_
         orig_icc,
         frames: st.frames,
         alpha_premultiplied: alpha_premultiplied_in(file.image_metadata),
+        intrinsic_width,
+        intrinsic_height,
         bytes_read: (br.total_bits_read() + 7) / 8,
     }
 }
@@ -884,6 +921,8 @@ pub fn decode_codestream_frames_f32(data: [u8], options: DecodeOptions) -> Vec<D
             orig_icc: all.orig_icc.clone(),
             frames: frame_meta,
             alpha_premultiplied: all.alpha_premultiplied,
+            intrinsic_width: all.intrinsic_width,
+            intrinsic_height: all.intrinsic_height,
             bytes_read: all.bytes_read,
         })
     }
@@ -939,6 +978,7 @@ pub fn decode_preview_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks
     for _ in 0..4 { st.lf_frames.push(Vec.new()) }
     finish_frame(file, pfh, mut planes, mut st)?
     if st.num_frames == 0 { fail Error.Unsupported }
+    let (intrinsic_width, intrinsic_height) = intrinsic_size(file.image_metadata)
     DecodedImageF32 {
         width: st.width,
         height: st.height,
@@ -950,6 +990,8 @@ pub fn decode_preview_f32(data: [u8]) -> DecodedImageF32 needs { std.tasks.Tasks
         orig_icc: Vec.new(),
         frames: st.frames,
         alpha_premultiplied: alpha_premultiplied_in(file.image_metadata),
+        intrinsic_width,
+        intrinsic_height,
         bytes_read: (br.total_bits_read() + total * 8 + 7) / 8,
     }
 }
