@@ -312,29 +312,12 @@ priv fn xyb_convert_inplace(mut c0: [f32], mut c1: [f32], mut c2: [f32], params:
 /// Converts XYB pixels `start..start+len` into interleaved RGB at `dst[0..3*len]`, matching the
 /// SIMD/scalar split of `xyb_convert_inplace` bit for bit.
 @overflow(wrap)
-pub fn xyb_interleave_range(mut dst: [f32], c0: [f32], c1: [f32], c2: [f32], start: u64, len: u64, params: XybParams, tf_kind: u32, info: OutputColorInfo) requires dst.len() >= len * 3 && c0.len() >= start + len && c1.len() >= start + len && c2.len() >= start + len {
-    let x: u64 = 0
+pub fn xyb_interleave_range(mut dst: [f32], c0: [f32], c1: [f32], c2: [f32], start: u64, len: u64, params: XybParams, tf_kind: u32, info: OutputColorInfo) -> () needs { QuantBias } requires dst.len() >= len * 3 && c0.len() >= start + len && c1.len() >= start + len && c2.len() >= start + len {
     if tf_kind != 3 {
-        let p: XybSimd = XybSimd.new(params)
-        while x + 8 <= len {
-            let xv = std.simd.f32x8.load_slice(c0, start + x)
-            let yv = std.simd.f32x8.load_slice(c1, start + x)
-            let bv = std.simd.f32x8.load_slice(c2, start + x)
-            let rgb: [simd<f32, 8>; 3] = xyb_rgb_x8(p, xv, yv, bv, tf_kind)
-            let ra: [f32; 8] = std.simd.f32x8.to_array(rgb[0])
-            let ga: [f32; 8] = std.simd.f32x8.to_array(rgb[1])
-            let ba: [f32; 8] = std.simd.f32x8.to_array(rgb[2])
-            let o0: simd<f32, 8> = std.simd.f32x8.from_array([ra[0], ga[0], ba[0], ra[1], ga[1], ba[1], ra[2], ga[2]])
-            let o1: simd<f32, 8> = std.simd.f32x8.from_array([ba[2], ra[3], ga[3], ba[3], ra[4], ga[4], ba[4], ra[5]])
-            let o2: simd<f32, 8> = std.simd.f32x8.from_array([ga[5], ba[5], ra[6], ga[6], ba[6], ra[7], ga[7], ba[7]])
-            let d: u64 = x * 3
-            std.simd.f32x8.store_slice(o0, mut dst, d)
-            std.simd.f32x8.store_slice(o1, mut dst, d + 8)
-            std.simd.f32x8.store_slice(o2, mut dst, d + 16)
-            x += 8
-        }
+        QuantBias.xyb_interleave(mut dst, c0, c1, c2, start, len, params.mat, params.opsin_bias, params.bias_cbrt, tf_kind)
+        return
     }
-    for i in x..len {
+    for i in 0..len {
         let lin: [f32; 3] = xyb_to_linear_rgb(params, c0[start + i], c1[start + i], c2[start + i])
         let out: [f32; 3] = xyb_apply_output(info, lin)
         let d: u64 = i * 3
@@ -348,7 +331,7 @@ pub fn xyb_interleave_range(mut dst: [f32], c0: [f32], c1: [f32], c2: [f32], sta
 /// three-colour-channel, no-extra-channel case: writes the final interleaved image directly
 /// instead of converting the planes and interleaving them in a second pass.
 @overflow(wrap)
-pub fn xyb_to_interleaved_rgb(channels: Vec<ImageF32>, info: OutputColorInfo, bit_depth: u32) -> DecodedImageF32 needs { std.tasks.Tasks } fails { Error } {
+pub fn xyb_to_interleaved_rgb(channels: Vec<ImageF32>, info: OutputColorInfo, bit_depth: u32) -> DecodedImageF32 needs { std.tasks.Tasks, QuantBias } fails { Error } {
     if channels.len() < 3 { fail Error.InvalidChannelCount }
     let w: u64 = channels[0].width
     let h: u64 = channels[0].height
@@ -371,7 +354,7 @@ pub fn xyb_to_interleaved_rgb(channels: Vec<ImageF32>, info: OutputColorInfo, bi
 /// Converts rows `row0..row0+rows` of the XYB planes into `dst[0..rows*w*3]` as interleaved
 /// RGB, matching `xyb_to_interleaved_rgb` bit for bit.
 @overflow(wrap)
-pub fn xyb_interleave_rows(mut dst: [f32], channels: Vec<ImageF32>, info: OutputColorInfo, row0: u64, rows: u64) needs { std.tasks.Tasks } {
+pub fn xyb_interleave_rows(mut dst: [f32], channels: Vec<ImageF32>, info: OutputColorInfo, row0: u64, rows: u64) needs { std.tasks.Tasks, QuantBias } {
     if rows == 0 || channels.len() < 3 { return }
     let w: u64 = channels[0].width
     if w == 0 { return }

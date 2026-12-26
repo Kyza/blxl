@@ -23,7 +23,274 @@
 #include <lsxintrin.h>
 #endif
 
+// XYB -> RGB chunk kernel for jxl/render/xyb.blood `xyb_interleave_range`.
+// Ported from jxl-rs `render/stages/xyb.rs` and `color/tf.rs`
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors). Exact operation order:
+// Horner P[4]..P[0] and Q[4]..Q[0], true division, ordered comparisons (NaN false),
+// IEEE sqrt and FMA. tf_kind: 0 = sRGB, 1 = BT.709, 2 = gamma 1.0 (identity).
+
+static inline float blxl_tf_srgb_scalar(float x) {
+    const float a = __builtin_fabsf(x);
+    const float sq = __builtin_sqrtf(a);
+    float yp = 7.352629620e-1f;
+    yp = __builtin_fmaf(yp, sq, 1.474205315f);
+    yp = __builtin_fmaf(yp, sq, 3.903842876e-1f);
+    yp = __builtin_fmaf(yp, sq, 5.287254571e-3f);
+    yp = __builtin_fmaf(yp, sq, -5.135152395e-4f);
+    float yq = 2.424867759e-2f;
+    yq = __builtin_fmaf(yq, sq, 9.258482155e-1f);
+    yq = __builtin_fmaf(yq, sq, 1.340816930f);
+    yq = __builtin_fmaf(yq, sq, 3.036675394e-1f);
+    yq = __builtin_fmaf(yq, sq, 1.004519624e-2f);
+    const float poly = yp / yq;
+    const float low = a * 12.92f;
+    const float y = (a < 0.0031308f) ? low : poly;
+    return (x < 0.0f) ? -y : y;
+}
+
+static inline float blxl_tf_bt709_scalar(float x) {
+    const float clamped = (x > 0.0f) ? x : 0.0f;
+    const float sq = __builtin_sqrtf(clamped);
+    float yp = 2.3947298049926758e1f;
+    yp = __builtin_fmaf(yp, sq, 5.897886276245117e1f);
+    yp = __builtin_fmaf(yp, sq, 1.935774803161621e1f);
+    yp = __builtin_fmaf(yp, sq, -2.2635456919670105e-1f);
+    yp = __builtin_fmaf(yp, sq, -9.625309705734253e-2f);
+    float yq = 3.269049823284149e-1f;
+    yq = __builtin_fmaf(yq, sq, 2.6565317153930664e1f);
+    yq = __builtin_fmaf(yq, sq, 5.5292449951171875e1f);
+    yq = __builtin_fmaf(yq, sq, 1.877663230895996e1f);
+    yq = __builtin_fmaf(yq, sq, 1.0f);
+    const float hi = yp / yq;
+    const float low = x * 4.5f;
+    return (0.018f > x) ? low : hi;
+}
+
+static inline void blxl_xyb_pixel_scalar(float *dst, float x, float y, float b, const float *mat, const float *opsin_bias, const float *bias_cbrt, uint32_t tf_kind) {
+    const float l0 = (y + x) - bias_cbrt[0];
+    const float m0 = (y - x) - bias_cbrt[1];
+    const float s0 = b - bias_cbrt[2];
+    const float l = __builtin_fmaf(l0 * l0, l0, opsin_bias[0]);
+    const float m = __builtin_fmaf(m0 * m0, m0, opsin_bias[1]);
+    const float s = __builtin_fmaf(s0 * s0, s0, opsin_bias[2]);
+    float r = __builtin_fmaf(mat[2], s, __builtin_fmaf(mat[1], m, mat[0] * l));
+    float g = __builtin_fmaf(mat[5], s, __builtin_fmaf(mat[4], m, mat[3] * l));
+    float bl = __builtin_fmaf(mat[8], s, __builtin_fmaf(mat[7], m, mat[6] * l));
+    if (tf_kind == 0) {
+        r = blxl_tf_srgb_scalar(r);
+        g = blxl_tf_srgb_scalar(g);
+        bl = blxl_tf_srgb_scalar(bl);
+    } else if (tf_kind == 1) {
+        r = blxl_tf_bt709_scalar(r);
+        g = blxl_tf_bt709_scalar(g);
+        bl = blxl_tf_bt709_scalar(bl);
+    }
+    dst[0] = r;
+    dst[1] = g;
+    dst[2] = bl;
+}
+
 #if defined(__x86_64__) || defined(_M_X64)
+
+__attribute__((target("avx2,fma")))
+static __m256 blxl_tf_srgb_avx2(__m256 x) {
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    const __m256 a = _mm256_andnot_ps(sign, x);
+    const __m256 sq = _mm256_sqrt_ps(a);
+    __m256 yp = _mm256_set1_ps(7.352629620e-1f);
+    yp = _mm256_fmadd_ps(yp, sq, _mm256_set1_ps(1.474205315f));
+    yp = _mm256_fmadd_ps(yp, sq, _mm256_set1_ps(3.903842876e-1f));
+    yp = _mm256_fmadd_ps(yp, sq, _mm256_set1_ps(5.287254571e-3f));
+    yp = _mm256_fmadd_ps(yp, sq, _mm256_set1_ps(-5.135152395e-4f));
+    __m256 yq = _mm256_set1_ps(2.424867759e-2f);
+    yq = _mm256_fmadd_ps(yq, sq, _mm256_set1_ps(9.258482155e-1f));
+    yq = _mm256_fmadd_ps(yq, sq, _mm256_set1_ps(1.340816930f));
+    yq = _mm256_fmadd_ps(yq, sq, _mm256_set1_ps(3.036675394e-1f));
+    yq = _mm256_fmadd_ps(yq, sq, _mm256_set1_ps(1.004519624e-2f));
+    const __m256 poly = _mm256_div_ps(yp, yq);
+    const __m256 low = _mm256_mul_ps(a, _mm256_set1_ps(12.92f));
+    const __m256 is_low = _mm256_cmp_ps(a, _mm256_set1_ps(0.0031308f), _CMP_LT_OQ);
+    const __m256 y = _mm256_blendv_ps(poly, low, is_low);
+    const __m256 is_neg = _mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_LT_OQ);
+    return _mm256_blendv_ps(y, _mm256_xor_ps(y, sign), is_neg);
+}
+
+__attribute__((target("avx2,fma")))
+static __m256 blxl_tf_bt709_avx2(__m256 x) {
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 is_pos = _mm256_cmp_ps(x, zero, _CMP_GT_OQ);
+    const __m256 clamped = _mm256_blendv_ps(zero, x, is_pos);
+    const __m256 sq = _mm256_sqrt_ps(clamped);
+    __m256 yp = _mm256_set1_ps(2.3947298049926758e1f);
+    yp = _mm256_fmadd_ps(yp, sq, _mm256_set1_ps(5.897886276245117e1f));
+    yp = _mm256_fmadd_ps(yp, sq, _mm256_set1_ps(1.935774803161621e1f));
+    yp = _mm256_fmadd_ps(yp, sq, _mm256_set1_ps(-2.2635456919670105e-1f));
+    yp = _mm256_fmadd_ps(yp, sq, _mm256_set1_ps(-9.625309705734253e-2f));
+    __m256 yq = _mm256_set1_ps(3.269049823284149e-1f);
+    yq = _mm256_fmadd_ps(yq, sq, _mm256_set1_ps(2.6565317153930664e1f));
+    yq = _mm256_fmadd_ps(yq, sq, _mm256_set1_ps(5.5292449951171875e1f));
+    yq = _mm256_fmadd_ps(yq, sq, _mm256_set1_ps(1.877663230895996e1f));
+    yq = _mm256_fmadd_ps(yq, sq, _mm256_set1_ps(1.0f));
+    const __m256 hi = _mm256_div_ps(yp, yq);
+    const __m256 low = _mm256_mul_ps(x, _mm256_set1_ps(4.5f));
+    const __m256 is_low = _mm256_cmp_ps(_mm256_set1_ps(0.018f), x, _CMP_GT_OQ);
+    return _mm256_blendv_ps(hi, low, is_low);
+}
+
+__attribute__((target("avx2,fma")))
+static void blxl_xyb_interleave_avx2(float *dst, const float *c0, const float *c1, const float *c2, uint64_t start, uint64_t n, const float *mat, const float *opsin_bias, const float *bias_cbrt, uint32_t tf_kind) {
+    const __m256 cbrt0 = _mm256_set1_ps(bias_cbrt[0]);
+    const __m256 cbrt1 = _mm256_set1_ps(bias_cbrt[1]);
+    const __m256 cbrt2 = _mm256_set1_ps(bias_cbrt[2]);
+    const __m256 bias0 = _mm256_set1_ps(opsin_bias[0]);
+    const __m256 bias1 = _mm256_set1_ps(opsin_bias[1]);
+    const __m256 bias2 = _mm256_set1_ps(opsin_bias[2]);
+    const __m256 mat0 = _mm256_set1_ps(mat[0]);
+    const __m256 mat1 = _mm256_set1_ps(mat[1]);
+    const __m256 mat2 = _mm256_set1_ps(mat[2]);
+    const __m256 mat3 = _mm256_set1_ps(mat[3]);
+    const __m256 mat4 = _mm256_set1_ps(mat[4]);
+    const __m256 mat5 = _mm256_set1_ps(mat[5]);
+    const __m256 mat6 = _mm256_set1_ps(mat[6]);
+    const __m256 mat7 = _mm256_set1_ps(mat[7]);
+    const __m256 mat8 = _mm256_set1_ps(mat[8]);
+    for (uint64_t i = 0; i < n; i += 8) {
+        const uint64_t at = start + i;
+        const __m256 xv = _mm256_loadu_ps(c0 + at);
+        const __m256 yv = _mm256_loadu_ps(c1 + at);
+        const __m256 bv = _mm256_loadu_ps(c2 + at);
+        const __m256 l0 = _mm256_sub_ps(_mm256_add_ps(yv, xv), cbrt0);
+        const __m256 m0 = _mm256_sub_ps(_mm256_sub_ps(yv, xv), cbrt1);
+        const __m256 s0 = _mm256_sub_ps(bv, cbrt2);
+        const __m256 l = _mm256_fmadd_ps(_mm256_mul_ps(l0, l0), l0, bias0);
+        const __m256 m = _mm256_fmadd_ps(_mm256_mul_ps(m0, m0), m0, bias1);
+        const __m256 s = _mm256_fmadd_ps(_mm256_mul_ps(s0, s0), s0, bias2);
+        __m256 r = _mm256_fmadd_ps(mat2, s, _mm256_fmadd_ps(mat1, m, _mm256_mul_ps(mat0, l)));
+        __m256 g = _mm256_fmadd_ps(mat5, s, _mm256_fmadd_ps(mat4, m, _mm256_mul_ps(mat3, l)));
+        __m256 b = _mm256_fmadd_ps(mat8, s, _mm256_fmadd_ps(mat7, m, _mm256_mul_ps(mat6, l)));
+        if (tf_kind == 0) {
+            r = blxl_tf_srgb_avx2(r);
+            g = blxl_tf_srgb_avx2(g);
+            b = blxl_tf_srgb_avx2(b);
+        } else if (tf_kind == 1) {
+            r = blxl_tf_bt709_avx2(r);
+            g = blxl_tf_bt709_avx2(g);
+            b = blxl_tf_bt709_avx2(b);
+        }
+        float rv[8];
+        float gv[8];
+        float bv2[8];
+        _mm256_storeu_ps(rv, r);
+        _mm256_storeu_ps(gv, g);
+        _mm256_storeu_ps(bv2, b);
+        float *out = dst + i * 3;
+        for (int j = 0; j < 8; ++j) {
+            out[j * 3] = rv[j];
+            out[j * 3 + 1] = gv[j];
+            out[j * 3 + 2] = bv2[j];
+        }
+    }
+}
+
+__attribute__((target("avx512f")))
+static __m512 blxl_tf_srgb_avx512(__m512 x) {
+    const __m512 sign = _mm512_set1_ps(-0.0f);
+    const __m512 a = _mm512_castsi512_ps(_mm512_andnot_si512(_mm512_castps_si512(sign), _mm512_castps_si512(x)));
+    const __m512 sq = _mm512_sqrt_ps(a);
+    __m512 yp = _mm512_set1_ps(7.352629620e-1f);
+    yp = _mm512_fmadd_ps(yp, sq, _mm512_set1_ps(1.474205315f));
+    yp = _mm512_fmadd_ps(yp, sq, _mm512_set1_ps(3.903842876e-1f));
+    yp = _mm512_fmadd_ps(yp, sq, _mm512_set1_ps(5.287254571e-3f));
+    yp = _mm512_fmadd_ps(yp, sq, _mm512_set1_ps(-5.135152395e-4f));
+    __m512 yq = _mm512_set1_ps(2.424867759e-2f);
+    yq = _mm512_fmadd_ps(yq, sq, _mm512_set1_ps(9.258482155e-1f));
+    yq = _mm512_fmadd_ps(yq, sq, _mm512_set1_ps(1.340816930f));
+    yq = _mm512_fmadd_ps(yq, sq, _mm512_set1_ps(3.036675394e-1f));
+    yq = _mm512_fmadd_ps(yq, sq, _mm512_set1_ps(1.004519624e-2f));
+    const __m512 poly = _mm512_div_ps(yp, yq);
+    const __m512 low = _mm512_mul_ps(a, _mm512_set1_ps(12.92f));
+    const __mmask16 is_low = _mm512_cmp_ps_mask(a, _mm512_set1_ps(0.0031308f), _CMP_LT_OQ);
+    const __m512 y = _mm512_mask_blend_ps(is_low, poly, low);
+    const __mmask16 is_neg = _mm512_cmp_ps_mask(x, _mm512_setzero_ps(), _CMP_LT_OQ);
+    return _mm512_mask_blend_ps(is_neg, y, _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(y), _mm512_castps_si512(sign))));
+}
+
+__attribute__((target("avx512f")))
+static __m512 blxl_tf_bt709_avx512(__m512 x) {
+    const __m512 zero = _mm512_setzero_ps();
+    const __mmask16 is_pos = _mm512_cmp_ps_mask(x, zero, _CMP_GT_OQ);
+    const __m512 clamped = _mm512_mask_blend_ps(is_pos, zero, x);
+    const __m512 sq = _mm512_sqrt_ps(clamped);
+    __m512 yp = _mm512_set1_ps(2.3947298049926758e1f);
+    yp = _mm512_fmadd_ps(yp, sq, _mm512_set1_ps(5.897886276245117e1f));
+    yp = _mm512_fmadd_ps(yp, sq, _mm512_set1_ps(1.935774803161621e1f));
+    yp = _mm512_fmadd_ps(yp, sq, _mm512_set1_ps(-2.2635456919670105e-1f));
+    yp = _mm512_fmadd_ps(yp, sq, _mm512_set1_ps(-9.625309705734253e-2f));
+    __m512 yq = _mm512_set1_ps(3.269049823284149e-1f);
+    yq = _mm512_fmadd_ps(yq, sq, _mm512_set1_ps(2.6565317153930664e1f));
+    yq = _mm512_fmadd_ps(yq, sq, _mm512_set1_ps(5.5292449951171875e1f));
+    yq = _mm512_fmadd_ps(yq, sq, _mm512_set1_ps(1.877663230895996e1f));
+    yq = _mm512_fmadd_ps(yq, sq, _mm512_set1_ps(1.0f));
+    const __m512 hi = _mm512_div_ps(yp, yq);
+    const __m512 low = _mm512_mul_ps(x, _mm512_set1_ps(4.5f));
+    const __mmask16 is_low = _mm512_cmp_ps_mask(_mm512_set1_ps(0.018f), x, _CMP_GT_OQ);
+    return _mm512_mask_blend_ps(is_low, hi, low);
+}
+
+__attribute__((target("avx512f")))
+static void blxl_xyb_interleave_avx512(float *dst, const float *c0, const float *c1, const float *c2, uint64_t start, uint64_t n, const float *mat, const float *opsin_bias, const float *bias_cbrt, uint32_t tf_kind) {
+    const __m512 cbrt0 = _mm512_set1_ps(bias_cbrt[0]);
+    const __m512 cbrt1 = _mm512_set1_ps(bias_cbrt[1]);
+    const __m512 cbrt2 = _mm512_set1_ps(bias_cbrt[2]);
+    const __m512 bias0 = _mm512_set1_ps(opsin_bias[0]);
+    const __m512 bias1 = _mm512_set1_ps(opsin_bias[1]);
+    const __m512 bias2 = _mm512_set1_ps(opsin_bias[2]);
+    const __m512 mat0 = _mm512_set1_ps(mat[0]);
+    const __m512 mat1 = _mm512_set1_ps(mat[1]);
+    const __m512 mat2 = _mm512_set1_ps(mat[2]);
+    const __m512 mat3 = _mm512_set1_ps(mat[3]);
+    const __m512 mat4 = _mm512_set1_ps(mat[4]);
+    const __m512 mat5 = _mm512_set1_ps(mat[5]);
+    const __m512 mat6 = _mm512_set1_ps(mat[6]);
+    const __m512 mat7 = _mm512_set1_ps(mat[7]);
+    const __m512 mat8 = _mm512_set1_ps(mat[8]);
+    for (uint64_t i = 0; i < n; i += 16) {
+        const uint64_t at = start + i;
+        const __m512 xv = _mm512_loadu_ps(c0 + at);
+        const __m512 yv = _mm512_loadu_ps(c1 + at);
+        const __m512 bv = _mm512_loadu_ps(c2 + at);
+        const __m512 l0 = _mm512_sub_ps(_mm512_add_ps(yv, xv), cbrt0);
+        const __m512 m0 = _mm512_sub_ps(_mm512_sub_ps(yv, xv), cbrt1);
+        const __m512 s0 = _mm512_sub_ps(bv, cbrt2);
+        const __m512 l = _mm512_fmadd_ps(_mm512_mul_ps(l0, l0), l0, bias0);
+        const __m512 m = _mm512_fmadd_ps(_mm512_mul_ps(m0, m0), m0, bias1);
+        const __m512 s = _mm512_fmadd_ps(_mm512_mul_ps(s0, s0), s0, bias2);
+        __m512 r = _mm512_fmadd_ps(mat2, s, _mm512_fmadd_ps(mat1, m, _mm512_mul_ps(mat0, l)));
+        __m512 g = _mm512_fmadd_ps(mat5, s, _mm512_fmadd_ps(mat4, m, _mm512_mul_ps(mat3, l)));
+        __m512 b = _mm512_fmadd_ps(mat8, s, _mm512_fmadd_ps(mat7, m, _mm512_mul_ps(mat6, l)));
+        if (tf_kind == 0) {
+            r = blxl_tf_srgb_avx512(r);
+            g = blxl_tf_srgb_avx512(g);
+            b = blxl_tf_srgb_avx512(b);
+        } else if (tf_kind == 1) {
+            r = blxl_tf_bt709_avx512(r);
+            g = blxl_tf_bt709_avx512(g);
+            b = blxl_tf_bt709_avx512(b);
+        }
+        float rv[16];
+        float gv[16];
+        float bv2[16];
+        _mm512_storeu_ps(rv, r);
+        _mm512_storeu_ps(gv, g);
+        _mm512_storeu_ps(bv2, b);
+        float *out = dst + i * 3;
+        for (int j = 0; j < 16; ++j) {
+            out[j * 3] = rv[j];
+            out[j * 3 + 1] = gv[j];
+            out[j * 3 + 2] = bv2[j];
+        }
+    }
+}
 
 // Highway x86_256-inl.h / x86_512-inl.h: fast reciprocal estimate per vector width.
 __attribute__((target("avx2,fma")))
@@ -67,6 +334,37 @@ void blxl_adjust_quant_bias8(const int32_t *q, size_t q_len, float bias_c, float
 
 int blxl_quant_bias_platform(void) {
     return __builtin_cpu_supports("avx512f") ? 2 : 1;
+}
+
+void blxl_xyb_interleave(float *dst, size_t dst_len, const float *c0, size_t c0_len, const float *c1, size_t c1_len, const float *c2, size_t c2_len, uint64_t start, uint64_t len, const float *mat, size_t mat_len, const float *opsin_bias, size_t opsin_bias_len, const float *bias_cbrt, size_t bias_cbrt_len, uint32_t tf_kind) {
+    (void)dst_len;
+    (void)c0_len;
+    (void)c1_len;
+    (void)c2_len;
+    (void)mat_len;
+    (void)opsin_bias_len;
+    (void)bias_cbrt_len;
+    uint64_t done = 0;
+    if (__builtin_cpu_supports("avx512f")) {
+        const uint64_t vec16 = len & ~(uint64_t)15;
+        if (vec16 > 0) {
+            blxl_xyb_interleave_avx512(dst, c0, c1, c2, start, vec16, mat, opsin_bias, bias_cbrt, tf_kind);
+            done = vec16;
+        }
+        if (len - done >= 8) {
+            blxl_xyb_interleave_avx2(dst + done * 3, c0, c1, c2, start + done, 8, mat, opsin_bias, bias_cbrt, tf_kind);
+            done += 8;
+        }
+    } else {
+        const uint64_t vec8 = len & ~(uint64_t)7;
+        if (vec8 > 0) {
+            blxl_xyb_interleave_avx2(dst, c0, c1, c2, start, vec8, mat, opsin_bias, bias_cbrt, tf_kind);
+            done = vec8;
+        }
+    }
+    for (uint64_t i = done; i < len; ++i) {
+        blxl_xyb_pixel_scalar(dst + i * 3, c0[start + i], c1[start + i], c2[start + i], mat, opsin_bias, bias_cbrt, tf_kind);
+    }
 }
 
 #else
@@ -149,6 +447,120 @@ int blxl_quant_bias_platform(void) {
 #else
     return 0;
 #endif
+}
+
+#if defined(__aarch64__)
+static inline float32x4_t blxl_tf_srgb_neon(float32x4_t x) {
+    const float32x4_t a = vabsq_f32(x);
+    const float32x4_t sq = vsqrtq_f32(a);
+    float32x4_t yp = vdupq_n_f32(7.352629620e-1f);
+    yp = vfmaq_f32(vdupq_n_f32(1.474205315f), yp, sq);
+    yp = vfmaq_f32(vdupq_n_f32(3.903842876e-1f), yp, sq);
+    yp = vfmaq_f32(vdupq_n_f32(5.287254571e-3f), yp, sq);
+    yp = vfmaq_f32(vdupq_n_f32(-5.135152395e-4f), yp, sq);
+    float32x4_t yq = vdupq_n_f32(2.424867759e-2f);
+    yq = vfmaq_f32(vdupq_n_f32(9.258482155e-1f), yq, sq);
+    yq = vfmaq_f32(vdupq_n_f32(1.340816930f), yq, sq);
+    yq = vfmaq_f32(vdupq_n_f32(3.036675394e-1f), yq, sq);
+    yq = vfmaq_f32(vdupq_n_f32(1.004519624e-2f), yq, sq);
+    const float32x4_t poly = vdivq_f32(yp, yq);
+    const float32x4_t low = vmulq_f32(a, vdupq_n_f32(12.92f));
+    const float32x4_t y = vbslq_f32(vcltq_f32(a, vdupq_n_f32(0.0031308f)), low, poly);
+    return vbslq_f32(vcltq_f32(x, vdupq_n_f32(0.0f)), vnegq_f32(y), y);
+}
+
+static inline float32x4_t blxl_tf_bt709_neon(float32x4_t x) {
+    const float32x4_t clamped = vbslq_f32(vcgtq_f32(x, vdupq_n_f32(0.0f)), x, vdupq_n_f32(0.0f));
+    const float32x4_t sq = vsqrtq_f32(clamped);
+    float32x4_t yp = vdupq_n_f32(2.3947298049926758e1f);
+    yp = vfmaq_f32(vdupq_n_f32(5.897886276245117e1f), yp, sq);
+    yp = vfmaq_f32(vdupq_n_f32(1.935774803161621e1f), yp, sq);
+    yp = vfmaq_f32(vdupq_n_f32(-2.2635456919670105e-1f), yp, sq);
+    yp = vfmaq_f32(vdupq_n_f32(-9.625309705734253e-2f), yp, sq);
+    float32x4_t yq = vdupq_n_f32(3.269049823284149e-1f);
+    yq = vfmaq_f32(vdupq_n_f32(2.6565317153930664e1f), yq, sq);
+    yq = vfmaq_f32(vdupq_n_f32(5.5292449951171875e1f), yq, sq);
+    yq = vfmaq_f32(vdupq_n_f32(1.877663230895996e1f), yq, sq);
+    yq = vfmaq_f32(vdupq_n_f32(1.0f), yq, sq);
+    const float32x4_t hi = vdivq_f32(yp, yq);
+    const float32x4_t low = vmulq_f32(x, vdupq_n_f32(4.5f));
+    return vbslq_f32(vcgtq_f32(vdupq_n_f32(0.018f), x), low, hi);
+}
+
+static void blxl_xyb_interleave_neon(float *dst, const float *c0, const float *c1, const float *c2, uint64_t start, uint64_t n, const float *mat, const float *opsin_bias, const float *bias_cbrt, uint32_t tf_kind) {
+    const float32x4_t cbrt0 = vdupq_n_f32(bias_cbrt[0]);
+    const float32x4_t cbrt1 = vdupq_n_f32(bias_cbrt[1]);
+    const float32x4_t cbrt2 = vdupq_n_f32(bias_cbrt[2]);
+    const float32x4_t bias0 = vdupq_n_f32(opsin_bias[0]);
+    const float32x4_t bias1 = vdupq_n_f32(opsin_bias[1]);
+    const float32x4_t bias2 = vdupq_n_f32(opsin_bias[2]);
+    const float32x4_t mat0 = vdupq_n_f32(mat[0]);
+    const float32x4_t mat1 = vdupq_n_f32(mat[1]);
+    const float32x4_t mat2 = vdupq_n_f32(mat[2]);
+    const float32x4_t mat3 = vdupq_n_f32(mat[3]);
+    const float32x4_t mat4 = vdupq_n_f32(mat[4]);
+    const float32x4_t mat5 = vdupq_n_f32(mat[5]);
+    const float32x4_t mat6 = vdupq_n_f32(mat[6]);
+    const float32x4_t mat7 = vdupq_n_f32(mat[7]);
+    const float32x4_t mat8 = vdupq_n_f32(mat[8]);
+    for (uint64_t i = 0; i < n; i += 4) {
+        const uint64_t at = start + i;
+        const float32x4_t xv = vld1q_f32(c0 + at);
+        const float32x4_t yv = vld1q_f32(c1 + at);
+        const float32x4_t bv = vld1q_f32(c2 + at);
+        const float32x4_t l0 = vsubq_f32(vaddq_f32(yv, xv), cbrt0);
+        const float32x4_t m0 = vsubq_f32(vsubq_f32(yv, xv), cbrt1);
+        const float32x4_t s0 = vsubq_f32(bv, cbrt2);
+        const float32x4_t l = vfmaq_f32(bias0, vmulq_f32(l0, l0), l0);
+        const float32x4_t m = vfmaq_f32(bias1, vmulq_f32(m0, m0), m0);
+        const float32x4_t s = vfmaq_f32(bias2, vmulq_f32(s0, s0), s0);
+        float32x4_t r = vfmaq_f32(vfmaq_f32(vmulq_f32(mat0, l), mat1, m), mat2, s);
+        float32x4_t g = vfmaq_f32(vfmaq_f32(vmulq_f32(mat3, l), mat4, m), mat5, s);
+        float32x4_t b = vfmaq_f32(vfmaq_f32(vmulq_f32(mat6, l), mat7, m), mat8, s);
+        if (tf_kind == 0) {
+            r = blxl_tf_srgb_neon(r);
+            g = blxl_tf_srgb_neon(g);
+            b = blxl_tf_srgb_neon(b);
+        } else if (tf_kind == 1) {
+            r = blxl_tf_bt709_neon(r);
+            g = blxl_tf_bt709_neon(g);
+            b = blxl_tf_bt709_neon(b);
+        }
+        float rv[4];
+        float gv[4];
+        float bv2[4];
+        vst1q_f32(rv, r);
+        vst1q_f32(gv, g);
+        vst1q_f32(bv2, b);
+        float *out = dst + i * 3;
+        for (int j = 0; j < 4; ++j) {
+            out[j * 3] = rv[j];
+            out[j * 3 + 1] = gv[j];
+            out[j * 3 + 2] = bv2[j];
+        }
+    }
+}
+#endif
+
+void blxl_xyb_interleave(float *dst, size_t dst_len, const float *c0, size_t c0_len, const float *c1, size_t c1_len, const float *c2, size_t c2_len, uint64_t start, uint64_t len, const float *mat, size_t mat_len, const float *opsin_bias, size_t opsin_bias_len, const float *bias_cbrt, size_t bias_cbrt_len, uint32_t tf_kind) {
+    (void)dst_len;
+    (void)c0_len;
+    (void)c1_len;
+    (void)c2_len;
+    (void)mat_len;
+    (void)opsin_bias_len;
+    (void)bias_cbrt_len;
+    uint64_t done = 0;
+#if defined(__aarch64__)
+    const uint64_t vec4 = len & ~(uint64_t)3;
+    if (vec4 > 0) {
+        blxl_xyb_interleave_neon(dst, c0, c1, c2, start, vec4, mat, opsin_bias, bias_cbrt, tf_kind);
+        done = vec4;
+    }
+#endif
+    for (uint64_t i = done; i < len; ++i) {
+        blxl_xyb_pixel_scalar(dst + i * 3, c0[start + i], c1[start + i], c2[start + i], mat, opsin_bias, bias_cbrt, tf_kind);
+    }
 }
 
 #endif

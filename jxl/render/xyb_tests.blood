@@ -76,6 +76,22 @@ test "xyb color convert simd matches scalar across widths" {
                 if actual[c].data[i].to_bits() != expected[c].data[i].to_bits() { return false }
             }
         }
+        for kind in 0..3u32 {
+            let tf: Tf = if kind == 0u32 { Tf.Srgb } else if kind == 1u32 { Tf.Bt709 } else { Tf.Gamma { g: 1.0 } }
+            let start: u64 = (w * h) / 3
+            let len: u64 = w * h - start
+            let raw: Vec<f32> = Vec.filled(w * h * 3, 0.0)
+            provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+                xyb_interleave_range(mut raw, input[0].data, input[1].data, input[2].data, start, len, params, kind, info)
+            }
+            for j in 0..len {
+                let lin: [f32; 3] = xyb_to_linear_rgb(params, input[0].data[start + j], input[1].data[start + j], input[2].data[start + j])
+                let o: [f32; 3] = tf_apply(tf, lin[0], lin[1], lin[2])
+                if raw[j * 3].to_bits() != o[0].to_bits() { return false }
+                if raw[j * 3 + 1].to_bits() != o[1].to_bits() { return false }
+                if raw[j * 3 + 2].to_bits() != o[2].to_bits() { return false }
+            }
+        }
         true
     }
 }
