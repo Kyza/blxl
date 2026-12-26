@@ -23,11 +23,11 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-image compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-25, trunk `256da88`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review, all gates green; `site/bench.json` regenerated on trunk `256da88`, generated `2026-12-26T02:56:54.87773283Z`, 117,895 B):
+Last measured state (2026-12-26, trunk `0b85b6a`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C 8-lane dequant bias helper, all gates green; tracked `site/bench.json` is still from trunk `256da88`, generated `2026-12-26T02:56:54.87773283Z`, 117,895 B, refresh pending):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=669 executed=669 passed=669 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 175 files` (`1.9% duplicated, 58 suppressed`); `bandage complexity` → `no findings in 175 files` (`8 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=672 executed=672 passed=672 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 177 files` (`1.9% duplicated, 59 suppressed`); `bandage complexity` → `no findings in 177 files` (`8 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - Blood toolchain: `workspace.blood` pins `toolchain: "0.0.23"`, CI (`.github/workflows/site.yml`)
   installs Blood 0.0.23, and `package.lock` pins `brotli`, `image` and `verify` at `v0.0.23`.
@@ -169,8 +169,11 @@ than `jxl_cli`'s.
 - [x] Remaining 1 file outside 6.1e-5: `tirr_photo.jxl` — FIXED in `15a775a` (branch `5b06923`):
       EPF neighbor/SAD/pixel accumulation order, sigma scale, gaborish normalization, transform
       order and LF factor order now match libjxl; `tirr_photo.jxl max=5.9773e-05 over=0`,
-      full corpus `120/120` within 6.1e-5. The 2,048-entry AVX2 RCPS table was replaced by the
-      verified closed-form integer formula (`jxl/vardct/approx_rcp.blood`, 796 B).
+      full corpus `120/120` within 6.1e-5. The 2,048-entry AVX2 RCPS table was replaced in
+      `15a775a` by the verified closed-form integer formula (`jxl/vardct/approx_rcp.blood`,
+      796 B); decoder pass 3 later restored a 2048-entry u16 mantissa table (`APPROX_RCP_MANT`)
+      for speed, and `approx_rcp.blood` is now kept for tests/fallback while the native C
+      helper (`jxl/native/quant_bias.c`) is the decode hot path.
 
 ### Decoder bugs found against `djxl` — fixed
 
@@ -505,10 +508,13 @@ than `jxl_cli`'s.
       `bandage complexity ... 7 suppressed`; djxl 23/5/0, cjxl 9/6/46; hero wins corpus blxl 47
       `/ jxl_cli 137, featured blxl 4 / jxl_cli 16; size totals 14,265,007 B / 7.64x.
       That measurement is historical: the current tracked export is `site/bench.json` on trunk
-      `256da88`, generated `2026-12-26T02:56:54.87773283Z` (117,895 B), with 669 tests,
-      `bandage` no findings in 175 files (`1.9% duplicated, 58 suppressed`), `bandage complexity`
-      8 suppressed and 0 lint findings; decode winners `jxl_cli` 17 / `blxl` 3 / `djxl` 0, corpus
-      winners `jxl_cli` 123 / `blxl` 61 / `djxl` 0, size totals 15,581,697 B / 8.35x.
+      `256da88`, generated `2026-12-26T02:56:54.87773283Z` (117,895 B), without host metadata;
+      current gates on trunk `0b85b6a` are 672 tests, `bandage` no findings in 177 files
+      (`1.9% duplicated, 59 suppressed`), `bandage complexity` 8 suppressed and 0 lint
+      findings (host metadata `host: { cpu_model, logical_cpus, os }` was added in `64788a7`,
+      merged `5fb793a`; `site/bench.json` refresh pending); decode winners `jxl_cli` 17 /
+      `blxl` 3 / `djxl` 0, corpus winners `jxl_cli` 123 / `blxl` 61 / `djxl` 0, size totals
+      15,581,697 B / 8.35x.
 - [x] Showcase site copy sync for trunk `31bc1ff`: gate counts updated to `picked=657
       executed=657 passed=657 failed=0`, `bandage → no findings in 174 files · 1.9% duplicated,
       54 suppressed`, `bandage complexity → no findings in 174 files · 8 suppressed`; djxl
@@ -651,7 +657,7 @@ than `jxl_cli`'s.
       command and `Apply & Convert`; default encode command is `./cjxl photo.png photo.jxl
       -d 0`; parity FAIL shows `Report Issue on GitHub` linking to
       `https://github.com/Kyza/blxl/issues/new` with prefilled title/body. Docs:
-      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (669 total tests).
+      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (672 total tests).
 
 - [x] Blood static site generator (`site/main.blood` → `site/dist/`)
 - [x] Showcase page rebuilt as plain HTML/CSS/JS driven by vendored VanJS 1.5.2
@@ -1204,16 +1210,22 @@ with `BLOOD_THREADS=1`, perf 7.3.7-1, `perf_event_paranoid=2` → `--all-user --
 
 - [ ] Track Blood per-architecture conditional compilation support. Blood 0.0.23 has no
       `@cfg`/`target_arch` in the language or package manifest, so target-specific code compiles
-      into every target (wasm32, x86_64, arm64, ...).
-- [x] Current consequence: `jxl/vardct/approx_rcp.blood` implements x86 AVX2
-      `_mm256_rcp_ps` in pure Blood to match libjxl `AdjustQuantBias` on this machine; it is
-      compiled into `codec.wasm` too. Other libjxl targets use scalar exact `1.0f / x`, AVX-512
-      `_mm512_rcp14_ps`, or NEON `vrecpe` (`/usr/include/hwy/ops/`). The 2,048-entry table was
-      replaced in `15a775a` with a closed-form integer formula (`approx_rcp.blood` is now 796 B
-      of source and adds no table data to the binary).
-- [ ] When Blood gains target conditions/features, gate the libjxl-AVX2 reciprocal shim to
-      x86_64 AVX2 native builds and exclude it from wasm32 and other architectures, or switch
-      the parity reference to a scalar/exact libjxl build.
+      into every target (wasm32, x86_64, arm64, ...). This remains open only for pure-Blood code.
+- [x] Current consequence: the decode hot path on all targets (native and wasm) uses the
+      small native C helper `jxl/native/quant_bias.c`, declared via Blood `ffi` /
+      `Link.c_sources` in `jxl/package.blood` (`blxl_adjust_quant_bias8`,
+      `blxl_quant_bias_platform`) and called through `QuantBias.adjust8` in
+      `jxl/vardct/group.blood` `dequant_channel` (merged `0b85b6a`). It is compiled by
+      Clang and statically linked into every binary and wasm module (not a shared library).
+      Platform branches: x86_64 runtime AVX-512F `_mm512_rcp14_ps` via
+      `__builtin_cpu_supports("avx512f")` else AVX2 `_mm256_rcp_ps`; aarch64 NEON
+      `vrecpeq_f32`, SVE `svrecpe_f32` when `__ARM_FEATURE_SVE`; wasm `1.0f/x`; RVV
+      `__riscv_vfrec7_v_f32m1`; PPC VSX `vec_re`; LoongArch LSX `__lsx_vfrecip_s`/LASX
+      `__lasx_xvfrecip_s`; scalar fallback `1.0f/x`. Pure-Blood `jxl/vardct/approx_rcp.blood`
+      keeps the 2048-entry u16 table-backed emulation (`APPROX_RCP_MANT`) for tests and as a
+      fallback.
+- [ ] When Blood gains target conditions/features, gate pure-Blood per-architecture code;
+      the native C helper already dispatches per target at compile time.
 
 ### Encode benchmark
 
