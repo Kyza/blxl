@@ -616,12 +616,12 @@ reusable two-way comparison built with plain DOM + CSS (no library):
 - Recorded outcomes (`statusPanel('recorded outcomes', GATES_OUTCOMES)` — exact strings
   kept, tokens wrapped in `.tok.tok-good` / `.tok.tok-bad` / `.tok.tok-warn`):
   - `blood check → ok: check` (`ok: check` good/green)
-  - `blood test → picked=668 executed=668 passed=668 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
-    (`picked=668`, `executed=668`, `passed=668`, `failed=0` good/green; a non-zero
-    `failed=` is bad/red). Full output: `ok listed=0 picked=668 executed=668 passed=668
+  - `blood test → picked=669 executed=669 passed=669 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)`
+    (`picked=669`, `executed=669`, `passed=669`, `failed=0` good/green; a non-zero
+    `failed=` is bad/red). Full output: `ok listed=0 picked=669 executed=669 passed=669
     failed=0 skipped=0 refused=0`.
-  - `bandage → no findings in 175 files · 1.7% duplicated, 54 suppressed` (good/green) —
-    current full output: `no findings in 175 files` / `1.7% duplicated, 54 suppressed`;
+  - `bandage → no findings in 175 files · 1.9% duplicated, 58 suppressed` (good/green) —
+    current full output: `no findings in 175 files` / `1.9% duplicated, 58 suppressed`;
   - `bandage complexity → no findings in 175 files · 8 suppressed` (good/green) — current
     full output: `no findings in 175 files` / `8 suppressed`
   - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings`
@@ -897,7 +897,7 @@ credit and per-suite LICENSE links. If unavailable the page shows `corpus unavai
   - `parity options: --ec_resampling · --upsampling_mode (0 nearest, 1 pixel dots) · --keep_invisible · --alpha_distance · --output_mode (2 = jxlp) · --num_reps · --frame_indexing`
   - `modular tuning: --modular_predictor · --modular_colorspace · --modular_group_size · --modular_nb_prev_channels · --modular_palette_colors · --iterations · --responsive`
   - `streaming hints: --streaming_input (PPM/PGM, fallback warning) · --streaming_output (buffered) · --buffering (-1..3 hint)`
-  - `encode speed: 35 PNGs 46,729.1 → 20,491.7 ms (2.28x), peak RSS 1382.2 → 830.2 MiB; BLOOD_THREADS=1 173.09 → 39.29 s (4.41x); output byte-identical 9,358,455 B vs libjxl 9,459,644 B (0.9893x)`
+  - `encode speed: encoder pass 2 (cdbc078, merged a0a642e): 35 PNGs 20,491.7 ms → 8.718 s ± 0.047 s default threads (5.36x vs original 46,729.1 ms), peak RSS 830.2 → 563.9 MiB; BLOOD_THREADS=1 39,285.9 → 23.692 s; 4-sample max ms flowers 199.7 → 180.82, night 363.2 → 169.93, codec_wiki 1601.3 → 642.90, gui 925.7 → 307.26; codec_wiki max RSS 707.8 → 438.70 MiB; output byte-identical 9,358,455 B vs libjxl 9,459,644 B (0.9893x)`
   - `VarDCT alpha: modular extra channel · Gray and Gray+alpha stay Gray; --strip_alpha on both paths (native cjxl; wasm converter still rejects RGBA VarDCT)`
   - `ANS entropy · MA-tree contexts · 14 predictors · RCT · palette · squeeze`
   - `ISOBMFF container · --container=0|1`
@@ -1211,12 +1211,30 @@ grayscale inputs are written as valid 3-component RGB JPEGs (the libjxl referenc
   matcher, in-place RCT, row-wise staging and fewer plane copies; 184-file corpus 14,534.11
   → 13,267.83 ms (-8.7%) threads 1 and 4,837.90 → 4,186.42 ms (-13.5%) max, 4 new outputs
   (e.g. codec_wiki max 115.45 → 75.14 ms, RSS 214.1 → 168.2 MiB), bit-exact on 188 files.
-  Encoder speed: 35 PNGs 46,729.1 → 20,491.7 ms (2.28x), peak RSS 1382.2 → 830.2 MiB;
-  BLOOD_THREADS=1 173.09 → 39.29 s (4.41x); output byte-identical. Hot-loop LoopTrap checks
-  removed (static profile total 1332/8670 → 1198/6700); full file-by-file idiomatic review
-  complete (99 files, 863 insertions / 966 deletions). wasm is still somewhat slower than
-  pre-parity because parity-required FMA lowers to software fmaf. Per-row decoder/encoder
-  winners are highlighted in the benchmark tables and blxl is not fastest on every image.`
+  Decoder pass 2 (312fa70, merged e9dbf47): general row-streaming f32 decode/output
+  (StreamRowsInfo, stream_rows_info, decode_codestream_f32_rows, stream_frame_planes,
+  stream_interleave_rows) so CLI .npy writes row chunks without full interleaved
+  materialization; release_non_output_buffers; bitset matcher loops over real property
+  count; WP cached xsize; hybrid_read_config_420 inline; AnsReader.read inlines alias decode
+  body. Verified bit-exact 188/188 files at threads 1 and max. CLI corpus threads=1 (2 reps
+  min, same-run): 16,434.5 → 15,754.1 ms (-4.14%), mean peak RSS 51.96 → 43.73 MiB
+  (-15.8%), wins vs jxl_cli 49/184 → 59/184, RSS wins 0/184 → 7/184; jxl_cli same-run
+  13,864.8 ms; in-process bench --corpus --runs 3: 13,262.96 → 13,008.40 ms (-1.92%);
+  progressive_5 RSS 267.0 → 142.1 MiB; bitdepth_16 RSS 104.6 → 65.1 MiB; added streaming
+  f32 rows test (+1). Blood still trails jxl_cli overall (15,754.1 vs 13,864.8 ms same-run).
+  Encoder pass 2 (cdbc078, merged a0a642e): weighted SampleCache dedup (FNV-1a open
+  addressing, multiplicity weights, adaptive probe disable), indexed property
+  dispatch/validated CONTEXT_BIN_TABLE, candidate token stream reuse/preallocation, eager
+  release of per-class buffers; 35-PNG encode 20,491.7 ms → 8.718 s ± 0.047 s default
+  threads (5.36x vs original 46,729.1 ms), peak RSS 830.2 → 563.9 MiB; BLOOD_THREADS=1
+  39,285.9 → 23.692 s; output still byte-identical 9,358,455 B (35/35); 4-sample max ms
+  flowers 199.7 → 180.82, night 363.2 → 169.93, codec_wiki 1601.3 → 642.90,
+  gui 925.7 → 307.26; codec_wiki max RSS 707.8 → 438.70 MiB; context_bin test added (+1).
+  Hot-loop LoopTrap checks removed (static profile total 1332/8670 → 1198/6700); full
+  file-by-file idiomatic review complete (99 files, 863 insertions / 966 deletions). wasm is
+  still somewhat slower than pre-parity because parity-required FMA lowers to software fmaf.
+  Per-row decoder/encoder winners are highlighted in the benchmark tables and blxl is not
+  fastest on every image.`
 - `site`: `no size cap; bounded by browser memory.`
 - Roadmap: `jxltran --brob=compress (Blood brotli has no encoder).`;
   `CMYK/LUT ICC profiles · remaining G20 encoder items (frame settings, debug/stats) ·
@@ -1525,8 +1543,8 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   body fields, `encodeURIComponent` URL construction, button id/class/text, `passed`
   gating, gauge update call sites, `ui.issueUrl.val = ''` clears, and `.report-issue` CSS.
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
-  absence of the old benchmark numbers in `site.js`, current gates (`picked=668`, `no
-  findings in 175 files`, `1.7% duplicated, 54 suppressed`, `bandage complexity → no findings
+  absence of the old benchmark numbers in `site.js`, current gates (`picked=669`, `no
+  findings in 175 files`, `1.9% duplicated, 58 suppressed`, `bandage complexity → no findings
   in 175 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
   cjxl_tiny`), `--num_threads is honored by djxl and cjxl`, and sa-4 features. It also
   asserts the upfront `blockedBand()` (`blocked`/`BLOCKED ON BLOOD`, mounted between
@@ -1623,10 +1641,10 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
 ### Build/artifacts
 
 - A1. `blood check` → `ok: check`.
-- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=668
-  executed=668 passed=668 failed=0 skipped=0 refused=0` (includes the
+- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=669
+  executed=669 passed=669 failed=0 skipped=0 refused=0` (includes the
   site/bench tests and the merged VarDCT/parity/CMS/G18/G4/G19/G20/JPEG-output/JPEG-reconstruction tests).
-- A3. `bandage` → `no findings in 175 files` / `1.7% duplicated, 54 suppressed`;
+- A3. `bandage` → `no findings in 175 files` / `1.9% duplicated, 58 suppressed`;
   `bandage complexity` → `no findings in 175 files` / `8 suppressed`;
   `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` →
   `ok: 0 lint findings`.
@@ -1708,8 +1726,8 @@ cd site/dist && python3 -m http.server 8765 --bind 127.0.0.1
   dragenter puts `dragging` on the whole card with the accent border and dragleave removes
   it.
 - B15. Colour coding in the DOM: recorded-outcomes tokens `.tok-good` for `ok: check`,
-  `picked=668`, `executed=668`, `passed=668`, `failed=0`, `no findings in 175 files`,
-  `1.7% duplicated, 54 suppressed`, `bandage complexity → no findings in 175 files · 8
+  `picked=669`, `executed=669`, `passed=669`, `failed=0`, `no findings in 175 files`,
+  `1.9% duplicated, 58 suppressed`, `bandage complexity → no findings in 175 files · 8
   suppressed`, `ok: 0 lint findings`;
   `.tok-bad` for `conformance=fail` and `10 failed`; `.tok-warn`
   for `4 skipped`; conformance pills 10 PASS / 10 FAIL / 4 SKIP with 17 `.conf-over` and
