@@ -22,14 +22,14 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-image compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-26, trunk `32c466d` (includes B4 merge `32c466d`, commit `dbb35c5`, A14 merge `1d92a92`, commit `697ffc0`, A13 merge `7516bde`, commit `2e8e66c`, A5 merge `dca31fb`, A19 merge `fd1a42c`, A21 merge `76d7ad1`, Immich caps/PNG merge `6a146e9` and LUT merge `fd18a82`); G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish + VarDCT per-cluster HybridUint config selection and cluster cap + native cjxl Exif orientation + wasm RGBA VarDCT alpha + modular palette-order race, palette trust, inline helpers, streamed 8-bit decode, single-pass PNG filtering and SIMD npy bytes + jixel research + multi-frame modular animation with per-frame alpha and GIF/APNG input + 16-bit APNG animation input + modular local transforms in non-global GroupHeaders + streaming decoder output-buffer statuses + LUT-based ICC profiles and CMYK Black extra channel + Brotli metadata box compression for cjxl/jxltran + VarDCT AC strategy search + JPEG/GIF metadata passthrough + intrinsic image size encoding and decoded-image exposure + stateful Encoder library API + Blood scanner fixes (LICENSE, SECURITY.md, pinned GitHub Actions, no Libc bypass, process/native docs), all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
+Last measured state (2026-12-26, trunk `2677687` (includes A18 merge `2677687`, commit `280f18f`, B4 merge `32c466d`, commit `dbb35c5`, A14 merge `1d92a92`, commit `697ffc0`, A13 merge `7516bde`, commit `2e8e66c`, A5 merge `dca31fb`, A19 merge `fd1a42c`, A21 merge `76d7ad1`, Immich caps/PNG merge `6a146e9` and LUT merge `fd18a82`); G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish + VarDCT per-cluster HybridUint config selection and cluster cap + native cjxl Exif orientation + wasm RGBA VarDCT alpha + modular palette-order race, palette trust, inline helpers, streamed 8-bit decode, single-pass PNG filtering and SIMD npy bytes + jixel research + multi-frame modular animation with per-frame alpha and GIF/APNG input + 16-bit APNG animation input + modular local transforms in non-global GroupHeaders + streaming decoder output-buffer statuses + LUT-based ICC profiles and CMYK Black extra channel + Brotli metadata box compression for cjxl/jxltran + VarDCT AC strategy search + JPEG/GIF metadata passthrough + intrinsic image size encoding and decoded-image exposure + stateful Encoder library API + Blood scanner fixes (LICENSE, SECURITY.md, pinned GitHub Actions, no Libc bypass, process/native docs), all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=789 executed=789 passed=789 failed=0 skipped=0 refused=0`
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=790 executed=790 passed=790 failed=0 skipped=0 refused=0`
 - `bandage` → `no findings in 191 files` (`2.2% duplicated, 66 suppressed`); `bandage complexity` → `no findings in 191 files` (`8 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - `blood test site/site_tests.blood` → `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0`
-- Current A/B backlog state: A5 (JPEG/GIF metadata passthrough), A6 (VarDCT AC strategy search), A13 (intrinsic image size encoding and decoded image exposure), A14 (stateful Encoder library API), A15 (streaming decoder output-buffer statuses), A16 (modular local transforms in non-global GroupHeaders), A17 (LUT-based ICC profiles and CMYK Black extra channel), A19 (wasm option forwarding), A21 (VarDCT animation), B2 (Brotli metadata box compression for cjxl/jxltran) and B4 (OpenEXR output) are done; `BLOOD_NO_VERDICT_CACHE=1 blood test` is 789/789 and `bandage` covers 191 files.
+- Current A/B backlog state: A5 (JPEG/GIF metadata passthrough), A6 (VarDCT AC strategy search), A13 (intrinsic image size encoding and decoded image exposure), A14 (stateful Encoder library API), A15 (streaming decoder output-buffer statuses), A16 (modular local transforms in non-global GroupHeaders), A17 (LUT-based ICC profiles and CMYK Black extra channel), A18 (`jbrd` JPEG reconstruction at post-upsampling frame size), A19 (wasm option forwarding), A21 (VarDCT animation), B2 (Brotli metadata box compression for cjxl/jxltran) and B4 (OpenEXR output) are done; remaining: A7, A8, A9, A10, A11, A12, A20, B1, B3, B5. `BLOOD_NO_VERDICT_CACHE=1 blood test` is 790/790 and `bandage` covers 191 files.
 - `jxl_wasm` cached ABI (`blxl_decode_args_cached`, `blxl_encode_args_cached`,
   `blxl_release_ticket`): a status-2 probe stores the computed result in a `std.hot` box keyed
   by op + input FNV-1a hash/length + exact args, and the matching retry copies it out once
@@ -612,15 +612,37 @@ rare.
         and transform, CMYK LUT with Black extra channel, decoder CMYK with Black extra channel,
         unsupported CMYK source rejection).
 
-- [ ] **A18. Decoder: `jbrd` JPEG reconstruction limits.**
-      - Current behavior: `jxl/jpeg/reconstruct.blood` fails `Error.Unsupported` when the frame is
-        Modular (507), `xyb_encoded` (508), has an LF frame (509), has components other than 1 or
-        3 (511; libjxl also rejects non-1/3 at `libjxl/lib/jxl/jpeg/jpeg_data.cc:184-185`), or
-        exceeds 65535 in either dimension (512); it also requires `section0_only` (66),
-        DCT-type transforms (177) and no color correlation (45-52). Standard non-XYB VarDCT RGB/
-        gray JPEGs reconstruct byte-identically (`docs/CHECKLIST.md:596-622`).
-      - Blood: implementable in blxl (extend reconstruction for the spec-valid cases).
-      - Size/priority: **M**, **P3**.
+- [x] **A18. Decoder: `jbrd` JPEG reconstruction limits.**
+      - **Status: done** (commit `280f18f`, merged `2677687`).
+      - Implementation: `jxl/jpeg/reconstruct.blood` `reconstruct_jpeg_from_parts` now sets
+        `jpg.width`/`jpg.height` from `fh.size()` (post-upsampling frame dimensions) instead of
+        `fh.width`/`fh.height`. Component block buffers are sized from `fh.size_blocks()`
+        (the pre-upsample frame), so resampled JPEGs previously failed in
+        `reconstruct_jpeg_from_parts` when `write_jpeg` returned false → `Error.InvalidBox`;
+        this matches libjxl `FrameDecoder::InitFrameOutput`.
+      - Evidence: new public fixture `testdata/girl-lossless-resampling2.jxl` (3,823 B,
+        generated from public `site/fixtures/girl-lossless.jpg` via
+        `/usr/sbin/cjxl --quiet --resampling=2`). New deterministic test in
+        `jxl/jpeg/reconstruct_tests.blood` ("jbrd reconstruction matches reference djxl for a
+        resampled JPEG transcode") asserts 4,849-byte output, SHA-256
+        `da3e5e7529529e1d1c9c93ceec974469b71bd17c23fd805b3526c4af2b611895`, and 288x288 SOF.
+        The live `/usr/sbin/djxl -J` comparison is extended to the new fixture. Reference
+        `/usr/sbin/djxl --quiet` reconstructs a 4,849 B 288x288 JPEG, and our `djxl` output is
+        byte-identical (`cmp` exit 0).
+      - Verified parity: default, `--progressive_dc=1`, `--modular=1`, and
+        `--resampling=2 --progressive_dc=1` are all `cmp`-identical to reference; XYB and
+        Modular codestreams with valid `jbrd` return `Error.Unsupported` matching libjxl
+        `dec_frame.cc:214-225`; the non-1/3 component guard is retained (libjxl `cjxl` itself
+        refuses CMYK JPEG reconstruction). Note: the `djxl` non-quiet stats line reports
+        reconstructed JPEG dimensions (288x288) where libjxl reports codestream dimensions
+        (576x576) — cosmetic only, not a reconstruction failure.
+      - Current guards: `jxl/jpeg/reconstruct.blood` still fails `Error.Unsupported` when the
+        frame is Modular (507), `xyb_encoded` (508), has an LF frame (509), has components other
+        than 1 or 3 (511; libjxl also rejects non-1/3 at
+        `libjxl/lib/jxl/jpeg/jpeg_data.cc:184-185`), or exceeds 65535 in either dimension
+        (512); it also requires `section0_only` (66), DCT-type transforms (177) and no color
+        correlation (45-52). Standard non-XYB VarDCT RGB/gray JPEGs reconstruct
+        byte-identically (`docs/CHECKLIST.md:596-622`).
 
 - [x] **A19. Wasm converter applies only a subset of codec options (codec-feature gap, separate
       from site UX).**
@@ -905,9 +927,10 @@ removed when Blood ships the replacement:
 6. **A8, A9, A14, A15, A16, A19** — pre/post-compact, modular lossy
    palette, encoder library API, streaming output-buffer callbacks, modular local transforms,
    wasm option wiring (A14 done, `697ffc0`, merged `1d92a92`; A19 done, `85c3eeb`, merged `fd1a42c`). P2.
-7. **B2, A10, A11, A13, A18, B3, B5** — brotli boxes, dots/patches, experimental cjxl
-   flags, intrinsic size, `jbrd` edge cases, sjpeg, wasm threads. P3/P4. (B4 EXR output is
-   done: commit `dbb35c5`, merged `32c466d`.)
+7. **B2, A10, A11, A13, B3, B5** — brotli boxes, dots/patches, experimental cjxl
+   flags, intrinsic size, sjpeg, wasm threads. P3/P4. (A13 intrinsic size is done:
+   commit `2e8e66c`, merged `7516bde`; A18 `jbrd` reconstruction limits are done: commit
+   `280f18f`, merged `2677687`; B4 EXR output is done: commit `dbb35c5`, merged `32c466d`.)
 
 ## Decoder (jxl-rs port, ISO/IEC 18181-1)
 
@@ -1508,7 +1531,7 @@ removed when Blood ships the replacement:
       command and `Apply & Convert`; default encode command is `./cjxl photo.png photo.jxl
       -d 0`; parity FAIL shows `Report Issue on GitHub` linking to
       `https://github.com/Kyza/blxl/issues/new` with prefilled title/body. Docs:
-      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (26 site tests among 789 total).
+      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (26 site tests among 790 total).
 
 - [x] Blood static site generator (`site/main.blood` → `site/dist/`)
 - [x] Showcase page rebuilt as plain HTML/CSS/JS driven by vendored VanJS 1.5.2

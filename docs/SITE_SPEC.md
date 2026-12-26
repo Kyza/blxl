@@ -251,7 +251,7 @@ Page order: hero → blocked → parity → converter → results → benchmarks
 - Hero wins strip (`heroWins()` / `#hero-wins`): `Speed Wins` (`Blood 93 / Rust 91 / C++
   0`), `Memory Wins` (`Blood 48 / Rust 136 / C++ 0`), `Binary Size` (`8.48×` plus
   `{ours B} vs {ref B} = {ours_count} vs {ref_count} binaries / {jxl_cli B} Rust jxl_cli`),
-  and `Tests` (`789/789`, `all suites · 0 failed` from `VERIFIED_TEST_COUNT`). The hero runs
+  and `Tests` (`790/790`, `all suites · 0 failed` from `VERIFIED_TEST_COUNT`). The hero runs
   the Blood `hero-stats` / `hero-wins` grid; cell sizes and spacing were increased for
   legibility.
 - Build commands live in `<details class="hero-build" open>` (`Build And Run`, 6 commands,
@@ -1024,7 +1024,7 @@ Statuses are rendered as badges in every option row and in the suite header coun
   via `Passes.downsampling_target` / `passes_for_downsampling`; the wasm converter maps
   2/4/8 to `downsampling_shift` 1/2/3, 1 and other values = 0), `-J/--reconstruct_jpeg`
   (native djxl: lossless JPEG reconstruction from `jbrd`, byte-identical to libjxl `djxl`
-  on the corpus `jbrd` files; validates that the output is JPEG and that
+  on the corpus `jbrd` files and on resampled JPEGs; validates that the output is JPEG and that
   `--pixels_to_jpeg`/`--jpeg_quality` are absent, and reports
   `Error: could not decode losslessly to JPEG.` with exit 1 when reconstruction is
   unavailable; the wasm converter ignores it), `--output_format` (png/apng, jpg/jpeg
@@ -1044,6 +1044,14 @@ JPEG output behavior (native djxl, `.jpg`/`.jpeg`/`--output_format=jpg|jpeg`): w
 the normal `JPEG XL decoder ...` banner, `Reconstructed to JPEG.`, and the libjxl
 `Width x Height, N MP/s, N MB/s, N threads.` stats line (MB/s from the reconstructed
 JPEG size; `--quiet` suppresses all of this), then writes the original JPEG bytes.
+Resampled JPEGs reconstruct at the post-upsampling frame size and are byte-identical to
+libjxl `djxl` (`girl-lossless-resampling2.jxl`: 3,823 B JXL generated from
+`site/fixtures/girl-lossless.jpg` with `/usr/sbin/cjxl --quiet --resampling=2` →
+4,849 B 288×288 JPEG); XYB and Modular codestreams with valid `jbrd` return
+`Error.Unsupported` matching libjxl `dec_frame.cc:214-225`, and the non-1/3 component
+guard is retained (libjxl `cjxl` itself refuses CMYK JPEG reconstruction). The non-quiet
+stats line reports the reconstructed JPEG dimensions (288×288) where libjxl reports the
+codestream dimensions (576×576) — cosmetic only, not a reconstruction failure.
 Files without `jbrd` print
 `Warning: could not decode losslessly to JPEG. Retrying with --pixels_to_jpeg...`
 (suppressed by `--quiet`) and fall back to pixel JPEG at quality 95. `-j`/`--pixels_to_jpeg`
@@ -1472,10 +1480,11 @@ blood build site.serve -o ./bin/blxl-serve
   body fields, `encodeURIComponent` URL construction, button id/class/text, `passed`
   gating, gauge update call sites, `ui.issueUrl.val = ''` clears, and `.report-issue` CSS.
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
-  absence of the old benchmark numbers in `site.js`, current gates (`picked=789`, `no
+  absence of the old benchmark numbers in `site.js`, current gates (`picked=790`, `no
   findings in 191 files`, `2.2% duplicated, 66 suppressed`, `bandage complexity → no findings
   in 191 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
-  cjxl_tiny`), negative assertions for `picked=771`, `executed=771`, `passed=771`,
+  cjxl_tiny`), negative assertions for `picked=789`, `executed=789`, `passed=789`,
+  `picked=771`, `executed=771`, `passed=771`,
   `no findings in 187 files`, `2.2% duplicated, 65 suppressed`, `const VERIFIED_TEST_COUNT =
   771`, `picked=764`, `executed=764`, `passed=764`,
   `no findings in 186 files`, `2.1% duplicated, 63 suppressed`, `picked=751`, `executed=751`,
@@ -1616,8 +1625,8 @@ only local static assets are requested.
 ### Build/artifacts
 
 - A1. `blood check` → `ok: check`.
-- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=789
-  executed=789 passed=789 failed=0 skipped=0 refused=0` (includes the
+- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=790
+  executed=790 passed=790 failed=0 skipped=0 refused=0` (includes the
   site/bench tests and the merged VarDCT/parity/CMS/G18/G4/G19/G20/JPEG-output/JPEG-reconstruction tests).
 - A3. `bandage` → `no findings in 191 files` / `2.2% duplicated, 66 suppressed`;
   `bandage complexity` → `no findings in 191 files` / `8 suppressed`;
@@ -1708,7 +1717,7 @@ only local static assets are requested.
   dragenter puts `dragging` on the whole card with the accent border and dragleave removes
   it.
 - B15. Colour coding in the DOM: recorded-outcomes tokens `.tok-good` for `ok: check`,
-  `picked=789`, `executed=789`, `passed=789`, `failed=0`, `no findings in 191 files`,
+  `picked=790`, `executed=790`, `passed=790`, `failed=0`, `no findings in 191 files`,
   `2.2% duplicated, 66 suppressed`, `bandage complexity → no findings in 191 files · 8
   suppressed`, `ok: 0 lint findings`;
   `.tok-bad` for `conformance=fail` and `10 failed`; `.tok-warn`
