@@ -23,6 +23,25 @@ priv fn make_image(width: u64, height: u64, channels: u64) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
+priv fn make_smooth_image(width: u64, height: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12 + width * height * 3)
+    b.push_u32_le(width.to_u32())
+    b.push_u32_le(height.to_u32())
+    b.push_u32_le(3u32)
+    let denom: u64 = if width + height > 2 { width + height - 2 } else { 1 }
+    for y in 0..height {
+        for x in 0..width {
+            let r: u64 = if width > 1 { x * 255 / (width - 1) } else { 127 }
+            let g: u64 = if height > 1 { y * 255 / (height - 1) } else { 63 }
+            let bl: u64 = (x + y) * 255 / denom
+            b.push_byte(r.to_u8())
+            b.push_byte(g.to_u8())
+            b.push_byte(bl.to_u8())
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
 priv fn make_rgba_image(width: u64, height: u64) -> Vec<u8> {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12 + width * height * 4)
     b.push_u32_le(width.to_u32())
@@ -75,6 +94,21 @@ priv fn file_header_of(data: [u8]) -> jxl.FileHeader fails { jxl.Error } {
     let jf: jxl.File = jxl.parse_jxl_file(data)?
     let br: jxl.BitReader = jxl.BitReader.new(jf.codestream.view_of())
     jxl.read_file_header(mut br)?
+}
+
+priv fn frame_header_of(data: [u8]) -> jxl.FrameHeader fails { jxl.Error } {
+    let jf: jxl.File = jxl.parse_jxl_file(data)?
+    let br: jxl.BitReader = jxl.BitReader.new(jf.codestream.view_of())
+    let file: jxl.FileHeader = jxl.read_file_header(mut br)?
+    let ctx: jxl.FrameHeaderContext = jxl.frame_header_context(file, false)
+    jxl.read_frame_header(mut br, ctx)?
+}
+
+priv fn decode_status(data: [u8], args: str) -> u32 needs { std.tasks.Tasks, jxl.QuantBias } {
+    let args_bytes: Vec<u8> = std.bytes.of_str(args)
+    let out: Vec<u8> = Vec.filled(BIG, 0u8)
+    let _ = blxl_decode_args_inner(data, args_bytes.view_of(), mut out)
+    read_u32(out.view_of(), 0)
 }
 
 priv fn bytes_differ(a: [u8], b: [u8]) -> bool {
@@ -198,7 +232,7 @@ test "blxl_encode_args --container=1 writes a container that decodes back" {
     }
 }
 
-test "blxl_encode_args takes full command lines and ignores the other cjxl flags" {
+test "blxl_encode_args takes full command lines and ignores unsupported cjxl flags" {
     provide { std.tasks.PoolTasks } {
         let data: Vec<u8> = make_image(16, 16, 3)
         let bare: Vec<u8> = encode_ok(data.view_of(), "-d 0")
@@ -212,7 +246,7 @@ test "blxl_encode_args takes full command lines and ignores the other cjxl flags
         for i in 0..bare.len() {
             assert combined[i] == bare[i]
         }
-        let ignored: Vec<u8> = encode_ok(data.view_of(), "./cjxl a.png b.jxl -d 0 -e 9 --modular=1 --progressive --progressive_ac --qprogressive_ac --streaming_input --streaming_output --photon_noise_iso=3200 --resampling=2 --epf=2 --gaborish=1 --dots=1 --patches=1 --frame_indexing=101 --num_threads=2 --num_reps=3 --quiet -v -v --already_downsampled --disable_output --allow_expert_options --effort=11")
+        let ignored: Vec<u8> = encode_ok(data.view_of(), "./cjxl a.png b.jxl -d 0 --streaming_input --streaming_output --dots=1 --patches=1 --frame_indexing=101 --num_reps=3 --quiet -v -v --disable_output --allow_jpeg_reconstruction=1 --override_bitdepth=10 --buffering=1 --brotli_effort=5 --compress_boxes=0 --modular_lossy_palette --disable_perceptual_optimizations --pre-compact=50 --post-compact=50")
         assert ignored.len() == bare.len()
         for i in 0..bare.len() {
             assert ignored[i] == bare[i]
@@ -365,7 +399,7 @@ test "blxl_decode_args validates, applies and ignores djxl options" {
                 assert resp[k] == base[k]
             }
         }
-        let ignored = "--quiet --allow_partial_files --pixels_to_jpeg --reconstruct_jpeg --use_sjpeg --no_coalescing --output_extra_channels --output_frames --alpha_blend --background=white --print_read_bytes --disable_output --num_reps=2 --bits_per_sample=16 --output_format=png --preview_out=p.npy --icc_out=i.icc --orig_icc_out=o.icc --metadata_out=m.json --jpeg_quality=80 -v"
+        let ignored = "--quiet --pixels_to_jpeg --reconstruct_jpeg --use_sjpeg --output_extra_channels --output_frames --alpha_blend --background=white --print_read_bytes --disable_output --num_reps=2 --bits_per_sample=16 --output_format=png --preview_out=p.npy --icc_out=i.icc --orig_icc_out=o.icc --metadata_out=m.json --jpeg_quality=80 -v"
         let ignored_resp: Vec<u8> = decode_ok(codestream.view_of(), ignored)
         assert ignored_resp.len() == base.len()
         for i in 0..base.len() {
@@ -524,6 +558,227 @@ test "blxl_encode_args expands grayscale input for VarDCT" {
         assert read_u32(dec.view_of(), 4) == 16
         assert read_u32(dec.view_of(), 8) == 16
         assert read_u32(dec.view_of(), 12) == 3
+    }
+}
+
+test "blxl_encode_args forwards modular cjxl options" {
+    provide { jxl.QuantBiasLive, std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(64, 64, 3)
+        let base: Vec<u8> = encode_ok(data.view_of(), "-d 0")
+        assert frame_header_of(base.view_of())?.upsampling == 1
+
+        let rs: Vec<u8> = encode_ok(data.view_of(), "-d 0 --resampling=2")
+        assert bytes_differ(base.view_of(), rs.view_of())
+        assert frame_header_of(rs.view_of())?.upsampling == 2
+        let rs_dec: Vec<u8> = decode_ok(rs.view_of(), "")
+        assert read_u32(rs_dec.view_of(), 4) == 64 && read_u32(rs_dec.view_of(), 8) == 64
+
+        let already: Vec<u8> = encode_ok(data.view_of(), "-d 0 --resampling=2 --already_downsampled")
+        assert frame_header_of(already.view_of())?.upsampling == 2
+        let already_dec: Vec<u8> = decode_ok(already.view_of(), "")
+        assert read_u32(already_dec.view_of(), 4) == 128 && read_u32(already_dec.view_of(), 8) == 128
+
+        let prog: Vec<u8> = encode_ok(data.view_of(), "-d 0 --progressive_ac")
+        assert bytes_differ(base.view_of(), prog.view_of())
+        assert frame_header_of(prog.view_of())?.passes.num_passes == 3
+        let qprog: Vec<u8> = encode_ok(data.view_of(), "-d 0 --qprogressive_ac")
+        assert bytes_differ(base.view_of(), qprog.view_of())
+        assert frame_header_of(qprog.view_of())?.passes.num_passes == 2
+
+        let predictor: Vec<u8> = encode_ok(data.view_of(), "-d 0 --modular_predictor=0")
+        assert bytes_differ(base.view_of(), predictor.view_of())
+        let predictor_dec: Vec<u8> = decode_ok(predictor.view_of(), "")
+        for i in 0..(64u64 * 64u64 * 3u64) {
+            assert predictor_dec[16 + i] == data[12 + i]
+        }
+        let colorspace0: Vec<u8> = encode_ok(data.view_of(), "-d 0 --modular_colorspace=0")
+        let colorspace6: Vec<u8> = encode_ok(data.view_of(), "-d 0 --modular_colorspace=6")
+        assert bytes_differ(colorspace0.view_of(), colorspace6.view_of())
+        let group_size: Vec<u8> = encode_ok(data.view_of(), "-d 0 --modular_group_size=3")
+        assert frame_header_of(group_size.view_of())?.group_size_shift == 3
+        assert bytes_differ(base.view_of(), group_size.view_of())
+        let iterations: Vec<u8> = encode_ok(data.view_of(), "-d 0 --iterations=0")
+        assert bytes_differ(base.view_of(), iterations.view_of())
+        let responsive: Vec<u8> = encode_ok(data.view_of(), "-d 0 --responsive=1")
+        assert bytes_differ(base.view_of(), responsive.view_of())
+        let prog_all: Vec<u8> = encode_ok(data.view_of(), "-d 0 -p")
+        assert bytes_differ(base.view_of(), prog_all.view_of())
+
+        // group_order/center need more than one 256x256 group to reorder.
+        let big: Vec<u8> = make_image(600, 300, 3)
+        let big_base: Vec<u8> = encode_ok(big.view_of(), "-d 0 --modular_group_size=1")
+        let ordered: Vec<u8> = encode_ok(big.view_of(), "-d 0 --modular_group_size=1 --group_order=1")
+        assert bytes_differ(big_base.view_of(), ordered.view_of())
+        let centered: Vec<u8> = encode_ok(big.view_of(), "-d 0 --modular_group_size=1 --group_order=1 --center_x=10 --center_y=10")
+        assert bytes_differ(ordered.view_of(), centered.view_of())
+    }
+}
+
+test "blxl_encode_args forwards VarDCT cjxl options" {
+    provide { jxl.QuantBiasLive, std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(64, 64, 3)
+        let base: Vec<u8> = encode_ok(data.view_of(), "-d 1")
+        let base_fh: jxl.FrameHeader = frame_header_of(base.view_of())?
+        assert base_fh.upsampling == 1
+        assert base_fh.restoration_filter.gab
+        assert base_fh.restoration_filter.epf_iters == 1
+
+        let rs: Vec<u8> = encode_ok(data.view_of(), "-d 1 --resampling=2")
+        assert bytes_differ(base.view_of(), rs.view_of())
+        assert frame_header_of(rs.view_of())?.upsampling == 2
+        let dec_rs: Vec<u8> = decode_ok(rs.view_of(), "")
+        assert read_u32(dec_rs.view_of(), 4) == 64 && read_u32(dec_rs.view_of(), 8) == 64
+
+        let already: Vec<u8> = encode_ok(data.view_of(), "-d 1 --resampling=2 --already_downsampled")
+        assert frame_header_of(already.view_of())?.upsampling == 2
+        let dec_already: Vec<u8> = decode_ok(already.view_of(), "")
+        assert read_u32(dec_already.view_of(), 4) == 128 && read_u32(dec_already.view_of(), 8) == 128
+        let mode0: Vec<u8> = encode_ok(data.view_of(), "-d 1 --resampling=4 --already_downsampled --upsampling_mode=0")
+        let mode1: Vec<u8> = encode_ok(data.view_of(), "-d 1 --resampling=4 --already_downsampled --upsampling_mode=1")
+        assert bytes_differ(mode0.view_of(), mode1.view_of())
+
+        let epf0: Vec<u8> = encode_ok(data.view_of(), "-d 1 --epf=0")
+        assert frame_header_of(epf0.view_of())?.restoration_filter.epf_iters == 0
+        assert bytes_differ(base.view_of(), epf0.view_of())
+        let epf3: Vec<u8> = encode_ok(data.view_of(), "-d 1 --epf=3")
+        assert frame_header_of(epf3.view_of())?.restoration_filter.epf_iters == 3
+
+        let gab0: Vec<u8> = encode_ok(data.view_of(), "-d 1 --gaborish=0")
+        assert !frame_header_of(gab0.view_of())?.restoration_filter.gab
+        assert bytes_differ(base.view_of(), gab0.view_of())
+
+        let fast4: Vec<u8> = encode_ok(data.view_of(), "-d 1 --faster_decoding=4")
+        let fast4_fh: jxl.FrameHeader = frame_header_of(fast4.view_of())?
+        assert !fast4_fh.restoration_filter.gab && fast4_fh.restoration_filter.epf_iters == 0
+
+        let prog: Vec<u8> = encode_ok(data.view_of(), "-d 1 --progressive_ac")
+        assert bytes_differ(base.view_of(), prog.view_of())
+        assert frame_header_of(prog.view_of())?.passes.num_passes == 3
+        let qprog: Vec<u8> = encode_ok(data.view_of(), "-d 1 --qprogressive_ac")
+        assert bytes_differ(base.view_of(), qprog.view_of())
+        assert frame_header_of(qprog.view_of())?.passes.num_passes == 2
+        let p_dc: Vec<u8> = encode_ok(data.view_of(), "-d 1 --progressive_dc=1")
+        assert bytes_differ(base.view_of(), p_dc.view_of())
+
+        let noise: Vec<u8> = encode_ok(data.view_of(), "-d 1 --photon_noise_iso=3200")
+        assert bytes_differ(base.view_of(), noise.view_of())
+        let smooth: Vec<u8> = make_smooth_image(64, 48)
+        let smooth_base: Vec<u8> = encode_ok(smooth.view_of(), "-d 1")
+        let auto_noise: Vec<u8> = encode_ok(smooth.view_of(), "-d 1 --noise=1")
+        assert bytes_differ(smooth_base.view_of(), auto_noise.view_of())
+        let noise0: Vec<u8> = encode_ok(smooth.view_of(), "-d 1 --noise=0")
+        assert !bytes_differ(smooth_base.view_of(), noise0.view_of())
+
+        let big: Vec<u8> = make_image(300, 260, 3)
+        let big_base: Vec<u8> = encode_ok(big.view_of(), "-d 1")
+        let ordered: Vec<u8> = encode_ok(big.view_of(), "-d 1 --group_order=1")
+        assert bytes_differ(big_base.view_of(), ordered.view_of())
+        let centered: Vec<u8> = encode_ok(big.view_of(), "-d 1 --group_order=1 --center_x=290 --center_y=250")
+        assert bytes_differ(ordered.view_of(), centered.view_of())
+    }
+}
+
+test "blxl_encode_args forwards intensity, alpha, strip and codestream level options" {
+    provide { jxl.QuantBiasLive, std.tasks.PoolTasks } {
+        let rgb: Vec<u8> = make_image(64, 64, 3)
+        let base_v: Vec<u8> = encode_ok(rgb.view_of(), "-d 1")
+        let it_v: Vec<u8> = encode_ok(rgb.view_of(), "-d 1 --intensity_target=200")
+        assert bytes_differ(base_v.view_of(), it_v.view_of())
+        assert file_header_of(it_v.view_of())?.image_metadata.tone_mapping.intensity_target == 200.0
+        let base_m: Vec<u8> = encode_ok(rgb.view_of(), "-d 0")
+        let it_m: Vec<u8> = encode_ok(rgb.view_of(), "-d 0 --intensity_target=200")
+        assert bytes_differ(base_m.view_of(), it_m.view_of())
+        assert file_header_of(it_m.view_of())?.image_metadata.tone_mapping.intensity_target == 200.0
+
+        let rgba: Vec<u8> = make_rgba_image(64, 64)
+        let base_rgba: Vec<u8> = encode_ok(rgba.view_of(), "-d 1")
+        let h: jxl.FileHeader = file_header_of(base_rgba.view_of())?
+        assert h.image_metadata.extra_channel_info.len() == 1
+        assert !h.image_metadata.extra_channel_info[0].alpha_associated
+        let premult: Vec<u8> = encode_ok(rgba.view_of(), "-d 1 --premultiply=1")
+        assert bytes_differ(base_rgba.view_of(), premult.view_of())
+        assert file_header_of(premult.view_of())?.image_metadata.extra_channel_info[0].alpha_associated
+        let ad5: Vec<u8> = encode_ok(rgba.view_of(), "-d 1 --alpha_distance=5")
+        assert bytes_differ(base_rgba.view_of(), ad5.view_of())
+        let ec2: Vec<u8> = encode_ok(rgba.view_of(), "-d 1 --ec_resampling=2")
+        assert bytes_differ(base_rgba.view_of(), ec2.view_of())
+        assert frame_header_of(ec2.view_of())?.ec_upsampling[0] == 2
+        let keep0: Vec<u8> = encode_ok(rgba.view_of(), "-d 1 --keep_invisible=0")
+        assert bytes_differ(base_rgba.view_of(), keep0.view_of())
+        let keep1: Vec<u8> = encode_ok(rgba.view_of(), "-d 1 --keep_invisible=1")
+        assert !bytes_differ(base_rgba.view_of(), keep1.view_of())
+
+        let strip1: Vec<u8> = encode_ok(rgba.view_of(), "-d 1 --strip_alpha=1")
+        assert file_header_of(strip1.view_of())?.image_metadata.extra_channel_info.len() == 0
+        let dec_strip: Vec<u8> = decode_ok(strip1.view_of(), "")
+        assert read_u32(dec_strip.view_of(), 12) == 3
+        let strip2: Vec<u8> = encode_ok(rgba.view_of(), "-d 1 --strip_alpha=2")
+        assert file_header_of(strip2.view_of())?.image_metadata.extra_channel_info.len() == 1
+        let mod_rgba: Vec<u8> = encode_ok(rgba.view_of(), "-d 0")
+        let mod_strip: Vec<u8> = encode_ok(rgba.view_of(), "-d 0 --strip_alpha=1")
+        assert bytes_differ(mod_rgba.view_of(), mod_strip.view_of())
+        assert file_header_of(mod_strip.view_of())?.image_metadata.extra_channel_info.len() == 0
+        let mod_premult: Vec<u8> = encode_ok(rgba.view_of(), "-d 0 --premultiply=1")
+        assert file_header_of(mod_premult.view_of())?.image_metadata.extra_channel_info[0].alpha_associated
+        let mod_ec2: Vec<u8> = encode_ok(rgba.view_of(), "-d 0 --ec_resampling=2")
+        assert bytes_differ(mod_rgba.view_of(), mod_ec2.view_of())
+        assert frame_header_of(mod_ec2.view_of())?.ec_upsampling[0] == 2
+        let mod_keep0: Vec<u8> = encode_ok(rgba.view_of(), "-d 0 --keep_invisible=0")
+        assert bytes_differ(mod_rgba.view_of(), mod_keep0.view_of())
+        let mod_mode0: Vec<u8> = encode_ok(rgb.view_of(), "-d 0 --resampling=4 --already_downsampled --upsampling_mode=0")
+        let mod_mode1: Vec<u8> = encode_ok(rgb.view_of(), "-d 0 --resampling=4 --already_downsampled --upsampling_mode=1")
+        assert bytes_differ(mod_mode0.view_of(), mod_mode1.view_of())
+
+        let level_m: Vec<u8> = encode_ok(rgb.view_of(), "-d 0 --codestream_level=5")
+        let jf_m: jxl.File = jxl.parse_jxl_file(level_m.view_of())?
+        assert jf_m.is_container
+        let level_v: Vec<u8> = encode_ok(rgb.view_of(), "-d 1 --codestream_level=10")
+        let jf_v: jxl.File = jxl.parse_jxl_file(level_v.view_of())?
+        assert jf_v.is_container
+        assert bytes_differ(base_v.view_of(), level_v.view_of())
+    }
+}
+
+test "blxl_encode_args validates forwarded cjxl option ranges with status 3" {
+    provide { std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(4, 4, 3)
+        expect_encode_error(data.view_of(), "--epf=4", "Invalid flag value for --epf: Valid range is {-1, 0, 1, 2, 3}.")
+        expect_encode_error(data.view_of(), "--resampling=3", "Invalid flag value for --resampling: Valid values are {-1, 1, 2, 4, 8}.")
+        expect_encode_error(data.view_of(), "--ec_resampling=3", "Invalid flag value for --ec_resampling: Valid values are {-1, 1, 2, 4, 8}.")
+        expect_encode_error(data.view_of(), "--faster_decoding=5", "Invalid flag value for --faster_decoding: Valid range is {0, 1, 2, 3, 4}.")
+        expect_encode_error(data.view_of(), "--progressive_dc=3", "Invalid flag value for --progressive_dc: Valid range is {-1, 0, 1, 2}.")
+        expect_encode_error(data.view_of(), "--strip_alpha=3", "Invalid --strip_alpha. Must be -1, 0, 1, or 2.")
+        expect_encode_error(data.view_of(), "--modular_predictor=16", "Invalid flag value for --modular_predictor: Valid range is {-1, 0, 1, ..., 15}.")
+        expect_encode_error(data.view_of(), "--modular_colorspace=42", "Invalid flag value for --modular_colorspace: Valid range is {-1, 0, 1, ..., 41}.")
+        expect_encode_error(data.view_of(), "--modular_group_size=4", "Invalid flag value for --modular_group_size: Valid range is {-1, 0, 1, 2, 3}.")
+        expect_encode_error(data.view_of(), "--modular_nb_prev_channels=12", "Invalid flag value for --modular_nb_prev_channels: Valid range is {-1, 0, 1, ..., 11}.")
+        expect_encode_error(data.view_of(), "--center_x=0", "Invalid flag combination. Setting --center_x or --center_y requires setting --group_order=1.")
+        expect_encode_error(data.view_of(), "--gaborish=2", "Invalid flag, 2 must be 0 or 1\nError parsing flag --gaborish=2")
+        expect_encode_error(data.view_of(), "--intensity_target=0", "Error parsing flag --intensity_target=0")
+        expect_encode_error(data.view_of(), "--alpha_distance=abc", "Unable to interpret as float: abc.\nError parsing flag --alpha_distance=abc")
+        expect_encode_error(data.view_of(), "--modular_palette_colors=-2", "Invalid flag value for --modular_palette_colors: Valid values are: -1 or non-negative.")
+        expect_encode_error(data.view_of(), "--iterations=101", "Invalid flag value for --modular_ma_tree_learning_percent: Valid range is [-1, 100].")
+    }
+}
+
+test "blxl_decode_args forwards allow_partial_files and no_coalescing" {
+    provide { jxl.QuantBiasLive, std.tasks.PoolTasks } {
+        let data: Vec<u8> = make_image(64, 64, 3)
+        let complete: Vec<u8> = encode_ok(data.view_of(), "-d 1 --progressive_ac")
+        let base: Vec<u8> = decode_ok(complete.view_of(), "")
+        let no_coalesce: Vec<u8> = decode_ok(complete.view_of(), "--no_coalescing")
+        assert no_coalesce.len() == base.len()
+        for i in 0..base.len() {
+            assert no_coalesce[i] == base[i]
+        }
+        let truncated: Vec<u8> = complete.slice(0, complete.len() / 2)
+        assert decode_status(truncated.view_of(), "") == 1
+        let partial: Vec<u8> = decode_ok(truncated.view_of(), "--allow_partial_files")
+        assert partial.len() == 16 + 64 * 64 * 3
+        assert read_u32(partial.view_of(), 0) == 0
+        assert read_u32(partial.view_of(), 4) == 64
+        assert read_u32(partial.view_of(), 8) == 64
+        assert read_u32(partial.view_of(), 12) == 3
     }
 }
 

@@ -49,16 +49,25 @@ namespace jxl_wasm
 // `Trailing backslash at end of argument string.`.
 //
 // Encoder input layout: u32 width, u32 height, u32 channels, then width*height*channels bytes.
-// Encoder options: parsed and validated by the shared pure cjxl parser (`--container=1` wraps the
-// codestream in the ISOBMFF container, `--container=0` or the default is a bare codestream;
-// `--effort` range, `--num_threads` range and the `--distance`/`--quality` conflict are the CLI's
-// exact error messages). All other recognized cjxl flags are accepted and ignored, exactly like
-// the CLI. Like native `cjxl`, `-d 0` or `--modular=1` (including `--quality=100`) encodes with
-// the modular lossless encoder, while `distance > 0` without `--modular=1` (the default distance
-// is 1.0) encodes with VarDCT using `--effort`, `--distance`/`--quality` and `--container=1`.
-// VarDCT expands 1-channel grayscale input to RGB and writes 4-channel RGBA alpha as a modular
-// extra channel (lossless alpha, like native cjxl's default `--alpha_distance=0`).
-// `--num_threads` limits workers through jxl.LimitedTasks for both modular and VarDCT encoding.
+// Encoder options: parsed and validated by the shared pure cjxl parser and validators. Like
+// native `cjxl`, `-d 0` or `--modular=1` (including `--quality=100`) encodes with the modular
+// lossless encoder, while `distance > 0` without `--modular=1` (the default distance is 1.0)
+// encodes with VarDCT. Forwarded cjxl options: `--container=1`, `--distance`/`--quality`,
+// `--effort`, `--modular`, `--num_threads`, `--progressive`/`--progressive_ac`/
+// `--qprogressive_ac`/`--progressive_dc`, `--group_order`/`--center_x`/`--center_y`,
+// `--resampling`/`--already_downsampled`, `--epf`, `--gaborish`, `--faster_decoding`,
+// `--intensity_target`, `--alpha_distance`, `--ec_resampling`, `--upsampling_mode`,
+// `--keep_invisible`, `--photon_noise_iso`, `--noise`, `--codestream_level`,
+// `--premultiply`/`--alpha_associated`, `--strip_alpha`, `--modular_predictor`,
+// `--modular_colorspace`, `--modular_group_size`, `--modular_nb_prev_channels`,
+// `--modular_palette_colors`, `--iterations`, `--responsive` and `--allow_expert_options`
+// (effort validation). Options the wasm converter cannot represent in one input -> one JXL
+// output (metadata, dec hints, animation, num_reps, output_mode, frame_indexing, etc.) are
+// parsed and ignored. VarDCT expands 1-channel grayscale input to RGB and writes 4-channel RGBA
+// alpha as a modular extra channel (lossless alpha by default, like native cjxl's default
+// `--alpha_distance=0`). `--num_threads` limits workers through jxl.LimitedTasks for both
+// modular and VarDCT encoding. With no flags the output is byte-identical to the original
+// default behaviour.
 //
 // Decoder options: parsed and validated by the shared pure djxl parser (`--num_threads` limits
 // workers through jxl.LimitedTasks / jxl.effective_worker_limit; `--downsampling=N` maps
@@ -67,7 +76,11 @@ namespace jxl_wasm
 // `--color_space=<desc>` is decoded by jxl.parse_color_space_description into
 // `DecodeOptions.output_color` with `use_output_color = true`, and a description the parser
 // rejects is a status-3 `Failed to parse color space <desc>.`; `--display_nits=N` sets
-// `DecodeOptions.desired_intensity_target` to N when N > 0 and is ignored otherwise).
+// `DecodeOptions.desired_intensity_target` to N when N > 0 and is ignored otherwise;
+// `--allow_partial_files` sets `DecodeOptions.allow_partial_files`; `--no_coalescing` sets
+// `DecodeOptions.coalescing` to false). DJXL options that need multiple output files
+// (frames, extra channels, preview/ICC/metadata outputs, JPEG reconstruction, alpha blending)
+// are parsed and ignored.
 // Note: libjxl's native djxl uses
 // --downsampling as a progressive-pass hint that keeps full output dimensions, while this wasm
 // showcase uses the decoder's `downsampling_shift` feature, so the output dimensions really are
@@ -186,63 +199,165 @@ priv fn decode_with_options(data: [u8], options: jxl.DecodeOptions, mut out: [u8
 }
 
 /// Encodes already-parsed samples as modular lossless (`lossless`) or VarDCT (grayscale expanded
-/// to RGB, RGBA split into RGB plus a modular alpha extra channel), optionally wrapping the
-/// result in the ISOBMFF container.
-priv fn encode_samples(width: u64, height: u64, channels: u64, samples: [u32], lossless: bool, distance: f32, effort: u64, use_container: bool) -> Vec<u8> needs { std.tasks.Tasks } fails { jxl.Error } {
-    if lossless {
-        return jxl.encode_modular_lossless_container(width, height, channels, samples, 8, use_container)?
-    }
-    let num_pixels: u64 = width * height
-    let alpha_values: Vec<u32> = if channels == 4 {
-        let out: Vec<u32> = Vec.with_capacity(num_pixels)
-        for i in 0..num_pixels {
-            out.push(samples[i * 4 + 3])
+/// to RGB, RGBA split into RGB plus a modular alpha extra channel), forwarding the cjxl options
+/// supported by the single-image wasm ABI and optionally wrapping the result in the ISOBMFF
+/// container.
+priv fn encode_samples(width: u64, height: u64, channels: u64, samples: [u32], lossless: bool, use_container: bool, options: blxl_cli.CjxlOptions) -> Vec<u8> needs { std.tasks.Tasks } fails { jxl.Error } {
+    // --strip_alpha: 0 = never, 1 = always, 2 = if fully opaque. The default -1 keeps alpha,
+    // preserving the wasm converter's original default output.
+    let alpha_present: bool = channels == 4
+    let strip_alpha: bool = if !alpha_present {
+        false
+    } else if options.strip_alpha == 1 {
+        true
+    } else if options.strip_alpha == 2 {
+        let opaque: bool = for i in 0..(width * height) {
+            if samples[i * channels + 3] != 255u32 {
+                break false
+            }
+        } else {
+            true
         }
-        out
+        opaque
     } else {
-        Vec.new()
+        false
     }
-    let vardct_options: jxl.VardctOptions = jxl.VardctOptions {
-        effort: effort,
-        container: false,
-        bits_per_sample: 8,
-        srgb: true,
-        alpha: alpha_values,
-    }
-    let rgb32: Vec<u32> = if channels == 4 {
-        let out: Vec<u32> = Vec.with_capacity(num_pixels * 3)
-        for i in 0..num_pixels {
-            let base: u64 = i * 4
+    let stripped: Vec<u32> = if strip_alpha {
+        let out: Vec<u32> = Vec.with_capacity(width * height * 3)
+        for i in 0..(width * height) {
+            let base: u64 = i * channels
             out.push(samples[base])
             out.push(samples[base + 1])
             out.push(samples[base + 2])
         }
         out
-    } else if channels == 1 {
-        let out: Vec<u32> = Vec.with_capacity(num_pixels * 3)
-        for i in 0..num_pixels {
-            let v: u32 = samples[i]
-            out.push(v)
-            out.push(v)
-            out.push(v)
-        }
-        out
     } else {
         Vec.new()
     }
-    let rgb_view: [u32] = if rgb32.len() > 0 { rgb32.view_of() } else { samples }
-    let codestream: Vec<u8> = jxl.encode_vardct_srgb(width, height, rgb_view, 8, distance, vardct_options)?
-    if use_container {
-        jxl.wrap_jxl_container(codestream.view_of())
+    let coded_channels: u64 = if strip_alpha { 3 } else { channels }
+    let active: [u32] = if stripped.len() > 0 { stripped.view_of() } else { samples }
+    let intensity_target: f32 = if options.intensity_target > 0.0 { options.intensity_target.to_f32() } else { 0.0f32 }
+    let codestream: Vec<u8> = if lossless {
+        let resampling: u64 = if options.resampling > 0 {
+            options.resampling.to_u64()
+        } else if options.distance >= 10.0 && !options.already_downsampled {
+            2
+        } else {
+            1
+        }
+        let enc_options: jxl.EncodeOptions = jxl.EncodeOptions {
+            container: false,
+            squeeze: false,
+            alpha_associated: options.premultiply == 1,
+            codestream_level: -1,
+            intensity_target: intensity_target,
+            // bandage-ignore-next-line code-duplication -- option-to-struct mapping mirrors blxl/cjxl.blood cjxl_modular_options
+            resampling: resampling,
+            already_downsampled: options.already_downsampled,
+            progressive_ac: options.progressive_ac,
+            qprogressive_ac: options.qprogressive_ac,
+            group_order: options.group_order,
+            center_x: options.center_x,
+            center_y: options.center_y,
+            modular_predictor: options.modular_predictor,
+            modular_palette_colors: options.modular_palette_colors,
+            modular_group_size: options.modular_group_size,
+            modular_nb_prev_channels: options.modular_nb_prev_channels,
+            modular_colorspace: options.modular_colorspace,
+            iterations: options.iterations,
+            responsive: options.responsive,
+            upsampling_mode: options.upsampling_mode,
+            ec_resampling: options.ec_resampling,
+            keep_invisible: options.keep_invisible,
+            photon_noise_iso: options.photon_noise_iso.to_f32(),
+            noise: options.noise,
+        }
+        jxl.encode_modular_lossless_options(width, height, coded_channels, active, 8, enc_options)?
+    } else {
+        let num_pixels: u64 = width * height
+        let alpha_values: Vec<u32> = if coded_channels == 4 {
+            let out: Vec<u32> = Vec.with_capacity(num_pixels)
+            for i in 0..num_pixels {
+                out.push(active[i * coded_channels + 3])
+            }
+            out
+        } else {
+            Vec.new()
+        }
+        let rgb32: Vec<u32> = if coded_channels == 4 {
+            let out: Vec<u32> = Vec.with_capacity(num_pixels * 3)
+            for i in 0..num_pixels {
+                let base: u64 = i * coded_channels
+                out.push(active[base])
+                out.push(active[base + 1])
+                out.push(active[base + 2])
+            }
+            out
+        } else if coded_channels == 1 {
+            let out: Vec<u32> = Vec.with_capacity(num_pixels * 3)
+            for i in 0..num_pixels {
+                let v: u32 = active[i]
+                out.push(v)
+                out.push(v)
+                out.push(v)
+            }
+            out
+        } else {
+            Vec.new()
+        }
+        let rgb_view: [u32] = if rgb32.len() > 0 { rgb32.view_of() } else { active }
+        let distance: f32 = options.distance.to_f32()
+        // --resampling default (-1 / 0): for distance >= 10 and not --already_downsampled,
+        // libjxl uses 2x2 resampling and maps the distance to distance * 0.25 + 0.25.
+        // bandage-ignore-next-line code-duplication -- resampling mapping mirrors blxl/cjxl.blood encode_cjxl_image
+        let resampling: u64 = if options.resampling > 0 {
+            options.resampling.to_u64()
+        } else if options.distance >= 10.0 && !options.already_downsampled {
+            distance = options.distance.to_f32() * 0.25 + 0.25
+            2
+        } else {
+            1
+        }
+        let vardct_options: jxl.VardctOptions = jxl.VardctOptions {
+            effort: options.effort,
+            container: false,
+            bits_per_sample: 8,
+            srgb: true,
+            epf: options.epf,
+            gaborish: options.gaborish,
+            faster_decoding: options.faster_decoding,
+            resampling: resampling,
+            already_downsampled: options.already_downsampled,
+            alpha: alpha_values,
+            alpha_associated: options.premultiply == 1,
+            intensity_target: intensity_target,
+            // bandage-ignore-next-line code-duplication -- option-to-struct mapping mirrors blxl/cjxl.blood encode_cjxl_image
+            progressive_ac: options.progressive_ac,
+            qprogressive_ac: options.qprogressive_ac,
+            group_order: options.group_order,
+            center_x: options.center_x,
+            center_y: options.center_y,
+            progressive_dc: options.progressive_dc,
+            ec_resampling: options.ec_resampling,
+            alpha_distance: options.alpha_distance.to_f32(),
+            upsampling_mode: options.upsampling_mode,
+            keep_invisible: options.keep_invisible,
+            photon_noise_iso: options.photon_noise_iso.to_f32(),
+            noise: options.noise,
+        }
+        jxl.encode_vardct_srgb(width, height, rgb_view, 8, distance, vardct_options)?
+    }
+    if use_container || options.codestream_level >= 0 {
+        jxl.wrap_jxl_container_with_boxes_and_level(codestream.view_of(), Vec.new(), options.codestream_level)
     } else {
         codestream
     }
 }
 
 /// Encodes raw interleaved 8-bit samples from `data` (u32 width, u32 height, u32 channels,
-/// then samples), as modular lossless or VarDCT, optionally wrapped in the ISOBMFF container and
-/// optionally under a `--num_threads` worker limit.
-priv fn encode_result(data: [u8], use_container: bool, num_threads: i64, lossless: bool, distance: f32, effort: u64) -> CodecResult needs { std.tasks.Tasks } {
+/// then samples), as modular lossless or VarDCT, applying `options` and optionally wrapping in
+/// the ISOBMFF container.
+priv fn encode_result(data: [u8], options: blxl_cli.CjxlOptions, use_container: bool, lossless: bool) -> CodecResult needs { std.tasks.Tasks } {
     if data.len < 12 { return CodecResult { status: STATUS_NONE, field0: 0, field1: 0, field2: 0, payload: Vec.new() } }
     let width: u64 = read_u32(data, 0).to_u64()
     let height: u64 = read_u32(data, 4).to_u64()
@@ -255,13 +370,13 @@ priv fn encode_result(data: [u8], use_container: bool, num_threads: i64, lossles
         samples.push(data[12 + i].to_u32())
     }
     let encoded: Vec<u8> = try {
-        if num_threads >= 0 {
-            let limit: u64 = jxl.effective_worker_limit(num_threads, std.tasks.Tasks.width())
+        if options.num_threads >= 0 {
+            let limit: u64 = jxl.effective_worker_limit(options.num_threads, std.tasks.Tasks.width())
             provide { jxl.LimitedTasks(limit) } {
-                encode_samples(width, height, channels, samples.view_of(), lossless, distance, effort, use_container)?
+                encode_samples(width, height, channels, samples.view_of(), lossless, use_container, options)?
             }
         } else {
-            encode_samples(width, height, channels, samples.view_of(), lossless, distance, effort, use_container)?
+            encode_samples(width, height, channels, samples.view_of(), lossless, use_container, options)?
         }
     } catch { e => {
         provide { std.Log.Null } { std.Log.error(jxl.Error.message(e)) }
@@ -279,7 +394,13 @@ priv fn encode_result(data: [u8], use_container: bool, num_threads: i64, lossles
 /// Encodes raw interleaved 8-bit samples from `data` into `out`.
 priv fn encode_with_options(data: [u8], use_container: bool, num_threads: i64, lossless: bool, distance: f32, effort: u64, mut out: [u8]) -> u32 needs { std.tasks.Tasks } {
     if data.len < 12 || out.len < 16 { return 0 }
-    write_codec_result(mut out, encode_result(data, use_container, num_threads, lossless, distance, effort))
+    let options: blxl_cli.CjxlOptions = blxl_cli.CjxlOptions {
+        container: if use_container { 1 } else { 0 },
+        num_threads: num_threads,
+        distance: distance.to_f64(),
+        effort: effort,
+    }
+    write_codec_result(mut out, encode_result(data, options, use_container, lossless))
 }
 
 /// Decodes a JPEG XL file (bare codestream or container) to interleaved 8-bit samples.
@@ -327,9 +448,11 @@ priv fn decode_args_result(data: [u8], args: [u8]) -> CodecResult needs { std.ta
         num_threads: cli_options.num_threads,
         downsampling_shift: downsampling_shift_for(cli_options.downsampling),
         render_spotcolors: cli_options.render_spotcolors,
+        coalescing: cli_options.coalescing,
         output_color,
         use_output_color,
         desired_intensity_target: if cli_options.display_nits > 0.0 { cli_options.display_nits.to_f32() } else { 0.0f32 },
+        allow_partial_files: cli_options.allow_partial_files,
     }
     decode_result(data, options)
 }
@@ -376,10 +499,17 @@ priv fn encode_args_result(data: [u8], args: [u8]) -> CodecResult needs { std.ta
     // The wasm showcase takes raw pixel data (never JPEG input), like the native cjxl
     // which clears the JPEG-transcode default when the input is not a JPEG.
     options.lossless_jpeg = 0
+    blxl_cli.resolve_cjxl_progressive(mut options)
     if blxl_cli.validate_num_threads(options.num_threads) is .Some(message) {
         return cli_error_result(message)
     }
     if blxl_cli.validate_cjxl_effort(options.effort, options.allow_expert_options) is .Some(message) {
+        return cli_error_result(message)
+    }
+    if blxl_cli.validate_cjxl_options_early(options) is .Some(message) {
+        return cli_error_result(message)
+    }
+    if blxl_cli.validate_cjxl_options_late(options) is .Some(message) {
         return cli_error_result(message)
     }
     if blxl_cli.resolve_cjxl_distance(mut options, false) is .Some(message) {
@@ -390,7 +520,7 @@ priv fn encode_args_result(data: [u8], args: [u8]) -> CodecResult needs { std.ta
     }
     let use_container: bool = options.container == 1
     let lossless: bool = options.distance == 0.0 || options.modular == 1
-    encode_result(data, use_container, options.num_threads, lossless, options.distance.to_f32(), options.effort)
+    encode_result(data, options, use_container, lossless)
 }
 
 /// One preserved status-2 probe result. The ticket handed to the caller is the `std.hot` box
