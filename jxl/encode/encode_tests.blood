@@ -1761,3 +1761,89 @@ test "vardct encoder writes progressive DC LF frames" {
         assert bad_rs
     }
 }
+
+priv fn option_bytes_differ(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return true }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return true }
+    }
+    false
+}
+
+test "encoder options wire modular tuning, vardct alpha options and jxlp output" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 64
+        let h: u64 = 64
+        let samples: Vec<u32> = Vec.with_capacity(w * h * 3)
+        for y in 0..h {
+            for x in 0..w {
+                let v: u64 = (x * 73 + y * 151 + x * y * 7) % 256
+                samples.push(v.to_u32())
+                samples.push(((v * 3) % 256).to_u32())
+                samples.push(((v * 5 + 17) % 256).to_u32())
+            }
+        }
+        let base: Vec<u8> = encode_modular_lossless_samples(w, h, 3, samples.view_of(), 8)?
+        let base_img: DecodedImageF32 = decode_codestream_f32(base.view_of())?
+        let p0: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: false, modular_predictor: 0 })?
+        assert option_bytes_differ(base, p0)
+        let p14: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: false, modular_predictor: 14 })?
+        assert option_bytes_differ(base, p14)
+        let cs6: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: false, modular_colorspace: 6 })?
+        assert option_bytes_differ(base, cs6)
+        assert max_abs_diff(base_img, decode_codestream_f32(cs6.view_of())?) == 0.0
+        let no_pal: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: false, modular_palette_colors: 0 })?
+        assert option_bytes_differ(base, no_pal)
+        assert max_abs_diff(base_img, decode_codestream_f32(no_pal.view_of())?) == 0.0
+        let i0: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: false, modular_palette_colors: 0, iterations: 0.0 })?
+        assert option_bytes_differ(no_pal, i0)
+        assert max_abs_diff(base_img, decode_codestream_f32(i0.view_of())?) == 0.0
+        let resp: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: false, responsive: 1 })?
+        assert option_bytes_differ(base, resp)
+        assert max_abs_diff(base_img, decode_codestream_f32(resp.view_of())?) == 0.0
+        let gs3: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: false, modular_group_size: 3 })?
+        assert option_bytes_differ(base, gs3)
+        assert max_abs_diff(base_img, decode_codestream_f32(gs3.view_of())?) == 0.0
+        let up0: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: false, resampling: 4, already_downsampled: true, upsampling_mode: 0 })?
+        let up1: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: false, resampling: 4, already_downsampled: true, upsampling_mode: 1 })?
+        assert option_bytes_differ(up0, up1)
+        let up0_img: DecodedImageF32 = decode_codestream_f32(up0.view_of())?
+        assert up0_img.width == 256 && up0_img.height == 256
+        // jxlp container wrapping splits at the codestream header and decodes to the same pixels.
+        let header_len: u64 = codestream_header_size(base.view_of())?
+        assert header_len > 0 && header_len < base.len()
+        let jxlp: Vec<u8> = wrap_jxl_container_jxlp(base.view_of(), Vec.new(), -1, header_len)
+        assert is_container(jxlp.view_of())
+        let parsed: File = parse_jxl_file(jxlp.view_of())?
+        assert option_bytes_differ(parsed.codestream, base) == false
+        assert max_abs_diff(base_img, decode_codestream_f32(parsed.codestream.view_of())?) == 0.0
+
+        // VarDCT alpha extra channel options.
+        let vw: u64 = 64
+        let vh: u64 = 8
+        let rgb: Vec<u32> = Vec.with_capacity(vw * vh * 3)
+        let alpha: Vec<u32> = Vec.with_capacity(vw * vh)
+        for y in 0..vh {
+            for x in 0..vw {
+                rgb.push(((x * 4) % 256).to_u32())
+                rgb.push(((y * 31 + x) % 256).to_u32())
+                rgb.push(((x * 3 + y * 17) % 256).to_u32())
+                alpha.push(if x < 8 { 0u32 } else { ((x * 7 + y * 11) % 256).to_u32() })
+            }
+        }
+        let vbase: Vec<u8> = encode_vardct_srgb(vw, vh, rgb.view_of(), 8, 1.0, VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true, alpha: alpha.clone() })?
+        let vbase_img: DecodedImageF32 = decode_codestream_f32(vbase.view_of())?
+        assert vbase_img.channels == 4
+        let vec2: Vec<u8> = encode_vardct_srgb(vw, vh, rgb.view_of(), 8, 1.0, VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true, alpha: alpha.clone(), ec_resampling: 2 })?
+        assert option_bytes_differ(vbase, vec2)
+        assert all_frame_headers(vec2.view_of())?[0].ec_upsampling[0] == 2
+        let vki0: Vec<u8> = encode_vardct_srgb(vw, vh, rgb.view_of(), 8, 1.0, VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true, alpha: alpha.clone(), keep_invisible: 0 })?
+        assert option_bytes_differ(vbase, vki0)
+        let vaq: Vec<u8> = encode_vardct_srgb(vw, vh, rgb.view_of(), 8, 1.0, VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true, alpha: alpha.clone(), alpha_distance: 5.0 })?
+        assert option_bytes_differ(vbase, vaq)
+        let vm0: Vec<u8> = encode_vardct_srgb(vw, vh, rgb.view_of(), 8, 1.0, VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true, alpha: alpha.clone(), resampling: 4, already_downsampled: true, upsampling_mode: 0 })?
+        let vm1: Vec<u8> = encode_vardct_srgb(vw, vh, rgb.view_of(), 8, 1.0, VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true, alpha: alpha.clone(), resampling: 4, already_downsampled: true, upsampling_mode: 1 })?
+        assert option_bytes_differ(vm0, vm1)
+        assert all_frame_headers(vm0.view_of())?[0].upsampling == 4
+    }
+}

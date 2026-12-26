@@ -264,12 +264,46 @@ than `jxl_cli`'s.
       downsampling 2), `--progressive_dc` (VarDCT modular LF frames at `lf_level` 1, or 2 then
       1; ignored for modular per libjxl; >2 or with resampling rejected), and
       `--group_order`/`--center_x`/`--center_y` (center-first TOC permutation), wired through
-      `EncodeOptions`/`VardctOptions` with encoder and CLI tests (+4 tests: total 661). Still
-      parsed/validated only: `--lossless_jpeg` (encoder-side JPEG transcode not implemented),
-      `--ec_resampling`, `--upsampling_mode`, `--photon_noise_iso`/`--noise`/`--dots`/
-      `--patches`, `--compress_boxes`/`--brotli_effort`, `--buffering`/`--output_mode`/
-      `--streaming_input`/`--streaming_output`, `--keep_invisible`, `--jpeg_reconstruction_*`/
-      `--allow_jpeg_reconstruction`, `--alpha_distance`, and the modular/experimental options.
+      `EncodeOptions`/`VardctOptions` with encoder and CLI tests (+4 tests: total 661).
+      Further options implemented in this pass (+3 tests: total 664):
+      `--ec_resampling` (-1/1/2/4/8; VarDCT and modular alpha; defaults to color resampling,
+      clamps up to it, writes frame-header `ec_upsampling` and codes the extra channel at
+      `ceil(display / ec_resampling)`, including multi-group split alpha);
+      `--upsampling_mode` (custom 5x5 weights for 2x/4x/8x; mode 0 nearest, mode 1 pixel
+      dots; mode 2 accepted at factor 1 and rejected with
+      `JxlEncoderSetUpsamplingMode() failed.` at factor 2/4/8);
+      `--keep_invisible` (0 zeroes RGB where alpha is 0, 1 preserves; default -1 preserves
+      for lossless and zeroes for lossy, matching libjxl);
+      `--alpha_distance` (VarDCT alpha quantization; 0 default, -1 follows frame distance,
+      negative or >25 rejected with `Setting alpha distance failed.`);
+      modular tuning `-P/--modular_predictor` (0..13 fixed, 14 best of 5/6, 15 variable),
+      `-C/--modular_colorspace` (0 = no RCT, 1..41 = forced RCT/permutation),
+      `-g/--modular_group_size` (0..3 `group_size_shift`), `-E/--modular_nb_prev_channels`
+      (0/1/2+ previous reference properties), `--modular_palette_colors` (0 disables, N caps
+      the palette), `-I/--iterations` (0 disables the MA tree, 1..100 samples/tunes depth),
+      `-R/--responsive` (1 enables squeeze and default RCT 6 like libjxl lossless);
+      `--output_mode=-1/0/1` (buffered `jxlc`) and `2` (`jxlp` container with `ftyp` minor 1,
+      codestream header in the first box; invalid mode fails with
+      `Setting option id 40 failed.`); `--streaming_input` (PPM/PGM accepted; other inputs
+      print `Warning PPM/PGM streaming decoding failed, trying non-streaming mode.` and fall
+      back), `--streaming_output` (accepted, byte-identical to buffered),
+      `--buffering` (-1..3 accepted; buffering hint only), `--num_reps` (repeats encoding and
+      reports libjxl-style min/second/geomean stats; 0 non-quiet prints
+      `JPEGXL_TOOLS_CHECK: stats.Print(num_worker_threads)` and exits 1, quiet writes 0 bytes
+      and exits 0), and `--frame_indexing` (appends the single-frame `jxli` box with
+      OFFi = codestream header length, TNUM=1, TDEN=1000, Ti=0, Fi=1).
+      Blocked / accepted-without-effect (exact reasons):
+      `--pre-compact`/`--post-compact` (channel-wise palette and per-group local modular
+      transforms are not implemented; flags are parsed/validated only);
+      `--photon_noise_iso`/`--noise` (no noise synthesis/encoding path);
+      `--dots` (dot generation not ported); `--patches` (patch dictionary/frame patches not
+      ported); `--modular_lossy_palette` (no lossy modular palette quantization; accepted and
+      the progressive warning is preserved); `--lossless_jpeg=1`,
+      `--allow_jpeg_reconstruction`, `--jpeg_reconstruction_*` (Blood pkg/image decodes pixels
+      only and has no JPEG DCT coefficients/metadata for encoder-side transcode);
+      `--compress_boxes`/`--brotli_effort` (Blood pkg/brotli has no encoder).
+      Verified with `blood check`, `BLOOD_NO_VERDICT_CACHE=1 blood test` (664 passed) and the
+      35-PNG corpus total 9,358,455 B vs libjxl 9,459,644 B.
       `--num_threads` is honored (merged at `ad65865`, commit `76e454e`): status line prints `jxl.reported_threads` and the
       encode runs inside scoped `jxl.LimitedTasks` when `num_threads >= 0` (`-1` default, `0` = 1
       worker, `N` = min(N, pool)). Parent verification on `ad65865`: `flowers-lossless.png`

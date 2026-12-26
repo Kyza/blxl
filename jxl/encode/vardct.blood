@@ -124,6 +124,15 @@ pub struct VardctOptions {
     /// `--progressive_dc`: number of LF frames for progressive DC (0/negative = none,
     /// 1 = one modular LF frame). Values above 1 are not supported by this encoder.
     pub progressive_dc: i64 = -1,
+    /// `--ec_resampling`: extra-channel resampling factor -1 (follow `resampling`), 1, 2, 4, 8.
+    pub ec_resampling: i64 = -1,
+    /// `--alpha_distance`: extra-channel lossy distance; -1 follows the frame distance, 0 keeps
+    /// alpha lossless, otherwise 0.01..25 quantizes the coded alpha plane.
+    pub alpha_distance: f32 = 0.0,
+    /// `--upsampling_mode`: -1 = default fancy kernels, 0 = nearest neighbour, 1 = pixel dots.
+    pub upsampling_mode: i64 = -1,
+    /// `--keep_invisible`: 0 zeroes RGB where alpha is 0, 1/-1 preserves it.
+    pub keep_invisible: i64 = -1,
 }
 
 priv const TINY_GROUP_DIM: u64 = 256
@@ -1532,7 +1541,7 @@ priv fn tiny_write_quant_scales(mut w: BitWriter, global_scale: u32, quant_dc: u
 }
 
 @overflow(wrap)
-priv fn tiny_write_frame_header(mut w: BitWriter, x_qm_scale: u32, epf_iters: u32, gab: bool, upsampling: u64, ec_count: u64, spec: ProgressiveSpec, has_lf_frame: bool) {
+priv fn tiny_write_frame_header(mut w: BitWriter, x_qm_scale: u32, epf_iters: u32, gab: bool, upsampling: u64, ec_upsampling: u64, ec_count: u64, spec: ProgressiveSpec, has_lf_frame: bool) {
     w.write(0, 1) // not all default
     w.write(0, 2) // regular frame
     w.write(0, 1) // VarDCT
@@ -1553,10 +1562,17 @@ priv fn tiny_write_frame_header(mut w: BitWriter, x_qm_scale: u32, epf_iters: u3
             3
         }
         w.write(ups_sel, 2)
+        let ec_sel: u64 = if ec_upsampling == 1 {
+            0
+        } else if ec_upsampling == 2 {
+            1
+        } else if ec_upsampling == 4 {
+            2
+        } else {
+            3
+        }
         for _ in 0..ec_count {
-            // ec_upsampling follows the color upsampling (libjxl ec_resampling defaults to
-            // resampling and is clamped to at least resampling).
-            w.write(ups_sel, 2)
+            w.write(ec_sel, 2)
         }
     }
     w.write(x_qm_scale.to_u64(), 3)
@@ -1698,7 +1714,7 @@ priv fn vardct_srgb_to_linear(v: f32) -> f32 {
 /// explicit color encoding. When `has_alpha` is true one Alpha extra channel is declared
 /// with the image bit depth. A non-default `intensity_target` sets the extra-fields bit
 /// and writes the tone mapping block (orientation Identity, no animation/preview).
-priv fn vardct_write_image_metadata(mut w: BitWriter, bits_per_sample: u32, srgb: bool, color_encoding: ColorEncoding, use_color_encoding: bool, has_alpha: bool, alpha_associated: bool, intensity_target: f32) {
+priv fn vardct_write_image_metadata(mut w: BitWriter, bits_per_sample: u32, srgb: bool, color_encoding: ColorEncoding, use_color_encoding: bool, has_alpha: bool, alpha_associated: bool, intensity_target: f32, upsampling_mode: i64, upsampling_factor: u64) {
     let has_tone_mapping: bool = intensity_target > 0.0 && intensity_target != 255.0
     w.write(0, 1) // not all default image metadata
     write_metadata_extra_fields(mut w, has_tone_mapping)
@@ -1745,7 +1761,90 @@ priv fn vardct_write_image_metadata(mut w: BitWriter, bits_per_sample: u32, srgb
         write_tone_mapping(mut w, intensity_target)
     }
     w.write(0, 2) // no extensions
-    w.write(1, 1) // all default transform data
+    write_custom_transform_data(mut w, true, upsampling_factor, upsampling_mode)
+}
+
+/// Quantizes the coded alpha plane for `--alpha_distance`: step = 0.25 * distance *
+/// (maxval / 255), at least 2, rounding to the nearest multiple and clamping to maxval
+/// (libjxl modular lossy extra-channel quantization uses a 0.25*distance step).
+@overflow(wrap)
+priv fn tiny_quantize_alpha(move alpha_plane: Vec<i32>, distance: f32, bits_per_sample: u32) -> Vec<i32> {
+    if bits_per_sample == 0 || bits_per_sample >= 32 { return alpha_plane }
+    let maxval: u64 = (1u64 << bits_per_sample) - 1
+    let scale: f32 = maxval.to_f32() / 255.0
+    let raw_step: i64 = (0.25 * distance * scale).ceil().to_i64() + 1
+    let step: i64 = if raw_step < 2 { 2 } else { raw_step }
+    let half: i64 = step / 2
+    for elem in mut alpha_plane {
+        let v: i64 = elem.to_i64()
+        let q: i64 = ((v + half) / step) * step
+        elem = if q > maxval.to_i64() { maxval.to_i32() } else if q < 0 { 0 } else { q.to_i32() }
+    }
+    alpha_plane
+}
+
+/// Validates VarDCT extra-channel / upsampling options and returns
+/// `(ec_resampling, upsampling_factor, progressive_dc)`.
+priv fn resolve_vardct_extra(options: VardctOptions, rs: u64) -> (u64, u64, i64) fails { Error } {
+    if options.ec_resampling != -1 && options.ec_resampling != 1 && options.ec_resampling != 2 && options.ec_resampling != 4 && options.ec_resampling != 8 {
+        fail Error.Unsupported
+    }
+    if !(options.alpha_distance == 0.0 || options.alpha_distance == -1.0 || (options.alpha_distance >= 0.0 && options.alpha_distance <= 25.0)) {
+        fail Error.Unsupported
+    }
+    if options.keep_invisible < -1 || options.keep_invisible > 1 {
+        fail Error.Unsupported
+    }
+    let ec_rs: u64 = effective_ec_resampling(options.ec_resampling, rs)
+    let progressive_dc: i64 = vardct_progressive_dc_level(options.progressive_dc, rs)?
+    if progressive_dc > 0 && ec_rs != 1 {
+        fail Error.Unsupported
+    }
+    let upsampling_factor: u64 = if options.already_downsampled { rs } else { 1 }
+    if upsampling_factor > 1 && (options.upsampling_mode < -1 || options.upsampling_mode > 1) {
+        fail Error.Unsupported
+    }
+    (ec_rs, upsampling_factor, progressive_dc)
+}
+
+priv fn vardct_alpha_dims(has_alpha: bool, display_w: u64, display_h: u64, ec_rs: u64) -> (u64, u64) {
+    if !has_alpha { return (0, 0) }
+    ((display_w + ec_rs - 1) / ec_rs, (display_h + ec_rs - 1) / ec_rs)
+}
+
+priv fn vardct_alpha_shift(has_alpha: bool, ec_rs: u64, rs: u64) -> u32 {
+    if !has_alpha { return 0 }
+    (ceil_log2_u64(ec_rs) - ceil_log2_u64(rs)).to_u32()
+}
+
+/// Builds the (possibly resampled and quantized) alpha extra-channel plane.
+priv fn build_vardct_alpha_plane(options: VardctOptions, width: u64, height: u64, display_w: u64, display_h: u64, rs: u64, ec_rs: u64, dist: f32) -> Vec<i32> {
+    if options.alpha.len() == 0 { return Vec.new() }
+    let (alpha_w, alpha_h) = vardct_alpha_dims(true, display_w, display_h, ec_rs)
+    let alpha_downsample: u64 = if options.already_downsampled { ec_rs / rs } else { ec_rs }
+    let plane: Vec<i32> = tiny_downsample_alpha(options.alpha.view_of(), width, height, alpha_w, alpha_h, alpha_downsample)
+    let eff_alpha_distance: f32 = if options.alpha_distance == -1.0 { dist } else { options.alpha_distance }
+    if eff_alpha_distance > 0.0 {
+        let clamped: f32 = if eff_alpha_distance < 0.01 { 0.01 } else { eff_alpha_distance }
+        tiny_quantize_alpha(move plane, clamped, options.bits_per_sample)
+    } else {
+        plane
+    }
+}
+
+/// Returns a copy of RGB with transparent pixels zeroed for `--keep_invisible=0`, or an
+/// empty Vec when the original RGB should be used.
+@overflow(wrap)
+priv fn keep_invisible_rgb(rgb: [f32], alpha: [u32], has_alpha: bool, keep_invisible: i64, src_pixels: u64, needed: u64) -> Vec<f32> {
+    if !has_alpha || keep_invisible != 0 { return Vec.new() }
+    let tmp: Vec<f32> = Vec.with_capacity(needed)
+    for i in 0..src_pixels {
+        let invisible: bool = alpha[i] == 0
+        for c in 0..3u64 {
+            tmp.push(if invisible { 0.0 } else { rgb[i * 3 + c] })
+        }
+    }
+    tmp
 }
 
 /// Downsamples raw alpha samples to the coded frame resolution, box-averaging by
@@ -1813,29 +1912,34 @@ priv fn vardct_progressive_dc_level(progressive_dc_opt: i64, rs: u64) -> i64 fai
 /// in one group code alpha in LfGlobal's section-0 stream (stream 0); larger images code one
 /// tile per HF group with stream id `1 + num_dc_groups * 3 + 17 + g`.
 @overflow(wrap)
-priv fn tiny_build_alpha_streams(alpha_plane: [i32], coded_w: u64, coded_h: u64, groups_x: u64, num_groups: u64, num_dc_groups: u64, has_alpha: bool) -> (bool, AnsTokenStream, Vec<AnsTokenStream>) {
-    let alpha_small: bool = has_alpha && coded_w <= TINY_GROUP_DIM && coded_h <= TINY_GROUP_DIM
+priv fn tiny_build_alpha_streams(alpha_plane: [i32], alpha_w: u64, alpha_h: u64, alpha_shift: u32, groups_x: u64, num_groups: u64, num_dc_groups: u64, has_alpha: bool) -> (bool, AnsTokenStream, Vec<AnsTokenStream>) {
+    let alpha_small: bool = has_alpha && alpha_w <= TINY_GROUP_DIM && alpha_h <= TINY_GROUP_DIM
     let alpha_global: AnsTokenStream = if alpha_small {
         let uu: Vec<u32> = Vec.new()
         let leaves: Vec<u32> = Vec.new()
-        tiny_emit_alpha_tile(alpha_plane, coded_w, 0, 0, coded_w, coded_h, 0, 0, num_dc_groups, mut uu, mut leaves)
+        tiny_emit_alpha_tile(alpha_plane, alpha_w, 0, 0, alpha_w, alpha_h, 0, 0, num_dc_groups, mut uu, mut leaves)
         AnsTokenStream { uu: uu, leaves: leaves }
     } else {
         AnsTokenStream { uu: Vec.new(), leaves: Vec.new() }
     }
+    let tile_dim: u64 = TINY_GROUP_DIM >> alpha_shift
     let alpha_groups: Vec<AnsTokenStream> = Vec.with_capacity(num_groups)
     for g in 0..num_groups {
         if has_alpha && !alpha_small {
             let gx: u64 = g % groups_x
             let gy: u64 = g / groups_x
-            let x0: u64 = gx * TINY_GROUP_DIM
-            let y0: u64 = gy * TINY_GROUP_DIM
-            let tw: u64 = tiny_min_u64(TINY_GROUP_DIM, coded_w - x0)
-            let th: u64 = tiny_min_u64(TINY_GROUP_DIM, coded_h - y0)
+            let x0: u64 = gx * tile_dim
+            let y0: u64 = gy * tile_dim
+            if x0 >= alpha_w || y0 >= alpha_h {
+                alpha_groups.push(AnsTokenStream { uu: Vec.new(), leaves: Vec.new() })
+                continue
+            }
+            let tw: u64 = tiny_min_u64(tile_dim, alpha_w - x0)
+            let th: u64 = tiny_min_u64(tile_dim, alpha_h - y0)
             let stream: u64 = 1 + num_dc_groups * 3 + 17 + g
             let uu: Vec<u32> = Vec.new()
             let leaves: Vec<u32> = Vec.new()
-            tiny_emit_alpha_tile(alpha_plane, coded_w, x0, y0, tw, th, 0, stream, num_dc_groups, mut uu, mut leaves)
+            tiny_emit_alpha_tile(alpha_plane, alpha_w, x0, y0, tw, th, 0, stream, num_dc_groups, mut uu, mut leaves)
             alpha_groups.push(AnsTokenStream { uu: uu, leaves: leaves })
         } else {
             alpha_groups.push(AnsTokenStream { uu: Vec.new(), leaves: Vec.new() })
@@ -1976,7 +2080,7 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
     if rs != 1 && rs != 2 && rs != 4 && rs != 8 {
         fail Error.Unsupported
     }
-    let progressive_dc: i64 = vardct_progressive_dc_level(options.progressive_dc, rs)?
+    let (ec_rs, upsampling_factor, progressive_dc) = resolve_vardct_extra(options, rs)?
     let has_alpha: bool = options.alpha.len() > 0
     if has_alpha && options.bits_per_sample == 0 {
         fail Error.Unsupported
@@ -2031,11 +2135,12 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
     if coded_w == 0 || coded_h == 0 {
         fail Error.InvalidImageSize
     }
-    let alpha_plane: Vec<i32> = if has_alpha {
-        tiny_downsample_alpha(options.alpha.view_of(), width, height, coded_w, coded_h, effective_rs)
-    } else {
-        Vec.new()
-    }
+    let alpha_plane: Vec<i32> = build_vardct_alpha_plane(options, width, height, display_w, display_h, rs, ec_rs, dist)
+    let (alpha_w, alpha_h) = vardct_alpha_dims(has_alpha, display_w, display_h, ec_rs)
+    let alpha_shift: u32 = vardct_alpha_shift(has_alpha, ec_rs, rs)
+    // `--keep_invisible=0`: zero the RGB of fully transparent pixels before the XYB transform.
+    let rgb_mod: Vec<f32> = keep_invisible_rgb(rgb, options.alpha.view_of(), has_alpha, options.keep_invisible, src_pixels, needed)
+    let rgb_data: [f32] = if rgb_mod.len() > 0 { rgb_mod.view_of() } else { rgb }
     let ec_count: u64 = if has_alpha { 1 } else { 0 }
     let blocks_x: u64 = (coded_w + 7) / 8
     let blocks_y: u64 = (coded_h + 7) / 8
@@ -2071,7 +2176,7 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
     let group_ids: Vec<u64> = Vec.with_capacity(num_groups)
     for g in 0..num_groups { group_ids.push(g) }
     let results: Vec<TinyGroupResult> = std.tasks.par_map_dynamic<u64, TinyGroupResult>(group_ids.view_of(), 1u64, |g: u64| -> TinyGroupResult {
-        tiny_encode_ac_group(cfg, rgb, g % groups_x, g / groups_x, spec)
+        tiny_encode_ac_group(cfg, rgb_data, g % groups_x, g / groups_x, spec)
     })
     let use_dc_frame: bool = progressive_dc > 0
     let lf_frame_bytes: Vec<Vec<u8>> = tiny_build_lf_frames(
@@ -2093,7 +2198,7 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
         dc_streams.push(tiny_build_dc_group(cfg, dcx, dcy, results.view_of(), groups_x, num_dc_groups))
     }
     // Alpha extra channel tokens.
-    let alpha_streams = tiny_build_alpha_streams(alpha_plane.view_of(), coded_w, coded_h, groups_x, num_groups, num_dc_groups, has_alpha)
+    let alpha_streams = tiny_build_alpha_streams(alpha_plane.view_of(), alpha_w, alpha_h, alpha_shift, groups_x, num_groups, num_dc_groups, has_alpha)
     let alpha_small: bool = alpha_streams.0
     let alpha_global: AnsTokenStream = alpha_streams.1
     let alpha_groups: Vec<AnsTokenStream> = alpha_streams.2
@@ -2233,13 +2338,13 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
     out_w.write(0xff, 8)
     out_w.write(0x0a, 8)
     tiny_write_size_header(mut out_w, display_w, display_h)
-    vardct_write_image_metadata(mut out_w, options.bits_per_sample, options.srgb, options.color_encoding, options.use_color_encoding, has_alpha, options.alpha_associated, intensity_target)
+    vardct_write_image_metadata(mut out_w, options.bits_per_sample, options.srgb, options.color_encoding, options.use_color_encoding, has_alpha, options.alpha_associated, intensity_target, options.upsampling_mode, upsampling_factor)
     if options.use_color_encoding && options.color_encoding.want_icc {
         write_icc_profile(mut out_w, options.icc.view_of())
     }
     out_w.zero_pad_to_byte()
     tiny_write_frames(mut out_w, lf_frame_bytes)
-    tiny_write_frame_header(mut out_w, dp.x_qm_scale, epf_iters, gab, rs, ec_count, spec, use_dc_frame)
+    tiny_write_frame_header(mut out_w, dp.x_qm_scale, epf_iters, gab, rs, ec_rs, ec_count, spec, use_dc_frame)
     write_toc_permutation(mut out_w, permutation.view_of())
     out_w.zero_pad_to_byte()
     for s in 0..stream_sections.len() {
@@ -2307,6 +2412,10 @@ pub fn encode_vardct_srgb(width: u64, height: u64, rgb: [u32], bits_per_sample: 
         center_x: options.center_x,
         center_y: options.center_y,
         progressive_dc: options.progressive_dc,
+        ec_resampling: options.ec_resampling,
+        alpha_distance: options.alpha_distance,
+        upsampling_mode: options.upsampling_mode,
+        keep_invisible: options.keep_invisible,
     })?
 }
 

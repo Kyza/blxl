@@ -1966,6 +1966,23 @@ priv fn bytes_differ(a: Vec<u8>, b: Vec<u8>) -> bool {
     false
 }
 
+/// True when `needle` occurs in `haystack` as a byte subsequence.
+priv fn bytes_contain_seq(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 { return true }
+    if needle.len() > haystack.len() { return false }
+    for i in 0..(haystack.len() - needle.len() + 1) {
+        let ok: bool = true
+        for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
 test "djxl_run --downsampling leaves modular and single-section VarDCT unchanged" {
     let grad: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient_lossless.jxl")? }
     let lossy: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient_lossy.jxl")? }
@@ -2173,5 +2190,208 @@ test "cjxl_run honors progressive, progressive_dc and group_order options" {
         assert bytes_differ(v0, vp)
         let vp_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(vp.view_of())?
         assert cjxl_img_max_diff(v0_img, vp_img) < 0.1
+    }
+}
+
+test "cjxl_run honors VarDCT alpha options: ec_resampling, alpha_distance, keep_invisible, upsampling_mode" {
+    let pam: std.bytes.Bytes = std.bytes.Bytes.new()
+    pam.push_str("P7\nWIDTH 600\nHEIGHT 8\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n")
+    for y in 0..8u64 {
+        for x in 0..600u64 {
+            pam.push_byte(((x * 5) % 256).to_u8())
+            pam.push_byte(((y * 31 + x) % 256).to_u8())
+            pam.push_byte(((x * 3 + y * 17) % 256).to_u8())
+            pam.push_byte(if x < 60 { 0u8 } else { ((x * 7 + y * 11) % 256).to_u8() })
+        }
+    }
+    let pam_bytes: Vec<u8> = pam.into_vec()
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Fs.write("/in.pam", pam_bytes) ?? ()
+        assert cjxl_run(["/in.pam", "/base.jxl", "-d", "1", "--quiet"]) == 0
+        let base: Vec<u8> = std.sys.Fs.read("/base.jxl") ?? Vec.new()
+        assert cjxl_frame_header_of(base.view_of())?.encoding is .VarDCT
+        let base_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(base.view_of())?
+        assert base_img.width == 600 && base_img.height == 8 && base_img.channels == 4
+        // --ec_resampling=2 codes alpha at 300x4 (multi-group) and signals ec_upsampling=2.
+        assert cjxl_run(["/in.pam", "/ec2.jxl", "-d", "1", "--ec_resampling=2", "--quiet"]) == 0
+        let ec2: Vec<u8> = std.sys.Fs.read("/ec2.jxl") ?? Vec.new()
+        assert bytes_differ(base, ec2)
+        assert cjxl_frame_header_of(ec2.view_of())?.ec_upsampling[0] == 2
+        let ec2_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(ec2.view_of())?
+        assert ec2_img.width == 600 && ec2_img.height == 8 && ec2_img.channels == 4
+        assert (ec2_img.data[(3u64 * 600) * 4 + 3] - 0.0).abs() < 1e-6
+        // --keep_invisible default for lossy zeroes RGB where alpha is 0; =1 preserves it.
+        assert cjxl_run(["/in.pam", "/ki1.jxl", "-d", "1", "--keep_invisible=1", "--quiet"]) == 0
+        let ki1: Vec<u8> = std.sys.Fs.read("/ki1.jxl") ?? Vec.new()
+        assert bytes_differ(base, ki1)
+        let ki1_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(ki1.view_of())?
+        let invisible_px: u64 = (3u64 * 600 + 20) * 4
+        assert ki1_img.data[invisible_px] > base_img.data[invisible_px] + 0.1
+        // --alpha_distance=5 quantizes the alpha channel (decoded alpha differs from default).
+        assert cjxl_run(["/in.pam", "/aq.jxl", "-d", "1", "--alpha_distance=5", "--quiet"]) == 0
+        let aq: Vec<u8> = std.sys.Fs.read("/aq.jxl") ?? Vec.new()
+        assert bytes_differ(base, aq)
+        let aq_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(aq.view_of())?
+        let alpha_diff: f32 = 0.0
+        for i in 0..(600u64 * 8) {
+            let dv: f32 = (base_img.data[i * 4 + 3] - aq_img.data[i * 4 + 3]).abs()
+            if dv > alpha_diff { alpha_diff = dv }
+        }
+        assert alpha_diff > 0.002
+        // --upsampling_mode 0 (nearest) vs 1 (pixel dots) with --resampling=4 --already_downsampled.
+        assert cjxl_run(["/in.pam", "/m0.jxl", "-d", "1", "--resampling=4", "--already_downsampled", "--upsampling_mode=0", "--quiet"]) == 0
+        let m0: Vec<u8> = std.sys.Fs.read("/m0.jxl") ?? Vec.new()
+        assert cjxl_run(["/in.pam", "/m1.jxl", "-d", "1", "--resampling=4", "--already_downsampled", "--upsampling_mode=1", "--quiet"]) == 0
+        let m1: Vec<u8> = std.sys.Fs.read("/m1.jxl") ?? Vec.new()
+        assert bytes_differ(m0, m1)
+        assert cjxl_frame_header_of(m0.view_of())?.upsampling == 4
+        let m0_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(m0.view_of())?
+        assert m0_img.width == 2400 && m0_img.height == 32 && m0_img.channels == 4
+        // Encoder-level validation matches libjxl.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.pam", "/bad_a.jxl", "-d", "1", "--alpha_distance=30"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Setting alpha distance failed.")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.pam", "/bad_u.jxl", "-d", "1", "--resampling=2", "--already_downsampled", "--upsampling_mode=2"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("JxlEncoderSetUpsamplingMode() failed.")
+    }
+}
+
+test "cjxl_run wires modular tuning, output modes, frame indexing, streaming and repetitions" {
+    let noise: std.bytes.Bytes = std.bytes.Bytes.new()
+    noise.push_str("P6\n64 64\n255\n")
+    for y in 0..64u64 {
+        for x in 0..64u64 {
+            let v: u64 = (x * 73 + y * 151 + x * y * 7) % 256
+            noise.push_byte(v.to_u8())
+            noise.push_byte(((v * 3) % 256).to_u8())
+            noise.push_byte(((v * 5 + 17) % 256).to_u8())
+        }
+    }
+    let noise_ppm: Vec<u8> = noise.into_vec()
+    let two: std.bytes.Bytes = std.bytes.Bytes.new()
+    two.push_str("P6\n8 8\n255\n")
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            if (x + y) % 2 == 0 {
+                two.push_byte(255)
+                two.push_byte(0)
+                two.push_byte(0)
+            } else {
+                two.push_byte(0)
+                two.push_byte(0)
+                two.push_byte(255)
+            }
+        }
+    }
+    let two_ppm: Vec<u8> = two.into_vec()
+    let one_px: [u8] = [255u8, 0, 0, 128]
+    let rgba_png: Vec<u8> = png_bytes(1, 1, one_px)
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Fs.write("/noise.ppm", noise_ppm) ?? ()
+        std.sys.Fs.write("/two.ppm", two_ppm) ?? ()
+        std.sys.Fs.write("/one.png", rgba_png) ?? ()
+        assert cjxl_run(["/noise.ppm", "/base.jxl", "-d", "0", "--quiet"]) == 0
+        let base: Vec<u8> = std.sys.Fs.read("/base.jxl") ?? Vec.new()
+        let base_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(base.view_of())?
+        // Each modular tuning option reaches the encoder and stays lossless.
+        let tuning_flags: [str] = ["--modular_predictor=0", "--modular_predictor=14", "--modular_colorspace=6", "--responsive=1", "--modular_group_size=3"]
+        for flag in tuning_flags {
+            let f: str = flag.clone()
+            let out: str = "/t_${f.len()}.jxl"
+            assert cjxl_run(["/noise.ppm", out.clone(), "-d", "0", f, "--quiet"]) == 0
+            let bytes: Vec<u8> = std.sys.Fs.read(out) ?? Vec.new()
+            assert bytes_differ(base, bytes)
+            let img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(bytes.view_of())?
+            assert cjxl_img_max_diff(base_img, img) == 0.0
+        }
+        // --modular_palette_colors limits/disables the palette; with the palette disabled
+        // --iterations and --modular_colorspace=0 also measurably change the modular layout.
+        assert cjxl_run(["/noise.ppm", "/nopal.jxl", "-d", "0", "--modular_palette_colors=0", "--quiet"]) == 0
+        let nopal: Vec<u8> = std.sys.Fs.read("/nopal.jxl") ?? Vec.new()
+        assert bytes_differ(base, nopal)
+        let nopal_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(nopal.view_of())?
+        assert cjxl_img_max_diff(base_img, nopal_img) == 0.0
+        assert cjxl_run(["/noise.ppm", "/nopal_i0.jxl", "-d", "0", "--modular_palette_colors=0", "--iterations=0", "--quiet"]) == 0
+        let nopal_i0: Vec<u8> = std.sys.Fs.read("/nopal_i0.jxl") ?? Vec.new()
+        assert bytes_differ(nopal, nopal_i0)
+        assert cjxl_img_max_diff(base_img, jxl.decode_codestream_f32(nopal_i0.view_of())?) == 0.0
+        assert cjxl_run(["/noise.ppm", "/nopal_c0.jxl", "-d", "0", "--modular_palette_colors=0", "--modular_colorspace=0", "--quiet"]) == 0
+        let nopal_c0: Vec<u8> = std.sys.Fs.read("/nopal_c0.jxl") ?? Vec.new()
+        assert bytes_differ(nopal, nopal_c0)
+        assert cjxl_img_max_diff(base_img, jxl.decode_codestream_f32(nopal_c0.view_of())?) == 0.0
+        assert cjxl_run(["/two.ppm", "/two_base.jxl", "-d", "0", "--quiet"]) == 0
+        let two_base: Vec<u8> = std.sys.Fs.read("/two_base.jxl") ?? Vec.new()
+        assert cjxl_run(["/two.ppm", "/two_p1.jxl", "-d", "0", "--modular_palette_colors=1", "--quiet"]) == 0
+        let two_p1: Vec<u8> = std.sys.Fs.read("/two_p1.jxl") ?? Vec.new()
+        assert bytes_differ(two_base, two_p1)
+        let two_base_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(two_base.view_of())?
+        let two_p1_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(two_p1.view_of())?
+        assert cjxl_img_max_diff(two_base_img, two_p1_img) == 0.0
+        // --modular_nb_prev_channels 0/1 accepted and lossless.
+        assert cjxl_run(["/noise.ppm", "/e0.jxl", "-d", "0", "--modular_nb_prev_channels=0", "--quiet"]) == 0
+        let e0: Vec<u8> = std.sys.Fs.read("/e0.jxl") ?? Vec.new()
+        let e0_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(e0.view_of())?
+        assert cjxl_img_max_diff(base_img, e0_img) == 0.0
+        assert cjxl_run(["/noise.ppm", "/e1.jxl", "-d", "0", "--modular_nb_prev_channels=1", "--quiet"]) == 0
+        let e1: Vec<u8> = std.sys.Fs.read("/e1.jxl") ?? Vec.new()
+        let e1_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(e1.view_of())?
+        assert cjxl_img_max_diff(base_img, e1_img) == 0.0
+        // --output_mode=2 writes a jxlp container that decodes to the same image.
+        assert cjxl_run(["/noise.ppm", "/om2.jxl", "-d", "0", "--output_mode=2", "--quiet"]) == 0
+        let om2: Vec<u8> = std.sys.Fs.read("/om2.jxl") ?? Vec.new()
+        assert jxl.is_container(om2.view_of())
+        let jxlp: [u8] = [106u8, 120, 108, 112]
+        assert bytes_contain_seq(om2.view_of(), jxlp)
+        let om2_file: jxl.File = jxl.parse_jxl_file(om2.view_of())?
+        let om2_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(om2_file.codestream.view_of())?
+        assert cjxl_img_max_diff(base_img, om2_img) == 0.0
+        // --frame_indexing=1 appends a jxli box (20 bytes for one frame).
+        assert cjxl_run(["/noise.ppm", "/fi.jxl", "-d", "0", "--container=1", "--frame_indexing=1", "--quiet"]) == 0
+        let fi: Vec<u8> = std.sys.Fs.read("/fi.jxl") ?? Vec.new()
+        let jxli: [u8] = [106u8, 120, 108, 105]
+        assert bytes_contain_seq(fi.view_of(), jxli)
+        let tail: u64 = fi.len() - 20
+        assert fi[tail] == 0 && fi[tail + 1] == 0 && fi[tail + 2] == 0 && fi[tail + 3] == 0x14
+        assert fi[tail + 4] == 'j' && fi[tail + 5] == 'x' && fi[tail + 6] == 'l' && fi[tail + 7] == 'i'
+        assert fi[tail + 8] == 1 && fi[tail + 12] == 1 && fi[tail + 16] == 0xe8
+        assert fi[tail + 18] == 0 && fi[tail + 19] == 1
+        let fi_file: jxl.File = jxl.parse_jxl_file(fi.view_of())?
+        let fi_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(fi_file.codestream.view_of())?
+        assert cjxl_img_max_diff(base_img, fi_img) == 0.0
+        // Invalid output_mode is rejected after PrintMode.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/noise.ppm", "/bad_om.jxl", "-d", "0", "--output_mode=3"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Setting option id 40 failed.")
+        // --streaming_input warns for non-PNM input and is silent for PPM; output is unchanged.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/one.png", "/si_png.jxl", "-d", "1", "--streaming_input", "--quiet"]) == 0
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Warning PPM/PGM streaming decoding failed, trying non-streaming mode.")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/noise.ppm", "/si_ppm.jxl", "-d", "0", "--streaming_input", "--quiet"]) == 0
+        assert !(std.sys.Stdio.Capture.stderr_text() ?? "").contains("Warning PPM/PGM")
+        let si_ppm: Vec<u8> = std.sys.Fs.read("/si_ppm.jxl") ?? Vec.new()
+        assert !bytes_differ(base, si_ppm)
+        // --streaming_output produces the same bytes as buffered output.
+        assert cjxl_run(["/noise.ppm", "/so.jxl", "-d", "0", "--streaming_output", "--quiet"]) == 0
+        let so: Vec<u8> = std.sys.Fs.read("/so.jxl") ?? Vec.new()
+        assert !bytes_differ(base, so)
+        // --buffering values are accepted (encoder output is buffered either way).
+        assert cjxl_run(["/noise.ppm", "/buf3.jxl", "-d", "0", "--buffering=3", "--quiet"]) == 0
+        let buf3: Vec<u8> = std.sys.Fs.read("/buf3.jxl") ?? Vec.new()
+        assert !bytes_differ(base, buf3)
+        // --num_reps repeats encoding, reports all timings, and 0 behaves like libjxl.
+        assert cjxl_run(["/noise.ppm", "/nr2.jxl", "-d", "0", "--num_reps=2", "--quiet"]) == 0
+        let nr2: Vec<u8> = std.sys.Fs.read("/nr2.jxl") ?? Vec.new()
+        assert !bytes_differ(base, nr2)
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/noise.ppm", "/nr2n.jxl", "-d", "0", "--num_reps=2"]) == 0
+        let nr_err: str = std.sys.Stdio.Capture.stderr_text() ?? ""
+        assert nr_err.contains("second:") && nr_err.contains("2 reps")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/noise.ppm", "/nr0.jxl", "-d", "0", "--num_reps=0"]) == 1
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("JPEGXL_TOOLS_CHECK: stats.Print(num_worker_threads)")
+        assert cjxl_run(["/noise.ppm", "/nr0q.jxl", "-d", "0", "--num_reps=0", "--quiet"]) == 0
+        assert (std.sys.Fs.read("/nr0q.jxl") ?? Vec.new()).len() == 0
     }
 }
