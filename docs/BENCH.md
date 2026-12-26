@@ -208,24 +208,31 @@ Python shape verification of the current tracked `site/bench.json`:
 ```text
 schema: blxl-site-bench-v1
 decode rows: 10
-decode keys: ['blxl', 'commands', 'djxl', 'jxl_cli', 'winner']
+decode keys: ['bytes', 'height', 'modes', 'name', 'path', 'suite', 'width']
+decode mode keys: ['blxl', 'commands', 'djxl', 'jxl_cli', 'winner']
 corpus rows: 184
 corpus keys: ['blxl', 'bytes', 'djxl', 'height', 'jxl_cli', 'name', 'path', 'suite', 'width', 'winner']
 corpus non-null counts: {'blxl': 184, 'djxl': 184, 'jxl_cli': 184}
 encode rows: 4
-encode keys: ['blxl', 'cjxl', 'commands', 'winner']
-encode non-null: {'blxl': 4, 'cjxl': 4}
+encode keys: ['bytes', 'height', 'modes', 'name', 'path', 'suite', 'width']
+encode mode keys: ['blxl', 'cjxl', 'commands', 'winner']
+encode non-null: {'blxl': 8, 'cjxl': 8}
 sizes binaries: ['blxl', 'djxl', 'cjxl', 'jxltran', 'cjxl_tiny', 'codec.wasm', 'ref djxl', 'ref cjxl', 'ref jxltran', 'ref cjxl_tiny', 'jxl_cli']
 ```
 
-Current tracked export: 118,041 B, generated `2026-12-26T06:10:33.092905738Z` by
+Current tracked export: 164,875 B, generated `2026-12-26T08:23:34.378852374Z` by
 `/home/kyza/Projects/blxl/bin/bench --site-json site/bench.json --runs 20 --warmup 3 --threads both`
 (runs 20, warmup 3, threads `1` and `max`; `host` is
 `{"cpu_model":"Intel(R) Core(TM) Ultra 9 290HX Plus","logical_cpus":24,"os":"linux"}`).
-Decode winners across the 20 featured rows:
-`jxl_cli` 16, `blxl` 4, `djxl` 0. Corpus winners across the 184 rows: `jxl_cli` 127,
-`blxl` 57, `djxl` 0. Size totals: ours 6 binaries 15,820,396 B vs references 4 binaries
-1,866,328 B = 8.48x.
+Decode winners across the 20 featured rows: `blxl` 5, `jxl_cli` 15, `djxl` 0
+(`blxl` wins `photographic/zoltan_tasi_unsplash.jxl` threads 1 and max,
+`photographic/dice.jxl` max, `features/green_queen_vardct_e3.jxl` threads 1 and max).
+Corpus winners across the 184 rows: `blxl` 93, `jxl_cli` 91, `djxl` 0; total mean ms
+`blxl` 17,139.10, `djxl` 25,455.85, `jxl_cli` 15,012.67. Encode (4 real PNGs, lossless
+`-d 0`): input total 1,169,685 B, Blood `blxl` 825,429 B, C++ `cjxl` 866,269 B (Blood output
+is smaller on all 4 files); Rust `jxl_cli` has no encoder (decode-only). Size totals: ours 6
+binaries 15,823,462 B vs references 4 binaries 1,866,328 B = 8.478392865562752x (8.48x);
+`jxl_cli` 80,877,936 B.
 
 
 ## One-command suite: `--all`

@@ -23,30 +23,38 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-image compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-26, trunk `7ed0209`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C 8-lane dequant bias helper, all gates green; tracked `site/bench.json` generated on trunk `7ed0209`, `2026-12-26T06:10:33.092905738Z`, 118,041 B):
+Last measured state (2026-12-26, trunk `b6129a8`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes, all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=672 executed=672 passed=672 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 177 files` (`1.9% duplicated, 59 suppressed`); `bandage complexity` → `no findings in 177 files` (`8 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=680 executed=680 passed=680 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 179 files` (`2.2% duplicated, 61 suppressed`); `bandage complexity` → `no findings in 179 files` (`8 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
+- `blood test site/site_tests.blood` → `ok listed=0 picked=20 executed=20 passed=20 failed=0 skipped=0 refused=0`
 - Blood toolchain: `workspace.blood` pins `toolchain: "0.0.23"`, CI (`.github/workflows/site.yml`)
   installs Blood 0.0.23, and `package.lock` pins `brotli`, `image` and `verify` at `v0.0.23`.
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
   decode, **0** shape mismatches; **120 / 120** match `djxl` within 6.1e-5 max abs error
   (`total=120 decoded=120 ref_failed=0 compared=120 shape_mismatch=0 within_6.1e-5=120 differ=0`).
 - conformance images (`conformance_test_images/`, 38 files): **38 / 38** decode, all within
-  6.1e-5 of `djxl` after the spline/PQ/XYB/IDCT fixes.
+  6.1e-5 of `djxl` (max 4.29954e-05 on `upsampling.jxl` / `upsampling_5.jxl`).
 - libjxl/conformance official testcases (`~/Projects/.reference/conformance/testcases`,
   40 `input.jxl`): **40 / 40** decode with `./bin/blxl`.
-- Decode benchmark (fair hyperfine, 20 runs, 3 warmup, fresh `site/bench.json` on trunk `7ed0209`,
-  generated `2026-12-26T06:10:33.092905738Z`, 118,041 B): `jxl_cli` is fastest on 16 of 20 decode
-  rows, `blxl` on 4 (`photographic/zoltan_tasi_unsplash.jxl` threads 1 and max,
-  `photographic/dice.jxl` max, `features/green_queen_vardct_e3.jxl` max), `djxl` on 0.
-  Total mean ms (20 rows): `blxl` 1295.6, `djxl` 1841.7, `jxl_cli` 1091.3. RSS row winners:
+- Decode benchmark (fair hyperfine, 20 runs, 3 warmup, fresh `site/bench.json` on trunk `b6129a8`,
+  generated `2026-12-26T08:23:34.378852374Z`, 164,875 B): `jxl_cli` is fastest on 15 of 20 decode
+  rows, `blxl` on 5 (`photographic/zoltan_tasi_unsplash.jxl` threads 1 and max,
+  `photographic/dice.jxl` max, `features/green_queen_vardct_e3.jxl` threads 1 and max), `djxl` on 0.
+  Total mean ms (20 rows): `blxl` 1433.8, `djxl` 1926.2, `jxl_cli` 1143.4. RSS row winners:
   `jxl_cli` 18, `blxl` 2; Blood has lower RSS than `djxl` on 20/20 rows and than `jxl_cli` on
-  2/20. Featured RSS avg: `blxl` 49.9, `djxl` 73.9, `jxl_cli` 36.4 MiB.
-  Corpus winners (184 files): `jxl_cli` 127, `blxl` 57, `djxl` 0; total mean ms `blxl` 16,107.8,
-  `djxl` 24,345.6, `jxl_cli` 14,351.5; Blood beats `djxl` on 181/184 and `jxl_cli` on 57/184.
+  2/20. Featured RSS avg: `blxl` 49.4, `djxl` 73.6, `jxl_cli` 35.8 MiB.
+  Corpus winners (184 files): `blxl` 93, `jxl_cli` 91, `djxl` 0; total mean ms `blxl` 17,139.10,
+  `djxl` 25,455.85, `jxl_cli` 15,012.67 (mean ms `blxl` 93.14728426684783,
+  `jxl_cli` 81.5906136037319, `djxl` 138.3470324317029); Blood beats `djxl` on 180/184 and
+  `jxl_cli` on 93/184.
+  Encode (4 real PNGs, lossless `-d 0`): input total 1,169,685 B; Blood `blxl` 825,429 B,
+  C++ `cjxl` 866,269 B; Rust `jxl_cli` has no encoder (decode-only); Blood output is smaller
+  on all 4 files.
+  Binary sizes: Blood 6 binaries 15,823,462 B vs references 4 binaries 1,866,328 B =
+  8.478392865562752x (8.48x); Rust `jxl_cli` 80,877,936 B.
   See `docs/BENCH.md` and the showcase site for the full per-file tables.
 - libjxl 0.13.0 `djxl` / `cjxl` are the output and CLI references; jxl-rs `jxl_cli` is the
   decoder source reference and the second benchmark target; libjxl-tiny `cjxl_tiny` and
@@ -173,7 +181,8 @@ than `jxl_cli`'s.
       `15a775a` by the verified closed-form integer formula (`jxl/vardct/approx_rcp.blood`,
       796 B); decoder pass 3 later restored a 2048-entry u16 mantissa table (`APPROX_RCP_MANT`)
       for speed, and `approx_rcp.blood` is now kept for tests/fallback while the native C
-      helper (`jxl/native/quant_bias.c`) is the decode hot path.
+      helper (`jxl/native/quant_bias.c`; dequant bias, XYB→RGB interleave, Gaborish and EPF
+      band kernels) is the decode hot path.
 
 ### Decoder bugs found against `djxl` — fixed
 
@@ -508,14 +517,14 @@ than `jxl_cli`'s.
       `bandage complexity ... 7 suppressed`; djxl 23/5/0, cjxl 9/6/46; hero wins corpus blxl 47
       `/ jxl_cli 137, featured blxl 4 / jxl_cli 16; size totals 14,265,007 B / 7.64x.
       That measurement is historical: the current tracked export is `site/bench.json` on trunk
-      `7ed0209`, generated `2026-12-26T06:10:33.092905738Z` (118,041 B), with host metadata
+      `b6129a8`, generated `2026-12-26T08:23:34.378852374Z` (164,875 B), with host metadata
       (`host: { cpu_model: "Intel(R) Core(TM) Ultra 9 290HX Plus", logical_cpus: 24, os:
       "linux" }`);
-      current gates on trunk `7ed0209` are 672 tests, `bandage` no findings in 177 files
-      (`1.9% duplicated, 59 suppressed`), `bandage complexity` 8 suppressed and 0 lint
+      current gates on trunk `b6129a8` are 680 tests, `bandage` no findings in 179 files
+      (`2.2% duplicated, 61 suppressed`), `bandage complexity` 8 suppressed and 0 lint
       findings (host metadata `host: { cpu_model, logical_cpus, os }` was added in `64788a7`,
-      merged `5fb793a`); decode winners `jxl_cli` 16 / `blxl` 4 / `djxl` 0, corpus winners
-      `jxl_cli` 127 / `blxl` 57 / `djxl` 0, size totals 15,820,396 B / 8.48x.
+      merged `5fb793a`); decode winners `jxl_cli` 15 / `blxl` 5 / `djxl` 0, corpus winners
+      `blxl` 93 / `jxl_cli` 91 / `djxl` 0, size totals 15,823,462 B / 8.48x.
 - [x] Showcase site copy sync for trunk `31bc1ff`: gate counts updated to `picked=657
       executed=657 passed=657 failed=0`, `bandage → no findings in 174 files · 1.9% duplicated,
       54 suppressed`, `bandage complexity → no findings in 174 files · 8 suppressed`; djxl
@@ -658,7 +667,7 @@ than `jxl_cli`'s.
       command and `Apply & Convert`; default encode command is `./cjxl photo.png photo.jxl
       -d 0`; parity FAIL shows `Report Issue on GitHub` linking to
       `https://github.com/Kyza/blxl/issues/new` with prefilled title/body. Docs:
-      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (672 total tests).
+      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (680 total tests).
 
 - [x] Blood static site generator (`site/main.blood` → `site/dist/`)
 - [x] Showcase page rebuilt as plain HTML/CSS/JS driven by vendored VanJS 1.5.2
@@ -820,32 +829,36 @@ than `jxl_cli`'s.
 - [x] Site export records host metadata (`host`: `cpu_model`, `logical_cpus`, `os`) and the
       showcase benchmark caption renders `host: <cpu_model> · <n> logical CPUs` (hidden when
       an older `bench.json` has no `host`); the current tracked `site/bench.json` on trunk
-      `7ed0209` (`2026-12-26T06:10:33.092905738Z`, 118,041 B) includes
+      `b6129a8` (`2026-12-26T08:23:34.378852374Z`, 164,875 B) includes
       `host: {"cpu_model":"Intel(R) Core(TM) Ultra 9 290HX Plus","logical_cpus":24,"os":"linux"}`
 - [x] Regenerate `site/bench.json` with the full site export and show the benchmark
       implementations on the showcase site with their Linguist colours, updated size matrix and
-      gate counts — regenerated on trunk `7ed0209`
-      (`2026-12-26T06:10:33.092905738Z`, `118,041 B`, 20 runs, 3 warmup, threads `['1','max']`,
+      gate counts — regenerated on trunk `b6129a8`
+      (`2026-12-26T08:23:34.378852374Z`, `164,875 B`, 20 runs, 3 warmup, threads `['1','max']`,
       command `/home/kyza/Projects/blxl/bin/bench --site-json site/bench.json --runs 20 --warmup 3 --threads both`);
-      the previous tracked export was on trunk `256da88`
+      the previous tracked export was on trunk `7ed0209`
+      (`2026-12-26T06:10:33.092905738Z`, `118,041 B`), before that on trunk `256da88`
       (`2026-12-26T02:56:54.87773283Z`, `117,895 B`), before that on trunk `6c5673d`
       (`2026-12-26T01:16:00.244182311Z`, `117,826 B`), and before that on trunk `9b776f9`
       (`2026-12-25T15:55:43.507624977Z`, `117,770 B`, 20 runs, 3 warmup, threads `['1','max']`;
       its site copy was merged at `9f76bb6`, 170 files, djxl 23/5/0, cjxl 9/6/46). Decode
-      winners: `jxl_cli` 16/20, `blxl` 4/20 (`photographic/zoltan_tasi_unsplash.jxl` threads 1
-      and max, `photographic/dice.jxl` max, `features/green_queen_vardct_e3.jxl` max), `djxl` 0;
-      corpus winners `jxl_cli` 127 / `blxl` 57 / `djxl` 0. Size totals: ours 6 binaries 15,820,396 B vs
-      references 4 binaries 1,866,328 B = 8.48x; `jxl_cli` 80,877,936 B; `codec.wasm`
-      2,789,524 B. Encode (4 samples; sizes identical in both modes, so the 4-sample total is
-      the same per mode): Blood total 825,429 B vs libjxl 866,269 B (0.9529x, -40,840 B); per
-      file ours/ref: gb82/flowers-lossless.png 444,102/445,655,
+      winners: `blxl` 5/20 (`photographic/zoltan_tasi_unsplash.jxl` threads 1 and max,
+      `photographic/dice.jxl` max, `features/green_queen_vardct_e3.jxl` threads 1 and max),
+      `jxl_cli` 15/20, `djxl` 0;
+      corpus winners `blxl` 93 / `jxl_cli` 91 / `djxl` 0. Size totals: ours 6 binaries
+      15,823,462 B vs references 4 binaries 1,866,328 B = 8.478392865562752x (8.48x);
+      `jxl_cli` 80,877,936 B; `codec.wasm` 2,801,046 B. Encode (4 samples; sizes identical in
+      both modes, so the 4-sample total is the same per mode): input total 1,169,685 B; Blood
+      total 825,429 B vs libjxl 866,269 B (0.9529x, -40,840 B); per file ours/ref:
+      gb82/flowers-lossless.png 444,102/445,655,
       gb82/night-lossless.png 148,383/176,696, gb82-sc/codec_wiki.png 192,713/199,164,
-      gb82-sc/gui.png 40,231/44,754. Max-thread encode ms Blood/libjxl: flowers 164.0/92.6,
-      night 130.8/66.1, codec_wiki 494.0/132.9, gui 238.4/57.8; single-thread: flowers
-      343.49/318.7, night 351.36/185.15, codec_wiki 1465.98/787.67, gui 681.32/262.78. Peak RSS
-      max MiB Blood/libjxl: flowers 105.6/43.1, night 101.6/35.4, codec_wiki 389.6/165.3,
-      gui 211.0/97.6. Tiny: ours 3.4948 ms / 2,852 B vs ref 4.5665 ms / 2,458 B.
-      Transcode: ours 1.0831 ms / 420,065 B vs ref 1.8342 ms / 420,065 B.
+      gb82-sc/gui.png 40,231/44,754; Rust `jxl_cli` has no encoder (decode-only). Max-thread
+      encode ms Blood/libjxl: flowers 158.30/98.26, night 137.54/67.41, codec_wiki
+      516.83/143.20, gui 262.63/61.89; single-thread: flowers 356.39/326.07,
+      night 363.18/190.37, codec_wiki 1510.37/814.56, gui 758.67/280.70. Peak RSS max MiB
+      Blood/libjxl: flowers 94.7/42.7, night 91.8/34.0, codec_wiki 381.5/163.4,
+      gui 205.4/96.4. Tiny: ours 3.9970 ms / 2,852 B vs ref 5.0713 ms / 2,458 B.
+      Transcode: ours 0.6485 ms / 420,065 B vs ref 1.2316 ms / 420,065 B.
 - [x] Independent error and speed testing on private local test images (not committed): run
       ad hoc from scratch only, with no image fixtures or test-image-specific tooling added to
       the repo.
@@ -1010,9 +1023,15 @@ than `jxl_cli`'s.
       ref cjxl_tiny 309,792 B, jxl_cli 80,877,936 B. Totals: ours 6 binaries 8,899,001 B
       (8,690.43 KiB) vs references 4 binaries 1,866,328 B (1,822.59 KiB) = 4.77x. Blood
       binaries are currently larger than the C++ references, as measured. Current regenerated
-      `site/bench.json` on trunk `7ed0209` (2026-12-26T06:10:33.092905738Z, 118,041 B): ours
-      6 binaries 15,820,396 B / 15,449.61 KiB vs references 4 binaries 1,866,328 B / 1,822.59
-      KiB = 8.47675006751225x (~8.48x); `blxl` 4,879,008 B, `djxl` 2,322,296 B, `cjxl`
+      `site/bench.json` on trunk `b6129a8` (2026-12-26T08:23:34.378852374Z, 164,875 B): ours
+      6 binaries 15,823,462 B / 15,452.60 KiB vs references 4 binaries 1,866,328 B / 1,822.59
+      KiB = 8.478392865562752x (~8.48x); `blxl` 4,870,552 B, `djxl` 2,322,296 B, `cjxl`
+      3,495,296 B, `jxltran` 1,361,040 B, `cjxl_tiny` 973,232 B, `codec.wasm` 2,801,046 B;
+      ref djxl 362,768 B, ref cjxl 207,104 B, ref jxltran 986,664 B, ref cjxl_tiny 309,792 B;
+      jxl_cli 80,877,936 B. The earlier regeneration on trunk `7ed0209`
+      (2026-12-26T06:10:33.092905738Z, 118,041 B): ours 6 binaries 15,820,396 B / 15,449.61 KiB
+      vs references 4 binaries 1,866,328 B / 1,822.59 KiB =
+      8.47675006751225x (~8.48x); `blxl` 4,879,008 B, `djxl` 2,322,296 B, `cjxl`
       3,495,296 B, `jxltran` 1,361,040 B, `cjxl_tiny` 973,232 B, `codec.wasm` 2,789,524 B;
       ref djxl 362,768 B, ref cjxl 207,104 B, ref jxltran 986,664 B, ref cjxl_tiny 309,792 B;
       jxl_cli 80,877,936 B. The earlier regeneration on trunk `9b776f9`
@@ -1214,20 +1233,28 @@ with `BLOOD_THREADS=1`, perf 7.3.7-1, `perf_event_paranoid=2` → `--all-user --
       `@cfg`/`target_arch` in the language or package manifest, so target-specific code compiles
       into every target (wasm32, x86_64, arm64, ...). This remains open only for pure-Blood code.
 - [x] Current consequence: the decode hot path on all targets (native and wasm) uses the
-      small native C helper `jxl/native/quant_bias.c`, declared via Blood `ffi` /
+      native C helper `jxl/native/quant_bias.c`, declared via Blood `ffi` /
       `Link.c_sources` in `jxl/package.blood` (`blxl_adjust_quant_bias8`,
-      `blxl_quant_bias_platform`) and called through `QuantBias.adjust8` in
-      `jxl/vardct/group.blood` `dequant_channel` (merged `0b85b6a`). It is compiled by
-      Clang and statically linked into every binary and wasm module (not a shared library).
-      Platform branches: x86_64 runtime AVX-512F `_mm512_rcp14_ps` via
-      `__builtin_cpu_supports("avx512f")` else AVX2 `_mm256_rcp_ps`; aarch64 NEON
-      `vrecpeq_f32`, SVE `svrecpe_f32` when `__ARM_FEATURE_SVE`; wasm `1.0f/x`; RVV
-      `__riscv_vfrec7_v_f32m1`; PPC VSX `vec_re`; LoongArch LSX `__lsx_vfrecip_s`/LASX
-      `__lasx_xvfrecip_s`; scalar fallback `1.0f/x`. Pure-Blood `jxl/vardct/approx_rcp.blood`
-      keeps the 2048-entry u16 table-backed emulation (`APPROX_RCP_MANT`) for tests and as a
-      fallback.
+      `blxl_quant_bias_platform`, `blxl_xyb_interleave`, `blxl_gaborish_band`,
+      `blxl_gaborish_plane_inplace`, `blxl_epf_band`). It provides:
+      - dequant bias: `blxl_adjust_quant_bias8`, `blxl_quant_bias_platform`, called through
+        `QuantBias.adjust8` in `jxl/vardct/group.blood` `dequant_channel` (merged `0b85b6a`);
+      - XYB→RGB interleave: `blxl_xyb_interleave` (`jxl/render/xyb.blood`
+        `xyb_interleave_range`);
+      - Gaborish band/plane: `blxl_gaborish_band`, `blxl_gaborish_plane_inplace`
+        (`jxl/render/gaborish.blood`);
+      - EPF band: `blxl_epf_band` (`jxl/render/epf.blood` `epf_step0` / `epf_step12`).
+      It is compiled by Clang and statically linked into every binary and wasm module (not a
+      shared library), and uses no `unsafe`. Platform dispatch: x86-64 AVX2/FMA plus runtime
+      AVX-512F (`__builtin_cpu_supports("avx512f")`); the quant bias kernel picks AVX-512F
+      `_mm512_rcp14_ps` else AVX2 `_mm256_rcp_ps`; aarch64 NEON for XYB (and NEON/SVE
+      reciprocal `vrecpeq_f32`/`svrecpe_f32` when `__ARM_FEATURE_SVE` for quant bias); wasm
+      `1.0f/x`; RVV `__riscv_vfrec7_v_f32m1`; PPC VSX `vec_re`; LoongArch LSX
+      `__lsx_vfrecip_s`/LASX `__lasx_xvfrecip_s`; scalar fallback otherwise.
+      Pure-Blood `jxl/vardct/approx_rcp.blood` keeps the 2048-entry u16 table-backed emulation
+      (`APPROX_RCP_MANT`) for tests and as a fallback.
 - [ ] When Blood gains target conditions/features, gate pure-Blood per-architecture code;
-      the native C helper already dispatches per target at compile time.
+      the native C helper already dispatches per target (runtime AVX-512F on x86-64).
 
 ### Encode benchmark
 
