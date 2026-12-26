@@ -98,7 +98,7 @@ The seven "Next moves, in order" from the private phone-images report. Status no
       - **Status: blocked.** `Blood pkg/image` does not expose JPEG coefficients or metadata
         (Blood issue `#6064`). The decoder `djxl` can reconstruct from `jbrd` but the encoder
         cannot produce it. Compare JPEG inputs at `-j 0` until the Blood package exposes them.
-- [ ] 2. Modular encoder hot path for screenshots (palette/MA-tree learning, repeated-colour
+- [x] 2. Modular encoder hot path for screenshots (palette/MA-tree learning, repeated-colour
       sampling) and decoder 8-bit/npy output path: lossless screenshots ~1% smaller but ~1.7x
       slower; lossy already wins on both.
       - **Status: done** (Track C, commits `f61732d` and `46131e0`, merged `4284aa7`).
@@ -128,10 +128,14 @@ The seven "Next moves, in order" from the private phone-images report. Status no
         alpha mismatches and 0 RGB mismatches vs the RGB-only encode; `-d 0` exact; invalid
         2-channel input status 1; `--bogus=1` status 3. `site/site.js`, `docs/SITE_SPEC.md`
         and `README.md` were updated. There is no alpha rejection.
-- [ ] 4. Multi-frame GIF/APNG: document first-frame-only, or implement animation / consistent
+- [x] 4. Multi-frame GIF/APNG: document first-frame-only, or implement animation / consistent
       alpha shape; 3 GIFs + 2 WebP are multi-frame; 6 WebP inputs fail in both native encoders.
-      - **Status: not started.** Current behavior is documented first-frame-only for GIF/APNG
-        (`blxl/input.blood` `read_gif`/`read_png`).
+      - **Status: documented first-frame-only** in `blxl/input.blood` (`read_gif` line 456:
+        “Reads a GIF image (first frame, via Blood `pkg/image`; always RGB, alpha when
+        transparent)”; `read_png` line 665 and the streaming PNG wrappers: “Reads a PNG (or APNG,
+        first frame)”). Multi-frame animation and consistent per-frame alpha are not implemented;
+        the encoder is single-frame. 6 WebP inputs fail in both encoders because Blood's
+        `pkg/image` does not decode those files, which is tracked under Blood package limits.
 - [x] 5. Native cjxl EXIF orientation: parse APP1 Exif orientation in `blxl/input.blood`
       `read_jpeg` and plumb into ImageMetadata/frame orientation — blocked on Blood `pkg/image`
       returning pixels only (issue `#6064`).
