@@ -266,10 +266,10 @@ Page order: hero → blocked → parity → converter → results → benchmarks
 ### 4.2 Blocked on Blood + CLI parity
 
 - `blockedBand()` (`#blocked`): rail `BLOCKED ON BLOOD`, explanation `Blood 0.0.23 gaps.`.
-  The visible strip is a title `Blocked On Blood` and two clickable chips
-  (`data-blocked` = `target-arch`, `metadata`). Clicking a chip opens
+  The visible strip is a title `Blocked On Blood` and one clickable chip
+  (`data-blocked` = `target-arch`). Clicking a chip opens
   `#blocked-details` and marks the matching `.blocked-item` active. The closed details holds
-  the full two-item explanation (the target_arch / JPEG-GIF metadata text and Blood issue
+  the full one-item explanation (the target_arch text and Blood issue
   links), starting with `target-arch` active.
 - `parityBand()` (`#parity`): four compact radial gauges in `#parity-gauges` (`.parity-card`
   `.parity-gauge` buttons, `data-tool`, `data-parity`, `data-fully-supported`,
@@ -986,7 +986,7 @@ Statuses are rendered as badges in every option row and in the suite header coun
 - ignored (parsed and validated, no encoder effect): `-j/--lossless_jpeg`,
   `--allow_jpeg_reconstruction`, `--jpeg_reconstruction_lfs`, `--jpeg_reconstruction_cfl`
   (parsed/validated only: Blood `pkg/image` decodes pixels only and has no JPEG DCT
-  coefficients/metadata for encoder-side lossless transcode/reconstruction), `--dots` (dot
+  coefficients for encoder-side lossless transcode/reconstruction), `--dots` (dot
   generation not ported), `--patches` (patch
   dictionary/frame patches not ported), `--override_bitdepth`, plus the remaining
   level-4 modular/experimental options `--disable_perceptual_optimizations`,
@@ -1474,8 +1474,8 @@ blood build site.serve -o ./bin/blxl-serve
   `2.0% duplicated, 61 suppressed`, `picked=670` and `no findings in 175 files`,
   `--num_threads is honored by djxl and cjxl`, and sa-4 features. It also
   asserts the upfront `blockedBand()` (`blocked`/`BLOCKED ON BLOOD`, mounted between
-  `hero()` and `converterBand()`, title `Blocked On Blood (0.0.23)`, two items with the
-  target-arch and pkg/image facts, Blood issue URLs `#270`, `#3049` and `#6064`, the matching `LIMITATIONS` entry and the new
+  `hero()` and `converterBand()`, title `Blocked On Blood (0.0.23)`, one item with the
+  target-arch facts, Blood issue URLs `#270` and `#3049`, the matching `LIMITATIONS` entry and the new
   `ROADMAP` items), the current hero badges/caveat, both `within 6.1e-5` tiles as `120 / 120`, the
   VarDCT encoder facts/callout (`modular + VarDCT`, `libjxl-tiny-derived`, native cjxl alpha
   and Gray/Gray+alpha, wasm converter writes RGBA VarDCT alpha, progressive AC/DC and
@@ -1826,13 +1826,12 @@ only local static assets are requested.
   errors/warnings and no horizontal overflow at 390×844. The only continuous DOM mutation is
   the hero canvas rAF updating `canvas.dataset.frame` while playing.
 - B25. Compact Blocked On Blood strip: `#blocked` sits after the hero (parity band then
-  converter follow); the visible `.blocked-strip` has the title `Blocked On Blood` and two
-  `.blocked-chip` buttons (`data-blocked` = `target-arch`, `metadata`). Clicking a
+  converter follow); the visible `.blocked-strip` has the title `Blocked On Blood` and one
+  `.blocked-chip` button (`data-blocked` = `target-arch`). Clicking a
   chip opens `#blocked-details` and marks the matching `.blocked-item` active. The closed
-  details holds the full two-item explanation and links
-  <https://github.com/anomalyco/blood/issues/270>,
-  <https://github.com/anomalyco/blood/issues/3049> and
-  <https://github.com/anomalyco/blood/issues/6064>.
+  details holds the full one-item explanation and links
+  <https://github.com/anomalyco/blood/issues/270> and
+  <https://github.com/anomalyco/blood/issues/3049>.
 - B26. Title and parity gauges: `document.title` is exactly `blxl: JPEG XL in Blood`;
   `#parity-gauges` renders exactly four `.parity-gauge` buttons (`data-tool` `djxl`, `cjxl`,
   `jxltran`, `cjxl_tiny`, zero `blxl`): `86%` (24/28), `67%` (41/61), `100%` (68/68),
