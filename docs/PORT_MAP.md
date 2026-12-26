@@ -141,8 +141,9 @@ bench/       benchmark harness (blxl vs libjxl vs jxl-rs)
 
 ## Verified results
 
-- jxl-rs decoder corpus (120 `.jxl` files): 120/120 decode, 0 shape mismatches, 113/120 within
-  6.1e-5 max abs error of `djxl`. Conformance images: 38/38 decode, 34/38 within 6.1e-5.
+- jxl-rs decoder corpus (120 `.jxl` files): 120/120 decode, 0 shape mismatches, 120/120 within
+  6.1e-5 max abs error of `djxl`. Conformance images: 38/38 decode, 38/38 within 6.1e-5
+  (max error 4.29954e-05, `upsampling.jxl`/`upsampling_5.jxl`).
 - Modular lossless decode matches `djxl` byte-for-byte on the test fixtures
   (`3x3_srgb_lossless`, `3x3a_srgb_lossless`, `extra_channels`, `lz77_copy_at_start`,
   `gradient_lossless`, `gray_alpha_lossless`).
