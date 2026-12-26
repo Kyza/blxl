@@ -266,11 +266,11 @@ Page order: hero → blocked → parity → converter → results → benchmarks
 ### 4.2 Blocked on Blood + CLI parity
 
 - `blockedBand()` (`#blocked`): rail `BLOCKED ON BLOOD`, explanation `Blood 0.0.23 gaps.`.
-  The visible strip is a title `Blocked On Blood` and three clickable chips
-  (`data-blocked` = `brotli`, `target-arch`, `metadata`). Clicking a chip opens
+  The visible strip is a title `Blocked On Blood` and two clickable chips
+  (`data-blocked` = `target-arch`, `metadata`). Clicking a chip opens
   `#blocked-details` and marks the matching `.blocked-item` active. The closed details holds
-  the full three-item explanation (the original brotli / target_arch / JPEG-GIF metadata text
-  and Blood issue/PR links unchanged).
+  the full two-item explanation (the target_arch / JPEG-GIF metadata text and Blood issue
+  links), starting with `target-arch` active.
 - `parityBand()` (`#parity`): four compact radial gauges in `#parity-gauges` (`.parity-card`
   `.parity-gauge` buttons, `data-tool`, `data-parity`, `data-fully-supported`,
   `data-parity-pct`). Each has an inline `<svg class="gauge-ring">` with `.gauge-ring-bg`
@@ -281,10 +281,10 @@ Page order: hero → blocked → parity → converter → results → benchmarks
   `${e.key}: ${e.supported}/${e.total} supported · ${e.note}` (no duplicated counts).
   - `djxl` 86% (`24/28`) note: `4 partial · EXR + .npy-only flags not implemented yet ·
     --use_sjpeg blocked on Blood pkg/image`.
-  - `cjxl` 64% (`39/61`) note: `${partial} partial · 6 blocked on Blood (pkg/brotli,
-    pkg/image) · ${ignored - 6} not implemented yet` → `9 partial · 6 blocked on Blood
-    (pkg/brotli, pkg/image) · 7 not implemented yet`.
-  - `jxltran` 99% (`67/68`) note: `--brob=compress blocked on Blood pkg/brotli`.
+  - `cjxl` 67% (`41/61`) note: `${partial} partial · ${CJXL_BLOCKED_FLAGS.length} blocked on
+    Blood (pkg/image) · ${ignored - CJXL_BLOCKED_FLAGS.length} not implemented yet` → `9 partial
+    · 4 blocked on Blood (pkg/image) · 7 not implemented yet`.
+  - `jxltran` 100% (`68/68`) note: `all options implemented, including --brob=compress`.
   - `cjxl_tiny` 100% (`1/1`) note: `100% = 1/1: only -d DISTANCE (0 = lossless, >0 VarDCT
     tiny)`.
   - Counts are computed live from `CJXL_OPTIONS` / `DJXL_OPTIONS` via `parityCounts()` and
@@ -294,7 +294,7 @@ Page order: hero → blocked → parity → converter → results → benchmarks
     Blood palette (`--blood-djxl #dc1f3a`, `--blood-cjxl #ff5c72`,
     `--blood-jxltran #fab387`, `--blood-cjxl_tiny #f5d9c4`), with cream/peach notes. No
     parity card computes to C++ pink `rgb(243, 75, 125)`.
-  `CJXL_BLOCKED_FLAGS` names the six cjxl ignored options blocked on Blood.
+  `CJXL_BLOCKED_FLAGS` names the four cjxl ignored options blocked on Blood.
   The 650-char cjxl paragraph is not rendered. The band ends with a short note that `blxl` is
   the combined CLI of the four and has no separate parity row.
 ### 4.3 Converter + revealer
@@ -894,7 +894,7 @@ before it resolves they show `loading benchmarks…`.
 
 Statuses are rendered as badges in every option row and in the suite header counts.
 
-**cjxl (61):** 39 supported, 9 partial, 13 ignored, 0 rejected.
+**cjxl (61):** 41 supported, 9 partial, 11 ignored, 0 rejected.
 - supported: `-V/--version`, `--quiet`, `-v/--verbose`, `-h/--help`, `--container=0|1`,
   `--disable_output`, `--num_threads` (honored: caps encode workers; `-1` default, `0` = 1
   worker/no multithreading, `N` = min(N, pool width); the encode status line prints the
@@ -957,7 +957,12 @@ Statuses are rendered as badges in every option row and in the suite header coun
   stats; `0` non-quiet prints `JPEGXL_TOOLS_CHECK: stats.Print(num_worker_threads)` and exits
   1, quiet writes 0 bytes and exits 0; wasm converter ignores), `--frame_indexing` (native
   cjxl: starting with `1` appends the single-frame `jxli` box (`OFCi` = codestream header
-  length, `TNUM=1`, `TDEN=1000`, `Ti=0`, `Fi=1`); wasm converter ignores), `--photon_noise_iso`
+  length, `TNUM=1`, `TDEN=1000`, `Ti=0`, `Fi=1`); wasm converter ignores),
+  `--compress_boxes` (native cjxl + library API: enabled by default, wraps Exif/XMP metadata
+  boxes into `brob` boxes via `jxl/native/brotli_shim.c`; `--compress_boxes=0` leaves raw
+  boxes; wasm converter ignores), `--brotli_effort` (native cjxl + library API: Brotli effort
+  `0..11`, default `9`; negative effort maps to `4` in the Brotli wrapper; wasm converter
+  ignores), `--photon_noise_iso`
   (native cjxl + library API: libjxl SimulatePhotonNoise 8x10-bit LUT at start of LfGlobal +
   FLAG_ENABLE_NOISE on VarDCT/modular regular frames (LF/DC frames unflagged); wasm converter
   ignores), `--noise` (native cjxl + library API: 0 = disable, 1 = libjxl adaptive noise model
@@ -978,12 +983,11 @@ Statuses are rendered as badges in every option row and in the suite header coun
   `jxlc` codestream; `2` writes a `jxlp` container with `ftyp` minor 1 and the codestream
   header in the first box; invalid values fail `Setting option id 40 failed.` /
   `EncodeImageJXL() failed.` and exit 1; wasm converter ignores).
-- ignored (parsed and validated, no encoder effect): `--compress_boxes` and `--brotli_effort`
-  (Blood `pkg/brotli` has no encoder), `-j/--lossless_jpeg`, `--allow_jpeg_reconstruction`,
-  `--jpeg_reconstruction_lfs`, `--jpeg_reconstruction_cfl` (parsed/validated only: Blood
-  `pkg/image` decodes pixels only and has no JPEG DCT coefficients/metadata for
-  encoder-side lossless transcode/reconstruction), `--dots` (dot generation not ported),
-  `--patches` (patch
+- ignored (parsed and validated, no encoder effect): `-j/--lossless_jpeg`,
+  `--allow_jpeg_reconstruction`, `--jpeg_reconstruction_lfs`, `--jpeg_reconstruction_cfl`
+  (parsed/validated only: Blood `pkg/image` decodes pixels only and has no JPEG DCT
+  coefficients/metadata for encoder-side lossless transcode/reconstruction), `--dots` (dot
+  generation not ported), `--patches` (patch
   dictionary/frame patches not ported), `--override_bitdepth`, plus the remaining
   level-4 modular/experimental options `--disable_perceptual_optimizations`,
   `--modular_lossy_palette` (no lossy modular palette quantization; accepted and the
@@ -1006,9 +1010,9 @@ Statuses are rendered as badges in every option row and in the suite header coun
   names), `--num_threads` (honored: caps decode/render workers; `-1` default, `0` = 1
   worker/no multithreading, `N` = min(N, pool width); the decode status line prints the
   effective count), `--display_nits` (Rec.2408 tone map to peak nits; `0` = off; native and
-  wasm), `--color_space` (matrix/TRC ICC transforms; invalid description fails with
-  `Failed to parse color space <x>.`; native and wasm; CMYK/LUT ICC profiles are not
-  converted), `--allow_partial_files` (native djxl: partial progressive decode; truncated
+  wasm), `--color_space` (matrix/TRC and LUT-based ICC transforms (`mft1`/`mft2`/`mft3`/`mAB`/
+  `mBA` in `A2B0`/`B2A0`, PCS `XYZ`/`Lab`, including CMYK with `ExtraChannel.Black`); invalid
+  description fails with `Failed to parse color space <x>.`; native and wasm), `--allow_partial_files` (native djxl: partial progressive decode; truncated
   non-progressive files still error with `Input file is truncated and there is no preview
   available yet.`; the wasm converter parses and ignores it), `-j/--pixels_to_jpeg`
   (native djxl: decodes to pixels and writes a lossy JPEG via `pkg/image.jpeg_encode`,
@@ -1124,7 +1128,7 @@ grayscale inputs are written as valid 3-component RGB JPEGs (the libjxl referenc
   (`Copy Commands`, `Apply & Convert`, `Choose File`, `Back To Top`, `1 Thread`,
   `Max Threads`, `Encode Size`, `Binary Size`, `Report Issue on GitHub`,
   `Run In Converter`, etc.), with no `text-transform: uppercase` on controls. Code/flag tokens
-  (`--brob=compress`, `pkg/brotli`, `cjxl_tiny`, `-d DISTANCE`, `target_arch`) keep exact
+  (`--brob=compress`, `--brotli_effort`, `cjxl_tiny`, `-d DISTANCE`, `target_arch`) keep exact
   casing.
 - **Micro-interactions:** all hover/tab/chip/bar transitions are ≤ 200 ms with ease-out
   (`.15s`–`.18s`); band reveals are `.18s`; benchmark bars transition width in `.18s`.
@@ -1443,8 +1447,9 @@ blood build site.serve -o ./bin/blxl-serve
   computed from `CJXL_OPTIONS`/`DJXL_OPTIONS`, `parity = e.supported` and
   `parityPercent` rounding, `parityDetailLabel` partial/ignored detail strings, `parityNote`
   trimmed one-line notes (djxl EXR/.npy + `--use_sjpeg` blocked on Blood; cjxl
-  `6 blocked on Blood (pkg/brotli, pkg/image)` + `7 not implemented yet`; jxltran
-  `--brob=compress`; cjxl_tiny `100% = 1/1: only -d DISTANCE`), absence of the old long
+  `4 blocked on Blood (pkg/image)` + `7 not implemented yet`; jxltran
+  `all options implemented, including --brob=compress`; cjxl_tiny `100% = 1/1: only -d
+  DISTANCE`), absence of the old long
   `Partial 9:` / `Partial: --output_format` paragraphs, `parityBand`/`parityGauge`
   markup (`data-tool`, `data-parity`, `data-fully-supported`, `#parity-gauges`,
   `#parity-live`, `.gauge-ring`, `.gauge-ring-fg`), new CSS classes
@@ -1468,8 +1473,8 @@ blood build site.serve -o ./bin/blxl-serve
   cjxl_tiny`), negative assertions for `picked=670` and `no findings in 175 files`,
   `--num_threads is honored by djxl and cjxl`, and sa-4 features. It also
   asserts the upfront `blockedBand()` (`blocked`/`BLOCKED ON BLOOD`, mounted between
-  `hero()` and `converterBand()`, title `Blocked On Blood (0.0.23)`, the brotli, target-arch
-  and pkg/image facts, both Blood issue URLs, the matching `LIMITATIONS` entry and the new
+  `hero()` and `converterBand()`, title `Blocked On Blood (0.0.23)`, two items with the
+  target-arch and pkg/image facts, Blood issue URLs `#270`, `#3049` and `#6064`, the matching `LIMITATIONS` entry and the new
   `ROADMAP` items), the current hero badges/caveat, both `within 6.1e-5` tiles as `120 / 120`, the
   VarDCT encoder facts/callout (`modular + VarDCT`, `libjxl-tiny-derived`, native cjxl alpha
   and Gray/Gray+alpha, wasm converter writes RGBA VarDCT alpha, progressive AC/DC and
@@ -1494,13 +1499,14 @@ blood build site.serve -o ./bin/blxl-serve
   `--premultiply` supported, `--effort`/`--strip_alpha`/`--intensity_target`/`--resampling`/
   `--already_downsampled`/`--epf`/`--gaborish`/`--faster_decoding` supported,
   `--progressive`/`--progressive_ac`/`--qprogressive_ac`/`--progressive_dc`/
-  `--group_order`/`--center_x`/`--center_y` supported, `--lossless_jpeg` ignored
+  `--group_order`/`--center_x`/`--center_y` supported, `--compress_boxes`/`--brotli_effort`
+  supported, `--lossless_jpeg` ignored
   (parsed/validated only), `-j`/
   `--pixels_to_jpeg` and `-q`/`--jpeg_quality` supported, `-J`/`--reconstruct_jpeg`
   supported, `--use_sjpeg` partial, `--output_format` note `png/apng, jpg/jpeg (lossless jbrd
   reconstruction when present), ...; exr rejected`, no `parsed; JPEG output unsupported` /
-  `parsed; JPEG reconstruction not implemented` notes, and status totals 63 supported / 13
-  partial / 13 ignored). It also asserts `statusEncoded` returns `encoded ${width} × ${height}`
+  `parsed; JPEG reconstruction not implemented` notes, and status totals 65 supported / 13
+  partial / 11 ignored). It also asserts `statusEncoded` returns `encoded ${width} × ${height}`
   (no `lossless` suffix) and rejects the superseded gate counts (including `picked=661`,
   `picked=630`,
   `picked=649`, `picked=657`, `22 supported`, `6 partial`, `picked=627`, `no findings in 168 files`, `no
@@ -1819,28 +1825,26 @@ only local static assets are requested.
   errors/warnings and no horizontal overflow at 390×844. The only continuous DOM mutation is
   the hero canvas rAF updating `canvas.dataset.frame` while playing.
 - B25. Compact Blocked On Blood strip: `#blocked` sits after the hero (parity band then
-  converter follow); the visible `.blocked-strip` has the title `Blocked On Blood` and three
-  `.blocked-chip` buttons (`data-blocked` = `brotli`, `target-arch`, `metadata`). Clicking a
+  converter follow); the visible `.blocked-strip` has the title `Blocked On Blood` and two
+  `.blocked-chip` buttons (`data-blocked` = `target-arch`, `metadata`). Clicking a
   chip opens `#blocked-details` and marks the matching `.blocked-item` active. The closed
-  details holds the full three-item explanation and links
-  <https://github.com/anomalyco/blood/issues/2490>,
-  <https://github.com/anomalyco/blood/pull/3136>,
+  details holds the full two-item explanation and links
   <https://github.com/anomalyco/blood/issues/270>,
   <https://github.com/anomalyco/blood/issues/3049> and
   <https://github.com/anomalyco/blood/issues/6064>.
 - B26. Title and parity gauges: `document.title` is exactly `blxl: JPEG XL in Blood`;
   `#parity-gauges` renders exactly four `.parity-gauge` buttons (`data-tool` `djxl`, `cjxl`,
-  `jxltran`, `cjxl_tiny`, zero `blxl`): `86%` (24/28), `64%` (39/61), `99%` (67/68),
+  `jxltran`, `cjxl_tiny`, zero `blxl`): `86%` (24/28), `67%` (41/61), `100%` (68/68),
   `100%` (1/1), each with a one-line `.gauge-note`: djxl
   `4 partial · EXR + .npy-only flags not implemented yet · --use_sjpeg blocked on Blood pkg/image`;
-  cjxl `9 partial · 6 blocked on Blood (pkg/brotli, pkg/image) · 7 not implemented yet`;
-  jxltran `--brob=compress blocked on Blood pkg/brotli`; cjxl_tiny
+  cjxl `9 partial · 4 blocked on Blood (pkg/image) · 7 not implemented yet`;
+  jxltran `all options implemented, including --brob=compress`; cjxl_tiny
   `100% = 1/1: only -d DISTANCE (0 = lossless, >0 VarDCT tiny)`. The old long cjxl paragraph
   is absent. Clicking a gauge updates `#parity-live`, which is `.parity-live.sr-only` (1×1 px,
   clipped) and reads `${e.key}: ${e.supported}/${e.total} supported · ${e.note}` (e.g.
   `djxl: 24/28 supported · 4 partial · EXR + .npy-only flags not implemented yet ·
   --use_sjpeg blocked on Blood pkg/image` then
-  `cjxl: 39/61 supported · 9 partial · 6 blocked on Blood (pkg/brotli, pkg/image) · 7 not
+  `cjxl: 41/61 supported · 9 partial · 4 blocked on Blood (pkg/image) · 7 not
   implemented yet`). README has the same four-row table with short Details cells and the
   note that `blxl` is the combined CLI with no separate row or parity figure. Computed
   colors on all four parity cards, rings, tool names, counts and notes use the Blood
@@ -1881,7 +1885,7 @@ only local static assets are requested.
   `Run In Converter`, `Apply & Convert`, `Choose File`, `Back To Top`,
   `Report Issue on GitHub`, `1 Thread`, `Max Threads`, `Encode Size`, `Binary Size`,
   `Source Pixels`, `Transform Blocks`, `Entropy Bitstream`, `Rendered Pixels`, etc.),
-  while code tokens keep exact casing (`--brob=compress`, `pkg/brotli`, `cjxl_tiny`,
+  while code tokens keep exact casing (`--brob=compress`, `--brotli_effort`, `cjxl_tiny`,
   `-d DISTANCE`, `target_arch`).
 - B31. Animated bars and numbers: `MOTION_MS = 180`; `animateText`, `animateBars`,
   `animateNumbers`, `animateRings`, `animateMotion`, `animateAfterUpdate` exist; on band

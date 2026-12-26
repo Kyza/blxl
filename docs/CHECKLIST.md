@@ -16,7 +16,6 @@ measured decoder corpus results.
    - Full VarDCT lossy encoder and `cjxl` option semantics (`-e`, `--progressive_*`, `--resampling`, `--lossless_jpeg`, …)
    - Container metadata boxes (ICC / Exif / XMP)
    - Remaining `djxl` flags parsed but ignored (`--downsampling`, etc.)
-   - `jxltran --brob=compress` (blocked on the Blood brotli package exposing an encoder)
    - Library API: decoder options (downsampling, colour profile), streaming/incremental decode, encoder options and VarDCT encode
    - `blxl debug` multi-group modular-header parse
    - Cross-decoder compatibility edge cases in our encoder output (jxl_cli)
@@ -30,6 +29,7 @@ Last measured state (2026-12-26, trunk `421731e`; G2/G3 + encoder options + wasm
 - `bandage` → `no findings in 184 files` (`2.0% duplicated, 61 suppressed`); `bandage complexity` → `no findings in 184 files` (`8 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - `blood test site/site_tests.blood` → `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0`
+- Current A/B backlog state: A15 (streaming decoder output-buffer statuses), A16 (modular local transforms in non-global GroupHeaders), A17 (LUT-based ICC profiles and CMYK Black extra channel) and B2 (Brotli metadata box compression for cjxl/jxltran) are done; `BLOOD_NO_VERDICT_CACHE=1 blood test` is 736/736 and `bandage` covers 184 files.
 - `jxl_wasm` cached ABI (`blxl_decode_args_cached`, `blxl_encode_args_cached`,
   `blxl_release_ticket`): a status-2 probe stores the computed result in a `std.hot` box keyed
   by op + input FNV-1a hash/length + exact args, and the matching retry copies it out once
@@ -130,11 +130,12 @@ The seven "Next moves, in order" from the private phone-images report. Status no
         and `README.md` were updated. There is no alpha rejection.
 - [x] 4. Multi-frame GIF/APNG: document first-frame-only, or implement animation / consistent
       alpha shape; 3 GIFs + 2 WebP are multi-frame; 6 WebP inputs fail in both native encoders.
-      - **Status: documented first-frame-only** in `blxl/input.blood` (`read_gif` line 456:
+      - **Status: documented first-frame-only** at the time in `blxl/input.blood` (`read_gif` line 456:
         “Reads a GIF image (first frame, via Blood `pkg/image`; always RGB, alpha when
         transparent)”; `read_png` line 665 and the streaming PNG wrappers: “Reads a PNG (or APNG,
-        first frame)”). Multi-frame animation and consistent per-frame alpha are not implemented;
-        the encoder is single-frame. 6 WebP inputs fail in both encoders because Blood's
+        first frame)”). Multi-frame GIF/APNG animation input (including 16-bit APNG) and consistent
+        per-frame alpha were later implemented in A1–A4/A22; VarDCT animation remains A21;
+        6 WebP inputs fail in both encoders because Blood's
         `pkg/image` does not decode those files, which is tracked under Blood package limits.
 - [x] 5. Native cjxl EXIF orientation: parse APP1 Exif orientation in `blxl/input.blood`
       `read_jpeg` and plumb into ImageMetadata/frame orientation — blocked on Blood `pkg/image`
@@ -845,8 +846,9 @@ removed when Blood ships the replacement:
       `--display_nits=1000` `max=0.000135928392`; `colorspace_Rec2100PQ.jxl --display_nits=100`
       `max=1.18017197e-05`. Default corpus survey unchanged:
       `total=120 decoded=120 ref_failed=0 compared=120 shape_mismatch=0 within_6.1e-5=120
-      differ=0`. Residual: CMYK/LUT ICC profiles are not converted; synthetic modular PQ → sRGB
-      extreme values peak at `0.0014839` from skcms approximate transfer evaluation.
+      differ=0`. Residual: synthetic modular PQ → sRGB
+      extreme values peak at `0.0014839` from skcms approximate transfer evaluation
+      (CMYK/LUT ICC profiles are converted in A17).
 - [x] JPEG reconstruction / lossless JPEG transcode (`jbrd` / `--output_format=jpg`) — lossless
       reconstruction implemented in `jxl/jpeg/{jpeg_data,jpeg_writer,reconstruct}.blood` and
       wired into `djxl` (`-J`/`--reconstruct_jpeg`, default `.jpg`/`.jpeg`, `--output_format=jpg|jpeg`).
@@ -1019,8 +1021,7 @@ removed when Blood ships the replacement:
       ported); `--modular_lossy_palette` (no lossy modular palette quantization; accepted and
       the progressive warning is preserved); `--lossless_jpeg=1`,
       `--allow_jpeg_reconstruction`, `--jpeg_reconstruction_*` (Blood pkg/image decodes pixels
-      only and has no JPEG DCT coefficients/metadata for encoder-side transcode);
-      `--compress_boxes`/`--brotli_effort` (Blood pkg/brotli has no encoder).
+      only and has no JPEG DCT coefficients/metadata for encoder-side transcode).
       Verified with `blood check`, `BLOOD_NO_VERDICT_CACHE=1 blood test` (683 passed) and the
       35-PNG corpus total 9,358,455 B vs libjxl 9,459,644 B.
       `--num_threads` is honored (merged at `ad65865`, commit `76e454e`): status line prints `jxl.reported_threads` and the
@@ -1081,7 +1082,7 @@ removed when Blood ships the replacement:
       Tests: `jxl/jxltran/jxltran_tests.blood` 14 tests + `jxltran_crip_tests.blood` 5 crip
       tests. Parity: 28/28 final cases matched reference exit/stdout/stderr/output SHA-256;
       append 14/14; /tmp/jxt/run_ops.py 89 pass + 1 intentional unsupported `--brob=compress`
-      fail; run_more.py 74/74. Parent spot check on merged trunk: `--set-orientation=6` output
+      fail (now implemented in B2, commit `2196d32`, merged `f6eb7f6`); run_more.py 74/74. Parent spot check on merged trunk: `--set-orientation=6` output
       sha256 `b1ac33362512ecf6245e8715c51050b52c073ab881ccae242c8f600a10bd7d84` identical to
       reference. Speed/memory optimization merged at `974f204` (commit `06aa336`, parent-verified
       on merged trunk with `hyperfine -w 2 -r 5 -N`, all outputs sha256-equal to reference):
@@ -1122,10 +1123,11 @@ removed when Blood ships the replacement:
       `bench_oriented_brg.jxl` 597.9 µs ± 20.9 µs / 3.4 MiB vs 1085.3 µs ± 158.6 µs / 5.0 MiB;
       `zoltan_tasi_unsplash.jxl` 857.1 µs ± 103.6 µs / 3.7 MiB vs 1489.5 µs ± 347.5 µs / 5.5 MiB;
       `modular_predictor_0.jxl` 5.0 ms ± 0.4 ms / 12.6 MiB vs 7.2 ms ± 0.5 ms / 18.8 MiB.
-- [ ] jxltran `--brob=compress` — blocked: Blood `pkg/brotli` v0.0.23 exposes only
-      `decompress`/`decompress_into` (no encoder); the exact existing error
-      `jxltran: brotli compression is not available in this build; --brob=compress is not
-      supported` is preserved and exits non-zero
+- [x] jxltran `--brob=compress` — done in B2 (commit `2196d32`, merged `f6eb7f6`): implemented
+      via the native `jxl/native/brotli_shim.c` libbrotlienc shim; `--brob=compress` wraps
+      eligible metadata boxes in `brob` (including `--brob=compress:TYPE[,...]`) and
+      `--brob=decompress` restores them. The old reference-compatible error is no longer
+      emitted and parity is 68/68.
 - [x] `djxl` / `cjxl` help text matches libjxl 0.13.0 at all verbosity levels (line 1 is the
       blxl version string)
 - [x] `--version` format and error messages (`SelectFormat failed`, `DecompressJxlToPackedPixelFile failed`, …)
@@ -1264,7 +1266,8 @@ removed when Blood ships the replacement:
       `--streaming_input`, `--streaming_output`, `--buffering`, `--num_reps`,
       `--frame_indexing`); `--lossless_jpeg`/reconstruction flags, `--compress_boxes`/
       `--brotli_effort`, pre/post-compact, photon_noise/noise, dots, patches and
-      modular_lossy_palette stay documented blockers. Option totals: cjxl 37 supported / 9
+      modular_lossy_palette stayed documented blockers at that time (`--compress_boxes`/
+      `--brotli_effort` were later implemented in B2, commit `2196d32`, merged `f6eb7f6`). Option totals: cjxl 37 supported / 9
       partial / 15 ignored, djxl 24 supported / 4 partial / 0 ignored (61/13/15 overall).
       Static copy updated with encode speed 2.28x (35 PNGs), decoder corpus -8.7% threads 1
       / -13.5% max (bit-exact), LoopTrap cleanup and the completed idiomatic review.
@@ -1291,9 +1294,10 @@ removed when Blood ships the replacement:
       `get_box_content`), `last_error()`, `is_done()`, `process_input()`, `flush_image()`.
       Box/box-complete events and `decode_codestream_f32_with_callback` were added in trunk merge
       `1879fbd`; `EVENT_JPEG_RECONSTRUCTION` is emitted when a `jbrd` box is parsed and
-      `get_jpeg_reconstruction()` returns the reconstructed JPEG. Remaining limits: output-buffer
-      callbacks (`JXL_DEC_NEED_*_OUT_BUFFER`, `JXL_DEC_BOX_NEED_MORE_OUTPUT`,
-      `JXL_DEC_JPEG_NEED_MORE_OUTPUT`) are not emitted; `set_input` copies chunks (libjxl is
+      `get_jpeg_reconstruction()` returns the reconstructed JPEG. Output-buffer statuses
+      (`NeedPreviewOutBuffer`, `NeedImageOutBuffer`, `BoxNeedMoreOutput`, `JpegNeedMoreOutput`)
+      are implemented in A15 (opt-in via `Decoder.use_output_buffers(true)`); `set_input`
+      copies chunks (libjxl is
       zero-copy); multi-frame process_input queues one Frame event per visible frame then one
       FullImage event and `get_image` returns the coalesced image. Parent-verified on `progressive/input.jxl`
       truncated to 40% / 60% / 80%: `./bin/blxl djxl --allow_partial_files` exits 0 and writes
@@ -1311,9 +1315,9 @@ removed when Blood ships the replacement:
       and `decode_codestream16_with_options` (same rounding/dithering as the CLI 16-bit writer),
       `decode_codestream_frames_f32` (one image per visible frame), and `File.has_box`.
       Targeted tests: `blood test jxl/api/decoder_tests.blood jxl_wasm/main_tests.blood` →
-      `picked=46 executed=46 passed=46 failed=0`. Remaining G18 surface: output-buffer statuses
-      (`JXL_DEC_NEED_*_OUT_BUFFER`, `JXL_DEC_BOX_NEED_MORE_OUTPUT`,
-      `JXL_DEC_JPEG_NEED_MORE_OUTPUT`) are not emitted; image-out callbacks are provided by
+      `picked=46 executed=46 passed=46 failed=0`. Output-buffer statuses
+      (`NeedPreviewOutBuffer`, `NeedImageOutBuffer`, `BoxNeedMoreOutput`, `JpegNeedMoreOutput`)
+      were completed in A15 (commit `d85076e`, merged `a64804a`); image-out callbacks are provided by
       `decode_codestream_f32_with_callback` and the JXL_DEC event subset is now implemented
       by G19 and Library API parity below.
 - [x] Encoder library options (G20 partial) — merged at `8afdde8` (branch `c076c88` /
@@ -1351,18 +1355,17 @@ removed when Blood ships the replacement:
       getters", "streaming decoder box events follow the subscription mask", "streaming flush
       emits FRAME_PROGRESSION when subscribed", "streaming partial decode emits
       FRAME_PROGRESSION before FULL_IMAGE", "decode callback delivers every row matching
-      decode_codestream_f32", "decode callback applies decode options"). Remaining encoder
-      G20 options are tracked in the G20 item above; output-buffer statuses
-      (`JXL_DEC_NEED_*_OUT_BUFFER`, `JXL_DEC_BOX_NEED_MORE_OUTPUT`,
-      `JXL_DEC_JPEG_NEED_MORE_OUTPUT`) are not emitted.
+      decode_codestream_f32", "decode callback applies decode options"). Output-buffer
+      statuses are implemented in A15; remaining encoder
+      G20 options are tracked in the G20 item above.
 
 ## Showcase site + wasm converter
 
 - [x] Title, up-front CLI parity, converter flag selectors, lossless converter default and
       GitHub issue report button: site title and README H1 are `blxl: JPEG XL in Blood`;
       hero parity card grid and README table have exactly four cards/rows (no blxl card):
-      djxl 86% parity (24/28 supported · 4 partial), cjxl 64% parity (39/61 supported ·
-      9 partial · 13 ignored), jxltran 99% parity (67/68 supported · 1 partial), cjxl_tiny
+      djxl 86% parity (24/28 supported · 4 partial), cjxl 67% parity (41/61 supported ·
+      9 partial · 11 ignored), jxltran 100% parity (68/68 supported · 0 partial), cjxl_tiny
       100% parity (1/1 supported); `parity = fully supported options / documented reference
       options · partial options are not counted`; converter flag
       selectors in `#converter-flags` map the wasm-applied encode/decode flags with a live
@@ -1657,7 +1660,8 @@ removed when Blood ships the replacement:
 - [ ] Follow-ups from the middle parity bundles (merged at `7499774`, `eb69ae3`, `12eda77`):
       Blood `pkg/image` decodes pixels only, so JPEG/GIF ICC/Exif/XMP
       metadata passthrough is not implemented (PNG metadata is parsed in `blxl/input.blood`);
-      APNG/GIF animation input decodes only the first/default frame (encoder is single-frame);
+      multi-frame GIF/APNG animation input is now implemented for modular lossless (8-bit and
+      16-bit APNG, A1–A4/A22; VarDCT animation remains A21);
       JPEG input is decoded and re-encoded as lossless modular pixels (libjxl JPEG transcode /
       `jbrd` reconstruction remains G1); PFM/float input at `-d 0` encodes float32 modular
       samples while VarDCT quantizes float input to 16-bit.

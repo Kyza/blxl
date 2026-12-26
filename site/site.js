@@ -9,8 +9,6 @@ const { state, derive } = van
 
 const URL_BLXL = 'https://github.com/Kyza/blxl'
 const URL_BLOOD = 'https://github.com/anomalyco/blood'
-const URL_BLOOD_2490 = 'https://github.com/anomalyco/blood/issues/2490'
-const URL_BLOOD_3136 = 'https://github.com/anomalyco/blood/pull/3136'
 const URL_BLOOD_270 = 'https://github.com/anomalyco/blood/issues/270'
 const URL_BLOOD_3049 = 'https://github.com/anomalyco/blood/issues/3049'
 const URL_BLOOD_6064 = 'https://github.com/anomalyco/blood/issues/6064'
@@ -245,8 +243,8 @@ const CJXL_OPTIONS = [
     syntax: "--compress_boxes=0|1",
     name: "--compress_boxes",
     short: "",
-    status: "ignored",
-    note: "parsed, ignored",
+    status: "supported",
+    note: "native cjxl: Brotli-compresses metadata boxes into brob (default enabled); --compress_boxes=0 leaves raw boxes; wasm converter ignores",
     sample: "--compress_boxes=0",
     example: "./cjxl photo.png photo.jxl --compress_boxes=0",
     desc: "Disable/enable Brotli compression for metadata boxes, default = 1. 0 = disable. 1 = enable.",
@@ -256,8 +254,8 @@ const CJXL_OPTIONS = [
     syntax: "--brotli_effort=EFFORT",
     name: "--brotli_effort",
     short: "",
-    status: "ignored",
-    note: "parsed, ignored",
+    status: "supported",
+    note: "native cjxl: Brotli effort 0..11, default 9 (negative effort maps to 4 in the Brotli wrapper); wasm converter ignores",
     sample: "--brotli_effort=9",
     example: "./cjxl photo.png photo.jxl --brotli_effort=9",
     desc: "Brotli effort, range: 0 .. 11, default = 9. Higher values allow more computation targeting higher density.",
@@ -1106,10 +1104,10 @@ const DJXL_OPTIONS = [
 // Documented reference option counts for the drop-in CLI tools whose option data is not
 // embedded in this file (blxl is the combined CLI of these four tools, so it has no
 // separate parity card):
-// - jxltran: 68 documented options; 1 partial (--brob=compress blocked on Blood pkg/brotli encoder)
+// - jxltran: 68 documented options; all implemented, including --brob=compress via the native libbrotlienc shim
 // - cjxl_tiny: 1 documented option (-d)
 const CLI_PARITY_FIXED = {
-  jxltran: { supported: 67, partial: 1, ignored: 0, total: 68, detail: '--brob=compress blocked on Blood pkg/brotli encoder, all other options implemented' },
+  jxltran: { supported: 68, partial: 0, ignored: 0, total: 68, detail: 'All 68 documented options implemented, including --brob=compress via the native libbrotlienc shim' },
   cjxl_tiny: { supported: 1, partial: 0, ignored: 0, total: 1, detail: 'Reference documents only -d DISTANCE; implemented (1/1).' },
 }
 
@@ -1129,7 +1127,6 @@ function parityPercent(value, total) {
 // cjxl and djxl come from CJXL_OPTIONS / DJXL_OPTIONS so they never drift from the option suites.
 // The cjxl ignored options that are blocked on Blood rather than unimplemented.
 const CJXL_BLOCKED_FLAGS = [
-  '--compress_boxes', '--brotli_effort',
   '--lossless_jpeg', '--allow_jpeg_reconstruction',
   '--jpeg_reconstruction_lfs', '--jpeg_reconstruction_cfl',
 ]
@@ -1139,9 +1136,9 @@ function parityNote(key, e) {
     return `${e.partial} partial · EXR + .npy-only flags not implemented yet · --use_sjpeg blocked on Blood pkg/image`
   }
   if (key === 'cjxl') {
-    return `${e.partial} partial · ${CJXL_BLOCKED_FLAGS.length} blocked on Blood (pkg/brotli, pkg/image) · ${e.ignored - CJXL_BLOCKED_FLAGS.length} not implemented yet`
+    return `${e.partial} partial · ${CJXL_BLOCKED_FLAGS.length} blocked on Blood (pkg/image) · ${e.ignored - CJXL_BLOCKED_FLAGS.length} not implemented yet`
   }
-  if (key === 'jxltran') return '--brob=compress blocked on Blood pkg/brotli'
+  if (key === 'jxltran') return 'all options implemented, including --brob=compress'
   return '100% = 1/1: only -d DISTANCE (0 = lossless, >0 VarDCT tiny)'
 }
 
@@ -1155,7 +1152,7 @@ function cliParityEntries() {
     {
       key: 'cjxl',
       ...parityCounts(CJXL_OPTIONS),
-      detail: '9 partial (reduced semantics: --distance/--quality tiny-derived VarDCT, --modular, --dec-hints, --buffering, --streaming_input/--streaming_output, --output_mode, --allow_expert_options); 13 ignored: 6 blocked on Blood (pkg/brotli encoder: --compress_boxes, --brotli_effort; pkg/image: --lossless_jpeg, --allow_jpeg_reconstruction, --jpeg_reconstruction_lfs, --jpeg_reconstruction_cfl), 7 not implemented yet',
+      detail: '9 partial (reduced semantics: --distance/--quality tiny-derived VarDCT, --modular, --dec-hints, --buffering, --streaming_input/--streaming_output, --output_mode, --allow_expert_options); 11 ignored: 4 blocked on Blood (pkg/image: --lossless_jpeg, --allow_jpeg_reconstruction, --jpeg_reconstruction_lfs, --jpeg_reconstruction_cfl), 7 not implemented yet',
     },
     { key: 'jxltran', ...CLI_PARITY_FIXED.jxltran },
     { key: 'cjxl_tiny', ...CLI_PARITY_FIXED.cjxl_tiny },
@@ -1180,13 +1177,13 @@ function parityDetailLabel(e) {
 
 const DECODER_FEATURES = [
   ['entropy', 'hybrid uint, huffman, ANS, context maps, LZ77'],
-  ['modular', 'MA tree, predictors, RCT, palette, squeeze, multi-group tiles'],
+  ['modular', 'MA tree, predictors, RCT, palette, squeeze, multi-group tiles, local (per-stream) transforms in non-global GroupHeaders'],
   ['VarDCT', 'IDCT 2–256, rDCT, AFV, Hornuss, dequant, block context, LF/HF, groups, LF smoothing'],
   ['render', 'gaborish, EPF, upsampling, chroma 4:2:0/4:2:2/4:4:0, YCbCr, XYB→RGB, CMS colour transforms, Rec.2408 tone mapping, dither, orientation'],
   ['features', 'patches, splines, blending, noise synthesis'],
   ['frames', 'multi-frame/animation, 4 reference slots, LF frames, preview frames, progressive VarDCT, partial decode'],
   ['channels', 'alpha/spot channels, ICC parsing, float bit depths, frame name/duration, premultiplied alpha'],
-  ['api', 'decode_codestream, decode_codestream_f32, decode_codestream16, decode_codestream_frames_f32, decode_codestream_f32_partial, decode_codestream_f32_with_callback, streaming Decoder (BOX/BOX_COMPLETE/FRAME_PROGRESSION/JPEG_RECONSTRUCTION events, box getters), parse_jxl_file, metadata_out, preview_out, icc_out, orig_icc_out, no_coalescing, APNG, File.has_box'],
+  ['api', 'decode_codestream, decode_codestream_f32, decode_codestream16, decode_codestream_frames_f32, decode_codestream_f32_partial, decode_codestream_f32_with_callback, streaming Decoder (BOX/BOX_COMPLETE/FRAME_PROGRESSION/JPEG_RECONSTRUCTION events, box getters, opt-in output-buffer statuses via Decoder.use_output_buffers(true): NeedPreviewOutBuffer, NeedImageOutBuffer, BoxNeedMoreOutput, JpegNeedMoreOutput, with set_*_buffer/get_*_buffer), parse_jxl_file, metadata_out, preview_out, icc_out, orig_icc_out, no_coalescing, APNG, File.has_box'],
 ]
 
 const ENCODER_FACTS = [
@@ -1200,27 +1197,28 @@ const ENCODER_FACTS = [
   'VarDCT alpha: modular extra channel · Gray and Gray+alpha stay Gray; --strip_alpha on both paths (native and wasm cjxl; wasm uses the default --alpha_distance=0)',
   'ANS entropy · MA-tree contexts · 14 predictors · RCT · palette · squeeze',
   'ISOBMFF container · --container=0|1',
-  'input formats: PNG 1/2/4/8/16-bit, interlaced, tRNS, metadata · PNM · PAM · PFM · PGX · JPEG · GIF · APNG (first frame) · JXL',
+  'input formats: PNG 1/2/4/8/16-bit, interlaced, tRNS, metadata · PNM · PAM · PFM · PGX · JPEG · GIF · APNG (multi-frame animation, 8-bit and 16-bit) · JXL',
+  'animation: multi-frame modular lossless GIF/APNG input (8-bit and 16-bit APNG) with per-frame alpha, durations and loop count; VarDCT animation not implemented yet',
   'metadata boxes: ICC / Exif / XMP / JUMBF (CLI and library API)',
+  'metadata box compression: --compress_boxes (default on) wraps Exif/XMP in brob; --compress_boxes=0 leaves raw boxes; --brotli_effort 0..11 default 9 (negative maps to 4) via jxl/native/brotli_shim.c (system libbrotlienc on native targets, wasm stub)',
   'metadata options: -x color_space / icc_pathname / exif / xmp / jumbf / strip',
   'EncodeOptions: frame_name, extra_channel_name, alpha_associated, codestream_level · cjxl --codestream_level=5|10, --premultiply=-1|0|1',
   'round-trips through Blood blxl · Rust jxl-rs jxl_cli · C++ libjxl djxl',
 ]
 
 const LIMITATIONS = [
-  ['blood', 'Blocked on Blood 0.0.23: jxltran --brob=compress has no Brotli encoder; target-architecture conditional compilation is unavailable for pure-Blood code (blxl is Blood plus a small native C helper in jxl/native/quant_bias.c, no unsafe, so the pure-Blood reciprocal fallback in jxl/vardct/approx_rcp.blood cannot be gated per target) and wasm FMA falls back to software fmaf; JPEG/GIF ICC/Exif/XMP metadata passthrough is unavailable because pkg/image decode returns pixels only.'],
-  ['encoder', 'VarDCT lossy uses the libjxl-tiny-derived encoder; native cjxl supports VarDCT alpha (modular extra channel), Gray/Gray+alpha, resampling, EPF/gaborish/faster_decoding, intensity_target, CfL/AQ, progressive AC/DC (--progressive, --progressive_ac, --qprogressive_ac, --progressive_dc), center-first group order (--group_order/--center_x/--center_y), ec_resampling, upsampling_mode, keep_invisible, alpha_distance, modular tuning, output_mode, streaming hints, num_reps, frame_indexing, --photon_noise_iso and --noise. No JPEG/GIF metadata passthrough; APNG/GIF input uses the first frame only; JPEG input is a pixel re-encode, not lossless transcode. G20 remaining: frame settings, debug/stats, JPEG transcode; documented blockers: pre/post-compact, dots, patches, modular_lossy_palette, compress_boxes/brotli_effort. The wasm converter encodes RGBA VarDCT alpha as a lossless modular extra channel and ignores native-only cjxl options.'],
-  ['decoder', '120/120 corpus within 6.1e-5 (max 5.9773e-05). CMS converts matrix/TRC ICC profiles and --display_nits applies the Rec.2408 tone map; CMYK/LUT ICC profiles are not converted. JPEG output is implemented: lossless reconstruction from jbrd for .jpg/.jpeg/--output_format=jpg|jpeg and -J/--reconstruct_jpeg, plus pixel output (-j/--pixels_to_jpeg, -q/--jpeg_quality; grayscale input writes 3-component RGB). Streaming events: BOX, BOX_COMPLETE, FRAME_PROGRESSION and JPEG_RECONSTRUCTION; output-buffer callbacks are not emitted.'],
-  ['cli', '--num_threads is honored by djxl and cjxl. --color_space, --display_nits and --allow_partial_files are wired in djxl (--allow_partial_files native only); --reconstruct_jpeg/-J is supported in native djxl (wasm converter ignores). cjxl honors --codestream_level, --premultiply, --strip_alpha, --intensity_target, --resampling, --already_downsampled, --epf, --gaborish, --faster_decoding, --effort, --progressive/-p, --progressive_ac, --qprogressive_ac, --progressive_dc, --group_order, --center_x, --center_y, --ec_resampling, --upsampling_mode, --keep_invisible, --alpha_distance, --modular_predictor, --modular_colorspace, --modular_group_size, --modular_nb_prev_channels, --modular_palette_colors, --iterations, --responsive, --output_mode, --streaming_input, --streaming_output, --buffering, --num_reps, --frame_indexing, --photon_noise_iso and --noise (native; the wasm converter only applies --distance/--quality, --effort, --container, --modular and --num_threads). --downsampling is wired in native djxl (libjxl progressive-pass hint, full output dimensions; ds8 DC pause) and mapped to downsampling_shift in the wasm converter. Remaining parsed-only cjxl flags: --disable_perceptual_optimizations, --modular_lossy_palette, --pre-compact and --post-compact (see option suites).'],
+  ['blood', 'Blocked on Blood 0.0.23: target-architecture conditional compilation is unavailable for pure-Blood code (blxl is Blood plus two small native C helpers in jxl/native/quant_bias.c and jxl/native/brotli_shim.c, no unsafe; brotli_shim.c links system libbrotlienc on native targets with a wasm stub, and the pure-Blood reciprocal fallback in jxl/vardct/approx_rcp.blood cannot be gated per target) and wasm FMA falls back to software fmaf; JPEG/GIF ICC/Exif/XMP metadata passthrough is unavailable because pkg/image decode returns pixels only.'],
+  ['encoder', 'VarDCT lossy uses the libjxl-tiny-derived encoder; native cjxl supports VarDCT alpha (modular extra channel), Gray/Gray+alpha, resampling, EPF/gaborish/faster_decoding, intensity_target, CfL/AQ, progressive AC/DC (--progressive, --progressive_ac, --qprogressive_ac, --progressive_dc), center-first group order (--group_order/--center_x/--center_y), ec_resampling, upsampling_mode, keep_invisible, alpha_distance, modular tuning, output_mode, streaming hints, num_reps, frame_indexing, --compress_boxes/--brotli_effort, --photon_noise_iso and --noise. No JPEG/GIF metadata passthrough; multi-frame modular lossless GIF/APNG animation input (8-bit and 16-bit APNG) with per-frame alpha, durations and loop count; VarDCT animation is not implemented yet; JPEG input is a pixel re-encode, not lossless transcode. G20 remaining: frame settings, debug/stats, JPEG transcode; documented blockers: pre/post-compact, dots, patches, modular_lossy_palette. The wasm converter encodes RGBA VarDCT alpha as a lossless modular extra channel and ignores native-only cjxl options.'],
+  ['decoder', '120/120 corpus within 6.1e-5 (max 5.9773e-05). CMS converts matrix/TRC and LUT-based ICC profiles (mft1/mft2/mft3/mAB/mBA in A2B0/B2A0, PCS XYZ/Lab) and CMYK with ExtraChannel.Black; --display_nits applies the Rec.2408 tone map. JPEG output is implemented: lossless reconstruction from jbrd for .jpg/.jpeg/--output_format=jpg|jpeg and -J/--reconstruct_jpeg, plus pixel output (-j/--pixels_to_jpeg, -q/--jpeg_quality; grayscale input writes 3-component RGB). Streaming events: BOX, BOX_COMPLETE, FRAME_PROGRESSION and JPEG_RECONSTRUCTION; opt-in output-buffer statuses via Decoder.use_output_buffers(true): NeedPreviewOutBuffer, NeedImageOutBuffer, BoxNeedMoreOutput, JpegNeedMoreOutput, with set_*_buffer/get_*_buffer.'],
+  ['cli', '--num_threads is honored by djxl and cjxl. --color_space, --display_nits and --allow_partial_files are wired in djxl (--allow_partial_files native only); --reconstruct_jpeg/-J is supported in native djxl (wasm converter ignores). cjxl honors --codestream_level, --premultiply, --strip_alpha, --intensity_target, --resampling, --already_downsampled, --epf, --gaborish, --faster_decoding, --effort, --progressive/-p, --progressive_ac, --qprogressive_ac, --progressive_dc, --group_order, --center_x, --center_y, --ec_resampling, --upsampling_mode, --keep_invisible, --alpha_distance, --modular_predictor, --modular_colorspace, --modular_group_size, --modular_nb_prev_channels, --modular_palette_colors, --iterations, --responsive, --output_mode, --streaming_input, --streaming_output, --buffering, --num_reps, --frame_indexing, --compress_boxes, --brotli_effort, --photon_noise_iso and --noise (native; the wasm converter only applies --distance/--quality, --effort, --container, --modular and --num_threads). jxltran honors --brob=compress and --brob=decompress via the native libbrotlienc shim. --downsampling is wired in native djxl (libjxl progressive-pass hint, full output dimensions; ds8 DC pause) and mapped to downsampling_shift in the wasm converter. Remaining parsed-only cjxl flags: --disable_perceptual_optimizations, --modular_lossy_palette, --pre-compact and --post-compact (see option suites).'],
   ['performance', 'Two decode passes closed the post-parity gap: scratch reuse, straight-line 8/16/32-point IDCT kernels, f32 approx reciprocal correction and vector dequant fast path, then eight-column f32x8 IDCT for 64/128/256 blocks, vectorized RGB/RGBA interleave, zero-clone patch planes and streamed 8-bit XYB decode. Measured native single-thread has_permutation -16.2%, tirr_photo -20.8%, max-thread tirr_photo -27.2%; 8-bit PPM has_permutation -19.3% time / -18.3% RSS, zoltan -12.0% / -13.9%. Third decode pass (merged at 35bbc5d, branch commits db28c59 and 8c0b8e5): bitset MA-tree matcher, in-place RCT, row-wise staging and fewer plane copies; 184-file corpus 14,534.11 → 13,267.83 ms (-8.7%) threads 1 and 4,837.90 → 4,186.42 ms (-13.5%) max, 4 new outputs (e.g. codec_wiki max 115.45 → 75.14 ms, RSS 214.1 → 168.2 MiB), bit-exact on 188 files. Decoder pass 2 (312fa70, merged e9dbf47): general row-streaming f32 decode/output (StreamRowsInfo, stream_rows_info, decode_codestream_f32_rows, stream_frame_planes, stream_interleave_rows) so CLI .npy writes row chunks without full interleaved materialization; release_non_output_buffers; bitset matcher loops over real property count; WP cached xsize; hybrid_read_config_420 inline; AnsReader.read inlines alias decode body. Verified bit-exact 188/188 files at threads 1 and max. CLI corpus threads=1 (2 reps min, same-run): 16,434.5 → 15,754.1 ms (-4.14%), mean peak RSS 51.96 → 43.73 MiB (-15.8%), wins vs jxl_cli 49/184 → 59/184, RSS wins 0/184 → 7/184; jxl_cli same-run 13,864.8 ms; in-process bench --corpus --runs 3: 13,262.96 → 13,008.40 ms (-1.92%); progressive_5 RSS 267.0 → 142.1 MiB; bitdepth_16 RSS 104.6 → 65.1 MiB; added streaming f32 rows test (+1). Blood still trails jxl_cli overall (15,754.1 vs 13,864.8 ms same-run). Encoder pass 2 (cdbc078, merged a0a642e): weighted SampleCache dedup (FNV-1a open addressing, multiplicity weights, adaptive probe disable), indexed property dispatch/validated CONTEXT_BIN_TABLE, candidate token stream reuse/preallocation, eager release of per-class buffers; 35-PNG encode 20,491.7 ms → 8.718 s ± 0.047 s default threads (5.36x vs original 46,729.1 ms), peak RSS 830.2 → 563.9 MiB; BLOOD_THREADS=1 39,285.9 → 23.692 s; output still byte-identical 9,358,455 B (35/35); 4-sample max ms flowers 199.7 → 180.82, night 363.2 → 169.93, codec_wiki 1601.3 → 642.90, gui 925.7 → 307.26; codec_wiki max RSS 707.8 → 438.70 MiB; context_bin test added (+1). Hot-loop LoopTrap checks removed (static profile total 1332/8670 → 1198/6700); full file-by-file idiomatic review complete (99 files, 863 insertions / 966 deletions). wasm is still somewhat slower than pre-parity because parity-required FMA lowers to software fmaf. Per-row decoder/encoder winners are highlighted in the benchmark tables and blxl is not fastest on every image. Pass 3 (encoder 861e370, decoder b848837, merged aac568d/db698f5) plus the native C 8-lane dequant bias helper (015c8d2, merged 0b85b6a) cut 35-PNG encode to 7.789 s / 499.7 MiB (output still 9,358,455 B) and 184-file CLI t1 decode 16,360.7 → 15,831.7 ms (-3.2%, 184/184 bit-exact; zoltan -6.0%, effort_3 -7.7%).'],
   ['site', 'no size cap; bounded by browser memory.'],
 ]
 
 const ROADMAP = [
-  'jxltran --brob=compress (Blood brotli has no encoder).',
-  'Target-architecture conditional compilation for pure-Blood code (blocked on Blood issues #270 and #3049); the reciprocal already uses the small native C helper jxl/native/quant_bias.c.',
+  'Target-architecture conditional compilation for pure-Blood code (blocked on Blood issues #270 and #3049); the kernels and Brotli use the small native C helpers jxl/native/quant_bias.c and jxl/native/brotli_shim.c.',
   'JPEG/GIF metadata passthrough (blocked on Blood pkg/image decode returning pixels only).',
-  'CMYK/LUT ICC profiles · remaining G20 encoder items (frame settings, debug/stats) · encoder-side JPEG transcode · cjxl blockers: pre/post-compact, dots, patches, modular_lossy_palette, compress_boxes/brotli_effort.',
+  'remaining G20 encoder items (frame settings, debug/stats) · encoder-side JPEG transcode · cjxl blockers: pre/post-compact, dots, patches, modular_lossy_palette.',
 ]
 
 const GATES_OUTCOMES = [
@@ -1305,7 +1303,7 @@ const ui = {
   corpusMetric: state('speed'),
   parityActive: state('djxl'),
   resultActive: state(0),
-  blockedActive: state('brotli'),
+  blockedActive: state('target-arch'),
   codecDirection: state('decode'),
   codecMapStage: state('bitstream'),
   sizeInput: state(0),
@@ -2805,7 +2803,6 @@ function hero() {
 // ---------------------------------------------------------------------------
 
 const BLOCKED_ITEMS = [
-  { key: 'brotli', label: 'jxltran --brob=compress' },
   { key: 'target-arch', label: 'target_arch' },
   { key: 'metadata', label: 'JPEG/GIF Metadata' },
 ]
@@ -2825,14 +2822,11 @@ function selectBlocked(key, detailsEl) {
 
 function blockedBand() {
   const detailsEl = details({ class: 'blocked-details', id: 'blocked-details' },
-    summary({ class: 'opt-group-summary' }, span('Blocked On Blood (0.0.23)'), span({ class: 'opt-count' }, '3 items')),
+    summary({ class: 'opt-group-summary' }, span('Blocked On Blood (0.0.23)'), span({ class: 'opt-count' }, '2 items')),
     div({ class: 'callout danger' },
       ul({ class: 'list' },
-        li({ class: 'blocked-item active', 'data-blocked': 'brotli' },
-          'jxltran --brob=compress: Blood 0.0.23 pkg/brotli exposes only decompression and has no Brotli encoder. jxltran prints the reference-compatible error and exits non-zero. Open Blood issue: ',
-          a({ href: URL_BLOOD_2490 }, URL_BLOOD_2490), ', open PR: ', a({ href: URL_BLOOD_3136 }, URL_BLOOD_3136), '.'),
-        li({ class: 'blocked-item', 'data-blocked': 'target-arch' },
-          'Target-architecture conditional compilation: Blood 0.0.23 has no user-visible @cfg(target_arch) or target_arch query for pure-Blood code. @target_feature is restricted to the std/compiler realm and accepts only avx512_v4, avx512_vnni, avx512_vbmi2 and avx512_bitalg; std.cpu exposes only those four runtime probes (no has_avx2, no arch()). blxl is Blood plus one small native C helper (jxl/native/quant_bias.c) compiled per target and statically linked, with no unsafe; the pure-Blood reciprocal fallback in jxl/vardct/approx_rcp.blood remains ungated, and wasm FMA parity falls back to software fmaf. Open Blood issues: ',
+        li({ class: 'blocked-item active', 'data-blocked': 'target-arch' },
+          'Target-architecture conditional compilation: Blood 0.0.23 has no user-visible @cfg(target_arch) or target_arch query for pure-Blood code. @target_feature is restricted to the std/compiler realm and accepts only avx512_v4, avx512_vnni, avx512_vbmi2 and avx512_bitalg; std.cpu exposes only those four runtime probes (no has_avx2, no arch()). blxl is Blood plus two small native C helpers (jxl/native/quant_bias.c and jxl/native/brotli_shim.c) compiled per target and statically linked, with no unsafe; the pure-Blood reciprocal fallback in jxl/vardct/approx_rcp.blood remains ungated, and wasm FMA parity falls back to software fmaf. Open Blood issues: ',
           a({ href: URL_BLOOD_270 }, URL_BLOOD_270), ', ', a({ href: URL_BLOOD_3049 }, URL_BLOOD_3049), '.'),
         li({ class: 'blocked-item', 'data-blocked': 'metadata' },
           'JPEG/GIF metadata passthrough: Blood 0.0.23 pkg/image decode returns pixels only, so JPEG/GIF ICC/Exif/XMP metadata passthrough is unavailable. PNG metadata is parsed directly by blxl/input.blood. Open Blood issue: ',
@@ -5258,7 +5252,7 @@ function decoderDetails() {
     ),
     div({ class: 'callout warn' },
       span({ class: 'callout-title' }, 'not yet'),
-      'CMYK/LUT ICC profiles · wasm converter ignores JPEG reconstruction and JPEG output flags.',
+      'wasm converter ignores JPEG reconstruction and JPEG output flags.',
     ),
     codePanel('Blood · blxl commands', [
       './blxl info FILE.jxl',
@@ -5403,7 +5397,7 @@ function provenanceDetails() {
       li('ISO/IEC 18181-1:2024 · -2:2026 · -3:2025 · -4:2022'),
       li('Blood 0.0.23 · workspace.blood'),
       li('jxl-rs · libjxl · libjxl-tiny · jxltran · BSD-3-Clause · JPEG XL Project Authors · licenses/ · NOTICE.md'),
-      li('Blood + small native C helper (jxl/native/quant_bias.c, statically linked) · no unsafe · UI: HTML/CSS/JS + VanJS 1.5.2 MIT + codec wasm worker'),
+      li('Blood + small native C helpers (jxl/native/quant_bias.c, jxl/native/brotli_shim.c; statically linked) · no unsafe · UI: HTML/CSS/JS + VanJS 1.5.2 MIT + codec wasm worker'),
     ),
     div({ class: 'link-row' },
       linkButton('github.com/Kyza/blxl', URL_BLXL),
