@@ -1203,6 +1203,7 @@ const ENCODER_FACTS = [
   'metadata box compression: --compress_boxes (default on) wraps Exif/XMP in brob; --compress_boxes=0 leaves raw boxes; --brotli_effort 0..11 default 9 (negative maps to 4) via jxl/native/brotli_shim.c (system libbrotlienc on native targets, wasm stub)',
   'metadata options: -x color_space / icc_pathname / exif / xmp / jumbf / strip',
   'EncodeOptions: frame_name, extra_channel_name, alpha_associated, codestream_level · cjxl --codestream_level=5|10, --premultiply=-1|0|1',
+  'intrinsic size metadata: EncodeOptions.intrinsic_xsize/intrinsic_ysize and VardctOptions.intrinsic_xsize/intrinsic_ysize (default 0) write have_intrinsic_size; DecodedImage, DecodedImage16 and DecodedImageF32 expose intrinsic_width/intrinsic_height (0 when absent) plus intrinsic_size(metadata)',
   'round-trips through Blood blxl · Rust jxl-rs jxl_cli · C++ libjxl djxl',
 ]
 
@@ -1222,9 +1223,9 @@ const ROADMAP = [
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=764 executed=764 passed=764 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
-  'bandage → no findings in 186 files · 2.1% duplicated, 63 suppressed',
-  'bandage complexity → no findings in 186 files · 8 suppressed',
+  'blood test → picked=771 executed=771 passed=771 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'bandage → no findings in 187 files · 2.2% duplicated, 65 suppressed',
+  'bandage complexity → no findings in 187 files · 8 suppressed',
   'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',
 ]
 
@@ -2696,7 +2697,7 @@ const HERO_WIN_TOOLS = [
 ]
 
 // Compiled test count recorded by the last full `blood test` run of this branch.
-const VERIFIED_TEST_COUNT = 764
+const VERIFIED_TEST_COUNT = 771
 
 function heroStats() {
   return div({ class: 'hero-stats', id: 'hero-stats', 'aria-label': 'blxl results at a glance' },
