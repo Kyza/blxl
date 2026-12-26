@@ -491,3 +491,424 @@ test "read_png composes 16-bit APNG subframes with dispose_op and blend_op" {
     assert fr2.samples16[0] == 32767 && fr2.samples16[1] == 0 && fr2.samples16[2] == 32768
     assert fr2.samples16[3] == 65535 && fr2.samples16[4] == 0 && fr2.samples16[5] == 0
 }
+
+// ── JPEG / GIF metadata passthrough (Exif, XMP, ICC) ─────────────────────────────────────────
+
+/// Builds a tiny 2x2 JPEG through the Blood image package.
+priv fn metadata_test_jpeg() -> Vec<u8> fails { jxl.Error } {
+    let rgba: Vec<u8> = Vec.new()
+    rgba.push_bytes([255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255])
+    try {
+        image.jpeg_encode(image.Image { w: 2u32, h: 2u32, pixels: rgba }, 90)?
+    } catch { _ => fail jxl.Error.InvalidBox }
+}
+
+/// Inserts raw JPEG marker segments right after the SOI marker.
+priv fn metadata_test_insert(jpeg: [u8], segments: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(jpeg.len() + segments.len())
+    out.push(jpeg[0])
+    out.push(jpeg[1])
+    out.push_bytes(segments)
+    for i in 2..jpeg.len() { out.push(jpeg[i]) }
+    out
+}
+
+/// Builds an APP1 segment with `sig`, a NUL byte, and `payload`.
+priv fn metadata_test_app1(sig: str, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let seg_len: u64 = 2 + sig.len() + 1 + payload.len()
+    out.push(0xff)
+    out.push(0xe1)
+    out.push(((seg_len >> 8) & 0xff).to_u8())
+    out.push((seg_len & 0xff).to_u8())
+    for i in 0..sig.len() { out.push(sig.byte(i)) }
+    out.push(0)
+    out.push_bytes(payload)
+    out
+}
+
+/// Builds an APP2 `ICC_PROFILE\0` segment for chunk `seq` of `count`.
+priv fn metadata_test_app2_icc(seq: u8, count: u8, payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let sig: Vec<u8> = std.bytes.of_str("ICC_PROFILE")
+    let seg_len: u64 = 2 + 12 + 2 + payload.len()
+    out.push(0xff)
+    out.push(0xe2)
+    out.push(((seg_len >> 8) & 0xff).to_u8())
+    out.push((seg_len & 0xff).to_u8())
+    out.push_bytes(sig.view_of())
+    out.push(0)
+    out.push(seq)
+    out.push(count)
+    out.push_bytes(payload)
+    out
+}
+
+/// Builds a GIF application extension with the `XMP DataXMP` identifier, the raw packet and
+/// (optionally) Adobe's 257-byte magic trailer, followed by the block terminator.
+priv fn metadata_test_gif_xmp(packet: [u8], with_trailer: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let app: Vec<u8> = std.bytes.of_str("XMP DataXMP")
+    out.push_bytes([0x21u8, 0xff, 0x0b])
+    out.push_bytes(app.view_of())
+    out.push_bytes(packet)
+    if with_trailer {
+        out.push(1)
+        for i in 1..257u64 { out.push((256 - i).to_u8()) }
+    }
+    out.push(0)
+    out
+}
+
+/// Builds a GIF application extension with the `ICCRGBG1012` identifier and the profile in
+/// ordinary data sub-blocks of at most 4 bytes (exercises multi-sub-block concatenation).
+priv fn metadata_test_gif_icc(profile: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let app: Vec<u8> = std.bytes.of_str("ICCRGBG1012")
+    out.push_bytes([0x21u8, 0xff, 0x0b])
+    out.push_bytes(app.view_of())
+    let i: u64 = 0
+    while i < profile.len() {
+        let n: u64 = if profile.len() - i > 4 { 4 } else { profile.len() - i }
+        out.push(n.to_u8())
+        for k in i..(i + n) { out.push(profile[k]) }
+        i += n
+    }
+    out.push(0)
+    out
+}
+
+/// A plausible 140-byte ICC profile header (length field and zeroed reserved fields).
+priv fn metadata_test_icc() -> Vec<u8> {
+    let icc: Vec<u8> = Vec.with_capacity(140)
+    for i in 0..140u64 { icc.push((i * 7 % 256).to_u8()) }
+    icc[0] = 0
+    icc[1] = 0
+    icc[2] = 0
+    icc[3] = 140
+    icc[128] = 0
+    icc[129] = 0
+    icc[130] = 0
+    icc[131] = 0
+    icc
+}
+
+/// Synthetic JPEG carrying APP1 Exif (orientation 6), APP1 XMP and 3 APP2 ICC chunks
+/// delivered out of sequence order.
+priv fn metadata_test_jpeg_with_metadata() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) fails { jxl.Error } {
+    let jpeg: Vec<u8> = metadata_test_jpeg()?
+    let exif_seg: Vec<u8> = exif_test_app1(6, false)
+    let xmp_text: Vec<u8> = std.bytes.of_str("<x:xmpmeta>jpeg</x:xmpmeta>")
+    let xmp_seg: Vec<u8> = metadata_test_app1("http://ns.adobe.com/xap/1.0/", xmp_text.view_of())
+    let icc: Vec<u8> = metadata_test_icc()
+    let segments: Vec<u8> = Vec.new()
+    segments.push_bytes(exif_seg.view_of())
+    segments.push_bytes(xmp_seg.view_of())
+    segments.push_bytes(metadata_test_app2_icc(3, 3, icc[90..140]).view_of())
+    segments.push_bytes(metadata_test_app2_icc(1, 3, icc[0..50]).view_of())
+    segments.push_bytes(metadata_test_app2_icc(2, 3, icc[50..90]).view_of())
+    let with_meta: Vec<u8> = metadata_test_insert(jpeg.view_of(), segments.view_of())
+    (with_meta, exif_seg, xmp_text, icc)
+}
+
+test "read_jpeg extracts Exif, XMP and multi-chunk ICC" {
+    let (with_meta, exif_seg, xmp_text, icc) = metadata_test_jpeg_with_metadata()?
+    let img: InputImage = read_jpeg(with_meta.view_of())?
+    assert img.width == 2 && img.height == 2
+    assert img.orientation == 6
+    assert img.exif.len() == 26
+    for i in 0..26u64 { assert img.exif[i] == exif_seg[10 + i] }
+    assert img.xmp.len() == xmp_text.len()
+    for i in 0..xmp_text.len() { assert img.xmp[i] == xmp_text[i] }
+    assert img.icc.len() == 140
+    for i in 0..140u64 { assert img.icc[i] == icc[i] }
+    assert img.color_encoding.want_icc
+    assert img.color_from_file
+    let dispatched: InputImage = provide { jxl.QuantBiasLive, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        read_input_image(with_meta.view_of())?
+    }
+    assert dispatched.orientation == 6
+    assert dispatched.exif.len() == 26
+    assert dispatched.xmp.len() == xmp_text.len()
+    assert dispatched.icc.len() == 140 && dispatched.icc[3] == 140 && dispatched.icc[139] == icc[139]
+}
+
+test "jpeg_exif_orientation scans past entropy-coded scan data" {
+    let data: Vec<u8> = Vec.new()
+    data.push_bytes([0xffu8, 0xd8])
+    // SOS with a minimal length, then scan data with a byte-stuffed 0xFF and a restart marker,
+    // then an Exif APP1 after the scan data and EOI.
+    data.push_bytes([0xff, 0xda, 0x00, 0x02])
+    data.push_bytes([0x12u8, 0xff, 0x00, 0x34, 0xff, 0xd0, 0x56, 0x78])
+    data.push_bytes(exif_test_app1(6, false).view_of())
+    data.push_bytes([0xffu8, 0xd9])
+    assert jpeg_exif_orientation(data.view_of()) == 6
+}
+
+test "read_jpeg extracts metadata placed after the scan data" {
+    let jpeg: Vec<u8> = metadata_test_jpeg()?
+    let xmp_text: Vec<u8> = std.bytes.of_str("<x:xmpmeta>tail</x:xmpmeta>")
+    let xmp_seg: Vec<u8> = metadata_test_app1("http://ns.adobe.com/xap/1.0/", xmp_text.view_of())
+    let icc_seg: Vec<u8> = metadata_test_app2_icc(1, 1, [1u8, 2, 3, 4])
+    let eoi: u64 = jpeg.len() - 2
+    assert jpeg[eoi] == 0xff && jpeg[eoi + 1] == 0xd9
+    let tail: Vec<u8> = Vec.new()
+    for i in 0..eoi { tail.push(jpeg[i]) }
+    tail.push_bytes(xmp_seg.view_of())
+    tail.push_bytes(icc_seg.view_of())
+    tail.push_bytes([0xffu8, 0xd9])
+    let img: InputImage = read_jpeg(tail.view_of())?
+    assert img.width == 2 && img.height == 2
+    assert img.xmp.len() == xmp_text.len()
+    for i in 0..xmp_text.len() { assert img.xmp[i] == xmp_text[i] }
+    assert img.icc.len() == 4 && img.icc[0] == 1 && img.icc[3] == 4
+}
+
+test "read_jpeg ignores malformed or incomplete ICC chunk sets" {
+    let jpeg: Vec<u8> = metadata_test_jpeg()?
+    let payload: [u8] = [1, 2, 3, 4, 5, 6]
+    // Only chunk 1 of 2: incomplete.
+    let partial: Vec<u8> = metadata_test_app2_icc(1, 2, payload)
+    let img_partial: InputImage = read_jpeg(metadata_test_insert(jpeg.view_of(), partial.view_of()).view_of())?
+    assert img_partial.width == 2 && img_partial.height == 2
+    assert img_partial.icc.len() == 0 && !img_partial.color_encoding.want_icc && !img_partial.color_from_file
+    // Duplicate sequence number.
+    let dup: Vec<u8> = Vec.new()
+    dup.push_bytes(partial.view_of())
+    dup.push_bytes(partial.view_of())
+    let img_dup: InputImage = read_jpeg(metadata_test_insert(jpeg.view_of(), dup.view_of()).view_of())?
+    assert img_dup.width == 2 && img_dup.icc.len() == 0
+    // Zero sequence number.
+    let zero: Vec<u8> = metadata_test_app2_icc(0, 1, payload)
+    let img_zero: InputImage = read_jpeg(metadata_test_insert(jpeg.view_of(), zero.view_of()).view_of())?
+    assert img_zero.width == 2 && img_zero.icc.len() == 0
+    // Inconsistent chunk counts.
+    let mismatched: Vec<u8> = Vec.new()
+    mismatched.push_bytes(metadata_test_app2_icc(1, 2, payload).view_of())
+    mismatched.push_bytes(metadata_test_app2_icc(2, 3, payload).view_of())
+    let img_mismatch: InputImage = read_jpeg(metadata_test_insert(jpeg.view_of(), mismatched.view_of()).view_of())?
+    assert img_mismatch.width == 2 && img_mismatch.icc.len() == 0
+    // Empty chunk payload.
+    let empty: Vec<u8> = Vec.new()
+    let empty_seg: Vec<u8> = metadata_test_app2_icc(1, 1, empty.view_of())
+    let img_empty: InputImage = read_jpeg(metadata_test_insert(jpeg.view_of(), empty_seg.view_of()).view_of())?
+    assert img_empty.width == 2 && img_empty.icc.len() == 0
+}
+
+test "read_gif extracts XMP and ICC application extensions" {
+    let xmp_text: Vec<u8> = std.bytes.of_str("<x:xmpmeta>gif</x:xmpmeta>")
+    let icc_bytes: [u8] = [1u8, 2, 3, 4, 5, 6, 7, 8]
+    // Single-frame GIF with XMP (Adobe magic trailer) and ICC extensions.
+    let gif: Vec<u8> = Vec.new()
+    anim_gif_header(mut gif)
+    gif.push_bytes(metadata_test_gif_xmp(xmp_text.view_of(), true).view_of())
+    gif.push_bytes(metadata_test_gif_icc(icc_bytes).view_of())
+    anim_gif_frame(mut gif, 5, -1, 2, [0, 0, 0, 0, 0, 0, 0, 0])
+    gif.push(0x3b)
+    let img: InputImage = read_gif(gif.view_of())?
+    assert img.width == 4 && img.height == 2 && img.channels == 3
+    assert img.xmp.len() == xmp_text.len()
+    for i in 0..xmp_text.len() { assert img.xmp[i] == xmp_text[i] }
+    assert img.icc.len() == 8 && img.icc[0] == 1 && img.icc[7] == 8
+    assert img.color_encoding.want_icc
+    assert img.color_from_file
+    // XMP without the magic trailer still extracts the packet. The packet is 61 bytes long
+    // and starts with '<' (0x3c), so the image package's sub-block walk lands on the terminator.
+    let no_trailer_packet: Vec<u8> = std.bytes.of_str("<x:xmpmeta>no-trailer</x:xmpmeta>")
+    while no_trailer_packet.len() < 61 { no_trailer_packet.push(' ') }
+    let no_trailer: Vec<u8> = Vec.new()
+    anim_gif_header(mut no_trailer)
+    no_trailer.push_bytes(metadata_test_gif_xmp(no_trailer_packet.view_of(), false).view_of())
+    anim_gif_frame(mut no_trailer, 5, -1, 2, [0, 0, 0, 0, 0, 0, 0, 0])
+    no_trailer.push(0x3b)
+    let img_notrailer: InputImage = read_gif(no_trailer.view_of())?
+    assert img_notrailer.xmp.len() == no_trailer_packet.len()
+    for i in 0..no_trailer_packet.len() { assert img_notrailer.xmp[i] == no_trailer_packet[i] }
+    assert img_notrailer.icc.len() == 0 && !img_notrailer.color_encoding.want_icc
+    // Animated GIF path: XMP inserted after the header + global color table (13 + 12 bytes).
+    let base: Vec<u8> = anim_gif_build()
+    let anim: Vec<u8> = Vec.new()
+    for i in 0..25u64 { anim.push(base[i]) }
+    anim.push_bytes(metadata_test_gif_xmp(xmp_text.view_of(), true).view_of())
+    for i in 25..base.len() { anim.push(base[i]) }
+    let anim_img: InputImage = read_gif(anim.view_of())?
+    assert anim_img.animation_frames.len() == 3
+    assert anim_img.animation_loops == 3
+    assert anim_img.xmp.len() == xmp_text.len()
+    for i in 0..xmp_text.len() { assert anim_img.xmp[i] == xmp_text[i] }
+    assert anim_img.icc.len() == 0 && !anim_img.color_encoding.want_icc
+    // GIF without XMP/ICC keeps empty fields.
+    let plain: InputImage = read_gif(anim_gif_single().view_of())?
+    assert plain.xmp.len() == 0 && plain.icc.len() == 0
+    assert !plain.color_encoding.want_icc && !plain.color_from_file
+}
+
+test "cjxl_run writes JPEG Exif, XMP and ICC into a JXL container" {
+    let (with_meta, exif_seg, xmp_text, icc) = metadata_test_jpeg_with_metadata()?
+    provide { jxl.QuantBiasLive, jxl.BrotliLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Fs.write("/in.jpg", with_meta) ?? ()
+        assert cjxl_run(["/in.jpg", "/out.jxl", "-d", "0", "--quiet"]) == 0
+        let out: Vec<u8> = std.sys.Fs.read("/out.jxl") ?? Vec.new()
+        let file: jxl.File = jxl.parse_jxl_file(out.view_of())?
+        assert file.is_container
+        assert file.exif.len() == 4 + 26
+        for i in 0..26u64 { assert file.exif[4 + i] == exif_seg[10 + i] }
+        assert file.xmp.len() == xmp_text.len()
+        for i in 0..xmp_text.len() { assert file.xmp[i] == xmp_text[i] }
+        let decoded: jxl.DecodedImageF32 = jxl.decode_codestream_f32(file.codestream.view_of())?
+        assert decoded.icc.len() == 140
+        for i in 0..140u64 { assert decoded.icc[i] == icc[i] }
+        // blxl djxl extracts the same metadata back out to files.
+        assert djxl_run(["--quiet", "--output_format=exif", "/out.jxl", "/out.exif"]) == 0
+        let got_exif: Vec<u8> = std.sys.Fs.read("/out.exif") ?? Vec.new()
+        assert got_exif.len() == 26
+        // djxl strips the Exif offset and resets the Orientation tag to 1.
+        for i in 0..26u64 {
+            let expected: u8 = if i == 18 { 1u8 } else { exif_seg[10 + i] }
+            assert got_exif[i] == expected
+        }
+        assert djxl_run(["--quiet", "--output_format=xmp", "/out.jxl", "/out.xmp"]) == 0
+        let got_xmp: Vec<u8> = std.sys.Fs.read("/out.xmp") ?? Vec.new()
+        assert got_xmp.len() == xmp_text.len()
+        for i in 0..xmp_text.len() { assert got_xmp[i] == xmp_text[i] }
+        assert djxl_run(["--quiet", "--icc_out=/out.icc", "/out.jxl", "/out.ppm"]) == 0
+        let got_icc: Vec<u8> = std.sys.Fs.read("/out.icc") ?? Vec.new()
+        assert got_icc.len() == 140
+        for i in 0..140u64 { assert got_icc[i] == icc[i] }
+    }
+}
+
+test "cjxl_run writes GIF XMP and ICC into a JXL container" {
+    let xmp_text: Vec<u8> = std.bytes.of_str("<x:xmpmeta>gif</x:xmpmeta>")
+    let icc_bytes: [u8] = [9u8, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+    let gif: Vec<u8> = Vec.new()
+    anim_gif_header(mut gif)
+    gif.push_bytes(metadata_test_gif_xmp(xmp_text.view_of(), true).view_of())
+    gif.push_bytes(metadata_test_gif_icc(icc_bytes).view_of())
+    anim_gif_frame(mut gif, 5, -1, 2, [0, 0, 0, 0, 0, 0, 0, 0])
+    gif.push(0x3b)
+    provide { jxl.QuantBiasLive, jxl.BrotliLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Fs.write("/in.gif", gif) ?? ()
+        assert cjxl_run(["/in.gif", "/out.jxl", "-d", "0", "--quiet"]) == 0
+        let out: Vec<u8> = std.sys.Fs.read("/out.jxl") ?? Vec.new()
+        let file: jxl.File = jxl.parse_jxl_file(out.view_of())?
+        assert file.is_container
+        assert file.exif.len() == 0
+        assert file.xmp.len() == xmp_text.len()
+        for i in 0..xmp_text.len() { assert file.xmp[i] == xmp_text[i] }
+        let decoded: jxl.DecodedImageF32 = jxl.decode_codestream_f32(file.codestream.view_of())?
+        assert decoded.icc.len() == 10
+        for i in 0..10u64 { assert decoded.icc[i] == icc_bytes[i] }
+        // blxl djxl extracts the GIF XMP and ICC back out.
+        assert djxl_run(["--quiet", "--output_format=xmp", "/out.jxl", "/out.xmp"]) == 0
+        let got_xmp: Vec<u8> = std.sys.Fs.read("/out.xmp") ?? Vec.new()
+        assert got_xmp.len() == xmp_text.len()
+        for i in 0..xmp_text.len() { assert got_xmp[i] == xmp_text[i] }
+        assert djxl_run(["--quiet", "--icc_out=/out.icc", "/out.jxl", "/out.ppm"]) == 0
+        let got_icc: Vec<u8> = std.sys.Fs.read("/out.icc") ?? Vec.new()
+        assert got_icc.len() == 10
+        for i in 0..10u64 { assert got_icc[i] == icc_bytes[i] }
+        // Animated GIF path keeps XMP in the container too.
+        let anim_base: Vec<u8> = anim_gif_build()
+        let anim: Vec<u8> = Vec.new()
+        for i in 0..25u64 { anim.push(anim_base[i]) }
+        anim.push_bytes(metadata_test_gif_xmp(xmp_text.view_of(), true).view_of())
+        anim.push_bytes(metadata_test_gif_icc(icc_bytes).view_of())
+        for i in 25..anim_base.len() { anim.push(anim_base[i]) }
+        std.sys.Fs.write("/anim.gif", anim) ?? ()
+        assert cjxl_run(["/anim.gif", "/anim.jxl", "-d", "0", "--quiet"]) == 0
+        let anim_out: Vec<u8> = std.sys.Fs.read("/anim.jxl") ?? Vec.new()
+        let anim_file: jxl.File = jxl.parse_jxl_file(anim_out.view_of())?
+        assert anim_file.is_container
+        assert anim_file.xmp.len() == xmp_text.len()
+        for i in 0..xmp_text.len() { assert anim_file.xmp[i] == xmp_text[i] }
+        let anim_decoded: jxl.DecodedImageF32 = jxl.decode_codestream_f32(anim_file.codestream.view_of())?
+        assert anim_decoded.icc.len() == 10
+        for i in 0..10u64 { assert anim_decoded.icc[i] == icc_bytes[i] }
+    }
+}
+
+/// Runs an external djxl to extract Exif, XMP and ICC; returns false when the binary is absent.
+priv fn metadata_test_external_djxl(bin: str, tag: str, jxl_bytes: [u8], exif_src: [u8], xmp_src: [u8], icc_src: [u8]) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let has_bin: bool = try { std.sys.Fs.exists(bin)? } catch { std.sys.IoError { .. } => false }
+    if !has_bin {
+        let _ = dbg("skipping metadata extraction with ${bin}: not found")
+        return false
+    }
+    let input_path: str = "/tmp/blxl_a5_${tag}.jxl"
+    let exif_path: str = "/tmp/blxl_a5_${tag}.exif"
+    let xmp_path: str = "/tmp/blxl_a5_${tag}.xmp"
+    let icc_path: str = "/tmp/blxl_a5_${tag}.icc"
+    let ppm_path: str = "/tmp/blxl_a5_${tag}.ppm"
+    let jxl_vec: Vec<u8> = Vec.with_capacity(jxl_bytes.len())
+    for b in jxl_bytes { jxl_vec.push(b) }
+    std.sys.Fs.write(input_path, jxl_vec) ?? ()
+    let cmd_exif: std.sys.Command = std.sys.command(bin)
+    std.sys.arg(mut cmd_exif, "--quiet")
+    std.sys.arg(mut cmd_exif, "--output_format=exif")
+    std.sys.arg(mut cmd_exif, input_path)
+    std.sys.arg(mut cmd_exif, exif_path)
+    let out_exif: std.sys.Output = std.sys.Process.run(cmd_exif)?
+    assert out_exif.status is .Code { code: 0 }
+    let got_exif: Vec<u8> = std.sys.Fs.read(exif_path)?
+    assert got_exif.len() == exif_src.len()
+    for i in 0..exif_src.len() { assert got_exif[i] == exif_src[i] }
+    let cmd_xmp: std.sys.Command = std.sys.command(bin)
+    std.sys.arg(mut cmd_xmp, "--quiet")
+    std.sys.arg(mut cmd_xmp, "--output_format=xmp")
+    std.sys.arg(mut cmd_xmp, input_path)
+    std.sys.arg(mut cmd_xmp, xmp_path)
+    let out_xmp: std.sys.Output = std.sys.Process.run(cmd_xmp)?
+    assert out_xmp.status is .Code { code: 0 }
+    let got_xmp: Vec<u8> = std.sys.Fs.read(xmp_path)?
+    assert got_xmp.len() == xmp_src.len()
+    for i in 0..xmp_src.len() { assert got_xmp[i] == xmp_src[i] }
+    let cmd_icc: std.sys.Command = std.sys.command(bin)
+    std.sys.arg(mut cmd_icc, "--quiet")
+    std.sys.arg(mut cmd_icc, "--icc_out=${icc_path}")
+    std.sys.arg(mut cmd_icc, input_path)
+    std.sys.arg(mut cmd_icc, ppm_path)
+    let out_icc: std.sys.Output = std.sys.Process.run(cmd_icc)?
+    assert out_icc.status is .Code { code: 0 }
+    let got_icc: Vec<u8> = std.sys.Fs.read(icc_path)?
+    assert got_icc.len() == icc_src.len()
+    for i in 0..icc_src.len() { assert got_icc[i] == icc_src[i] }
+    std.sys.Fs.remove(input_path)?
+    std.sys.Fs.remove(exif_path)?
+    std.sys.Fs.remove(xmp_path)?
+    std.sys.Fs.remove(icc_path)?
+    std.sys.Fs.remove(ppm_path)?
+    true
+}
+
+test "cjxl metadata extracts through ./bin/djxl and /usr/sbin/djxl when available" {
+    let (with_meta, exif_seg, xmp_text, icc) = metadata_test_jpeg_with_metadata()?
+    let gif: Vec<u8> = Vec.new()
+    anim_gif_header(mut gif)
+    gif.push_bytes(metadata_test_gif_xmp(xmp_text.view_of(), true).view_of())
+    gif.push_bytes(metadata_test_gif_icc(icc[0..10]).view_of())
+    anim_gif_frame(mut gif, 5, -1, 2, [0, 0, 0, 0, 0, 0, 0, 0])
+    gif.push(0x3b)
+    let jxl_bytes: Vec<u8> = provide { jxl.QuantBiasLive, jxl.BrotliLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Fs.write("/in.jpg", with_meta) ?? ()
+        assert cjxl_run(["/in.jpg", "/out.jpg.jxl", "-d", "0", "--quiet"]) == 0
+        std.sys.Fs.read("/out.jpg.jxl") ?? Vec.new()
+    }
+    let gif_jxl_bytes: Vec<u8> = provide { jxl.QuantBiasLive, jxl.BrotliLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Fs.write("/in.gif", gif) ?? ()
+        assert cjxl_run(["/in.gif", "/out.gif.jxl", "-d", "0", "--quiet"]) == 0
+        std.sys.Fs.read("/out.gif.jxl") ?? Vec.new()
+    }
+    let exif_bytes: Vec<u8> = Vec.with_capacity(26)
+    for i in 0..26u64 { exif_bytes.push(if i == 18 { 1u8 } else { exif_seg[10 + i] }) }
+    let no_exif: Vec<u8> = Vec.new()
+    provide { std.sys.Host } {
+        let tag: str = std.text.show(std.sys.Process.pid())
+        let _ = metadata_test_external_djxl("/usr/sbin/djxl", tag, jxl_bytes.view_of(), exif_bytes.view_of(), xmp_text.view_of(), icc.view_of())?
+        let _ = metadata_test_external_djxl("bin/djxl", tag, jxl_bytes.view_of(), exif_bytes.view_of(), xmp_text.view_of(), icc.view_of())?
+        let _ = metadata_test_external_djxl("../bin/djxl", tag, jxl_bytes.view_of(), exif_bytes.view_of(), xmp_text.view_of(), icc.view_of())?
+        let _ = metadata_test_external_djxl("../../bin/djxl", tag, jxl_bytes.view_of(), exif_bytes.view_of(), xmp_text.view_of(), icc.view_of())?
+        let _ = metadata_test_external_djxl("/usr/sbin/djxl", tag, gif_jxl_bytes.view_of(), no_exif.view_of(), xmp_text.view_of(), icc[0..10])?
+        let _ = metadata_test_external_djxl("bin/djxl", tag, gif_jxl_bytes.view_of(), no_exif.view_of(), xmp_text.view_of(), icc[0..10])?
+    }
+}
