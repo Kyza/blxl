@@ -23,7 +23,7 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-image compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-25, trunk `33bc7ba`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review, all gates green; `site/bench.json` regenerated on trunk `6c5673d`, generated `2026-12-26T01:16:00.244182311Z`, 117,826 B):
+Last measured state (2026-12-25, trunk `256da88`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review, all gates green; `site/bench.json` regenerated on trunk `256da88`, generated `2026-12-26T02:56:54.87773283Z`, 117,895 B):
 
 - `blood check` → `ok: check`
 - `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=669 executed=669 passed=669 failed=0 skipped=0 refused=0`
@@ -38,14 +38,15 @@ Last measured state (2026-12-25, trunk `33bc7ba`; G2/G3 + encoder options + wasm
   6.1e-5 of `djxl` after the spline/PQ/XYB/IDCT fixes.
 - libjxl/conformance official testcases (`~/Projects/.reference/conformance/testcases`,
   40 `input.jxl`): **40 / 40** decode with `./bin/blxl`.
-- Decode benchmark (fair hyperfine, 20 runs, 3 warmup, fresh `site/bench.json` on trunk `6c5673d`,
-  generated `2026-12-26T01:16:00.244182311Z`, 117,826 B): `jxl_cli` is fastest on 16 of 20 decode
-  rows, `blxl` on 4 (`photographic/zoltan_tasi_unsplash.jxl` max, `photographic/dice.jxl` max,
-  `features/green_queen_vardct_e3.jxl` max, `conformance/bike_5.jxl` max), `djxl` on 0.
-  Total mean ms (20 rows): `blxl` 1431.3, `djxl` 1891.7, `jxl_cli` 1218.3. RSS row winners:
-  `jxl_cli` 20; Blood has lower RSS than `djxl` on 17/20 rows and than `jxl_cli` on 0/20.
-  Corpus winners (184 files): `jxl_cli` 123, `blxl` 58, `djxl` 3; total mean ms `blxl` 18,973.2,
-  `djxl` 24,634.7, `jxl_cli` 16,332.2; Blood beats `djxl` on 164/184 and `jxl_cli` on 61/184.
+- Decode benchmark (fair hyperfine, 20 runs, 3 warmup, fresh `site/bench.json` on trunk `256da88`,
+  generated `2026-12-26T02:56:54.87773283Z`, 117,895 B): `jxl_cli` is fastest on 17 of 20 decode
+  rows, `blxl` on 3 (`photographic/zoltan_tasi_unsplash.jxl` max, `photographic/dice.jxl` max,
+  `features/green_queen_vardct_e3.jxl` max), `djxl` on 0.
+  Total mean ms (20 rows): `blxl` 1316.3, `djxl` 1813.5, `jxl_cli` 1067.2. RSS row winners:
+  `jxl_cli` 18, `blxl` 2; Blood has lower RSS than `djxl` on 19/20 rows and than `jxl_cli` on
+  2/20. Featured RSS avg: `blxl` 51.2, `djxl` 74.0, `jxl_cli` 36.5 MiB.
+  Corpus winners (184 files): `jxl_cli` 123, `blxl` 61, `djxl` 0; total mean ms `blxl` 15,950.8,
+  `djxl` 24,130.7, `jxl_cli` 14,046.2; Blood beats `djxl` on 182/184 and `jxl_cli` on 61/184.
   See `docs/BENCH.md` and the showcase site for the full per-file tables.
 - libjxl 0.13.0 `djxl` / `cjxl` are the output and CLI references; jxl-rs `jxl_cli` is the
   decoder source reference and the second benchmark target; libjxl-tiny `cjxl_tiny` and
@@ -504,10 +505,10 @@ than `jxl_cli`'s.
       `bandage complexity ... 7 suppressed`; djxl 23/5/0, cjxl 9/6/46; hero wins corpus blxl 47
       `/ jxl_cli 137, featured blxl 4 / jxl_cli 16; size totals 14,265,007 B / 7.64x.
       That measurement is historical: the current tracked export is `site/bench.json` on trunk
-      `6c5673d`, generated `2026-12-26T01:16:00.244182311Z` (117,826 B), with 669 tests,
+      `256da88`, generated `2026-12-26T02:56:54.87773283Z` (117,895 B), with 669 tests,
       `bandage` no findings in 175 files (`1.9% duplicated, 58 suppressed`), `bandage complexity`
-      8 suppressed and 0 lint findings; decode winners `jxl_cli` 16 / `blxl` 4 / `djxl` 0, corpus
-      winners `jxl_cli` 123 / `blxl` 58 / `djxl` 3, size totals 15,405,048 B / 8.25x.
+      8 suppressed and 0 lint findings; decode winners `jxl_cli` 17 / `blxl` 3 / `djxl` 0, corpus
+      winners `jxl_cli` 123 / `blxl` 61 / `djxl` 0, size totals 15,581,697 B / 8.35x.
 - [x] Showcase site copy sync for trunk `31bc1ff`: gate counts updated to `picked=657
       executed=657 passed=657 failed=0`, `bandage → no findings in 174 files · 1.9% duplicated,
       54 suppressed`, `bandage complexity → no findings in 174 files · 8 suppressed`; djxl
@@ -811,23 +812,27 @@ than `jxl_cli`'s.
 - [x] Blood benchmark harness (`bench/main.blood`) comparing blxl, libjxl `djxl`, jxl-rs `jxl_cli`
 - [x] Regenerate `site/bench.json` with the full site export and show the benchmark
       implementations on the showcase site with their Linguist colours, updated size matrix and
-      gate counts — regenerated on trunk `6c5673d`
-      (`2026-12-26T01:16:00.244182311Z`, `117,826 B`, 20 runs, 3 warmup, threads `['1','max']`,
+      gate counts — regenerated on trunk `256da88`
+      (`2026-12-26T02:56:54.87773283Z`, `117,895 B`, 20 runs, 3 warmup, threads `['1','max']`,
       command `/home/kyza/Projects/blxl/bin/bench --site-json site/bench.json --runs 20 --warmup 3 --threads both`);
-      the earlier regeneration was on trunk `9b776f9`
-      (`2026-12-25T15:55:43.507624977Z`, `117,770 B`, 20 runs, 3 warmup, threads `['1','max']`)
-      and its site copy was merged at `9f76bb6` (170 files, djxl 23/5/0, cjxl 9/6/46). Decode
-      winners: `jxl_cli` 16/20, `blxl` 4/20 (`photographic/zoltan_tasi_unsplash.jxl` max,
-      `photographic/dice.jxl` max, `features/green_queen_vardct_e3.jxl` max,
-      `conformance/bike_5.jxl` max), `djxl` 0; corpus winners `jxl_cli` 123 / `blxl` 58 /
-      `djxl` 3. Size totals: ours 6 binaries 15,405,048 B vs references 4 binaries 1,866,328 B =
-      8.25x; `jxl_cli` 80,877,936 B; `codec.wasm` 2,703,184 B. Encode (4 samples; sizes
-      identical in both modes, so the 4-sample total is the same per mode): Blood total
-      825,429 B vs libjxl 866,269 B (0.9529x, -40,840 B); per file ours/ref:
-      gb82/flowers-lossless.png 444,102/445,655,
+      the previous tracked export was on trunk `6c5673d`
+      (`2026-12-26T01:16:00.244182311Z`, `117,826 B`), and before that on trunk `9b776f9`
+      (`2026-12-25T15:55:43.507624977Z`, `117,770 B`, 20 runs, 3 warmup, threads `['1','max']`;
+      its site copy was merged at `9f76bb6`, 170 files, djxl 23/5/0, cjxl 9/6/46). Decode
+      winners: `jxl_cli` 17/20, `blxl` 3/20 (`photographic/zoltan_tasi_unsplash.jxl` max,
+      `photographic/dice.jxl` max, `features/green_queen_vardct_e3.jxl` max), `djxl` 0; corpus
+      winners `jxl_cli` 123 / `blxl` 61 / `djxl` 0. Size totals: ours 6 binaries 15,581,697 B vs
+      references 4 binaries 1,866,328 B = 8.35x; `jxl_cli` 80,877,936 B; `codec.wasm`
+      2,753,113 B. Encode (4 samples; sizes identical in both modes, so the 4-sample total is
+      the same per mode): Blood total 825,429 B vs libjxl 866,269 B (0.9529x, -40,840 B); per
+      file ours/ref: gb82/flowers-lossless.png 444,102/445,655,
       gb82/night-lossless.png 148,383/176,696, gb82-sc/codec_wiki.png 192,713/199,164,
-      gb82-sc/gui.png 40,231/44,754. Tiny: ours 3.413 ms / 2,852 B vs ref 3.198 ms / 2,458 B.
-      Transcode: ours 0.875 ms / 420,065 B vs ref 1.321 ms / 420,065 B.
+      gb82-sc/gui.png 40,231/44,754. Max-thread encode ms Blood/libjxl: flowers 170.3/91.4,
+      night 148.3/63.7, codec_wiki 596.9/132.3, gui 296.9/50.9; single-thread: flowers
+      365.1/311.4, night 402.2/184.7, codec_wiki 1608.4/772.7, gui 775.4/260.2. Peak RSS
+      max MiB Blood/libjxl: flowers 83.7/43.2, night 83.7/35.4, codec_wiki 452.9/165.1,
+      gui 220.8/97.4. Tiny: ours 3.3649 ms / 2,852 B vs ref 4.0434 ms / 2,458 B.
+      Transcode: ours 0.8569 ms / 420,065 B vs ref 1.3513 ms / 420,065 B.
 - [x] Independent error and speed testing on private local test images (not committed): run
       ad hoc from scratch only, with no image fixtures or test-image-specific tooling added to
       the repo.
@@ -992,10 +997,10 @@ than `jxl_cli`'s.
       ref cjxl_tiny 309,792 B, jxl_cli 80,877,936 B. Totals: ours 6 binaries 8,899,001 B
       (8,690.43 KiB) vs references 4 binaries 1,866,328 B (1,822.59 KiB) = 4.77x. Blood
       binaries are currently larger than the C++ references, as measured. Current regenerated
-      `site/bench.json` on trunk `6c5673d` (2026-12-26T01:16:00.244182311Z, 117,826 B): ours
-      6 binaries 15,405,048 B / 15,043.99 KiB vs references 4 binaries 1,866,328 B / 1,822.59
-      KiB = 8.254201833761268x (~8.25x); `blxl` 4,735,440 B, `djxl` 2,326,824 B, `cjxl`
-      3,361,904 B, `jxltran` 1,360,464 B, `cjxl_tiny` 917,232 B, `codec.wasm` 2,703,184 B;
+      `site/bench.json` on trunk `256da88` (2026-12-26T02:56:54.87773283Z, 117,895 B): ours
+      6 binaries 15,581,697 B / 15,216.50 KiB vs references 4 binaries 1,866,328 B / 1,822.59
+      KiB = 8.348852398935236x (~8.35x); `blxl` 4,797,072 B, `djxl` 2,327,272 B, `cjxl`
+      3,411,312 B, `jxltran` 1,360,656 B, `cjxl_tiny` 932,272 B, `codec.wasm` 2,753,113 B;
       ref djxl 362,768 B, ref cjxl 207,104 B, ref jxltran 986,664 B, ref cjxl_tiny 309,792 B;
       jxl_cli 80,877,936 B. The earlier regeneration on trunk `9b776f9`
       (2026-12-25T15:55:43.507624977Z, 117,770 B, after the second decode pass) was ours 6
@@ -1127,7 +1132,10 @@ than `jxl_cli`'s.
       RSS 830.2 → 563.9 MiB; `BLOOD_THREADS=1` 39,285.9 → 23.692 s; output still
       byte-identical 9,358,455 B (35/35); 4-sample max ms flowers 199.7 → 180.82, night
       363.2 → 169.93, codec_wiki 1601.3 → 642.90, gui 925.7 → 307.26; codec_wiki max RSS
-      707.8 → 438.70 MiB. Test added for context_bin (+1).
+      707.8 → 438.70 MiB. Test added for context_bin (+1). Optional parent-verified
+      current-build check: 35-PNG encode Blood default 8.754 s, Blood `--num_threads=1`
+      22.551 s; libjxl default 3.131 s, libjxl `--num_threads=1` 12.838 s; output 9,358,455
+      vs 9,459,644 B.
 
 ### SIMD / speed diagnosis (saved per kyza's request)
 
