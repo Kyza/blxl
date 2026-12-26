@@ -533,10 +533,12 @@ priv fn encode_cjxl_image(
         } else {
             channels == 3 && color.color_space is .RGB
         }
+        // XYB decoders fall back to linear sRGB when the codestream embeds an ICC profile
+        // (want_icc), which darkens the output; keep the colour encoding fields instead and
+        // drop the ICC, matching libjxl cjxl (no ICC in its VarDCT output).
+        let vardct_color: jxl.ColorEncoding = color
+        if vardct_color.want_icc { vardct_color.want_icc = false }
         let vardct_icc: Vec<u8> = Vec.new()
-        if use_vardct_color && color.want_icc {
-            for b in icc { vardct_icc.push(b) }
-        }
         // --resampling default (-1 / 0): for distance >= 10 and not --already_downsampled,
         // libjxl uses 2x2 resampling and maps the distance to distance * 0.25 + 0.25.
         let resampling: u64 = if options.resampling > 0 {
@@ -589,7 +591,7 @@ priv fn encode_cjxl_image(
             container: false,
             bits_per_sample: bits,
             srgb: true,
-            color_encoding: color,
+            color_encoding: vardct_color,
             use_color_encoding: use_vardct_color,
             icc: vardct_icc,
             codestream_level: -1,
