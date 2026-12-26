@@ -837,7 +837,7 @@ priv fn modular_resampling_dims(width: u64, height: u64, options: EncodeOptions)
 /// color encoding, optional alpha (channels 2 = gray+alpha, 4 = RGBA) with its name and
 /// `alpha_associated` flag. A non-default `intensity_target` (not 255.0) sets the
 /// extra-fields bit and writes the tone mapping block (orientation Identity, no animation).
-priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u32, color_encoding: ColorEncoding, extra_channel_name: [u8], alpha_associated: bool, intensity_target: f32) {
+priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u32, color_encoding: ColorEncoding, extra_channel_name: [u8], alpha_associated: bool, intensity_target: f32, modular_16bit_sufficient: bool) {
     let has_tone_mapping: bool = intensity_target > 0.0 && intensity_target != 255.0
     w.write(0, 1) // all_default = 0
     write_metadata_extra_fields(mut w, has_tone_mapping)
@@ -846,9 +846,11 @@ priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u
     } else {
         write_bit_depth(mut w, bits_per_sample)
     }
-    // modular_16bit_sufficient: the RCT-coded channels fit in int16 only for 8-bit input
-    // (libjxl also writes 0 for 16-bit, 1 for 8-bit).
-    w.write(if bits_per_sample <= 8 { 1 } else { 0 }, 1)
+    // modular_16bit_sufficient: every coded modular sample fits in int16. 8-bit image samples
+    // and RCT residuals do, but a palette with more than 32768 entries needs indices up to
+    // num_colors - 1 > 32767 which overflow i16 decoders (e.g. jxl-rs uses I16 buffers when
+    // this bit is set).
+    w.write(if modular_16bit_sufficient { 1 } else { 0 }, 1)
     let has_alpha: bool = channels == 2 || channels == 4
     if has_alpha {
         w.write(1, 2) // extra channel count selector 1 -> 1
@@ -4118,7 +4120,8 @@ priv fn encode_codestream_with_layout(width: u64, height: u64, channels: u64, sa
         w.write(0xff, 8)
         w.write(0x0a, 8)
         write_size_header(mut w, display_w, display_h)
-        write_image_metadata(mut w, channels, bits_per_sample, color_encoding, extra_channel_name, alpha_associated, intensity_target)
+        let modular_16bit_sufficient: bool = bits_per_sample <= 8 && !(layout.palette && layout.num_colors > 32768)
+        write_image_metadata(mut w, channels, bits_per_sample, color_encoding, extra_channel_name, alpha_associated, intensity_target, modular_16bit_sufficient)
         write_custom_transform_data(mut w, false, tuning.upsampling_factor, tuning.upsampling_mode)
         if color_encoding.want_icc {
             write_icc_profile(mut w, icc)

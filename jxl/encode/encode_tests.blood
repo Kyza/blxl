@@ -712,6 +712,40 @@ test "encode multi-group palette round-trips" {
     }
 }
 
+test "encode large palette clears modular_16bit_sufficient" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+    let width: u64 = 40000
+    let height: u64 = 8
+    // 40,000 pseudo-random column colours so the encoder picks a >32,768-entry palette.
+    let columns: Vec<u8> = Vec.with_capacity(width * 3)
+    let state: u64 = 12345
+    for x in 0..width {
+        state = (state * 1103515245u64 + 12345u64) % 2147483648u64
+        columns.push(((state / 65536u64) % 256u64).to_u8())
+        state = (state * 1103515245u64 + 12345u64) % 2147483648u64
+        columns.push(((state / 65536u64) % 256u64).to_u8())
+        state = (state * 1103515245u64 + 12345u64) % 2147483648u64
+        columns.push(((state / 65536u64) % 256u64).to_u8())
+    }
+    let samples: Vec<u8> = Vec.with_capacity(width * height * 3)
+    for y in 0..height {
+        for i in 0..columns.len() { samples.push(columns[i]) }
+    }
+    let encoded: Vec<u8> = encode_modular_lossless(width, height, 3, samples.view_of())?
+    let desc: str = describe_modular_header(encoded.view_of())?
+    assert desc.contains("Palette begin=0")
+    let br: BitReader = BitReader.new(encoded.view_of())
+    let file: FileHeader = read_file_header(mut br)?
+    assert !file.image_metadata.modular_16bit_sufficient
+    // A small palette still fits in int16 and keeps the hint set.
+    let small_samples: Vec<u8> = four_color_rgb(32, 32)
+    let small: Vec<u8> = encode_modular_lossless(32, 32, 3, small_samples.view_of())?
+    let sbr: BitReader = BitReader.new(small.view_of())
+    let sfile: FileHeader = read_file_header(mut sbr)?
+    assert sfile.image_metadata.modular_16bit_sufficient
+    }
+}
+
 test "encode round-trips random palette images" {
     provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
     verify.property(name: "encode_modular_palette_roundtrip", seed: 0x5041_4c45_5454_45u64, trials: 32u64, shrink_replays: 64u64) { mut t =>

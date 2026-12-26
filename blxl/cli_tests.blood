@@ -1517,6 +1517,16 @@ test "cjxl_run preserves PNG bit depth, tRNS and metadata boxes" {
         let icc_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(icc_out.view_of())?
         assert icc_img.icc.len() == 140
         for i in 0..140u64 { assert icc_img.icc[i] == icc[i] }
+        // VarDCT drops the ICC profile (libjxl cjxl does the same): XYB decoders fall back
+        // to linear sRGB when want_icc is set, which would darken the decoded image.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/icc.png", "/icc_lossy.jxl", "-d", "1", "--quiet"]) == 0
+        let icc_lossy: Vec<u8> = std.sys.Fs.read("/icc_lossy.jxl") ?? Vec.new()
+        let icc_lossy_hdr: jxl.FileHeader = cjxl_test_file_header(icc_lossy.view_of())?
+        assert !icc_lossy_hdr.image_metadata.color_encoding.want_icc
+        assert icc_lossy_hdr.image_metadata.color_encoding.color_space is .RGB
+        let icc_lossy_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(icc_lossy.view_of())?
+        assert icc_lossy_img.width == 1 && icc_lossy_img.height == 1 && icc_lossy_img.channels == 3
     }
 }
 
