@@ -511,18 +511,13 @@ pub fn npy_bytes_f32(xsize: u64, ysize: u64, num_channels: u64, num_frames: u64,
 }
 
 /// Writes `data[start..start+n]` as little-endian float32 bytes into `dst[0..n*4]` using
-/// 8-wide bit casts; returns `n * 4`.
+/// native 8-wide float stores (all supported targets are little-endian); returns `n * 4`.
 @overflow(wrap)
-pub fn f32_to_le_bytes_into(mut dst: [u8], data: [f32], start: u64, n: u64) -> u64 {
+pub fn f32_to_le_bytes_into(mut dst: [u8], data: [f32], start: u64, n: u64) -> u64 requires dst.len() >= n * 4 && data.len() >= start + n {
     let i: u64 = 0
     while i + 8 <= n {
         let v = std.simd.f32x8.load_slice(data, start + i)
-        let a: [f32; 8] = std.simd.f32x8.to_array(v)
-        let u: simd<u32, 8> = std.simd.u32x8.from_array([
-            a[0].to_bits(), a[1].to_bits(), a[2].to_bits(), a[3].to_bits(),
-            a[4].to_bits(), a[5].to_bits(), a[6].to_bits(), a[7].to_bits(),
-        ])
-        std.simd.u32x8.store(u, mut dst, i * 4)
+        std.simd.f32x8.store(v, mut dst, i * 4)
         i += 8
     }
     while i < n {

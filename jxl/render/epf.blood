@@ -512,28 +512,13 @@ priv fn epf_step12(mut out: Vec<ImageF32>, channels: Vec<ImageF32>, y0: u64, y1:
 /// Copies a batch of band planes for channel `c` into the corresponding contiguous region of
 /// the full-frame plane. `plane` covers exactly the rows of the batch.
 @overflow(wrap)
-priv fn blit_epf_region(mut plane: [f32], bands: Vec<Vec<ImageF32>>, c: u64, w: u64, band_h: u64) -> () needs { std.tasks.Tasks } {
+priv fn blit_epf_region(mut plane: [f32], bands: [Vec<ImageF32>], c: u64, w: u64, band_h: u64) -> () needs { std.tasks.Tasks } {
     if plane.len() == 0 || bands.len() == 0 { return }
     std.tasks.par_for_chunks_mut<f32>(mut plane, w * band_h, |b: u64, mut dst: [f32]| {
         let src: [f32] = bands[b][c].data
         let n: u64 = if dst.len() < src.len() { dst.len() } else { src.len() }
         let _ = std.slice.copy_from(mut dst[0..n], src[0..n])
     })
-}
-
-/// Runs one EPF stage over rows `y0..y1` of `channels`, returning the three channel band planes.
-@overflow(wrap)
-priv fn epf_band_flat(channels: Vec<ImageF32>, y0: u64, y1: u64, step: u32, sm: f32, bsm: f32, channel_scale: [f32; 3], sigma: SigmaSource) -> Vec<ImageF32> {
-    let w: u64 = channels[0].width
-    let rows: u64 = y1 - y0
-    let out: Vec<ImageF32> = Vec.with_capacity(channels.len())
-    for _ in 0..channels.len() { out.push(ImageF32.new(w, rows)) }
-    if step == 0 {
-        epf_step0(mut out, channels, y0, y1, sm, bsm, channel_scale, sigma)
-    } else {
-        epf_step12(mut out, channels, y0, y1, step, sm, bsm, channel_scale, sigma)
-    }
-    out
 }
 
 /// Serial in-place EPF: filters bands of rows into small temporary planes and copies them back,
@@ -550,15 +535,15 @@ priv fn epf_stage_inplace(mut channels: Vec<ImageF32>, step: u32, sm: f32, bsm: 
     // them as its top border.
     let pending: Vec<f32> = Vec.filled(nch * hold * w, 0.0)
     let has_pending = false
+    let band_out: Vec<ImageF32> = Vec.with_capacity(nch)
+    for _ in 0..nch { band_out.push(ImageF32.new(w, band_h)) }
     let y0: u64 = 0
     while y0 < h {
         let y1: u64 = if y0 + band_h < h { y0 + band_h } else { h }
-        let out: Vec<ImageF32> = Vec.with_capacity(nch)
-        for _ in 0..nch { out.push(ImageF32.new(w, y1 - y0)) }
         if step == 0 {
-            epf_step0(mut out, channels, y0, y1, sm, bsm, channel_scale, sigma)
+            epf_step0(mut band_out, channels, y0, y1, sm, bsm, channel_scale, sigma)
         } else {
-            epf_step12(mut out, channels, y0, y1, step, sm, bsm, channel_scale, sigma)
+            epf_step12(mut band_out, channels, y0, y1, step, sm, bsm, channel_scale, sigma)
         }
         if has_pending {
             for c in 0..nch {
@@ -568,13 +553,13 @@ priv fn epf_stage_inplace(mut channels: Vec<ImageF32>, step: u32, sm: f32, bsm: 
         let rows: u64 = y1 - y0
         if y1 < h {
             for c in 0..nch {
-                let _ = std.slice.copy_from(mut channels[c].data[y0 * w..(y1 - hold) * w], out[c].data[0..(rows - hold) * w])
-                let _ = std.slice.copy_from(mut pending[c * hold * w..c * hold * w + hold * w], out[c].data[(rows - hold) * w..rows * w])
+                let _ = std.slice.copy_from(mut channels[c].data[y0 * w..(y1 - hold) * w], band_out[c].data[0..(rows - hold) * w])
+                let _ = std.slice.copy_from(mut pending[c * hold * w..c * hold * w + hold * w], band_out[c].data[(rows - hold) * w..rows * w])
             }
             has_pending = true
         } else {
             for c in 0..nch {
-                let _ = std.slice.copy_from(mut channels[c].data[y0 * w..y1 * w], out[c].data)
+                let _ = std.slice.copy_from(mut channels[c].data[y0 * w..y1 * w], band_out[c].data[0..rows * w])
             }
         }
         y0 = y1
@@ -609,15 +594,26 @@ pub fn epf_stage(mut channels: Vec<ImageF32>, step: u32, sigma_scale: f32, borde
         let batch_bands: u64 = if full_bytes <= 33554432 || workers == 0 { num_bands } else { workers }
         let pending: Vec<f32> = Vec.filled(nch * hold * w, 0.0)
         let has_pending = false
+        let pool_n: u64 = if batch_bands < num_bands { batch_bands } else { num_bands }
+        let bands_pool: Vec<Vec<ImageF32>> = Vec.with_capacity(pool_n)
+        for _ in 0..pool_n { bands_pool.push(Vec.new()) }
         let start: u64 = 0
         while start < num_bands {
             let n: u64 = if num_bands - start < batch_bands { num_bands - start } else { batch_bands }
-            let band_ids: Vec<u64> = Vec.with_capacity(n)
-            for i in 0..n { band_ids.push(start + i) }
-            let bands: Vec<Vec<ImageF32>> = std.tasks.par_map<u64, Vec<ImageF32>>(band_ids.view_of(), |b: u64| -> Vec<ImageF32> {
-                let y0: u64 = b * band_h
+            std.tasks.par_for_chunks_mut<Vec<ImageF32>>(mut bands_pool, 1u64, |b: u64, mut slot: [Vec<ImageF32>]| {
+                let band_id: u64 = start + b
+                if band_id >= num_bands { return }
+                // Allocate each band on its worker for the first batch, then reuse the slot.
+                if slot[0].len() == 0 {
+                    for _ in 0..nch { slot[0].push(ImageF32.new(w, band_h)) }
+                }
+                let y0: u64 = band_id * band_h
                 let y1: u64 = if y0 + band_h < h { y0 + band_h } else { h }
-                epf_band_flat(channels, y0, y1, step, sm, bsm, channel_scale, sigma)
+                if step == 0 {
+                    epf_step0(mut slot[0], channels, y0, y1, sm, bsm, channel_scale, sigma)
+                } else {
+                    epf_step12(mut slot[0], channels, y0, y1, step, sm, bsm, channel_scale, sigma)
+                }
             })
             let row_start: u64 = start * band_h
             if has_pending {
@@ -629,11 +625,11 @@ pub fn epf_stage(mut channels: Vec<ImageF32>, step: u32, sigma_scale: f32, borde
                 let safe_rows: u64 = n * band_h - hold
                 for c in 0..nch {
                     let rows_slice: [f32] = channels[c].data.items.slice_mut(row_start * w, (row_start + safe_rows) * w)
-                    blit_epf_region(mut rows_slice, bands, c, w, band_h)
+                    blit_epf_region(mut rows_slice, bands_pool.view_of()[0..n], c, w, band_h)
                 }
                 let last: u64 = n - 1
                 for c in 0..nch {
-                    let src: [f32] = bands[last][c].data
+                    let src: [f32] = bands_pool[last][c].data
                     let from: u64 = (band_h - hold) * w
                     let _ = std.slice.copy_from(mut pending[c * hold * w..c * hold * w + hold * w], src[from..from + hold * w])
                 }
@@ -642,7 +638,7 @@ pub fn epf_stage(mut channels: Vec<ImageF32>, step: u32, sigma_scale: f32, borde
                 let total_rows: u64 = h - row_start
                 for c in 0..nch {
                     let rows_slice: [f32] = channels[c].data.items.slice_mut(row_start * w, (row_start + total_rows) * w)
-                    blit_epf_region(mut rows_slice, bands, c, w, band_h)
+                    blit_epf_region(mut rows_slice, bands_pool.view_of()[0..n], c, w, band_h)
                 }
             }
             start += n

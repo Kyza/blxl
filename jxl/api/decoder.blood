@@ -1353,30 +1353,28 @@ priv fn blend_frame_onto_canvas(move current_color: Vec<ImageF32>, move current_
     }
 
     let canvas: Vec<ImageF32> = Vec.with_capacity(total)
-    for c in 0..3u64 {
-        let slot: u64 = fh.blending_info.source.to_u64()
-        if refs[slot].present && refs[slot].color.len() > c {
-            if refs[slot].color[c].width != image_w || refs[slot].color[c].height != image_h { fail Error.ChannelSizeMismatch }
-            if full_frame {
-                canvas.push(ImageF32.new(image_w, image_h))
-            } else {
+    if !full_frame {
+        for c in 0..3u64 {
+            let slot: u64 = fh.blending_info.source.to_u64()
+            if refs[slot].present && refs[slot].color.len() > c {
+                if refs[slot].color[c].width != image_w || refs[slot].color[c].height != image_h { fail Error.ChannelSizeMismatch }
                 canvas.push(refs[slot].color[c].clone())
-            }
-        } else {
-            canvas.push(ImageF32.new(image_w, image_h))
-        }
-    }
-    for i in 0..num_ec {
-        let slot: u64 = fh.ec_blending_info[i].source.to_u64()
-        if refs[slot].present && refs[slot].extra.len() > i {
-            if refs[slot].extra[i].width != image_w || refs[slot].extra[i].height != image_h { fail Error.ChannelSizeMismatch }
-            if full_frame {
-                canvas.push(ImageF32.new(image_w, image_h))
             } else {
-                canvas.push(refs[slot].extra[i].clone())
+                canvas.push(ImageF32.new(image_w, image_h))
             }
-        } else {
-            canvas.push(ImageF32.new(image_w, image_h))
+        }
+        for i in 0..num_ec {
+            let slot: u64 = fh.ec_blending_info[i].source.to_u64()
+            if refs[slot].present && refs[slot].extra.len() > i {
+                if refs[slot].extra[i].width != image_w || refs[slot].extra[i].height != image_h { fail Error.ChannelSizeMismatch }
+                canvas.push(refs[slot].extra[i].clone())
+            } else {
+                canvas.push(ImageF32.new(image_w, image_h))
+            }
+        }
+    } else {
+        while current_extra.len() < num_ec {
+            current_extra.push(ImageF32.new(image_w, image_h))
         }
     }
 
@@ -1447,8 +1445,19 @@ priv fn blend_frame_onto_canvas(move current_color: Vec<ImageF32>, move current_
         perform_blending_row(mut bg_row, fg_row, color_blending, ec_blending, metadata.extra_channel_info)?
         for c in 0..total {
             let src: [f32] = bg_row[c].view_of()
-            let _ = std.slice.copy_from(mut canvas[c].data[iyu * image_w + ix0..iyu * image_w + ix1], src)
+            if full_frame {
+                if c < 3 {
+                    let _ = std.slice.copy_from(mut cur_color[c].data[iyu * image_w + ix0..iyu * image_w + ix1], src)
+                } else {
+                    let _ = std.slice.copy_from(mut current_extra[c - 3].data[iyu * image_w + ix0..iyu * image_w + ix1], src)
+                }
+            } else {
+                let _ = std.slice.copy_from(mut canvas[c].data[iyu * image_w + ix0..iyu * image_w + ix1], src)
+            }
         }
+    }
+    if full_frame {
+        return (cur_color, current_extra)
     }
     let out_color: Vec<ImageF32> = Vec.with_capacity(3)
     for c in 0..3u64 { out_color.push(std.mem.replace(mut canvas[c], ImageF32.new(0, 0))) }
@@ -1634,7 +1643,7 @@ priv fn decode_modular_groups(mut img: ModularImage, channel_ids: Vec<u64>, data
     }
     if available.len() == 0 { return }
     let workers: u64 = std.tasks.Tasks.width()
-    let batch: u64 = if workers * 4 > 4 { workers * 4 } else { 4 }
+    let batch: u64 = if workers + workers / 2 > 4 { workers + workers / 2 } else { 4 }
     let start: u64 = 0
     while start < available.len() {
         let n: u64 = if available.len() - start < batch { available.len() - start } else { batch }

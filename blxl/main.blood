@@ -115,17 +115,32 @@ pub fn decode_command(input: str, output: str) -> u8 needs { std.sys.Stdio, std.
                 std.sys.Fs.write_all(fd, hdr.view_of())?
                 true
             } catch { std.sys.IoError { .. } => false }
-            let buf: Vec<u8> = Vec.new()
+            let row_bytes: u64 = sinfo.width * sinfo.channels * 4
+            let buf_cap: u64 = if row_bytes * 2 < 65536 { row_bytes * 2 } else { 65536 }
+            let buf: Vec<u8> = Vec.filled(buf_cap, 0)
+            let filled: u64 = 0
             try {
                 jxl.decode_codestream_f32_rows(jf0.codestream.view_of(), |_y: u64, row: [f32]| {
                     if !write_ok { return }
                     let need: u64 = row.len() * 4
-                    if buf.len() < need { buf = Vec.filled(need, 0) }
-                    let _ = f32_to_le_bytes_into(mut buf, row, 0, row.len())
-                    try { std.sys.Fs.write_all(fd, buf[0..need])? } catch { std.sys.IoError { .. } => {
+                    if filled + need > buf.len() {
+                        if filled > 0 {
+                            try { std.sys.Fs.write_all(fd, buf[0..filled])? } catch { std.sys.IoError { .. } => {
+                                write_ok = false
+                                return
+                            } }
+                            filled = 0
+                        }
+                        if need > buf.len() { buf = Vec.filled(need, 0) }
+                    }
+                    let _ = f32_to_le_bytes_into(mut buf[filled..filled + need], row, 0, row.len())
+                    filled += need
+                })?
+                if write_ok && filled > 0 {
+                    try { std.sys.Fs.write_all(fd, buf[0..filled])? } catch { std.sys.IoError { .. } => {
                         write_ok = false
                     } }
-                })?
+                }
             } catch { e => {
                 std.sys.Stdio.eprintln("error: ${jxl.Error.message(e)}")
                 return 1

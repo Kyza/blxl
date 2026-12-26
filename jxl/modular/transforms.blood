@@ -54,9 +54,88 @@ pub fn rct_pixel(op: u32, perm: u32, v0: i32, v1: i32, v2: i32) -> (i32, i32, i3
     (c, b, a)
 }
 
-@inline(always)
+/// In-place RCT: reads each pixel from the three channel buffers and writes the canonical
+/// (a, b, c) result. The permuted output mapping is resolved by permuting the three Vec handles
+/// afterwards, so the pixel loop has no buffer indirection or permutation branch.
+@inline(never)
+@overflow(wrap)
+priv fn apply_rct_inplace(mut buffers: [ModularChannel], c0: u64, c1: u64, c2: u64, op: u32, perm: u32) requires buffers[c0].data.len() == buffers[c1].data.len() && buffers[c0].data.len() == buffers[c2].data.len() {
+    let d0: Vec<i32> = std.mem.replace(mut buffers[c0].data, Vec.new())
+    let d1: Vec<i32> = std.mem.replace(mut buffers[c1].data, Vec.new())
+    let d2: Vec<i32> = std.mem.replace(mut buffers[c2].data, Vec.new())
+    let n: u64 = d0.len()
+    if op == 0 {
+        for i in 0..n { }
+    } else if op == 1 {
+        for i in 0..n { d2[i] += d0[i] }
+    } else if op == 2 {
+        for i in 0..n { d1[i] += d0[i] }
+    } else if op == 3 {
+        for i in 0..n {
+            let v0: i32 = d0[i]
+            d1[i] += v0
+            d2[i] += v0
+        }
+    } else if op == 4 {
+        for i in 0..n {
+            let v0: i32 = d0[i]
+            d1[i] += (v0 + d2[i]) >> 1
+        }
+    } else if op == 5 {
+        for i in 0..n {
+            let v0: i32 = d0[i]
+            let c: i32 = v0 + d2[i]
+            d1[i] += (v0 + c) >> 1
+            d2[i] = c
+        }
+    } else {
+        for i in 0..n {
+            let v0: i32 = d0[i]
+            let v1: i32 = d1[i]
+            let v2: i32 = d2[i]
+            let y0: i32 = v0 - (v2 >> 1)
+            let g: i32 = v2 + y0
+            let y1: i32 = y0 - (v1 >> 1)
+            let r: i32 = y1 + v1
+            d0[i] = r
+            d1[i] = g
+            d2[i] = y1
+        }
+    }
+    if perm == 0 {
+        buffers[c0].data = d0
+        buffers[c1].data = d1
+        buffers[c2].data = d2
+    } else if perm == 1 {
+        buffers[c0].data = d2
+        buffers[c1].data = d0
+        buffers[c2].data = d1
+    } else if perm == 2 {
+        buffers[c0].data = d1
+        buffers[c1].data = d2
+        buffers[c2].data = d0
+    } else if perm == 3 {
+        buffers[c0].data = d0
+        buffers[c1].data = d2
+        buffers[c2].data = d1
+    } else if perm == 4 {
+        buffers[c0].data = d1
+        buffers[c1].data = d0
+        buffers[c2].data = d2
+    } else {
+        buffers[c0].data = d2
+        buffers[c1].data = d1
+        buffers[c2].data = d0
+    }
+}
+
+@inline(never)
 @overflow(wrap)
 pub fn apply_rct(mut buffers: [ModularChannel], out0: u64, out1: u64, out2: u64, in0: u64, in1: u64, in2: u64, op: u32, perm: u32) {
+    if out0 == in0 && out1 == in1 && out2 == in2 {
+        apply_rct_inplace(mut buffers, in0, in1, in2, op, perm)
+        return
+    }
     let n: u64 = buffers[in0].data.len()
     // Destination of (a, b, c) for each permutation (see `rct_pixel`).
     let oa: u64 = out0
