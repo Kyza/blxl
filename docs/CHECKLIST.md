@@ -23,11 +23,11 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-image compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
-Last measured state (2026-12-26, trunk `958d81c`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish + VarDCT per-cluster HybridUint config selection and cluster cap + native cjxl Exif orientation + wasm RGBA VarDCT alpha + modular palette-order race, palette trust, inline helpers, streamed 8-bit decode, single-pass PNG filtering and SIMD npy bytes + jixel research + multi-frame modular animation with per-frame alpha and GIF/APNG input + 16-bit APNG animation input + Blood scanner fixes (LICENSE, SECURITY.md, pinned GitHub Actions, no Libc bypass, process/native docs), all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
+Last measured state (2026-12-26, trunk `421731e`; G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish + VarDCT per-cluster HybridUint config selection and cluster cap + native cjxl Exif orientation + wasm RGBA VarDCT alpha + modular palette-order race, palette trust, inline helpers, streamed 8-bit decode, single-pass PNG filtering and SIMD npy bytes + jixel research + multi-frame modular animation with per-frame alpha and GIF/APNG input + 16-bit APNG animation input + modular local transforms in non-global GroupHeaders + streaming decoder output-buffer statuses + LUT-based ICC profiles and CMYK Black extra channel + Brotli metadata box compression for cjxl/jxltran + Blood scanner fixes (LICENSE, SECURITY.md, pinned GitHub Actions, no Libc bypass, process/native docs), all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=719 executed=719 passed=719 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 181 files` (`2.1% duplicated, 61 suppressed`); `bandage complexity` → `no findings in 181 files` (`8 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=736 executed=736 passed=736 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 184 files` (`2.0% duplicated, 61 suppressed`); `bandage complexity` → `no findings in 184 files` (`8 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - `blood test site/site_tests.blood` → `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0`
 - `jxl_wasm` cached ABI (`blxl_decode_args_cached`, `blxl_encode_args_cached`,
@@ -475,7 +475,7 @@ rare.
       - Blood: implementable in blxl.
       - Size/priority: **M–L**, **P2**.
 
-- [ ] **A15. Streaming decoder output-buffer statuses/callbacks not emitted.**
+- [x] **A15. Streaming decoder output-buffer statuses/callbacks not emitted.**
       - Current behavior: `jxl/api/streaming.blood` `DecoderStatus` (60-76) has no
         `NeedImageOutBuffer` / `NeedPreviewOutBuffer` / `BoxNeedMoreOutput` / `JpegNeedMoreOutput`;
         `set_input` copies input instead of borrowing it.
@@ -483,8 +483,15 @@ rare.
         `lib/include/jxl/decode.h` statuses.
       - Blood: implementable in blxl.
       - Size/priority: **S–M**, **P2**.
+      - **Status: done** (commit `d85076e`, merged `a64804a`): streaming output-buffer statuses
+        are emitted by `jxl/api/streaming.blood` (`NeedImageOutBuffer`,
+        `NeedPreviewOutBuffer`, `BoxNeedMoreOutput`, `JpegNeedMoreOutput`) and grow the
+        output buffers until they fit; +4 tests in `jxl/api/decoder_tests.blood` ("streaming
+        output buffers emit NeedImageOutBuffer until it fits", "streaming output buffers emit
+        NeedPreviewOutBuffer until it fits", "streaming output buffers emit BoxNeedMoreOutput
+        and grow", "streaming output buffers emit JpegNeedMoreOutput and grow").
 
-- [ ] **A16. Decoder: modular local (per-stream) transforms in non-global GroupHeaders.**
+- [x] **A16. Decoder: modular local (per-stream) transforms in non-global GroupHeaders.**
       - Current behavior: `jxl/modular/decode.blood:324` comment "Local (per-stream) transforms
         are not applied yet."; lines 334-336 `if !has_header && gh.transforms.len() > 0 { fail
         Error.Unsupported }`. Global transforms work through
@@ -494,8 +501,12 @@ rare.
         `transform.MetaApply(image)`).
       - Blood: implementable in blxl.
       - Size/priority: **S–M**, **P2**.
+      - **Status: done** (commit `7aab5f9`, merged `6235dce`): local (per-stream) transforms
+        are applied in non-global modular GroupHeaders in `jxl/modular/decode.blood`; +5 tests
+        in `jxl/modular/decode_tests.blood` (local RCT, local squeeze, local palette, local
+        transform with the global tree, and invalid channel range rejection).
 
-- [ ] **A17. Decoder/CMS: CMYK and LUT-based ICC profiles (plus the Black extra channel).**
+- [x] **A17. Decoder/CMS: CMYK and LUT-based ICC profiles (plus the Black extra channel).**
       - Current behavior: `jxl/color/cms.blood` `parse_icc_profile` (277-330) accepts only `RGB `/
         `GRAY` data colour space (282-284) with PCS `XYZ ` (281) and `curv`/`para` TRCs; anything
         else returns `valid = false` (275-330). `build_cms_transform` (863-954) returns the
@@ -508,6 +519,13 @@ rare.
         `lib/jxl/cms/color_encoding_cms.h:40-43`.
       - Blood: implementable in blxl (LUT tag parsing + CMYK transform pipeline).
       - Size/priority: **L**, **P2**.
+      - **Status: done** (commit `9a3c28d`, merged `be10bc5`): LUT-based ICC profiles
+        (`mft1`/`mft2`/`mft3`/`mAB`/`mBA`, A2B0/B2A0, PCS XYZ/Lab) and CMYK transforms
+        combined with the Black extra channel in `jxl/color/cms.blood`,
+        `jxl/api/decoder.blood`, `jxl/render/frame_render.blood` and
+        `jxl/encode/modular.blood`; +4 tests in `jxl/color/cms_tests.blood` (LUT RGB parsing
+        and transform, CMYK LUT with Black extra channel, decoder CMYK with Black extra channel,
+        unsupported CMYK source rejection).
 
 - [ ] **A18. Decoder: `jbrd` JPEG reconstruction limits.**
       - Current behavior: `jxl/jpeg/reconstruct.blood` fails `Error.Unsupported` when the frame is
@@ -613,7 +631,7 @@ rare.
       - Verdict: **blocked on Blood** (pkg/image + pkg/brotli). Size once unblocked: **L**.
         Priority: **P1**.
 
-- [ ] **B2. Brotli compression of container boxes** (`cjxl --compress_boxes`/`--brotli_effort`,
+- [x] **B2. Brotli compression of container boxes** (`cjxl --compress_boxes`/`--brotli_effort`,
       `jxltran --brob=compress`).
       - Current behavior: `jxl/encode/modular.blood` `append_metadata_boxes` (4271-4278) writes raw
         boxes (no `brob` wrapper); the box reader supports `brob` (`jxl/api/box.blood:238-243`);
@@ -627,6 +645,18 @@ rare.
         `site/site.js:1211,1220`.
       - Verdict: **blocked on Blood**. Size: **S** after the package gains an encoder. Priority:
         **P2**.
+      - **Status: done** (commit `2196d32`, merged `f6eb7f6`): native
+        `jxl/native/brotli_shim.c` links system libbrotlienc 1.2.1 on native targets with a
+        `#ifdef __wasm__` stub; `jxl/encode/brotli.blood` exposes `brotli_compress`,
+        `brotli_compress_oneshot`, `brotli_box_payload` and `brotli_wrap_metadata_boxes`;
+        `cjxl --compress_boxes` is enabled by default and wraps Exif/XMP into `brob`,
+        `--compress_boxes=0` leaves raw boxes, and `--brotli_effort` maps negative values to 4;
+        `jxltran --brob=compress`/`decompress` are implemented; `jxl/package.blood` adds
+        `blxl_brotli_max_compressed_size` and `blxl_brotli_compress` and links `brotlienc` on
+        linux/macos/windows only. Parent verification: synthetic metadata PNG -> raw 337 B,
+        default 346 B (`brob` Exif/xml), effort 0 353 B, effort 11 348 B; both
+        `./bin/djxl` and `/usr/sbin/djxl` extracted identical Exif/XMP; jxltran compress 348 B
+        / decompress back to 337 B. Tests total 736; B2 added 4 tests.
 
 - [ ] **B3. `djxl --use_sjpeg`.**
       - Current behavior: accepted by `cli/djxl.blood:99-103`; `blxl/djxl.blood` has zero uses of
@@ -1339,7 +1369,7 @@ removed when Blood ships the replacement:
       command and `Apply & Convert`; default encode command is `./cjxl photo.png photo.jxl
       -d 0`; parity FAIL shows `Report Issue on GitHub` linking to
       `https://github.com/Kyza/blxl/issues/new` with prefilled title/body. Docs:
-      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (26 site tests among 719 total).
+      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (26 site tests among 736 total).
 
 - [x] Blood static site generator (`site/main.blood` → `site/dist/`)
 - [x] Showcase page rebuilt as plain HTML/CSS/JS driven by vendored VanJS 1.5.2
