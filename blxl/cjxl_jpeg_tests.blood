@@ -1,11 +1,13 @@
 namespace blxl
 
-// CLI tests for lossless JPEG transcoding (`cjxl --lossless_jpeg=1`, `-d 0`, `jbrd`) and
-// the `--lossless_jpeg=0` pixel fallback.
-// Fixtures are synthetic 8x8 baseline JPEGs (quality 50): 4:2:0 color and grayscale.
+// CLI tests for lossless JPEG transcoding (`cjxl --lossless_jpeg=1`, `-d 0`, `jbrd`),
+// progressive JPEG input, `--allow_jpeg_reconstruction=0`, `--container=0` and the
+// `--lossless_jpeg=0` pixel fallback.
+// Fixtures are synthetic 8x8 JPEGs: 4:2:0 color, grayscale and progressive color.
 
 priv const CJXL_JPEG_420_HEX: str = "ffd8ffe000104a46494600010100000100010000ffdb004300100b0c0e0c0a100e0d0e1211101318281a181616183123251d283a333d3c3933383740485c4e404457453738506d51575f626768673e4d71797064785c656763ffdb0043011112121815182f1a1a2f634238426363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363636363ffc00011080008000803012200021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00afa3e89f77e5a28a2b92527736c2d79fb35a9fffd9"
 priv const CJXL_JPEG_GRAY_HEX: str = "ffd8ffe000104a46494600010100000100010000ffdb004300100b0c0e0c0a100e0d0e1211101318281a181616183123251d283a333d3c3933383740485c4e404457453738506d51575f626768673e4d71797064785c656763ffc0000b080008000801011100ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffda0008010100003f0067836dff00d5f15fffd9"
+priv const CJXL_JPEG_PROGRESSIVE_HEX: str = "ffd8ffe000104a46494600010100000100010000ffdb00430006040506050406060506070706080a100a0a09090a140e0f0c1017141818171416161a1d251f1a1b231c1616202c20232627292a29191f2d302d283025282928ffdb0043010707070a080a130a0a13281a161a2828282828282828282828282828282828282828282828282828282828282828282828282828282828282828282828282828ffc20011080008000803012200021101031101ffc4001500010100000000000000000000000000000005ffc4001501010100000000000000000000000000000304ffda000c03010002100310000001860e0fffc400161000030000000000000000000000000000000305ffda000801010001050244f3ffc4001811000203000000000000000000000000000004031231ffda0008010301013f0159d9a9a7ffc40017110100030000000000000000000000000002000311ffda0008010201013f01162c9fffc4001510010100000000000000000000000000000031ffda0008010100063f028fffc4001510010100000000000000000000000000000031ffda0008010100013f218bffda000c0301000200030000001007ffc4001511010100000000000000000000000000000011ffda0008010301013f108a7fffc4001511010100000000000000000000000000000041ffda0008010201013f10a0ffc40015100101000000000000000000000000000000f1ffda0008010100013f1098ffd9"
 
 priv fn cjxl_jpeg_same(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() { return false }
@@ -75,6 +77,7 @@ test "cjxl lossless JPEG transcode writes jbrd and blxl djxl reconstructs the in
     provide { jxl.QuantBiasLive, jxl.BrotliLive, JpegFallbackLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         assert cjxl_lossless_jpeg_case(CJXL_JPEG_420_HEX, ["-d", "0"])?
         assert cjxl_lossless_jpeg_case(CJXL_JPEG_GRAY_HEX, ["-d", "0"])?
+        assert cjxl_lossless_jpeg_case(CJXL_JPEG_PROGRESSIVE_HEX, ["-d", "0"])?
         assert cjxl_lossless_jpeg_case(CJXL_JPEG_420_HEX, ["-d", "0", "--modular=1"])?
     }
 }
@@ -87,7 +90,7 @@ test "cjxl lossless JPEG transcode respects reconstruction option overrides" {
     }
 }
 
-test "cjxl --lossless_jpeg=0 and --allow_jpeg_reconstruction=0 fall back to pixel modular without jbrd" {
+test "cjxl --lossless_jpeg=0 falls back to pixel modular without jbrd" {
     let src: Vec<u8> = std.text.from_hex(CJXL_JPEG_420_HEX) ?? Vec.new()
     provide { jxl.QuantBiasLive, jxl.BrotliLive, JpegFallbackLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         std.sys.Fs.write("/in.jpg", src) ?? ()
@@ -100,24 +103,64 @@ test "cjxl --lossless_jpeg=0 and --allow_jpeg_reconstruction=0 fall back to pixe
         assert !file.is_container
         let decoded: jxl.DecodedImageF32 = jxl.decode_codestream_f32(file.codestream.view_of())?
         assert decoded.width == 8 && decoded.height == 8 && decoded.channels == 3
+    }
+}
 
-        assert cjxl_run(["/in.jpg", "/out2.jxl", "-d", "0", "--allow_jpeg_reconstruction=0", "--quiet"]) == 0
-        let out2: Vec<u8> = std.sys.Fs.read("/out2.jxl") ?? Vec.new()
-        let file2: jxl.File = jxl.parse_jxl_file(out2.view_of())?
-        assert file2.jbrd.len() == 0
+test "cjxl --allow_jpeg_reconstruction=0 keeps JPEG-transcode codestream but drops jbrd" {
+    let src: Vec<u8> = std.text.from_hex(CJXL_JPEG_420_HEX) ?? Vec.new()
+    provide { jxl.QuantBiasLive, jxl.BrotliLive, JpegFallbackLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Fs.write("/in.jpg", src) ?? ()
+        assert cjxl_run(["/in.jpg", "/full.jxl", "-d", "0", "--quiet"]) == 0
+        let full_bytes: Vec<u8> = std.sys.Fs.read("/full.jxl") ?? Vec.new()
+        let full: jxl.File = jxl.parse_jxl_file(full_bytes.view_of())?
+        assert full.is_container
+        assert full.jbrd.len() > 0
+
+        assert cjxl_run(["/in.jpg", "/out.jxl", "-d", "0", "--allow_jpeg_reconstruction=0", "--quiet"]) == 0
+        let out_bytes: Vec<u8> = std.sys.Fs.read("/out.jxl") ?? Vec.new()
+        let file: jxl.File = jxl.parse_jxl_file(out_bytes.view_of())?
+        assert !file.is_container
+        assert file.jbrd.len() == 0
+        assert file.codestream.len() == full.codestream.len()
+        for i in 0..full.codestream.len() {
+            assert file.codestream[i] == full.codestream[i]
+        }
+        let decoded: jxl.DecodedImageF32 = jxl.decode_codestream_f32(file.codestream.view_of())?
+        assert decoded.width == 8 && decoded.height == 8 && decoded.channels == 3
+
+        assert cjxl_run(["/in.jpg", "/out2.jxl", "-d", "0", "--container=0", "--allow_jpeg_reconstruction=0", "--quiet"]) == 0
+        let out2_bytes: Vec<u8> = std.sys.Fs.read("/out2.jxl") ?? Vec.new()
+        let file2: jxl.File = jxl.parse_jxl_file(out2_bytes.view_of())?
+        assert !file2.is_container && file2.jbrd.len() == 0
+    }
+}
+
+test "cjxl --container=0 still emits container and jbrd for lossless JPEG transcode" {
+    provide { jxl.QuantBiasLive, jxl.BrotliLive, JpegFallbackLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        assert cjxl_lossless_jpeg_case(CJXL_JPEG_420_HEX, ["-d", "0", "--container=0"])?
+        let src: Vec<u8> = std.text.from_hex(CJXL_JPEG_420_HEX) ?? Vec.new()
+        std.sys.Fs.write("/in.jpg", src) ?? ()
+        assert cjxl_run(["/in.jpg", "/c0.jxl", "-d", "0", "--container=0", "--quiet"]) == 0
+        let out: Vec<u8> = std.sys.Fs.read("/c0.jxl") ?? Vec.new()
+        let file: jxl.File = jxl.parse_jxl_file(out.view_of())?
+        assert file.is_container
+        assert file.jbrd.len() > 0
     }
 }
 
 test "cjxl lossless JPEG transcode reconstructs via bin/blxl djxl and /usr/sbin/djxl when available" {
-    let src: Vec<u8> = std.text.from_hex(CJXL_JPEG_420_HEX) ?? Vec.new()
-    let jxl_bytes: Vec<u8> = provide { jxl.QuantBiasLive, jxl.BrotliLive, JpegFallbackLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
-        cjxl_lossless_jpeg_output(CJXL_JPEG_420_HEX, ["-d", "0"])
-    }
-    provide { std.sys.Host } {
-        let tag: str = std.text.show(std.sys.Process.pid())
-        let _ = cjxl_jpeg_external_djxl("/usr/sbin/djxl", "${tag}_ref", jxl_bytes.view_of(), src.view_of(), [])?
-        let _ = cjxl_jpeg_external_djxl("bin/blxl", "${tag}_bin", jxl_bytes.view_of(), src.view_of(), ["djxl", "--quiet"])?
-        let _ = cjxl_jpeg_external_djxl("../bin/blxl", "${tag}_up1", jxl_bytes.view_of(), src.view_of(), ["djxl", "--quiet"])?
-        let _ = cjxl_jpeg_external_djxl("../../bin/blxl", "${tag}_up2", jxl_bytes.view_of(), src.view_of(), ["djxl", "--quiet"])?
+    let fixtures: [str] = [CJXL_JPEG_420_HEX, CJXL_JPEG_PROGRESSIVE_HEX]
+    for i in 0..fixtures.len() {
+        let src: Vec<u8> = std.text.from_hex(fixtures[i]) ?? Vec.new()
+        let jxl_bytes: Vec<u8> = provide { jxl.QuantBiasLive, jxl.BrotliLive, JpegFallbackLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+            cjxl_lossless_jpeg_output(fixtures[i], ["-d", "0"])
+        }
+        provide { std.sys.Host } {
+            let tag: str = "${std.text.show(std.sys.Process.pid())}_${i}"
+            let _ = cjxl_jpeg_external_djxl("/usr/sbin/djxl", "${tag}_ref", jxl_bytes.view_of(), src.view_of(), [])?
+            let _ = cjxl_jpeg_external_djxl("bin/blxl", "${tag}_bin", jxl_bytes.view_of(), src.view_of(), ["djxl", "--quiet"])?
+            let _ = cjxl_jpeg_external_djxl("../bin/blxl", "${tag}_up1", jxl_bytes.view_of(), src.view_of(), ["djxl", "--quiet"])?
+            let _ = cjxl_jpeg_external_djxl("../../bin/blxl", "${tag}_up2", jxl_bytes.view_of(), src.view_of(), ["djxl", "--quiet"])?
+        }
     }
 }

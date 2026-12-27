@@ -151,11 +151,12 @@ priv fn check_cjxl_encoder_options(img: InputImage, options: blxl_cli.CjxlOption
     true
 }
 
-/// Attempts to prepare the lossless JPEG transcode path: baseline JPEG input, lossless
-/// distance (or --modular=1), --lossless_jpeg=1, --allow_jpeg_reconstruction=1, and a
-/// container to carry `jbrd`. Returns `.None` when ineligible or unsupported (pixel fallback).
+/// Attempts to prepare the lossless JPEG transcode path: baseline or progressive JPEG input,
+/// lossless distance (or --modular=1) and --lossless_jpeg=1. Returns `.None` when ineligible
+/// or unsupported (pixel fallback). `--allow_jpeg_reconstruction=0` still transcodes, just
+/// without the `jbrd` box (like libjxl).
 priv fn cjxl_try_transcode_jpeg(is_jpeg: bool, lossless: bool, img: InputImage, data: [u8], options: blxl_cli.CjxlOptions) -> Option<jxl.JPEGData> fails { jxl.Error } {
-    if !(is_jpeg && lossless && options.lossless_jpeg == 1 && options.allow_jpeg_reconstruction == 1 && options.container != 0) {
+    if !(is_jpeg && lossless && options.lossless_jpeg == 1) {
         return .None
     }
     try {
@@ -189,7 +190,7 @@ priv fn cjxl_print_encoding_mode(options: blxl_cli.CjxlOptions, lossless: bool, 
         "VarDCT"
     }
     let cont: str = if options.container == 1 { "Container | " } else { "" }
-    let meta_suffix: str = if options.container == 1 && transcode {
+    let meta_suffix: str = if options.container == 1 && transcode && options.allow_jpeg_reconstruction == 1 {
         " | JPEG reconstruction data"
     } else {
         ""
@@ -279,8 +280,10 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         return 1
     }
     let lossless: bool = options.distance == 0.0 || options.modular == 1
-    // Lossless JPEG transcode: baseline JPEG input, lossless distance (or --modular=1),
-    // --lossless_jpeg=1 and --allow_jpeg_reconstruction=1, and a container to carry `jbrd`.
+    // Lossless JPEG transcode: baseline/progressive JPEG input, lossless distance (or
+    // --modular=1) and --lossless_jpeg=1. `--allow_jpeg_reconstruction=0` transcodes without
+    // the `jbrd` box; `--container=0` is ignored in transcode mode like libjxl (container is
+    // forced when `jbrd` or metadata must be stored).
     let transcode_res: Result<Option<jxl.JPEGData>, jxl.Error> = try cjxl_try_transcode_jpeg(is_jpeg, lossless, img, data.view_of(), options)
     let transcode_jpg: Option<jxl.JPEGData> = match transcode_res {
         .Ok(v) => v,
@@ -325,13 +328,20 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     let icc: Vec<u8> = img.icc
     let data_f32: Vec<f32> = img.data_f32
 
-    // Metadata boxes + container decision (metadata forces container on unless container=0).
+    // Metadata boxes + container decision. In the JPEG transcode path libjxl ignores an
+    // explicit --container=0 (the container is still emitted when `jbrd` or metadata is
+    // present, and Exif/XMP are kept); outside transcode, container=0 strips metadata.
     let metadata_present: bool = img.exif.len() > 0 || img.xmp.len() > 0 || img.jumbf.len() > 0
-    let use_container: bool = options.container == 1 || (options.container == -1 && (metadata_present || transcode))
+    let use_container: bool = if transcode {
+        options.container == 1 || metadata_present || options.allow_jpeg_reconstruction == 1
+    } else {
+        options.container == 1 || (options.container == -1 && metadata_present)
+    }
+    let report_container: bool = options.container == 1 || (options.container == -1 && (metadata_present || (transcode && options.allow_jpeg_reconstruction == 1)))
     if metadata_present && options.container == 0 && options.verbosity >= 1 {
         std.sys.Stdio.eprintln("Stripping all metadata due to explicit container=0")
     }
-    let boxes: Vec<jxl.MetadataBox> = if options.container == 0 { Vec.new() } else { build_cjxl_boxes(img) }
+    let boxes: Vec<jxl.MetadataBox> = if options.container == 0 && !transcode { Vec.new() } else { build_cjxl_boxes(img) }
 
     if channels < 1 || channels > 4 {
         std.sys.Stdio.eprintln("Error: unsupported channel count.")
@@ -435,11 +445,16 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
     if !options.quiet {
         let compressed_size = encoded.len()
         let pixels: u64 = width * height
-        let container_note: str = if use_container { " including container" } else { "" }
-        if compressed_size < 100000 {
-            std.sys.Stdio.eprintln("Compressed to ${compressed_size} bytes${container_note} (${fmt_f3(compressed_size.to_f64() * 8.0 / pixels.to_f64())} bpp).")
+        let container_note: str = if report_container { " including container" } else { "" }
+        let bpp_note: str = if options.lossless_jpeg == 1 {
+            ""
         } else {
-            std.sys.Stdio.eprintln("Compressed to ${fmt_f1(compressed_size.to_f64() * 0.001)} kB${container_note} (${fmt_f3(compressed_size.to_f64() * 8.0 / pixels.to_f64())} bpp).")
+            " (${fmt_f3(compressed_size.to_f64() * 8.0 / pixels.to_f64())} bpp)."
+        }
+        if compressed_size < 100000 {
+            std.sys.Stdio.eprintln("Compressed to ${compressed_size} bytes${container_note}${bpp_note}")
+        } else {
+            std.sys.Stdio.eprintln("Compressed to ${fmt_f1(compressed_size.to_f64() * 0.001)} kB${container_note}${bpp_note}")
         }
         if options.num_reps == 0 {
             std.sys.Stdio.eprintln("JPEGXL_TOOLS_CHECK: stats.Print(num_worker_threads)")
@@ -834,7 +849,9 @@ priv fn encode_cjxl_image(
     let codestream: Vec<u8> = if transcode_jpg is .Some(jpg) {
         let tc_opts: jxl.JpegTranscodeOptions = cjxl_jpeg_transcode_options(jpg.components.len() == 1, color, orientation, icc, options)
         let cs: Vec<u8> = jxl.encode_vardct_jpeg(jpg, tc_opts)?
-        jbrd = jxl.encode_jpeg_data(jpg, options.brotli_effort.to_i64())?
+        if options.allow_jpeg_reconstruction == 1 {
+            jbrd = jxl.encode_jpeg_data(jpg, options.brotli_effort.to_i64())?
+        }
         cs
     } else if lossless {
         let modular_resampling: u64 = if options.resampling > 0 {
