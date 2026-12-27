@@ -866,6 +866,18 @@ before it resolves they show `loading benchmarks…`.
   encoding), modular + VarDCT
   callout, VarDCT-alpha caveat, commands, `jxl/encode/modular.blood` signatures and the full
   searchable `cjxl` option suite.
+### 4.7 Post-parity maintenance display (kyza, 2026-12-26)
+
+After the remaining missing JXL features and the input failures from the local private benchmark
+corpus are fixed, the project settles into issue-driven maintenance.
+The site should then:
+
+- include all fixes and show the codec at (or very close to) 100% JPEG XL feature parity;
+- put the broad performance details from the 6,000-image benchmark up front on the website
+  (above the fold / hero area), not only in the deep benchmark tables;
+- show aggregate-only results — never private images, file names, paths, or per-file rows;
+- report honest numbers regardless of which tool wins.
+
 ## 5. Full cjxl and djxl option suites
 
 ### 5.1 Source of truth and sync

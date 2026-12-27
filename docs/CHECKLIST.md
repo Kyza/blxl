@@ -22,6 +22,29 @@ measured decoder corpus results.
 3. **Then — performance and memory wins:** recover the decode-speed regression from the 7-file parity rewrite; improve real-image compression, encode speed, peak RSS and wasm speed; remove `LoopTrap` bounds/overflow checks from hot loops; keep binary-size wins.
 4. Keep benchmarks, site, docs and gates updated with every change.
 
+## Project settling-down phase (kyza, 2026-12-26)
+
+Once the missing features noted in the new Discord thread message and the fixes for all
+failures in the 6,000-image benchmark corpus are complete, the project settles down and takes
+issue requests only; performance improvements and fixes become extremely infrequent.
+Kyza is
+calming down on pursuing performance and parity extremely hard constantly in this project.
+
+- After that work, the codec should be at or very close to 100% JPEG XL feature parity,
+  with all of the fixes included.
+- The site should show the broad performance details from the local 6,000-image benchmark
+  up front (above the fold / hero), not only in the deep benchmark tables.
+Numbers stay
+  honest regardless of which tool wins.
+- Public display stays aggregate-only: never commit or publish private images, file names,
+  paths, or per-file rows.
+- Before settling, fix every BlXL input/decode failure category from the local benchmark
+  (including the DRI/restart-marker JPEG failures and the other baseline JPEG pixel-input
+  failures), support WebP input if Blood `pkg/image` permits, and distinguish genuinely
+  unreadable inputs from codec failures.
+Reference-only failures (for example libjxl rejecting
+  `sBIT` RGBA PNGs) are not BlXL failures when BlXL succeeds.
+
 Last measured state (2026-12-26, trunk `02d24c5` (794/794 tests; includes A18 merge `2677687`, commit `280f18f`, B4 merge `32c466d`, commit `dbb35c5`, A14 merge `1d92a92`, commit `697ffc0`, A13 merge `7516bde`, commit `2e8e66c`, A5 merge `dca31fb`, A19 merge `fd1a42c`, A21 merge `76d7ad1`, Immich caps/PNG merge `6a146e9`, LUT merge `fd18a82`, lossless encode hotspot optimization merge `4529bbe`, commit `42adca3` and modular LZ77 encoder merge `02d24c5`, commit `6277504`); G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish + VarDCT per-cluster HybridUint config selection and cluster cap + native cjxl Exif orientation + wasm RGBA VarDCT alpha + modular palette-order race, palette trust, inline helpers, streamed 8-bit decode, single-pass PNG filtering and SIMD npy bytes + jixel research + multi-frame modular animation with per-frame alpha and GIF/APNG input + 16-bit APNG animation input + modular local transforms in non-global GroupHeaders + streaming decoder output-buffer statuses + LUT-based ICC profiles and CMYK Black extra channel + Brotli metadata box compression for cjxl/jxltran + VarDCT AC strategy search + JPEG/GIF metadata passthrough + intrinsic image size encoding and decoded-image exposure + stateful Encoder library API + Blood scanner fixes (LICENSE, SECURITY.md, pinned GitHub Actions, no Libc bypass, process/native docs), all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
 
 - `blood check` → `ok: check`
