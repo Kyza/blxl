@@ -258,9 +258,33 @@ Page order: hero → blocked → parity → converter → results → benchmarks
 - Hero wins strip (`heroWins()` / `#hero-wins`): `Speed Wins` (`Blood 93 / Rust 91 / C++
   0`), `Memory Wins` (`Blood 48 / Rust 136 / C++ 0`), `Binary Size` (`8.48×` plus
   `{ours B} vs {ref B} = {ours_count} vs {ref_count} binaries / {jxl_cli B} Rust jxl_cli`),
-  and `Tests` (`847/847`, `all suites · 0 failed` from `VERIFIED_TEST_COUNT`). The hero runs
+  and `Tests` (`852/852`, `all suites · 0 failed` from `VERIFIED_TEST_COUNT`). The hero runs
   the Blood `hero-stats` / `hero-wins` grid; cell sizes and spacing were increased for
   legibility.
+- Hero local-corpus benchmark strip (`heroLocalBench()` / `#hero-local`, rendered right
+  after `heroWins()` and above `heroCodec()`): driven only by `ui.benchData.val.local_corpus`
+  (schema `blxl-local-corpus-v1`, written by `bench --local-summary` from
+  `bench/local_summary.blood`). It shows the aggregate corpus header
+  (`{images} images · {GB} · {phone_images} phone images · {immich_images} Immich images`),
+  an `aggregate only · no private images, names, paths or per-file rows` line, four cards
+  and a reliability footer. Every ratio, percentage, MB value and count is derived from the
+  `local_corpus` fields in `site.js` (`localSizeNote`, `localTimeNote`, `localMb`,
+  `localWinsText`); no benchmark value is hardcoded. Cards: `Lossless Encode` (`-d 0`:
+  `blxl_over_ref_bytes`, `ref_over_blxl_time`, faster/smaller counts), `Lossless Pixels`
+  (`-d 0 -j 0`), `Lossy Encode` (`-d 1 -j 0`), and `Decode` (`decode.lossy_blxl`:
+  `blxl_over_djxl_time`, `blxl_over_jxl_cli_time`, median RSS for blxl/djxl/jxl_cli,
+  fastest counts, plus `decode.lossless_blxl` ratios/fastest). Losing ratios are shown
+  plainly (`BlXL … larger` / `BlXL … slower`). Reliability footer: `decode_ok / decode_ops`
+  decode ops, `decode_fail`, `shape_mismatches_between_decoders`, lossless/lossy encode ok
+  counts, libjxl ok counts, and the failure-cause counts (`unique_images_any_encode_failure`,
+  `blxl_jpeg_fails`, `libjxl_jpeg_lossless_fails`, `libjxl_png_fails_sbit` /
+  `libjxl_png_fails`, `webp_*`, `unreadable_*`). Loading and unavailable states:
+  `loading local corpus benchmark…` before `benchData` arrives,
+  `local corpus benchmark unavailable` on `benchError` or a missing/unknown-schema
+  `local_corpus`. Styling: `.hero-local`, `.hero-local-head`, `.hero-local-grid`,
+  `.local-card`, `.local-big`, `.local-note`, `.local-wins`, `.local-lossless`,
+  `.hero-local-reliability`, `.local-rel-row`, `.local-rel-causes`,
+  `.hero-local-unavailable`; grid is 4 columns desktop, 2 at `<=999px`, 1 at `<=520px`.
 - Build commands live in `<details class="hero-build" open>` (`Build And Run`, 6 commands,
   Copy Commands button, GitHub + Specification links), styled as a Blood console panel
   (layered radial/linear gradients, inset highlight, accent top rule, `▾` summary marker,
@@ -883,6 +907,30 @@ The site should then:
   (above the fold / hero area), not only in the deep benchmark tables;
 - show aggregate-only results — never private images, file names, paths, or per-file rows;
 - report honest numbers regardless of which tool wins.
+
+Implemented by `bench/local_summary.blood` + `heroLocalBench()` (see §4.1):
+
+- Tool: `bench --local-summary --analysis FILE --rows FILE [--json OUT] [--merge BENCH_JSON]`
+  (mode in `bench/options.blood` / `bench/main.blood`). `local_corpus_value(analysis_text,
+  rows_text)` parses `analysis.json` and `rows.jsonl` with `std.json.Value` and builds a strict
+  whitelist object with `schema: "blxl-local-corpus-v1"`, `corpus {images, bytes, phone_images,
+  immich_images}`, `encode {lossless, lossless_pixel, lossy}` (paired, blxl/libjxl time and bytes,
+  `ref_over_blxl_time`, `blxl_over_ref_bytes`, faster/smaller counts), `decode {lossless_blxl,
+  lossless_libjxl, lossy_blxl, lossy_libjxl}` (paired, time ratios, per-tool time/median/p95/
+  fastest/RSS median/max), `checks` (decode op/failure counts, shape/dimension check counts) and
+  `failures` (failure-cause counts plus encode ok/fail counts from `overall`). `rows.jsonl` is
+  reduced to counts and an `input_bytes` sum; only `input_bytes` and `source_kind` are read.
+  No path, filename, hash, `by_source`/`by_format` block or row array is copied.
+- Merge: `merge_local_corpus(existing_text, local_corpus)` parses the existing bench JSON with
+  `std.json.Value`, replaces `local_corpus` in place (or appends it), preserves every other
+  member in order, encodes compact JSON and writes atomically with `std.sys.Fs.write_atomic`.
+- Data: `site/bench.json` carries the aggregate-only `local_corpus` member; it holds no private
+  image names, paths, hashes, row arrays or source/media metadata.
+- Display: `heroLocalBench()` renders it in the hero above the codec animation, deriving every
+  percentage/delta from the fields (never hardcoding numbers) and stating both wins and losses.
+- Tests: `bench/local_summary_tests.blood` (whitelisting, synthetic fixture privacy check,
+  malformed/incomplete input, merge preservation/append, CLI parsing) and the `site_tests.blood`
+  test `hero local corpus strip renders aggregate-only benchmark numbers from bench.json`.
 
 ## 5. Full cjxl and djxl option suites
 
@@ -1513,10 +1561,10 @@ blood build site.serve -o ./bin/blxl-serve
   body fields, `encodeURIComponent` URL construction, button id/class/text, `passed`
   gating, gauge update call sites, `ui.issueUrl.val = ''` clears, and `.report-issue` CSS.
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
-  absence of the old benchmark numbers in `site.js`, current gates (`picked=847`, `no
-  findings in 208 files`, `2.1% duplicated, 69 suppressed`, `bandage complexity → no findings
-  in 208 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
-  cjxl_tiny`), negative assertions for `picked=828`, `no findings in 202 files`,
+  absence of the old benchmark numbers in `site.js`, current gates (`picked=852`, `no
+  findings in 210 files`, `2.1% duplicated, 69 suppressed`, `bandage complexity → no findings
+  in 210 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
+  cjxl_tiny`), negative assertions for `picked=847`, `picked=828`, `no findings in 202 files`,
   `2.1% duplicated, 67 suppressed`, `picked=794`, `executed=794`, `passed=794`,
   `no findings in 192 files`, `2.2% duplicated, 66 suppressed`,
   `bandage complexity → no findings in 192 files · 8 suppressed`, `picked=791`,
@@ -1667,11 +1715,11 @@ only local static assets are requested.
 ### Build/artifacts
 
 - A1. `blood check` → `ok: check`.
-- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=847
-  executed=847 passed=847 failed=0 skipped=0 refused=0` (includes the
+- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=852
+  executed=852 passed=852 failed=0 skipped=0 refused=0` (includes the
   site/bench tests and the merged VarDCT/parity/CMS/G18/G4/G19/G20/JPEG-output/JPEG-reconstruction/JPEG-transcode tests).
-- A3. `bandage` → `no findings in 208 files` / `2.1% duplicated, 69 suppressed`;
-  `bandage complexity` → `no findings in 208 files` / `8 suppressed`;
+- A3. `bandage` → `no findings in 210 files` / `2.1% duplicated, 69 suppressed`;
+  `bandage complexity` → `no findings in 210 files` / `8 suppressed`;
   `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` →
   `ok: 0 lint findings`.
 - A4. `blood run site.main -- --codec ./bin/codec.wasm --out site/dist` creates the files
@@ -1759,8 +1807,8 @@ only local static assets are requested.
   dragenter puts `dragging` on the whole card with the accent border and dragleave removes
   it.
 - B15. Colour coding in the DOM: recorded-outcomes tokens `.tok-good` for `ok: check`,
-  `picked=847`, `executed=847`, `passed=847`, `failed=0`, `no findings in 208 files`,
-  `2.1% duplicated, 69 suppressed`, `bandage complexity → no findings in 208 files · 8
+  `picked=852`, `executed=852`, `passed=852`, `failed=0`, `no findings in 210 files`,
+  `2.1% duplicated, 69 suppressed`, `bandage complexity → no findings in 210 files · 8
   suppressed`, `ok: 0 lint findings`;
   `.tok-bad` for `conformance=fail` and `10 failed`; `.tok-warn`
   for `4 skipped`; conformance pills 10 PASS / 10 FAIL / 4 SKIP with 17 `.conf-over` and

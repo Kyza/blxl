@@ -3,7 +3,7 @@ namespace bench
 // Command-line parsing for the benchmark harness.
 //
 // Modes: FILE.jxl / DIR (decode or corpus), --encode FILE, --corpus [DIR], --sizes,
-// --conformance [DIR], --all, --tiny [PFM], --transcode FILE, --help.
+// --conformance [DIR], --all, --tiny [PFM], --transcode FILE, --local-summary, --help.
 
 pub const ALL_RUNS_DEFAULT: u64 = 5
 pub const ALL_WARMUP_DEFAULT: u64 = 2
@@ -19,6 +19,7 @@ pub enum Mode {
     Tiny,
     Transcode,
     SiteJson,
+    LocalSummary,
     Help,
 }
 
@@ -39,6 +40,10 @@ pub struct Options {
     pub codec_wasm: str = ""
     pub hyperfine: str = "hyperfine"
     pub json_out: str = ""
+    /// `--local-summary` inputs: analysis.json, rows.jsonl and optional bench JSON to merge into.
+    pub analysis: str = ""
+    pub rows: str = ""
+    pub merge: str = ""
     /// cjxl_tiny `-d` value, forwarded verbatim after validation.
     pub depth: str = "1.0"
     /// Corpus cache root for `--all` (also accepts `BLXL_CORPUS_DIR` when empty).
@@ -87,6 +92,7 @@ priv fn is_string_flag(flag: str) -> bool {
         || flag == "--cjxl-tiny" || flag == "--ref-jxltran" || flag == "--ref-cjxl-tiny"
         || flag == "--codec-wasm" || flag == "--hyperfine"
         || flag == "--json" || flag == "--depth" || flag == "--corpus"
+        || flag == "--analysis" || flag == "--rows" || flag == "--merge"
 }
 
 /// Parses the whole command line. `error` is empty when the usage should be printed with no
@@ -147,6 +153,8 @@ pub fn parse_bench_args(args: [str]) -> ParseResult {
         options.mode = .SiteJson
         options.json_out = args[1].clone()
         start = 2
+    } else if first == "--local-summary" {
+        options.mode = .LocalSummary
     } else {
         options.mode = .Decode
         options.file = first.clone()
@@ -185,6 +193,12 @@ pub fn parse_bench_args(args: [str]) -> ParseResult {
                 options.hyperfine = v
             } else if flag == "--json" {
                 options.json_out = v
+            } else if flag == "--analysis" {
+                options.analysis = v
+            } else if flag == "--rows" {
+                options.rows = v
+            } else if flag == "--merge" {
+                options.merge = v
             } else if flag == "--depth" {
                 if parse_depth(v) is .None {
                     return parse_error(options, "invalid value for --depth: ${v} (expected a non-negative number)")
