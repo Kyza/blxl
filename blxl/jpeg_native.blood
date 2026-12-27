@@ -1,0 +1,55 @@
+namespace blxl
+
+// Native libjpeg fallback (`blxl/native/jpeg_decode.c`, links system libjpeg).
+// `shortcut: keep this fallback until Blood pkg/image v0.0.23 recovers DRI and malformed
+// JPEG marker streams; tracked in docs/CHECKLIST.md 'External-library offsets'`.
+
+pub const JPEG_NATIVE_OK: i32 = 0
+pub const JPEG_NATIVE_DECODE_ERROR: i32 = 1
+pub const JPEG_NATIVE_TOO_LARGE: i32 = 2
+
+// Wasm builds compile the stubs returning a decode error so the cdylib needs no native library.
+shareable extern service JpegNative {
+    fn query(data: [u8], mut info: [u32], max_pixels: u64) -> i32 = "blxl_jpeg_query";
+    fn decode(data: [u8], mut out: [u8], mut info: [u32], max_pixels: u64) -> i32 = "blxl_jpeg_decode";
+}
+
+/// RGBA8 output of the native libjpeg fallback. `status` is one of the `JPEG_NATIVE_*`
+/// codes; non-zero statuses leave `pixels` empty.
+pub struct NativeJpeg {
+    pub status: i32 = 0,
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub pixels: Vec<u8> = Vec.new(),
+}
+
+/// Native libjpeg fallback decoder.
+pub service JpegFallback default JpegFallbackLive {
+    fn decode_rgba(data: [u8], max_pixels: u64) -> NativeJpeg;
+}
+
+pub layer JpegFallbackLive: JpegFallback needs { JpegNative } {
+    fn decode_rgba(data: [u8], max_pixels: u64) -> NativeJpeg {
+        // Two-phase decode: query dimensions, enforce the caller's cap, then decode into
+        // an exactly-sized caller-provided RGBA buffer.
+        let info: Vec<u32> = Vec.filled(4, 0u32)
+        let query_status: i32 = JpegNative.query(data, mut info, max_pixels)
+        if query_status != JPEG_NATIVE_OK {
+            return NativeJpeg { status: query_status }
+        }
+        let width: u64 = info[0].to_u64()
+        let height: u64 = info[1].to_u64()
+        if width == 0 || height == 0 {
+            return NativeJpeg { status: JPEG_NATIVE_DECODE_ERROR }
+        }
+        if max_pixels != 0 && width > max_pixels / height {
+            return NativeJpeg { status: JPEG_NATIVE_TOO_LARGE }
+        }
+        let out: Vec<u8> = Vec.filled(width * height * 4, 0u8)
+        let decode_status: i32 = JpegNative.decode(data, mut out, mut info, max_pixels)
+        if decode_status != JPEG_NATIVE_OK {
+            return NativeJpeg { status: decode_status }
+        }
+        NativeJpeg { status: JPEG_NATIVE_OK, width, height, pixels: out }
+    }
+}
