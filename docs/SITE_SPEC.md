@@ -1,7 +1,7 @@
 # blxl showcase site specification
 
 Status: normative implementation spec for the blxl showcase site in `/home/kyza/Projects/blxl`.
-Target: Blood 0.0.23 generator + plain HTML/CSS/JS with vendored **VanJS 1.5.2**.
+Target: Blood 0.0.24 generator + plain HTML/CSS/JS with vendored **VanJS 1.5.2**.
 
 ## 0. Sources and provenance
 
@@ -197,7 +197,7 @@ Page order: hero → blocked → parity → converter → results → benchmarks
   `a JPEG XL codec written in Blood.` with `JPEG XL` and `Blood` wrapped in
   `<span class="stamp">` (the DOM text remains exactly `a JPEG XL codec written in Blood.`).
 - Badges: `pre-alpha`, `decoder: modular + VarDCT`, `encoder: modular + VarDCT`,
-  `Blood 0.0.23`.
+  `Blood 0.0.24`.
 - Hero codec showcase (`heroCodec()`, `#hero-codec.hero-codec`):
   - `.codec-head`: `JPEG XL codec pipeline` and `#codec-label` (`aria-live="polite"`) showing
     the active stage's one-line note.
@@ -265,7 +265,7 @@ Page order: hero → blocked → parity → converter → results → benchmarks
 
 ### 4.2 Blocked on Blood + CLI parity
 
-- `blockedBand()` (`#blocked`): rail `BLOCKED ON BLOOD`, explanation `Blood 0.0.23 gaps.`.
+- `blockedBand()` (`#blocked`): rail `BLOCKED ON BLOOD`, explanation `Blood 0.0.24 gaps.`.
   The visible strip is a title `Blocked On Blood` and one clickable chip
   (`data-blocked` = `target-arch`). Clicking a chip opens
   `#blocked-details` and marks the matching `.blocked-item` active. The closed details holds
@@ -1114,7 +1114,7 @@ grayscale inputs are written as valid 3-component RGB JPEGs (the libjxl referenc
     card padding, 14 px / 1.65 text, maroon glass gradient) and the `ROADMAP` list with
     larger gaps/line-height. Interfaces and other feature grids keep the shared
     `.feature-grid` auto-fit layout unchanged.
-- Footer (`footerBand()`): `blxl 0.1.0 · Blood 0.0.23 · BSD-3-Clause (JPEG XL Project
+- Footer (`footerBand()`): `blxl 0.1.0 · Blood 0.0.24 · BSD-3-Clause (JPEG XL Project
   Authors)`, five links and `Back To Top` (instant scroll under reduced motion).
 
 ## 7. Motion and accessibility
@@ -1510,7 +1510,7 @@ blood build site.serve -o ./bin/blxl-serve
   `2.0% duplicated, 61 suppressed`, `picked=670` and `no findings in 175 files`,
   `--num_threads is honored by djxl and cjxl`, and sa-4 features. It also
   asserts the upfront `blockedBand()` (`blocked`/`BLOCKED ON BLOOD`, mounted between
-  `hero()` and `converterBand()`, title `Blocked On Blood (0.0.23)`, one item with the
+  `hero()` and `converterBand()`, title `Blocked On Blood (0.0.24)`, one item with the
   target-arch facts, Blood issue URLs `#270` and `#3049`, the matching `LIMITATIONS` entry and the new
   `ROADMAP` items), the current hero badges/caveat, both `within 6.1e-5` tiles as `120 / 120`, the
   VarDCT encoder facts/callout (`modular + VarDCT`, `libjxl-tiny-derived`, native cjxl alpha

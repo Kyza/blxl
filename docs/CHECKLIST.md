@@ -62,8 +62,8 @@ Last measured state (2026-12-26, trunk `02d24c5` (794/794 tests; includes A18 me
   363.376 ms → 230.941 ms (896×1080×3 samples SHA-256 identical); on
   `testdata/corpus/gb82/girl-lossless.png` encode `-d 0` (including the round-trip decode):
   wasm calls 788.129 ms → 439.737 ms (236,812 B output SHA-256 identical).
-- Blood toolchain: `workspace.blood` pins `toolchain: "0.0.23"`, CI (`.github/workflows/site.yml`)
-  installs Blood 0.0.23, and `package.lock` pins `brotli`, `image` and `verify` at `v0.0.23`.
+- Blood toolchain: `workspace.blood` pins `toolchain: "0.0.24"`, CI (`.github/workflows/site.yml`)
+  installs Blood 0.0.24, and `package.lock` pins `brotli`, `image` and `verify` at `v0.0.24`.
 - jxl-rs decoder corpus (`~/Projects/.reference/jxl-rs/jxl/resources/test`): **120 / 120** files
   decode, **0** shape mismatches; **120 / 120** match `djxl` within 6.1e-5 max abs error
   (`total=120 decoded=120 ref_failed=0 compared=120 shape_mismatch=0 within_6.1e-5=120 differ=0`).
@@ -203,7 +203,7 @@ The seven "Next moves, in order" from the private phone-images report. Status no
         asserts these functions, constants and call sites.
 - [ ] 7. Wasm threads: the single-pass cache is done; threading remains the next wasm speed
       lever.
-      - **Status: blocked.** Blood 0.0.23 wasm is single-threaded: `blood show
+      - **Status: blocked.** Blood 0.0.24 wasm is single-threaded: `blood show
         std.tasks.PoolTasks` states that on `wasm32-unknown-unknown` it runs inline with
         `width() == 1` and no OS threads (`jxl_wasm/main.blood` passes `std.tasks.Tasks.width()`
         into `jxl.effective_worker_limit`), and `PoolTasks` is the inline scheduler. There is
@@ -327,13 +327,13 @@ trunk `f99b5db`. Sources audited: every open `- [ ]` item and keyword note in th
 `site/site.js` LIMITATIONS / ROADMAP / CJXL_OPTIONS / DJXL_OPTIONS, and source comments/code in
 `jxl/`, `blxl/`, `cli/`, `jxl_wasm/`, `jxl/jxltran/`. Reference surfaces:
 `/home/kyza/Projects/.reference/libjxl` (encoder + decoder),
-`/home/kyza/Projects/.reference/jxl-rs` (decoder) and Blood 0.0.23 packages
+`/home/kyza/Projects/.reference/jxl-rs` (decoder) and Blood 0.0.24 packages
 (`blood map --sig 'image.*'`, `blood map --sig 'brotli.*'`, `blood show image.GifReader`, ...).
 
 Class legend:
 - **A. Implementable in blxl** — the codec/tool code lives in this repo; no Blood package change is
   needed.
-- **B. Blocked only by Blood packages** — needs a Blood 0.0.23 `pkg/*` capability that does not
+- **B. Blocked only by Blood packages** — needs a Blood 0.0.24 `pkg/*` capability that does not
   exist yet.
 - **C. External / reference-only** — not a blxl codec gap (the reference has the same limit, or it
   is a tool/documentation nuance).
@@ -437,7 +437,7 @@ rare.
       - Current behavior: `blxl/input.blood` `read_gif` (456-459) calls `read_via_image_package`
         (334-375), which uses `image.decode` (335): first frame only, no frame delays, disposal,
         loop count or animation alpha consistency.
-      - Available API in Blood 0.0.23 (verified with `blood map --sig 'image.*'`,
+      - Available API in Blood 0.0.24 (verified with `blood map --sig 'image.*'`,
         `blood show image.GifReader`, `blood show image.GifFrame`, `blood show image.GifDisposal`):
         `image.gif_open(data, caps) -> GifReader`, `image.gif_next(data, r) ->
         Option<GifFrame>`, `image.GifReader.frame(r) -> view Image`,
@@ -848,6 +848,8 @@ rare.
 > itself." External-library offsets allowed for B items; each must be tracked in the
 > `External-library offsets` list below with its Blood replacement.
 
+Blood 0.0.24 scan (2026-12-26): no previously blocked item is unblocked. pkg/brotli unchanged (issue #2490, PR #3136 still open); pkg/image has no JPEG DCT coefficients/markers (issue #6064 still open), no sjpeg, no EXR encoder; wasm32 has no threads/shared memory (issue #1754 still open); target_arch conditional compilation still absent (issues #270/#3049 still open).
+
 - [ ] **B1. JPEG lossless transcode and `jbrd` generation** (`cjxl --lossless_jpeg=1`,
       `--allow_jpeg_reconstruction`, `--jpeg_reconstruction_lfs`, `--jpeg_reconstruction_cfl`).
       - Current behavior: flags are parsed/validated only (`cli/cjxl.blood:19-23, 50, 67, 83-84,
@@ -856,12 +858,12 @@ rare.
         decoded to pixels (`blxl/input.blood:447-454`) and encoded as lossless modular pixels.
         There is no `jbrd` writer: `jxl/jpeg/jpeg_data.blood:362` has `decode_jpeg_data` and
         `jxl/jpeg/jpeg_writer.blood:652` has `write_jpeg`, but no `encode_jpeg_data`.
-      - Blocked by: Blood `pkg/image` 0.0.23 returns pixels only (`image.decode`; its private
+      - Blocked by: Blood `pkg/image` 0.0.24 returns pixels only (`image.decode`; its private
         `image.jpeg.Metadata` has only dimensions/restart/Adobe/JFIF/progressive) and exposes no
         JPEG DCT coefficients, Huffman tables or markers (Blood issue #6064 per
         `docs/CHECKLIST.md:98`). JPEG/GIF ICC/Exif/XMP metadata passthrough is implemented in
         blxl by scanning raw segments (A5), so only the coefficients/tables/markers remain
-        blocked. Also Blood `pkg/brotli` 0.0.23 has no encoder, and the `jbrd`
+        blocked. Also Blood `pkg/brotli` 0.0.24 has no encoder, and the `jbrd`
         box stores a Brotli-compressed APP/COM/inter-marker/tail stream
         (`jxl/jpeg/jpeg_data.blood:359-372` reads it with `brotli.decompress`).
       - Evidence in docs: `docs/CHECKLIST.md:95-100` (Status: blocked), `README.md:18,28`,
@@ -876,7 +878,7 @@ rare.
         `jxl/jxltran/operations.blood:331-350` decompresses `brob`;
         `jxl/jxltran/cli.blood:683` prints `jxltran: brotli compression is not available in this
         build; --brob=compress is not supported`; flag parsing at `cli/cjxl.blood:63-64, 305-308`.
-      - Blocked by: Blood `pkg/brotli` v0.0.23 (`jxl/package.blood:9`) exposes only
+      - Blocked by: Blood `pkg/brotli` v0.0.24 (`jxl/package.blood:9`) exposes only
         `decompress`/`decompress_into` (`blood map --sig 'brotli.*'`); no encoder (Blood issue
         #2490, PR #3136 per `README.md:28`).
       - Evidence in docs: `docs/CHECKLIST.md:19, 441, 543-546`; `README.md:28,311`;
@@ -938,7 +940,7 @@ rare.
         `std.tasks.PoolTasks` runs inline on `wasm32-unknown-unknown`, there is no
         `--shared-memory` build flag, and GitHub Pages sends no COOP/COEP headers;
         `site/site.js:1211` says the same.
-      - Blocked by: Blood 0.0.23 wasm runtime (no threads / shared memory).
+      - Blocked by: Blood 0.0.24 wasm runtime (no threads / shared memory).
       - Verdict: **blocked on Blood**. Size: **M** (once available). Priority: **P3**
         (performance, not a codec feature).
 
@@ -1331,7 +1333,7 @@ removed when Blood ships the replacement:
       restoration_filter, codestream, toc_encode, transforms, undo, info, help, cli_parse,
       cli_options, cli, util, tests), `blxl/jxltran.blood`, `blxl/main.blood` dispatch + help,
       `jxltran/` wrapper package, `docs/reference/jxltran-help.txt` (379 lines, byte-identical
-      to reference help after argv0), `jxl/package.blood` `brotli` dep (`pkg/brotli` v0.0.23).
+      to reference help after argv0), `jxl/package.blood` `brotli` dep (`pkg/brotli` v0.0.24).
       Implemented and verified against the reference binary: `--info`, `--info-structure`,
       `--extract-icc/exif/xmp/jumbf`, `--container`, `--jxlp keep|sort|merge`, `--strip`,
       `--box-order`, `--brob=keep|decompress`, `--set-exif/xmp/jumbf`, `--set-orientation`,
@@ -2197,12 +2199,12 @@ with `BLOOD_THREADS=1`, perf 7.3.7-1, `perf_event_paranoid=2` → `--all-user --
   6.7%, `jxl.AnsCodes.read` 6.7%, `jxl.WeightedPredictorState.predict_and_property` 6.7%.
 - 15 `LoopTrap` findings (71 objects), including `build_classes` 72, `compute_table` 65,
   `epf_scalar_row` 51.
-- Blood 0.0.23 provides both `std.tasks` (`par_for_chunks_mut`, `par_map`, `par_map_dynamic`) and
+- Blood 0.0.24 provides both `std.tasks` (`par_for_chunks_mut`, `par_map`, `par_map_dynamic`) and
   `std.simd.*` (`load_slice`/`store_slice`, `f32x8`, `i32x8`, …).
 
 ### Platform / per-architecture compiling (tracked)
 
-- [ ] Track Blood per-architecture conditional compilation support. Blood 0.0.23 has no
+- [ ] Track Blood per-architecture conditional compilation support. Blood 0.0.24 has no
       `@cfg`/`target_arch` in the language or package manifest, so target-specific code compiles
       into every target (wasm32, x86_64, arm64, ...). This remains open only for pure-Blood code.
 - [x] Current consequence: the decode hot path on all targets (native and wasm) uses the
@@ -2269,7 +2271,7 @@ injection into all tests. crip turns Blood's services against the code one call 
 (`refuse`, `lie`, `twist`, `repeat`, `outage`, `crash`, `cut`, `meanwhile`), with rivals for
 Blood's own services (`FsRival`, `EnvRival`, `ProcessRival`, `StdioRival`, `ClockRival`,
 `RandomRival`, `NetRival`, `SqlRival`, `HttpRival`, ...). It needs no capabilities, supports
-Blood 0.0.23, and runs only on the native engine (not `--engine vm`/`--fuzz`).
+Blood 0.0.24, and runs only on the native engine (not `--engine vm`/`--fuzz`).
 Reference clone and docs: `~/Projects/.reference/crip` (`README.md`, `examples/checkout`,
 `examples/orders`, `tests/`). Dependency line for `test_deps`:
 `Dep { name: "crip", source: .Git { url: "https://github.com/drj613/crip.git", tag: "v0.6.0" }, caps: [.Fs] }`
