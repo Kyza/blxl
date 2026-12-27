@@ -1,0 +1,122 @@
+namespace jxl
+
+// Round-trip tests for baseline JPEG reading and `jbrd` bundle encoding/decoding.
+// Fixtures are 16x16 synthetic JPEGs (PIL quality 85: 4:2:0, 4:4:4 and grayscale).
+
+priv const JPEG_420_HEX: str = "ffd8ffe000104a46494600010100000100010000ffdb0043000503040404030504040405050506070c08070707070f0b0b090c110f1212110f111113161c1713141a1511111821181a1d1d1f1f1f13172224221e241c1e1f1effdb0043010505050706070e08080e1e1411141e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1effc00011080010001003012200021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00f28f05f81fee7ee7f4af5dd3bc349a468f25eb44a5d46d8948fbce7a0c6467d4e39c035d7e95a3689a05bc73eb57f69608519d04d2056902805b62f5723238504f23d6b9df887f15fc376f7f0687e1fd2aef57fb33ac9348c3ecf13164c8da594be541c63680771e7819c727c263735af1850a6e4b76f6565e6f4f21e1b3bc7e1f2b9e230b06e4fdd8be9ccf45abb2d357bec99fffd9"
+priv const JPEG_444_HEX: str = "ffd8ffe000104a46494600010100000100010000ffdb0043000503040404030504040405050506070c08070707070f0b0b090c110f1212110f111113161c1713141a1511111821181a1d1d1f1f1f13172224221e241c1e1f1effdb0043010505050706070e08080e1e1411141e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1effc00011080010001003011100021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00f28f05f81fee7ee7f4af3de24e8cb31db6a7aee9de1a4d234792f5a252ea36c4a47de73d063233ea71ce01ad7097c4d654d6dd7d3fafc4fa6cc78a2192e5d3c5b6b992b453eb27b2b5d5d757677e54dad8ebf4ad1b44d02de39f5abfb4b0428ce826902b481402db17ab9191c282791eb5e2e1a9627192e5a1072db65b5f6bbd97ccfcd787a9e2f1f350c353737a2d168afb5decbd5d91cefc43f8afe1bb7bf8343f0fe9577abfd99d649a461f67898b2646d2ca5f2a0e31b403b8f3c0cfe9bc31c0f8c9d3788c4cd42fa25f13d1f93b6bebd3ccdb8c323c7e36bd3cbab5454e30f7a4be27cefe14f65a45def19b4f9926aeb4ffd9"
+priv const JPEG_GRAY_HEX: str = "ffd8ffe000104a46494600010100000100010000ffdb0043000503040404030504040405050506070c08070707070f0b0b090c110f1212110f111113161c1713141a1511111821181a1d1d1f1f1f13172224221e241c1e1f1effc0000b080010001001011100ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffda0008010100003f00f28f05f81fee7ee7f4af5dd3bc349a468f25eb44a5d46d8948fbce7a0c6467d4e39c035d7e95a3689a05bc73eb57f69608519d04d2056902805b62f5723238504f23d6b9df887f15fc376f7f0687e1fd2aef57fb33ac9348c3ecf13164c8da594be541c63680771e7819ffd9"
+
+priv fn jpeg_bundle_fixture(hex: str) -> Vec<u8> {
+    std.text.from_hex(hex) ?? Vec.new()
+}
+
+priv fn jpeg_bundle_same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn jpeg_bundle_roundtrip(hex: str) -> JPEGData needs { Brotli } fails { Error } {
+    let src: Vec<u8> = jpeg_bundle_fixture(hex)
+    let jpg: JPEGData = read_jpeg_data(src.view_of())?
+    assert jpg_app_marker_types_all_unknown(jpg)
+    let jbrd: Vec<u8> = encode_jpeg_data(jpg, 4)?
+    assert jbrd.len() > 0
+    let back: JPEGData = decode_jpeg_data(jbrd.view_of())?
+    // The bundle does not carry image dimensions, quant values or coefficients; the decoder
+    // takes them from the frame (or the JXL codestream), so copy them over for write_jpeg.
+    back.width = jpg.width
+    back.height = jpg.height
+    for i in 0..jpg.quant.len() {
+        back.quant[i].values = jpg.quant[i].values
+    }
+    for i in 0..jpg.components.len() {
+        back.components[i].h_samp_factor = jpg.components[i].h_samp_factor
+        back.components[i].v_samp_factor = jpg.components[i].v_samp_factor
+        back.components[i].width_in_blocks = jpg.components[i].width_in_blocks
+        back.components[i].height_in_blocks = jpg.components[i].height_in_blocks
+        back.components[i].coeffs = jpg.components[i].coeffs.clone()
+    }
+    assert back.quant.len() == jpg.quant.len()
+    assert back.components.len() == jpg.components.len()
+    assert back.scan_info.len() == jpg.scan_info.len()
+    assert back.marker_order.len() == jpg.marker_order.len()
+    let out: Vec<u8> = write_jpeg(back)?
+    assert jpeg_bundle_same(out.view_of(), src.view_of())
+    back
+}
+
+priv fn jpg_app_marker_types_all_unknown(jpg: JPEGData) -> bool {
+    for t in jpg.app_marker_type {
+        if !(t is .Unknown) { return false }
+    }
+    true
+}
+
+test "jbrd bundle encode/decode round-trips a 4:2:0 baseline JPEG" {
+    provide { BrotliLive } {
+        let jpg: JPEGData = jpeg_bundle_roundtrip(JPEG_420_HEX)?
+        assert jpg.components.len() == 3
+        assert jpg.components[0].h_samp_factor == 2 && jpg.components[0].v_samp_factor == 2
+    }
+}
+
+test "jbrd bundle encode/decode round-trips a 4:4:4 baseline JPEG" {
+    provide { BrotliLive } {
+        let jpg: JPEGData = jpeg_bundle_roundtrip(JPEG_444_HEX)?
+        assert jpg.components.len() == 3
+        assert jpg.components[0].h_samp_factor == 1 && jpg.components[0].v_samp_factor == 1
+    }
+}
+
+test "jbrd bundle encode/decode round-trips a grayscale baseline JPEG" {
+    provide { BrotliLive } {
+        let jpg: JPEGData = jpeg_bundle_roundtrip(JPEG_GRAY_HEX)?
+        assert jpg.components.len() == 1
+    }
+}
+
+priv fn jpeg_bundle_insert_app1(jpeg: [u8], tag: [u8], payload: [u8]) -> Vec<u8> {
+    let seg_len: u64 = 2 + tag.len() + 1 + payload.len()
+    let out: Vec<u8> = Vec.with_capacity(jpeg.len() + 2 + seg_len)
+    out.push(jpeg[0])
+    out.push(jpeg[1])
+    out.push(0xff)
+    out.push(0xe1)
+    out.push(((seg_len >> 8) & 0xff).to_u8())
+    out.push((seg_len & 0xff).to_u8())
+    out.push_bytes(tag)
+    out.push(0)
+    out.push_bytes(payload)
+    for i in 2..jpeg.len() { out.push(jpeg[i]) }
+    out
+}
+
+test "jbrd bundle encode/decode round-trips typed Exif and XMP APP1 markers" {
+    provide { BrotliLive } {
+        let base: Vec<u8> = jpeg_bundle_fixture(JPEG_420_HEX)
+        let exif_tag: Vec<u8> = std.bytes.of_str("Exif")
+        let exif_payload: Vec<u8> = [0u8, 0, 0x4d, 0x4d, 0, 42, 0, 0, 0, 8, 0, 0, 0, 0]
+        let with_exif: Vec<u8> = jpeg_bundle_insert_app1(base.view_of(), exif_tag.view_of(), exif_payload.view_of())
+        let xmp_tag: Vec<u8> = std.bytes.of_str("http://ns.adobe.com/xap/1.0/")
+        let xmp_payload: Vec<u8> = std.bytes.of_str("<x:xmpmeta/>")
+        let src: Vec<u8> = jpeg_bundle_insert_app1(with_exif.view_of(), xmp_tag.view_of(), xmp_payload.view_of())
+        let jpg: JPEGData = read_jpeg_data(src.view_of())?
+        let jbrd: Vec<u8> = encode_jpeg_data(jpg, 4)?
+        let back: JPEGData = decode_jpeg_data(jbrd.view_of())?
+        assert back.app_marker_type.len() == jpg.app_data.len()
+        let saw_exif = false
+        let saw_xmp = false
+        for t in back.app_marker_type {
+            if t is .Exif { saw_exif = true }
+            if t is .Xmp { saw_xmp = true }
+        }
+        assert saw_exif && saw_xmp
+        let jbrd2: Vec<u8> = encode_jpeg_data(back, 4)?
+        assert jbrd2.len() == jbrd.len()
+        for i in 0..jbrd.len() { assert jbrd2[i] == jbrd[i] }
+    }
+}

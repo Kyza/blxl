@@ -151,6 +151,52 @@ priv fn check_cjxl_encoder_options(img: InputImage, options: blxl_cli.CjxlOption
     true
 }
 
+/// Attempts to prepare the lossless JPEG transcode path: baseline JPEG input, lossless
+/// distance (or --modular=1), --lossless_jpeg=1, --allow_jpeg_reconstruction=1, and a
+/// container to carry `jbrd`. Returns `.None` when ineligible or unsupported (pixel fallback).
+priv fn cjxl_try_transcode_jpeg(is_jpeg: bool, lossless: bool, img: InputImage, data: [u8], options: blxl_cli.CjxlOptions) -> Option<jxl.JPEGData> fails { jxl.Error } {
+    if !(is_jpeg && lossless && options.lossless_jpeg == 1 && options.allow_jpeg_reconstruction == 1 && options.container != 0) {
+        return .None
+    }
+    try {
+        let jpg: jxl.JPEGData = jxl.read_jpeg_data(data)?
+        let tc_opts: jxl.JpegTranscodeOptions = cjxl_jpeg_transcode_options(jpg.components.len() == 1, img.color_encoding, img.orientation, img.icc.view_of(), options)
+        let _ = jxl.jpeg_geometry(jpg, tc_opts)?
+        .Some(jpg)
+    } catch {
+        jxl.Error.Unsupported => .None,
+        jxl.Error.InvalidBox => .None,
+        e => fail e,
+    }
+}
+
+/// Prints the libjxl-style `Encoding [...]` status line.
+@overflow(wrap)
+priv fn cjxl_print_encoding_mode(options: blxl_cli.CjxlOptions, lossless: bool, transcode: bool) -> () needs { std.sys.Stdio } {
+    if options.quiet { return }
+    let dist_str: str = if transcode || (options.lossless_jpeg == 1 && options.distance != 0.0) {
+        "lossless transcode"
+    } else if options.distance == 0.0 {
+        "lossless"
+    } else {
+        "d${fmt_f3(options.distance)}"
+    }
+    let mode: str = if transcode {
+        "JPEG"
+    } else if lossless {
+        "Modular"
+    } else {
+        "VarDCT"
+    }
+    let cont: str = if options.container == 1 { "Container | " } else { "" }
+    let meta_suffix: str = if options.container == 1 && transcode {
+        " | JPEG reconstruction data"
+    } else {
+        ""
+    }
+    std.sys.Stdio.eprintln("Encoding [${cont}${mode}, ${dist_str}, effort: ${options.effort}${meta_suffix}]")
+}
+
 @overflow(wrap)
 pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks, jxl.QuantBias, jxl.Brotli, JpegFallback } {
     let argv0: str = argv0_name()
@@ -232,22 +278,32 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
         std.sys.Stdio.eprintln(message)
         return 1
     }
+    let lossless: bool = options.distance == 0.0 || options.modular == 1
+    // Lossless JPEG transcode: baseline JPEG input, lossless distance (or --modular=1),
+    // --lossless_jpeg=1 and --allow_jpeg_reconstruction=1, and a container to carry `jbrd`.
+    let transcode_res: Result<Option<jxl.JPEGData>, jxl.Error> = try cjxl_try_transcode_jpeg(is_jpeg, lossless, img, data.view_of(), options)
+    let transcode_jpg: Option<jxl.JPEGData> = match transcode_res {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
+            return 1
+        },
+    }
+    let transcode: bool = transcode_jpg is .Some(_)
 
     if !options.quiet && options.verbosity >= 1 {
-        std.sys.Stdio.eprintln("Read ${img.width}x${img.height} image, ${data.len()} bytes, ${fmt_f1(decode_mps)} MP/s")
+        if is_jpeg && options.lossless_jpeg == 1 {
+            std.sys.Stdio.eprintln("Read JPEG image with ${data.len()} bytes.")
+        } else {
+            std.sys.Stdio.eprintln("Read ${img.width}x${img.height} image, ${data.len()} bytes, ${fmt_f1(decode_mps)} MP/s")
+        }
     }
 
     if is_jpeg && options.lossless_jpeg == 1 && !options.lossless_jpeg_matched {
         std.sys.Stdio.eprintln("Note: Implicit-default for JPEG is lossless-transcoding. To silence this message, set --lossless_jpeg=(1|0).")
     }
 
-    let lossless: bool = options.distance == 0.0 || options.modular == 1
-    if !options.quiet {
-        let dist_str: str = if options.distance == 0.0 { "lossless" } else if options.lossless_jpeg == 1 { "lossless transcode" } else { "d${fmt_f3(options.distance)}" }
-        let mode: str = if lossless { "Modular" } else { "VarDCT" }
-        let cont: str = if options.container == 1 { "Container | " } else { "" }
-        std.sys.Stdio.eprintln("Encoding [${cont}${mode}, ${dist_str}, effort: ${options.effort}]")
-    }
+    cjxl_print_encoding_mode(options, lossless, transcode)
 
     // Encoder-level checks libjxl reports after PrintMode.
     if !check_cjxl_encoder_options(img, options) {
@@ -271,7 +327,7 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
 
     // Metadata boxes + container decision (metadata forces container on unless container=0).
     let metadata_present: bool = img.exif.len() > 0 || img.xmp.len() > 0 || img.jumbf.len() > 0
-    let use_container: bool = options.container == 1 || (options.container == -1 && metadata_present)
+    let use_container: bool = options.container == 1 || (options.container == -1 && (metadata_present || transcode))
     if metadata_present && options.container == 0 && options.verbosity >= 1 {
         std.sys.Stdio.eprintln("Stripping all metadata due to explicit container=0")
     }
@@ -355,10 +411,10 @@ pub fn cjxl_run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.En
             if options.num_threads >= 0 {
                 let limit: u64 = jxl.effective_worker_limit(options.num_threads, pool_width)
                 provide { jxl.LimitedTasks(limit) } {
-                    encode_cjxl_image(lossless, width, height, channels, vardct_bits, samples32.view_of(), floating, data_f32.view_of(), color, orientation, icc.view_of(), boxes, options, use_container)?
+                    encode_cjxl_image(lossless, width, height, channels, vardct_bits, samples32.view_of(), floating, data_f32.view_of(), color, orientation, icc.view_of(), boxes, options, use_container, transcode_jpg)?
                 }
             } else {
-                encode_cjxl_image(lossless, width, height, channels, vardct_bits, samples32.view_of(), floating, data_f32.view_of(), color, orientation, icc.view_of(), boxes, options, use_container)?
+                encode_cjxl_image(lossless, width, height, channels, vardct_bits, samples32.view_of(), floating, data_f32.view_of(), color, orientation, icc.view_of(), boxes, options, use_container, transcode_jpg)?
             }
         } catch { e => {
             std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
@@ -438,7 +494,7 @@ priv fn append_jxli_box(mut out: Vec<u8>, header_len: u64) {
 /// Wraps (or keeps) the bare codestream according to container/output_mode and appends the
 /// frame index box when `--frame_indexing` starts with '1'.
 @overflow(wrap)
-priv fn finalize_cjxl_output(codestream: [u8], boxes: Vec<jxl.MetadataBox>, options: blxl_cli.CjxlOptions, use_container: bool, codestream_level: i64) -> Vec<u8> needs { jxl.Brotli } fails { jxl.Error } {
+priv fn finalize_cjxl_output(codestream: [u8], boxes: Vec<jxl.MetadataBox>, jbrd: Vec<u8>, options: blxl_cli.CjxlOptions, use_container: bool, codestream_level: i64) -> Vec<u8> needs { jxl.Brotli } fails { jxl.Error } {
     // libjxl defaults --compress_boxes to -1 => enabled (`args->compress_boxes != kOff`).
     let out_boxes: Vec<jxl.MetadataBox> = if options.compress_boxes != 0 && boxes.len() > 0 {
         let wrapped: Option<Vec<jxl.MetadataBox>> = jxl.brotli_wrap_metadata_boxes(boxes, options.brotli_effort.to_i64())
@@ -446,6 +502,9 @@ priv fn finalize_cjxl_output(codestream: [u8], boxes: Vec<jxl.MetadataBox>, opti
         wrapped ?? Vec.new()
     } else {
         boxes
+    }
+    if jbrd.len() > 0 {
+        out_boxes.push(jxl.MetadataBox { box_type: "jbrd", data: jbrd.clone() })
     }
     let want_container: bool = use_container || out_boxes.len() > 0 || codestream_level >= 0
     let header_len: u64 = jxl.codestream_header_size(codestream)?
@@ -512,6 +571,27 @@ priv fn cjxl_modular_options(options: blxl_cli.CjxlOptions, color: jxl.ColorEnco
         modular_lossy_palette: options.modular_lossy_palette,
         pre_compact: options.pre_compact,
         post_compact: options.post_compact,
+    }
+}
+
+/// Builds the transcode encoder options for a JPEG input: color encoding from the JPEG
+/// component count (Gray for 1 component, sRGB RGB otherwise; ICC when present), Exif
+/// orientation and the `--jpeg_reconstruction_lfs` / `--jpeg_reconstruction_cfl` overrides.
+priv fn cjxl_jpeg_transcode_options(is_gray: bool, color: jxl.ColorEncoding, orientation: u32, icc: [u8], options: blxl_cli.CjxlOptions) -> jxl.JpegTranscodeOptions {
+    let ce: jxl.ColorEncoding = if icc.len() > 0 {
+        let c: jxl.ColorEncoding = color
+        c.want_icc = true
+        c.color_space = if is_gray { jxl.ColorSpace.Gray } else { jxl.ColorSpace.RGB }
+        c
+    } else {
+        jxl.srgb_color_encoding(is_gray)
+    }
+    jxl.JpegTranscodeOptions {
+        color_encoding: ce,
+        orientation: orientation,
+        icc: icc.to_vec(),
+        jpeg_reconstruction_lfs: options.jpeg_reconstruction_lfs,
+        jpeg_reconstruction_cfl: options.jpeg_reconstruction_cfl,
     }
 }
 
@@ -703,7 +783,7 @@ priv fn cjxl_run_animation(img: InputImage, options: blxl_cli.CjxlOptions) -> u8
         return 1
     } }
     let t1: u64 = std.perf.now_ns()
-    let encoded: Vec<u8> = try { finalize_cjxl_output(codestream.view_of(), boxes, options, use_container, options.codestream_level)? } catch { e => {
+    let encoded: Vec<u8> = try { finalize_cjxl_output(codestream.view_of(), boxes, Vec.new(), options, use_container, options.codestream_level)? } catch { e => {
         std.sys.Stdio.eprintln("EncodeImageJXL() failed.")
         return 1
     } }
@@ -746,10 +826,17 @@ priv fn encode_cjxl_image(
     boxes: Vec<jxl.MetadataBox>,
     options: blxl_cli.CjxlOptions,
     use_container: bool,
+    transcode_jpg: Option<jxl.JPEGData>,
 ) -> Vec<u8> needs { std.tasks.Tasks, jxl.Brotli } fails { jxl.Error } {
     let codestream_level: i64 = options.codestream_level
     let intensity_target: f32 = cjxl_intensity_target(options, color)
-    let codestream: Vec<u8> = if lossless {
+    let jbrd: Vec<u8> = Vec.new()
+    let codestream: Vec<u8> = if transcode_jpg is .Some(jpg) {
+        let tc_opts: jxl.JpegTranscodeOptions = cjxl_jpeg_transcode_options(jpg.components.len() == 1, color, orientation, icc, options)
+        let cs: Vec<u8> = jxl.encode_vardct_jpeg(jpg, tc_opts)?
+        jbrd = jxl.encode_jpeg_data(jpg, options.brotli_effort.to_i64())?
+        cs
+    } else if lossless {
         let modular_resampling: u64 = if options.resampling > 0 {
             options.resampling.to_u64()
         } else if options.distance >= 10.0 && !options.already_downsampled {
@@ -769,5 +856,5 @@ priv fn encode_cjxl_image(
         let (vardct_options, vardct_distance) = cjxl_vardct_options(channels, bits, color, orientation, options.distance.to_f32(), alpha_values, options)
         jxl.encode_vardct_srgb(width, height, rgb32.view_of(), bits, vardct_distance, vardct_options)?
     }
-    finalize_cjxl_output(codestream.view_of(), boxes, options, use_container, codestream_level)?
+    finalize_cjxl_output(codestream.view_of(), boxes, jbrd, options, use_container, codestream_level)?
 }

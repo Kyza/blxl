@@ -501,3 +501,360 @@ priv fn jpeg_compressed_size(jpg: JPEGData) -> u64 {
     total += jpg.tail_data.len()
     total
 }
+
+// ── Bundle encoding ────────────────────────────────────────────────────────────────────────
+
+/// Writes the 2-bit selector of a `Val(0), Val(1), BitsOffset, BitsOffset` style field.
+priv fn bundle_write_const(mut w: BitWriter, selector: u64) -> () {
+    w.write(selector, 2)
+}
+
+/// `U32(Val(0), Val(1), BitsOffset(3,2), Bits(8))` (Huffman counts).
+@overflow(wrap)
+priv fn bundle_write_count8(mut w: BitWriter, v: u32) -> () {
+    if v == 0 {
+        w.write(0, 2)
+    } else if v == 1 {
+        w.write(1, 2)
+    } else if v < 10 {
+        w.write(2, 2)
+        w.write((v - 2).to_u64(), 3)
+    } else if v < 256 {
+        w.write(3, 2)
+        w.write(v.to_u64(), 8)
+    } else {
+        w.write(3, 2)
+        w.write(v.to_u64(), 8)
+    }
+}
+
+/// `U32(Bits(2), BitsOffset(2,4), BitsOffset(4,8), BitsOffset(8,1))` (Huffman symbols).
+@overflow(wrap)
+priv fn bundle_write_symbol(mut w: BitWriter, v: u32) -> () {
+    if v < 4 {
+        w.write(0, 2)
+        w.write(v.to_u64(), 2)
+    } else if v < 8 {
+        w.write(1, 2)
+        w.write((v - 4).to_u64(), 2)
+    } else if v < 24 {
+        w.write(2, 2)
+        w.write((v - 8).to_u64(), 4)
+    } else {
+        w.write(3, 2)
+        w.write((v - 1).to_u64(), 8)
+    }
+}
+
+/// `U32(Val(0), BitsOffset(2,1), BitsOffset(4,4), BitsOffset(16,20))` (reset/extra zero run counts).
+@overflow(wrap)
+priv fn bundle_write_run_count(mut w: BitWriter, v: u32) -> () {
+    if v == 0 {
+        w.write(0, 2)
+    } else if v < 5 {
+        w.write(1, 2)
+        w.write((v - 1).to_u64(), 2)
+    } else if v < 21 {
+        w.write(2, 2)
+        w.write((v - 5).to_u64(), 4)
+    } else {
+        w.write(3, 2)
+        w.write((v - 21).to_u64(), 16)
+    }
+}
+
+/// `U32(Val(0), BitsOffset(3,1), BitsOffset(5,9), BitsOffset(28,41))` (block index deltas).
+@overflow(wrap)
+priv fn bundle_write_delta(mut w: BitWriter, v: u32) -> () {
+    if v == 0 {
+        w.write(0, 2)
+    } else if v < 9 {
+        w.write(1, 2)
+        w.write((v - 1).to_u64(), 3)
+    } else if v < 41 {
+        w.write(2, 2)
+        w.write((v - 9).to_u64(), 5)
+    } else {
+        w.write(3, 2)
+        w.write((v - 41).to_u64(), 28)
+    }
+}
+
+/// `U32(Val(1), BitsOffset(2,2), BitsOffset(4,5), BitsOffset(8,20))` (extra zero runs).
+@overflow(wrap)
+priv fn bundle_write_ez(mut w: BitWriter, v: u32) -> () {
+    if v == 1 {
+        w.write(0, 2)
+    } else if v < 6 {
+        w.write(1, 2)
+        w.write((v - 2).to_u64(), 2)
+    } else if v < 22 {
+        w.write(2, 2)
+        w.write((v - 6).to_u64(), 4)
+    } else {
+        w.write(3, 2)
+        w.write((v - 22).to_u64(), 8)
+    }
+}
+
+/// `U32(Val(0), BitsOffset(8,1), BitsOffset(16,257), BitsOffset(22,65793))` (tail data size).
+@overflow(wrap)
+priv fn bundle_write_tail(mut w: BitWriter, v: u32) -> () {
+    if v == 0 {
+        w.write(0, 2)
+    } else if v < 257 {
+        w.write(1, 2)
+        w.write((v - 1).to_u64(), 8)
+    } else if v < 65793 {
+        w.write(2, 2)
+        w.write((v - 257).to_u64(), 16)
+    } else {
+        w.write(3, 2)
+        w.write((v - 65793).to_u64(), 22)
+    }
+}
+
+/// `U32(Val(0), Val(1), Val(2), BitsOffset(3,3))` (`last_needed_pass`).
+@overflow(wrap)
+priv fn bundle_write_pass(mut w: BitWriter, v: u32) -> () {
+    if v < 3 {
+        w.write(v.to_u64(), 2)
+    } else {
+        w.write(3, 2)
+        w.write((v - 3).to_u64(), 3)
+    }
+}
+
+/// `U32(Val(4), BitsOffset(3,2), BitsOffset(4,10), BitsOffset(6,26))` (Huffman table count).
+@overflow(wrap)
+priv fn bundle_write_num_huff(mut w: BitWriter, v: u32) -> () {
+    if v == 4 {
+        w.write(0, 2)
+    } else if v < 10 {
+        w.write(1, 2)
+        w.write((v - 2).to_u64(), 3)
+    } else if v < 26 {
+        w.write(2, 2)
+        w.write((v - 10).to_u64(), 4)
+    } else {
+        w.write(3, 2)
+        w.write((v - 26).to_u64(), 6)
+    }
+}
+
+/// `U32(Val(0), Val(1), BitsOffset(1,2), BitsOffset(2,4))` (APP marker type).
+priv fn bundle_write_app_type(mut w: BitWriter, t: AppMarkerType) -> () {
+    if t is .Unknown {
+        w.write(0, 2)
+    } else if t is .Icc {
+        w.write(1, 2)
+    } else if t is .Exif {
+        w.write(2, 2)
+        w.write(0, 1)
+    } else {
+        w.write(2, 2)
+        w.write(1, 1)
+    }
+}
+
+/// Classifies APP markers like libjxl `DetectIccProfile` + `DetectBlobs`: canonical ICC
+/// chunks become `Icc`, the first Exif and first XMP APP1 payloads become `Exif` / `Xmp`,
+/// and everything else stays `Unknown` (stored verbatim in the Brotli stream).
+/// Unlike libjxl this does not fail on malformed ICC chunking; such chunks stay `Unknown`
+/// and are still reconstructed byte-exactly.
+@overflow(wrap)
+pub fn classify_jpeg_app_markers(jpg: JPEGData) -> Vec<AppMarkerType> {
+    let types: Vec<AppMarkerType> = Vec.with_capacity(jpg.app_data.len())
+    for _ in 0..jpg.app_data.len() { types.push(AppMarkerType.Unknown) }
+    let icc_indices: Vec<u64> = Vec.new()
+    let num_icc_jpeg: u64 = 0
+    for i in 0..jpg.app_data.len() {
+        let app: Vec<u8> = jpg.app_data[i]
+        if app.len() < 3 || app[0] != 0xE2 { continue }
+        let tag_length: u64 = app[1].to_u64() * 256 + app[2].to_u64()
+        if app.len() != tag_length + 1 { continue }
+        if tag_length < 2 + 12 + 2 { continue }
+        if app[3] != JPEG_ICC_PROFILE_TAG[0] || app[4] != JPEG_ICC_PROFILE_TAG[1]
+            || app[5] != JPEG_ICC_PROFILE_TAG[2] || app[6] != JPEG_ICC_PROFILE_TAG[3]
+            || app[7] != JPEG_ICC_PROFILE_TAG[4] || app[8] != JPEG_ICC_PROFILE_TAG[5]
+            || app[9] != JPEG_ICC_PROFILE_TAG[6] || app[10] != JPEG_ICC_PROFILE_TAG[7]
+            || app[11] != JPEG_ICC_PROFILE_TAG[8] || app[12] != JPEG_ICC_PROFILE_TAG[9]
+            || app[13] != JPEG_ICC_PROFILE_TAG[10] || app[14] != JPEG_ICC_PROFILE_TAG[11] {
+            continue
+        }
+        let chunk_id: u64 = app[15].to_u64()
+        let num_chunks: u64 = app[16].to_u64()
+        if chunk_id != icc_indices.len() + 1 { continue }
+        if num_icc_jpeg == 0 {
+            if num_chunks == 0 { continue }
+            num_icc_jpeg = num_chunks
+        }
+        if num_chunks != num_icc_jpeg { continue }
+        icc_indices.push(i)
+    }
+    if num_icc_jpeg > 0 && icc_indices.len() == num_icc_jpeg {
+        for i in icc_indices { types[i] = AppMarkerType.Icc }
+    }
+    let have_exif = false
+    let have_xmp = false
+    for i in 0..jpg.app_data.len() {
+        let app: Vec<u8> = jpg.app_data[i]
+        if app.len() < 3 || app[0] != 0xE1 { continue }
+        let internal_size: u64 = app[1].to_u64() * 256 + app[2].to_u64()
+        if internal_size != app.len() - 1 { continue }
+        if !have_exif && app.len() - 3 > 6
+            && app[3] == JPEG_EXIF_TAG[0] && app[4] == JPEG_EXIF_TAG[1] && app[5] == JPEG_EXIF_TAG[2]
+            && app[6] == JPEG_EXIF_TAG[3] && app[7] == JPEG_EXIF_TAG[4] && app[8] == JPEG_EXIF_TAG[5] {
+            types[i] = AppMarkerType.Exif
+            have_exif = true
+        }
+        if !have_xmp && app.len() - 3 >= 29 {
+            let match_tag: bool = for k in 0..29u64 {
+                if app[3 + k] != JPEG_XMP_TAG[k] { break false }
+            } else { true }
+            if match_tag {
+                types[i] = AppMarkerType.Xmp
+                have_xmp = true
+            }
+        }
+    }
+    types
+}
+
+/// The `AppMarkerType` of every APP marker, computed with `classify_jpeg_app_markers`.
+pub fn jpeg_component_type(components: Vec<JPEGComponent>) -> u32 {
+    if components.len() == 1 && components[0].id == 1 { return 0 }
+    if components.len() == 3 && components[0].id == 1 && components[1].id == 2 && components[2].id == 3 { return 1 }
+    if components.len() == 3 && components[0].id == 82u32 && components[1].id == 71u32 && components[2].id == 66u32 { return 2 }
+    3
+}
+
+/// Serializes a `JPEGData` into the `jbrd` box payload. Exact inverse of `decode_jpeg_data`
+/// and compatible with libjxl `lib/jxl/jpeg/dec_jpeg_data.cc`: bundle fields in `BitWriter` order,
+/// zero-padded to a byte, then the Brotli-compressed APP (unknown only) / COM / inter-marker /
+/// tail data. Port of libjxl `EncodeJPEGData` in lib/jxl/jpeg/enc_jpeg_data.cc
+/// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+@overflow(wrap)
+pub fn encode_jpeg_data(jpg: JPEGData, brotli_effort: i64) -> Vec<u8> needs { Brotli } fails { Error } {
+    let types: Vec<AppMarkerType> = classify_jpeg_app_markers(jpg)
+    let w: BitWriter = BitWriter.new()
+    w.write(if jpg.components.len() == 1 { 1 } else { 0 }, 1)
+    for marker in jpg.marker_order {
+        if marker < 0xc0 { fail Error.InvalidBox }
+        w.write((marker.to_u64() - 0xc0), 6)
+    }
+    for i in 0..jpg.app_data.len() {
+        bundle_write_app_type(mut w, types[i])
+        if jpg.app_data[i].len() < 3 { fail Error.InvalidBox }
+        w.write(jpg.app_data[i].len() - 1, 16)
+    }
+    for c in jpg.com_data {
+        if c.len() < 3 { fail Error.InvalidBox }
+        w.write(c.len() - 1, 16)
+    }
+    if jpg.quant.len() < 1 || jpg.quant.len() > 3 { fail Error.InvalidBox }
+    bundle_write_const(mut w, jpg.quant.len() - 1)
+    for q in jpg.quant {
+        w.write(q.precision.to_u64(), 1)
+        w.write(q.index.to_u64(), 2)
+        w.write(if q.is_last { 1u64 } else { 0u64 }, 1)
+    }
+    let component_type: u32 = jpeg_component_type(jpg.components)
+    w.write(component_type.to_u64(), 2)
+    if component_type == 3 {
+        bundle_write_const(mut w, jpg.components.len() - 1)
+        for c in jpg.components {
+            w.write(c.id.to_u64(), 8)
+        }
+    }
+    for c in jpg.components {
+        w.write(c.quant_idx.to_u64(), 2)
+    }
+    bundle_write_num_huff(mut w, jpg.huffman_code.len().to_u32())
+    for hc in jpg.huffman_code {
+        let slot_id: u64 = hc.slot_id.to_u64()
+        w.write(if (slot_id & 0x10) != 0 { 1u64 } else { 0u64 }, 1)
+        w.write(slot_id & 0xf, 2)
+        w.write(if hc.is_last { 1u64 } else { 0u64 }, 1)
+        let num_symbols: u64 = 0
+        for i in 0..17u64 {
+            if hc.counts[i] > 255 { fail Error.InvalidBox }
+            bundle_write_count8(mut w, hc.counts[i])
+            num_symbols += hc.counts[i].to_u64()
+        }
+        if num_symbols > 0 {
+            if num_symbols > JPEG_HUFFMAN_ALPHABET_SIZE + 1 { fail Error.InvalidBox }
+            for i in 0..num_symbols {
+                bundle_write_symbol(mut w, hc.values[i])
+            }
+        }
+    }
+    for s in jpg.scan_info {
+        let nc: u64 = s.num_components.to_u64()
+        if nc < 1 || nc > 3 { fail Error.InvalidBox }
+        bundle_write_const(mut w, nc - 1)
+        w.write(s.Ss.to_u64(), 6)
+        w.write(s.Se.to_u64(), 6)
+        w.write(s.Al.to_u64(), 4)
+        w.write(s.Ah.to_u64(), 4)
+        for i in 0..nc {
+            w.write(s.components[i].comp_idx.to_u64(), 2)
+            w.write(s.components[i].ac_tbl_idx.to_u64(), 2)
+            w.write(s.components[i].dc_tbl_idx.to_u64(), 2)
+        }
+        bundle_write_pass(mut w, s.last_needed_pass)
+    }
+    let has_dri: bool = for marker in jpg.marker_order {
+        if marker == 0xdd { break true }
+    } else { false }
+    if has_dri {
+        w.write(jpg.restart_interval.to_u64(), 16)
+    }
+    for s in jpg.scan_info {
+        bundle_write_run_count(mut w, s.reset_points.len().to_u32())
+        let last_block_idx: i64 = -1
+        for rp in s.reset_points {
+            let delta: u32 = (rp.to_i64() - last_block_idx - 1).to_u32()
+            bundle_write_delta(mut w, delta)
+            last_block_idx = rp.to_i64()
+        }
+        bundle_write_run_count(mut w, s.extra_zero_runs.len().to_u32())
+        let last_ez: i64 = -1
+        for ez in s.extra_zero_runs {
+            bundle_write_ez(mut w, ez.num_extra_zero_runs)
+            let delta: u32 = (ez.block_idx.to_i64() - last_ez - 1).to_u32()
+            bundle_write_delta(mut w, delta)
+            last_ez = ez.block_idx.to_i64()
+        }
+    }
+    for d in jpg.inter_marker_data {
+        if d.len() > 65535 { fail Error.InvalidBox }
+        w.write(d.len(), 16)
+    }
+    if jpg.tail_data.len() > 4260096 { fail Error.InvalidBox }
+    bundle_write_tail(mut w, jpg.tail_data.len().to_u32())
+    w.write(if jpg.has_zero_padding_bit { 1u64 } else { 0u64 }, 1)
+    if jpg.has_zero_padding_bit {
+        w.write(jpg.padding_bits.len(), 24)
+        for bit in jpg.padding_bits {
+            w.write(bit.to_u64(), 1)
+        }
+    }
+    w.zero_pad_to_byte()
+    let out: Vec<u8> = w.bytes()
+    // Concatenated blob data: unknown APP payloads, COM, inter-marker data and tail data.
+    let blob: Vec<u8> = Vec.new()
+    for i in 0..jpg.app_data.len() {
+        if types[i] is .Unknown {
+            blob.push_bytes(jpg.app_data[i].view_of())
+        }
+    }
+    for c in jpg.com_data { blob.push_bytes(c.view_of()) }
+    for d in jpg.inter_marker_data { blob.push_bytes(d.view_of()) }
+    blob.push_bytes(jpg.tail_data.view_of())
+    let compressed: Option<Vec<u8>> = brotli_compress(blob.view_of(), brotli_effort)
+    if compressed is .None { fail Error.InvalidBox }
+    let c: Vec<u8> = compressed ?? Vec.new()
+    out.push_bytes(c.view_of())
+    out
+}
