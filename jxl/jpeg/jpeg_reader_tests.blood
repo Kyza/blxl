@@ -1,6 +1,6 @@
 namespace jxl
 
-// Tests for the pure-Blood baseline JPEG reader (encoder side of `jbrd`).
+// Tests for the pure-Blood baseline/progressive JPEG reader (encoder side of `jbrd`).
 
 test "jpeg reader round-trips tracked gray fixture through write_jpeg" {
     provide { std.sys.SystemFs } {
@@ -16,11 +16,17 @@ test "jpeg reader round-trips tracked gray fixture through write_jpeg" {
     }
 }
 
-test "jpeg reader rejects progressive JPEG as unsupported" {
-    // Minimal SOF2 marker after SOI.
-    let data: Vec<u8> = [0xff, 0xd8, 0xff, 0xc2, 0x00, 0x0b, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00]
-    let res: Result<JPEGData, Error> = try read_jpeg_data(data.view_of())
-    assert res is .Err(Error.Unsupported)
+test "jpeg reader reads progressive JPEG scans and round-trips through write_jpeg" {
+    let data: Vec<u8> = std.text.from_hex(JPEG_PROGRESSIVE_HEX) ?? Vec.new()
+    let jpg: JPEGData = read_jpeg_data(data.view_of())?
+    assert jpg.width == 16 && jpg.height == 16
+    assert jpg.components.len() == 3
+    assert jpg.scan_info.len() == 10
+    let out: Vec<u8> = write_jpeg(jpg)?
+    assert out.len() == data.len()
+    for i in 0..data.len() {
+        assert out[i] == data[i]
+    }
 }
 
 priv fn jpeg_reader_testdata_path(rel: str) -> str needs { std.sys.Fs } {
