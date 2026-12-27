@@ -3,7 +3,7 @@
 A Blood implementation of JPEG XL (ISO/IEC 18181): the codec library, drop-in command line tools, a WebAssembly converter and a showcase site.
 
 [![showcase](https://img.shields.io/badge/showcase-kyza.github.io%2Fblxl-dc1f3a?style=for-the-badge&labelColor=1e1e2e)](https://kyza.github.io/blxl/)
-[![Blood](https://img.shields.io/badge/Blood-0.0.23-dc1f3a?style=for-the-badge&labelColor=1e1e2e)](https://github.com/anomalyco/blood)
+[![Blood](https://img.shields.io/badge/Blood-0.0.24-dc1f3a?style=for-the-badge&labelColor=1e1e2e)](https://github.com/anomalyco/blood)
 [![JPEG XL](https://img.shields.io/badge/JPEG_XL-ISO%2FIEC_18181-89b4fa?style=for-the-badge&labelColor=1e1e2e)](https://www.iso.org/standard/85066.html)
 [![decoder](https://img.shields.io/badge/decoder-modular_%2B_VarDCT-94e2d5?style=for-the-badge&labelColor=1e1e2e)](#what-it-does)
 [![encoder](https://img.shields.io/badge/encoder-lossless_%2B_VarDCT-cba6f7?style=for-the-badge&labelColor=1e1e2e)](#what-it-does) [![wasm](https://img.shields.io/badge/wasm-converter-f9e2af?style=for-the-badge&labelColor=1e1e2e)](#tools) [![license](https://img.shields.io/badge/license-BSD--3--Clause-a6e3a1?style=for-the-badge&labelColor=1e1e2e)](#license-and-provenance) [![status](https://img.shields.io/badge/status-pre--alpha-fab387?style=for-the-badge&labelColor=1e1e2e)](#known-gaps-and-roadmap)
@@ -21,15 +21,15 @@ A Blood implementation of JPEG XL (ISO/IEC 18181): the codec library, drop-in co
 
 `blxl` is the combined CLI: its `djxl`, `cjxl`, `jxltran` and `cjxl_tiny` subcommands are the same implementations as the four rows above, so it has no separate row or parity figure.
 
-## Blocked on Blood (0.0.23)
+## Blocked on Blood (0.0.24)
 
-One feature is blocked by what Blood 0.0.23 exposes:
+One feature is blocked by what Blood 0.0.24 exposes:
 
-- **Target-architecture conditional compilation**: Blood 0.0.23 has no user-visible `@cfg(target_arch)` or `target_arch` query for pure-Blood code. `@target_feature` is restricted to the `std`/compiler realm and accepts only `avx512_v4`, `avx512_vnni`, `avx512_vbmi2` and `avx512_bitalg`; `std.cpu` exposes only those four runtime probes (no `has_avx2`, no `arch()`). The dequant bias, XYB→RGB interleave, Gaborish and EPF kernels now live in a native C helper (`jxl/native/quant_bias.c`) compiled per target and statically linked (x86-64 AVX2/FMA + runtime AVX-512F dispatch, aarch64 NEON for XYB, scalar fallback), so pure-Blood code still cannot select per-target code, and wasm FMA parity falls back to software `fmaf`. Open Blood issues: [anomalyco/blood#270](https://github.com/anomalyco/blood/issues/270) and [anomalyco/blood#3049](https://github.com/anomalyco/blood/issues/3049).
+- **Target-architecture conditional compilation**: Blood 0.0.24 has no user-visible `@cfg(target_arch)` or `target_arch` query for pure-Blood code. `@target_feature` is restricted to the `std`/compiler realm and accepts only `avx512_v4`, `avx512_vnni`, `avx512_vbmi2` and `avx512_bitalg`; `std.cpu` exposes only those four runtime probes (no `has_avx2`, no `arch()`). The dequant bias, XYB→RGB interleave, Gaborish and EPF kernels now live in a native C helper (`jxl/native/quant_bias.c`) compiled per target and statically linked (x86-64 AVX2/FMA + runtime AVX-512F dispatch, aarch64 NEON for XYB, scalar fallback), so pure-Blood code still cannot select per-target code, and wasm FMA parity falls back to software `fmaf`. Open Blood issues: [anomalyco/blood#270](https://github.com/anomalyco/blood/issues/270) and [anomalyco/blood#3049](https://github.com/anomalyco/blood/issues/3049).
 
 ## Quick start
 
-Build `./bin/blxl` and the drop-in binaries from this checkout (Blood 0.0.23):
+Build `./bin/blxl` and the drop-in binaries from this checkout (Blood 0.0.24):
 
 ```sh
 blood check
@@ -263,7 +263,7 @@ pub fn encode_tiny(width: u64, height: u64, rgb: [f32], distance: f32) -> Vec<u8
 
 ### Requirements
 
-- Blood 0.0.23 (`workspace.blood` pins `toolchain: "0.0.23"`).
+- Blood 0.0.24 (`workspace.blood` pins `toolchain: "0.0.24"`).
 - Clang 16 or newer.
 - `wasm-ld` for the WebAssembly build (export `BLOOD_WASM_LD`).
 - [hyperfine](https://github.com/sharkdp/hyperfine) for benchmarks. Optional reference tools (`djxl`, `cjxl`, `jxl_cli`, reference `jxltran` and `cjxl_tiny`) are resolved from default paths or `PATH` and skipped with a note when absent.
@@ -320,7 +320,7 @@ Defaults, flags, output shapes and JSON schemas are in [docs/BENCH.md](docs/BENC
 - VarDCT lossy encoding uses the libjxl-tiny-derived encoder: it does not match libjxl's full VarDCT quality decisions, but native `cjxl` supports VarDCT alpha (modular extra channel), Gray/Gray+alpha, resampling, loop filter options, intensity target, effort-driven CfL/AQ and AC strategy search across the DCT8/16/32 family (DCT8, DCT16x8, DCT8x16, DCT16x16, DCT32x16, DCT16x32, DCT32x32, enabled at effort >= 5; `VardctOptions.ac_strategy = 0` forces DCT8). The wasm showcase converter encodes RGBA VarDCT alpha as a lossless modular extra channel and forwards the single-output cjxl options supported by `jxl_wasm/main.blood` (see its header); multi-output and metadata flags remain ignored.
 - General CMS/ICC colour transforms and `--display_nits` tone mapping are implemented (matrix/TRC ICC profiles, plus LUT-based ICC profiles `mft1`/`mft2`/`mft3`/`mAB`/`mBA` in `A2B0`/`B2A0` with `XYZ`/`Lab` PCS, and CMYK with `ExtraChannel.Black`, are converted). JPEG pixel output (`-j`/`--pixels_to_jpeg`, `-q`/`--jpeg_quality`, `.jpg`/`.jpeg`, `--output_format=jpg|jpeg`) and lossless JPEG reconstruction from `jbrd` (`-J`/`--reconstruct_jpeg` or the default `.jpg`/`.jpeg`/`--output_format=jpg|jpeg` attempt) are implemented; reconstruction is byte-identical to libjxl `djxl` on the corpus `jbrd` files, and files without `jbrd` keep the fallback warning. OpenEXR 2.0 scanline output (`.exr`, `--output_format=exr`, HALF `B,G,R`/`A,B,G,R`, `NO_COMPRESSION`, chromaticities/whiteLuminance header attributes, forced linear `RGB_D65_SRG_Rel_Lin` with `Warning: colorspace ignored for EXR output` on conflicting `--color_space`, RGB premultiplied for unassociated alpha) is implemented in pure Blood (`blxl/exr.blood`). The incremental/streaming decoder API is implemented with a documented event subset (including JPEG reconstruction, box events/getters, frame progression, and opt-in output-buffer statuses `NeedPreviewOutBuffer`, `NeedImageOutBuffer`, `BoxNeedMoreOutput`, `JpegNeedMoreOutput` via `Decoder.use_output_buffers(true)` with `set_*_buffer`/`get_*_buffer`), and the remaining parsed-only `djxl` flags are listed in [docs/CHECKLIST.md](docs/CHECKLIST.md).
 - `bench --conformance` compares against 8-bit `ref.png` references, and libjxl `djxl` gets the same failures.
-- Blood 0.0.23 has no per-architecture conditional compilation (`@cfg`/`target_arch`) for pure-Blood code. The dequant bias, XYB→RGB interleave, Gaborish and EPF kernels now live in a native C helper (`jxl/native/quant_bias.c`), compiled per target and statically linked (x86-64 AVX2/FMA + runtime AVX-512F dispatch, aarch64 NEON for XYB, scalar fallback); pure-Blood `jxl/vardct/approx_rcp.blood` remains for tests and fallback, and wasm FMA parity still uses software `fmaf`.
+- Blood 0.0.24 has no per-architecture conditional compilation (`@cfg`/`target_arch`) for pure-Blood code. The dequant bias, XYB→RGB interleave, Gaborish and EPF kernels now live in a native C helper (`jxl/native/quant_bias.c`), compiled per target and statically linked (x86-64 AVX2/FMA + runtime AVX-512F dispatch, aarch64 NEON for XYB, scalar fallback); pure-Blood `jxl/vardct/approx_rcp.blood` remains for tests and fallback, and wasm FMA parity still uses software `fmaf`.
 - The full list is in [docs/CHECKLIST.md](docs/CHECKLIST.md).
 
 ### License and provenance
