@@ -1,0 +1,174 @@
+namespace jxl
+
+// Tests for the VarDCT option wiring: --disable_perceptual_optimizations and
+// --override_bitdepth (A11).
+
+priv fn vardct_options_srgb(w: u64, h: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(w * h * 3)
+    for y in 0..h {
+        for x in 0..w {
+            let r: u64 = if w > 1 { x * 255 / (w - 1) } else { 127 }
+            let g: u64 = if h > 1 { y * 255 / (h - 1) } else { 63 }
+            let bv: u64 = (x + y) * 255 / (w + h - 2)
+            let b: u64 = if bv > 255 { 255 } else { bv }
+            out.push(r.to_u32())
+            out.push(g.to_u32())
+            out.push(b.to_u32())
+        }
+    }
+    out
+}
+
+priv fn vardct_options_frame_header(codestream: [u8]) -> FrameHeader fails { Error } {
+    let br: BitReader = BitReader.new(codestream)
+    let file: FileHeader = read_file_header(mut br)?
+    let ctx: FrameHeaderContext = frame_header_context(file, false)
+    read_frame_header(mut br, ctx)?
+}
+
+test "vardct override_bitdepth changes metadata bit depth and default output is unchanged" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 32
+        let h: u64 = 24
+        let samples: Vec<u32> = vardct_options_srgb(w, h)
+        let base: VardctOptions = VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true }
+        let explicit: VardctOptions = VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true, override_bitdepth: 0 }
+        let default_enc: Vec<u8> = encode_vardct_srgb(w, h, samples.view_of(), 8, 1.0, base)?
+        let explicit_enc: Vec<u8> = encode_vardct_srgb(w, h, samples.view_of(), 8, 1.0, explicit)?
+        assert default_enc.len() == explicit_enc.len()
+        for i in 0..default_enc.len() {
+            assert default_enc[i] == explicit_enc[i]
+        }
+        let src: [u8] = default_enc.view_of()
+        assert std.enc.hex_str(std.crypto.sha256(src)) == "87cf89d0febbf2232f96d77f437926924473fee3d13e92a9ce0858224ff91a93"
+        let br: BitReader = BitReader.new(default_enc.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        assert file.image_metadata.bit_depth.bits_per_sample == 8
+        assert !file.image_metadata.bit_depth.floating_point_sample
+        let hdr16: Vec<u8> = encode_vardct_srgb(w, h, samples.view_of(), 8, 1.0, VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true, override_bitdepth: 16 })?
+        let br16: BitReader = BitReader.new(hdr16.view_of())
+        let file16: FileHeader = read_file_header(mut br16)?
+        assert file16.image_metadata.bit_depth.bits_per_sample == 16
+        assert !file16.image_metadata.bit_depth.floating_point_sample
+        let dec16: DecodedImageF32 = decode_codestream_f32(hdr16.view_of())?
+        assert dec16.width == w && dec16.height == h && dec16.bit_depth == 16
+        let hdr32: Vec<u8> = encode_vardct_srgb(w, h, samples.view_of(), 8, 1.0, VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true, override_bitdepth: 32 })?
+        let br32: BitReader = BitReader.new(hdr32.view_of())
+        let file32: FileHeader = read_file_header(mut br32)?
+        assert file32.image_metadata.bit_depth.bits_per_sample == 32
+        assert file32.image_metadata.bit_depth.floating_point_sample
+        assert file32.image_metadata.bit_depth.exponent_bits_per_sample == 8
+        let dec32: DecodedImageF32 = decode_codestream_f32(hdr32.view_of())?
+        assert dec32.width == w && dec32.height == h && dec32.bit_depth == 32
+        // Invalid override depths fail instead of silently encoding.
+        let bad: bool = try {
+            let _ = encode_vardct_srgb(w, h, samples.view_of(), 8, 1.0, VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true, override_bitdepth: 25 })?
+            false
+        } catch { Error.InvalidBitsPerSample { .. } => true, e => fail e }
+        assert bad
+    }
+}
+
+test "vardct disable_perceptual_optimizations encodes original profile without perceptual heuristics" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 32
+        let h: u64 = 24
+        let samples: Vec<u32> = vardct_options_srgb(w, h)
+        let base: VardctOptions = VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true }
+        let default_enc: Vec<u8> = encode_vardct_srgb(w, h, samples.view_of(), 8, 1.0, base)?
+        let non_perc: VardctOptions = VardctOptions {
+            effort: 7,
+            container: false,
+            bits_per_sample: 8,
+            srgb: true,
+            disable_perceptual_optimizations: true,
+        }
+        let encoded: Vec<u8> = encode_vardct_srgb(w, h, samples.view_of(), 8, 1.0, non_perc)?
+        assert encoded.len() != default_enc.len()
+        let br: BitReader = BitReader.new(encoded.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        assert !file.image_metadata.xyb_encoded
+        let default_fh: FrameHeader = vardct_options_frame_header(default_enc.view_of())?
+        let fh: FrameHeader = vardct_options_frame_header(encoded.view_of())?
+        assert default_fh.restoration_filter.gab && default_fh.restoration_filter.epf_iters == 1
+        assert !fh.restoration_filter.gab && fh.restoration_filter.epf_iters == 0
+        // Explicit filter overrides still win, like libjxl's ApplyOverride.
+        let forced: Vec<u8> = encode_vardct_srgb(w, h, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7,
+            container: false,
+            bits_per_sample: 8,
+            srgb: true,
+            disable_perceptual_optimizations: true,
+            epf: 1,
+            gaborish: 1,
+        })?
+        let forced_fh: FrameHeader = vardct_options_frame_header(forced.view_of())?
+        assert forced_fh.restoration_filter.gab && forced_fh.restoration_filter.epf_iters == 1
+        let decoded: DecodedImageF32 = decode_codestream_f32(encoded.view_of())?
+        assert decoded.width == w && decoded.height == h && decoded.channels == 3
+        assert decoded.bit_depth == 8
+        let max_err: f32 = 0.0
+        for i in 0..samples.len() {
+            let e: f32 = (decoded.data[i] - samples[i].to_f32() / 255.0).abs()
+            if e > max_err { max_err = e }
+        }
+        assert max_err <= 0.4
+    }
+}
+
+test "vardct override_bitdepth rescales alpha samples" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 32
+        let h: u64 = 24
+        let samples: Vec<u32> = vardct_options_srgb(w, h)
+        let alpha: Vec<u32> = Vec.with_capacity(w * h)
+        for y in 0..h {
+            for x in 0..w {
+                alpha.push((((x * 255 / (w - 1)) + (y * 255 / (h - 1))) / 2).to_u32())
+            }
+        }
+        let enc16: Vec<u8> = encode_vardct_srgb(w, h, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7,
+            container: false,
+            bits_per_sample: 8,
+            srgb: true,
+            alpha: alpha.clone(),
+            alpha_distance: 0.0,
+            override_bitdepth: 16,
+        })?
+        let br16: BitReader = BitReader.new(enc16.view_of())
+        let file16: FileHeader = read_file_header(mut br16)?
+        assert file16.image_metadata.bit_depth.bits_per_sample == 16
+        assert file16.image_metadata.extra_channel_info.len() == 1
+        assert file16.image_metadata.extra_channel_info[0].bit_depth.bits_per_sample == 16
+        let dec16: DecodedImageF32 = decode_codestream_f32(enc16.view_of())?
+        assert dec16.channels == 4 && dec16.bit_depth == 16
+        let max_err16: f32 = 0.0
+        for i in 0..(w * h) {
+            let e: f32 = (dec16.data[i * 4 + 3] - alpha[i].to_f32() / 255.0).abs()
+            if e > max_err16 { max_err16 = e }
+        }
+        assert max_err16 <= 1e-4
+        let enc32: Vec<u8> = encode_vardct_srgb(w, h, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7,
+            container: false,
+            bits_per_sample: 8,
+            srgb: true,
+            alpha: alpha.clone(),
+            alpha_distance: 0.0,
+            override_bitdepth: 32,
+        })?
+        let br32: BitReader = BitReader.new(enc32.view_of())
+        let file32: FileHeader = read_file_header(mut br32)?
+        assert file32.image_metadata.bit_depth.floating_point_sample
+        assert file32.image_metadata.extra_channel_info[0].bit_depth.floating_point_sample
+        let dec32: DecodedImageF32 = decode_codestream_f32(enc32.view_of())?
+        assert dec32.channels == 4 && dec32.bit_depth == 32
+        let max_err32: f32 = 0.0
+        for i in 0..(w * h) {
+            let e: f32 = (dec32.data[i * 4 + 3] - alpha[i].to_f32() / 255.0).abs()
+            if e > max_err32 { max_err32 = e }
+        }
+        assert max_err32 <= 1e-6
+    }
+}

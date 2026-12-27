@@ -11,3 +11,75 @@ namespace jxl
 pub fn encode_tiny_f32(width: u64, height: u64, rgb: [f32], distance: f32) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     encode_vardct_f32(width, height, rgb, distance, VardctOptions {})?
 }
+
+/// One animation frame for the tiny encoder: linear RGB f32 samples, optional f32 alpha
+/// samples in [0, 1], duration in 10 ms ticks and an optional frame name.
+pub struct TinyAnimationFrame {
+    pub rgb: Vec<f32> = Vec.new()
+    pub alpha: Vec<f32> = Vec.new()
+    pub duration: u32 = 1
+    pub name: Vec<u8> = Vec.new()
+}
+
+/// Converts an f32 alpha plane into the raw extra-channel sample values used by VarDCT:
+/// f32 bit patterns for float32 output (`bits == 0`), or rounded integers in the output
+/// bit depth otherwise.
+priv fn tiny_alpha_samples(alpha: [f32], bits: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(alpha.len())
+    if bits == 0 {
+        for a in alpha {
+            out.push(std.f32.to_bits(a))
+        }
+        return out
+    }
+    let maxval: f32 = ((1u64 << bits) - 1).to_f32()
+    for a in alpha {
+        out.push((a.clamp(0.0, 1.0) * maxval).round().to_u32())
+    }
+    out
+}
+
+/// Encodes a linear sRGB RGB image with an alpha plane (both f32, raster order) as a
+/// float32 VarDCT codestream with a modular float32 alpha extra channel. An empty alpha
+/// plane encodes RGB only, like [[encode_tiny_f32]].
+pub fn encode_tiny_alpha_f32(width: u64, height: u64, rgb: [f32], alpha: [f32], distance: f32) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let alpha_samples: Vec<u32> = tiny_alpha_samples(alpha, 0)
+    encode_vardct_f32(width, height, rgb, distance, VardctOptions { alpha: alpha_samples, allow_float_alpha: true })?
+}
+
+/// Encodes an interleaved linear RGBA f32 image (`width * height * 4` samples) as a
+/// float32 VarDCT codestream with a modular float32 alpha extra channel.
+pub fn encode_tiny_rgba_f32(width: u64, height: u64, rgba: [f32], distance: f32) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let pixels: u64 = width.saturating_mul(height)
+    if width == 0 || height == 0 {
+        fail Error.InvalidImageSize
+    }
+    if rgba.len() < pixels.saturating_mul(4) {
+        fail Error.Unsupported
+    }
+    let rgb: Vec<f32> = Vec.with_capacity(pixels * 3)
+    let alpha: Vec<f32> = Vec.with_capacity(pixels)
+    for i in 0..pixels {
+        rgb.push(rgba[i * 4])
+        rgb.push(rgba[i * 4 + 1])
+        rgb.push(rgba[i * 4 + 2])
+        alpha.push(rgba[i * 4 + 3])
+    }
+    encode_tiny_alpha_f32(width, height, rgb.view_of(), alpha.view_of(), distance)?
+}
+
+/// Encodes an animated linear RGB(A) f32 image as an animated VarDCT codestream (animation
+/// header with 100 ticks/s, `num_loops`; 0 = loop forever). Each frame carries its own
+/// duration, linear RGB samples and optional f32 alpha plane.
+pub fn encode_tiny_animation_f32(width: u64, height: u64, frames: Vec<TinyAnimationFrame>, distance: f32, num_loops: u32) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let converted: Vec<VardctAnimationFrameF32> = Vec.with_capacity(frames.len())
+    for frame in frames {
+        converted.push(VardctAnimationFrameF32 {
+            rgb: frame.rgb,
+            alpha: tiny_alpha_samples(frame.alpha.view_of(), 0),
+            duration: frame.duration,
+            name: frame.name,
+        })
+    }
+    encode_vardct_animation_f32(width, height, converted, distance, num_loops, VardctOptions { allow_float_alpha: true })?
+}
