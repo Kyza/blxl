@@ -361,7 +361,7 @@ test "cjxl_run encodes lossy distances as VarDCT without the fallback warning" {
     }
 }
 
-test "cjxl_run keeps -d 0 and --modular=1 on the lossless modular path" {
+test "cjxl_run keeps -d 0 lossless and --modular=1 on the modular path" {
     let ppm: Vec<u8> = provide { std.sys.SystemFs } { read_test("gradient.ppm")? }
     provide { jxl.QuantBiasLive, jxl.BrotliLive, JpegFallbackLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
         std.sys.Fs.write("/in.ppm", ppm) ?? ()
@@ -372,14 +372,24 @@ test "cjxl_run keeps -d 0 and --modular=1 on the lossless modular path" {
         let img0: jxl.DecodedImageF32 = jxl.decode_codestream_f32(d0.view_of())?
         assert img0.channels == 3
         assert cjxl_ppm_mean_err(img0, ppm.view_of()) < 1e-4
-        // --modular=1 forces the modular path even with a lossy distance.
+        // --modular=1 forces the modular path even with a lossy distance: at -d >0 the
+        // modular encoder writes XYB lossy output.
         std.sys.Stdio.Capture.clear_stderr()
         assert cjxl_run(["/in.ppm", "/mod.jxl", "-d", "1", "--modular=1"]) == 0
         let moddata: Vec<u8> = std.sys.Fs.read("/mod.jxl") ?? Vec.new()
         let fhm: jxl.FrameHeader = cjxl_frame_header_of(moddata.view_of())?
         assert fhm.encoding is .Modular
+        let filem: jxl.FileHeader = cjxl_test_file_header(moddata.view_of())?
+        assert filem.image_metadata.xyb_encoded
         let imgm: jxl.DecodedImageF32 = jxl.decode_codestream_f32(moddata.view_of())?
-        assert cjxl_ppm_mean_err(imgm, ppm.view_of()) < 1e-4
+        let errm: f64 = cjxl_ppm_mean_err(imgm, ppm.view_of())
+        assert errm > 0.0 && errm < 0.05
+        // --modular=1 -d 0 stays lossless.
+        std.sys.Stdio.Capture.clear_stderr()
+        assert cjxl_run(["/in.ppm", "/mod0.jxl", "-d", "0", "--modular=1"]) == 0
+        let mod0: Vec<u8> = std.sys.Fs.read("/mod0.jxl") ?? Vec.new()
+        let img0m: jxl.DecodedImageF32 = jxl.decode_codestream_f32(mod0.view_of())?
+        assert cjxl_ppm_mean_err(img0m, ppm.view_of()) < 1e-4
     }
 }
 

@@ -83,6 +83,17 @@ pub struct EncoderFrameSettings {
     pub modular_colorspace: i64 = -1,
     pub iterations: f64 = -1.0,
     pub responsive: i64 = -1,
+    /// Extra channels beyond the alpha of `has_alpha`, passed to the modular and VarDCT
+    /// encoders (`EncodeOptions.extra_channels` / `VardctOptions.extra_channels`).
+    pub extra_channels: Vec<ExtraChannelOptions> = Vec.new(),
+    /// `--modular_lossy_palette`: lossy palette on the modular encoder.
+    pub modular_lossy_palette: bool = false,
+    /// `--pre-compact` / `--post-compact`: global / per-group channel palette percentages.
+    pub pre_compact: f64 = -1.0,
+    pub post_compact: f64 = -1.0,
+    /// Uses the modular encoder even when `lossless` is false (`distance > 0` then encodes
+    /// XYB lossy modular). Float32 frames only support the lossless modular path.
+    pub modular: bool = false,
 }
 
 pub fn EncoderFrameSettings.default() -> EncoderFrameSettings {
@@ -366,7 +377,7 @@ priv fn encode_pending_frame(e: Encoder) -> Vec<u8> needs { std.tasks.Tasks } fa
             let codestream: Vec<u8> = encode_vardct_f32(e.info.width, e.info.height, rgb.view_of(), settings.distance, opts)?
             wrap_vardct_output(codestream.view_of(), e, settings)
         }
-    } else if settings.lossless {
+    } else if settings.lossless || settings.modular {
         let samples32: Vec<u32> = Vec.with_capacity(e.samples_u8.len())
         for s in e.samples_u8 {
             samples32.push(s.to_u32())
@@ -426,6 +437,11 @@ priv fn encoder_modular_options(settings: EncoderFrameSettings, info: EncoderBas
         keep_invisible: settings.keep_invisible,
         photon_noise_iso: settings.photon_noise_iso,
         noise: settings.noise,
+        distance: if settings.lossless { 0.0 } else { settings.distance },
+        extra_channels: settings.extra_channels.clone(),
+        modular_lossy_palette: settings.modular_lossy_palette,
+        pre_compact: settings.pre_compact,
+        post_compact: settings.post_compact,
     }
 }
 
@@ -447,6 +463,7 @@ priv fn encoder_vardct_options(settings: EncoderFrameSettings, info: EncoderBasi
         resampling: settings.resampling,
         already_downsampled: settings.already_downsampled,
         alpha: alpha.clone(),
+        extra_channels: settings.extra_channels.clone(),
         alpha_associated: settings.premultiply,
         intensity_target: settings.intensity_target,
         orientation: settings.orientation,

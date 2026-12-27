@@ -1,0 +1,352 @@
+namespace jxl
+
+// Lossy modular encoding support (`--modular=1 -d >0` and `--modular_lossy_palette`):
+// - XYB sample conversion and LF quant factors from libjxl `enc_modular.cc`
+//   ComputeEncodingData: enc_factors = {65536 / (1 + 23 d), 4096 / (1 + 14 d),
+//   4096 / (1 + 14 d)} written as DC quant factors `1 / enc_factors`.
+// - Lossy palette following the structure of libjxl `modular/transform/enc_palette.cc`
+//   FwdPalette: an explicit palette of the most frequent colours, an explicit delta
+//   palette of frequent prediction residuals (AverageAll predictor 13) and the implicit
+//   189-entry cube palette for colours outside the explicit palette.
+
+/// Maximum number of explicit delta palette entries (libjxl kMaxDeltas).
+pub const LOSSY_PALETTE_MAX_DELTAS: u64 = 128
+
+/// Default maximum number of explicit palette colours for the lossy palette (libjxl
+/// `palette_colors` default 1 << 10).
+pub const LOSSY_PALETTE_MAX_COLOURS: u64 = 1024
+
+/// Minimum weighted frequency for an explicit delta palette entry (libjxl threshold 17).
+priv const LOSSY_DELTA_MIN_FREQ: u64 = 17
+
+/// Predictor id used for the lossy palette delta entries (`Predictor::AverageAll`).
+pub const LOSSY_PALETTE_PREDICTOR: u32 = 13
+
+/// Result of building a lossy palette for 3 colour planes.
+pub struct LossyPaletteResult {
+    /// Palette meta channel: width = num_deltas + num_colors, height 3.
+    pub palette: ModularChannel,
+    /// Index plane (palette indices in the delta/explicit/implicit index space).
+    pub indices: ModularChannel,
+    pub num_colors: u32 = 0,
+    pub num_deltas: u32 = 0,
+    pub predictor_id: u32 = LOSSY_PALETTE_PREDICTOR,
+}
+
+/// LF quant factors for modular lossy XYB at `distance` (libjxl enc_modular.cc
+/// ComputeEncodingData). The returned factors are the values after the F16 * 128 bitstream
+/// round trip, so the encoder quantizes with exactly the values the decoder will multiply by.
+pub fn modular_xyb_quant_factors(distance: f32) -> [f32; 3] {
+    let enc_factors: [f32; 3] = [
+        65536.0 / (1.0 + 23.0 * distance),
+        4096.0 / (1.0 + 14.0 * distance),
+        4096.0 / (1.0 + 14.0 * distance),
+    ]
+    let out: [f32; 3] = [0.0, 0.0, 0.0]
+    for c in 0..3 {
+        let scaled: f32 = (1.0 / enc_factors[c]) * 128.0
+        let bits: u16 = f32_to_f16_bits(scaled)
+        out[c] = std.f16.from_bits(bits).to_f32() / 128.0
+    }
+    out
+}
+
+/// Converts sRGB modular samples (channels 1..4; alpha last, or a separate alpha plane when
+/// `split_alpha`) into quantized modular XYB integer samples in modular order [Y, X, B - Y],
+/// keeping any alpha channel unchanged. Signed values are stored in the u32 sample buffer
+/// (two's complement). The output has 3 colour channels plus (when the input has alpha) the
+/// alpha channel.
+@overflow(wrap)
+pub fn modular_xyb_samples(samples: [u32], width: u64, height: u64, channels: u64, split_alpha: bool, alpha_w: u64, alpha_h: u64, bits_per_sample: u32, quant_factors: [f32; 3]) -> Vec<u32> {
+    let pixels: u64 = width * height
+    let has_alpha: bool = channels == 2 || channels == 4
+    let color_in: u64 = if split_alpha {
+        if channels == 2 { 1 } else { 3 }
+    } else if channels == 3 || channels == 4 {
+        3
+    } else {
+        1
+    }
+    let reserve: u64 = pixels * 3 + (if split_alpha { alpha_w * alpha_h } else if has_alpha { pixels } else { 0 })
+    let out: Vec<u32> = Vec.with_capacity(reserve)
+    let maxval_f: f32 = ((1u64 << bits_per_sample) - 1).to_f32()
+    let lut: Vec<f32> = if bits_per_sample == 8 { vardct_srgb_lut() } else { Vec.new() }
+    let inv_x: f32 = 1.0 / quant_factors[0]
+    let inv_y: f32 = 1.0 / quant_factors[1]
+    let inv_b: f32 = 1.0 / quant_factors[2]
+    for i in 0..pixels {
+        let base: u64 = if split_alpha { i * color_in } else { i * channels }
+        let r0: u32 = mod_u32_at(samples, base)
+        let g0: u32 = if color_in == 3 { mod_u32_at(samples, base + 1) } else { r0 }
+        let b0: u32 = if color_in == 3 { mod_u32_at(samples, base + 2) } else { r0 }
+        let r: f32 = if bits_per_sample == 8 { lut[r0.to_u64()] } else { vardct_srgb_to_linear(r0.to_f32() / maxval_f) }
+        let g: f32 = if bits_per_sample == 8 { lut[g0.to_u64()] } else { vardct_srgb_to_linear(g0.to_f32() / maxval_f) }
+        let b: f32 = if bits_per_sample == 8 { lut[b0.to_u64()] } else { vardct_srgb_to_linear(b0.to_f32() / maxval_f) }
+        let (x, y, bv) = tiny_to_xyb(r, g, b, 1.0)
+        let xq: i32 = (x * inv_x).round().to_i32()
+        let yq: i32 = (y * inv_y).round().to_i32()
+        let bq: i32 = (bv * inv_b).round().to_i32()
+        out.push(yq.to_u32())
+        out.push(xq.to_u32())
+        out.push((bq - yq).to_u32())
+        if !split_alpha && has_alpha {
+            out.push(mod_u32_at(samples, base + channels - 1))
+        }
+    }
+    if split_alpha {
+        let start: u64 = pixels * color_in
+        for i in 0..(alpha_w * alpha_h) {
+            out.push(mod_u32_at(samples, start + i))
+        }
+    }
+    out
+}
+
+/// Squared Euclidean distance between two 3-channel colours.
+@overflow(wrap)
+priv fn color_distance_sq(r0: i32, g0: i32, b0: i32, c: (i32, i32, i32)) -> i64 {
+    let dr: i64 = r0.to_i64() - c.0.to_i64()
+    let dg: i64 = g0.to_i64() - c.1.to_i64()
+    let db: i64 = b0.to_i64() - c.2.to_i64()
+    dr * dr + dg * dg + db * db
+}
+
+/// Nearest colour candidate (squared Euclidean distance); ties keep the lower index.
+@overflow(wrap)
+priv fn nearest_colour(candidates: [(i32, i32, i32)], r: i32, g: i32, b: i32) -> u32 {
+    let best: u64 = 0
+    let best_d: i64 = -1
+    for i in 0..candidates.len() {
+        let d: i64 = color_distance_sq(r, g, b, candidates[i])
+        if best_d < 0 || d < best_d {
+            best_d = d
+            best = i
+        }
+    }
+    best.to_u32()
+}
+
+/// Quantization step for the nearest-colour cache: about 16 buckets over the channel's
+/// value range.
+priv fn cache_step(min_v: i32, max_v: i32) -> i64 {
+    let range: i64 = max_v.to_i64() - min_v.to_i64()
+    if range > 16 { range / 16 } else { 1 }
+}
+
+/// One AverageAll prediction on the reconstructed rows (same row rotation as `apply_palette`
+/// in jxl/modular/transforms.blood).
+@overflow(wrap)
+priv fn average_all_predict(rows: [Vec<i32>], channel: u64, x: u64, y: u64) -> i64 {
+    let cur_idx: u64 = (3 - (y % 3)) % 3
+    let top_idx: u64 = (cur_idx + 1) % 3
+    let toptop_idx: u64 = (cur_idx + 2) % 3
+    let base: u64 = channel * 3
+    let pd: PredictionData = PredictionData.get_rows(rows[base + cur_idx].view_of(), rows[base + top_idx].view_of(), rows[base + toptop_idx].view_of(), x, y)
+    Predictor.AverageAll.predict_one(pd, 0)
+}
+
+/// Frequency-ordered explicit palette entries (most frequent first, ties by luma) from the
+/// colour frequency map, limited to `max_colors`.
+@overflow(wrap)
+priv fn select_palette_colours(freq: Map<(i32, i32, i32), u64>, max_colors: u64) -> Vec<(i32, i32, i32)> {
+    let keys: Vec<(i32, i32, i32)> = Vec.with_capacity(freq.len())
+    for k in freq.keys_view() { keys.push(k) }
+    keys.sort_by { a, b => {
+        let ca: u64 = freq.lookup(a) ?? 0
+        let cb: u64 = freq.lookup(b) ?? 0
+        if ca != cb { return cb.cmp(ca) }
+        let la: i64 = a.0.to_i64() * 299 + a.1.to_i64() * 587 + a.2.to_i64() * 114
+        let lb: i64 = b.0.to_i64() * 299 + b.1.to_i64() * 587 + b.2.to_i64() * 114
+        if la != lb { return la.cmp(lb) }
+        if a.0 != b.0 { return a.0.cmp(b.0) }
+        if a.1 != b.1 { return a.1.cmp(b.1) }
+        a.2.cmp(b.2)
+    } }
+    let take: u64 = if keys.len() < max_colors { keys.len() } else { max_colors }
+    let out: Vec<(i32, i32, i32)> = Vec.with_capacity(take)
+    for i in 0..take { out.push(keys[i]) }
+    out
+}
+
+/// Builds the full candidate list: explicit colours then the 189 implicit cube colours.
+@overflow(wrap)
+priv fn build_palette_candidates(explicit: [(i32, i32, i32)], bit_depth: u32) -> Vec<(i32, i32, i32)> {
+    let imp: ImplicitPalette = implicit_palette_new(bit_depth)
+    let out: Vec<(i32, i32, i32)> = Vec.with_capacity(explicit.len() + 189)
+    for c in explicit { out.push(c) }
+    for k in 0..64u64 {
+        out.push((imp.small_cube[0][k], imp.small_cube[1][k], imp.small_cube[2][k]))
+    }
+    for k in 0..125u64 {
+        out.push((imp.large_cube[0][k], imp.large_cube[1][k], imp.large_cube[2][k]))
+    }
+    out
+}
+
+/// Maps every pixel to the nearest candidate index: exact explicit matches first, then a
+/// quantized nearest-colour cache over all candidates (explicit + implicit cube).
+@overflow(wrap)
+priv fn map_pixels_to_candidates(p0: [i32], p1: [i32], p2: [i32], explicit_count: u64, candidates: [(i32, i32, i32)]) -> Vec<i32> {
+    let n: u64 = p0.len()
+    let exact: Map<(i32, i32, i32), u32> = Map.new()
+    for i in 0..explicit_count {
+        exact.insert(candidates[i], i.to_u32())
+    }
+    let (min_r, max_r) = channel_values_min_max(p0)
+    let (min_g, max_g) = channel_values_min_max(p1)
+    let (min_b, max_b) = channel_values_min_max(p2)
+    let step_r: i64 = cache_step(min_r, max_r)
+    let step_g: i64 = cache_step(min_g, max_g)
+    let step_b: i64 = cache_step(min_b, max_b)
+    let cache: Map<(i32, i32, i32), u32> = Map.new()
+    let out: Vec<i32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let r: i32 = p0[i]
+        let g: i32 = p1[i]
+        let b: i32 = p2[i]
+        let key: (i32, i32, i32) = (r, g, b)
+        if exact.lookup(key) is .Some(idx) {
+            out.push(idx.to_i32())
+            continue
+        }
+        let qkey: (i32, i32, i32) = (((r.to_i64() - min_r.to_i64()) / step_r).to_i32(), ((g.to_i64() - min_g.to_i64()) / step_g).to_i32(), ((b.to_i64() - min_b.to_i64()) / step_b).to_i32())
+        if cache.lookup(qkey) is .Some(idx) {
+            out.push(idx.to_i32())
+        } else {
+            let idx: u32 = nearest_colour(candidates, r, g, b)
+            cache.insert(qkey, idx)
+            out.push(idx.to_i32())
+        }
+    }
+    out
+}
+
+/// Builds a lossy palette for the first 3 planes: an explicit palette of the most frequent
+/// colours (limited to `max_colors`; 0 = implicit palette only), an explicit delta palette
+/// of frequent prediction residuals and the implicit cube palette for the rest.
+@overflow(wrap)
+pub fn build_lossy_palette(planes: [ModularChannel], max_colors: u64, bit_depth: u32) -> LossyPaletteResult {
+    let width: u64 = planes[0].width
+    let height: u64 = planes[0].height
+    let n: u64 = width * height
+    let p0: [i32] = planes[0].data.view_of()
+    let p1: [i32] = planes[1].data.view_of()
+    let p2: [i32] = planes[2].data.view_of()
+    // Exact colour frequencies, bounded so noisy images do not grow the map without bound.
+    let cap: u64 = if max_colors * 16 > 4096 { max_colors * 16 } else { 4096 }
+    let freq_cap: u64 = if cap > 1048576 { 1048576 } else { cap }
+    let freq: Map<(i32, i32, i32), u64> = Map.new()
+    for i in 0..n {
+        let key: (i32, i32, i32) = (p0[i], p1[i], p2[i])
+        if freq.lookup(key) is .Some(c) {
+            freq.insert(key, c + 1)
+        } else if freq.len() < freq_cap {
+            freq.insert(key, 1)
+        }
+    }
+    let explicit: Vec<(i32, i32, i32)> = select_palette_colours(freq, max_colors)
+    let candidates: Vec<(i32, i32, i32)> = build_palette_candidates(explicit.view_of(), bit_depth)
+    let direct: Vec<i32> = map_pixels_to_candidates(p0, p1, p2, explicit.len(), candidates.view_of())
+
+    // Collect frequent prediction residuals over the directly quantized image.
+    let rows: Vec<Vec<i32>> = Vec.with_capacity(9)
+    for _ in 0..9 { rows.push(Vec.filled(width, 0)) }
+    let delta_freq: Map<(i32, i32, i32), u64> = Map.new()
+    for y in 0..height {
+        for x in 0..width {
+            let i: u64 = y * width + x
+            let c: (i32, i32, i32) = candidates[direct[i].to_u64()]
+            let pr: [i64; 3] = [average_all_predict(rows.view_of(), 0, x, y), average_all_predict(rows.view_of(), 1, x, y), average_all_predict(rows.view_of(), 2, x, y)]
+            let res: (i32, i32, i32) = ((p0[i].to_i64() - pr[0]).to_i32(), (p1[i].to_i64() - pr[1]).to_i32(), (p2[i].to_i64() - pr[2]).to_i32())
+            if res.0 != 0 || res.1 != 0 || res.2 != 0 {
+                if delta_freq.lookup(res) is .Some(cnt) {
+                    delta_freq.insert(res, cnt + 1)
+                } else {
+                    delta_freq.insert(res, 1)
+                }
+            }
+            let cur_idx: u64 = (3 - (y % 3)) % 3
+            rows[cur_idx][x] = c.0
+            rows[3 + cur_idx][x] = c.1
+            rows[6 + cur_idx][x] = c.2
+        }
+    }
+    let delta_keys: Vec<(i32, i32, i32)> = Vec.with_capacity(delta_freq.len())
+    for k in delta_freq.keys_view() { delta_keys.push(k) }
+    delta_keys.sort_by { a, b => {
+        let ca: u64 = delta_freq.lookup(a) ?? 0
+        let cb: u64 = delta_freq.lookup(b) ?? 0
+        if ca != cb { return cb.cmp(ca) }
+        if a.0 != b.0 { return a.0.cmp(b.0) }
+        if a.1 != b.1 { return a.1.cmp(b.1) }
+        a.2.cmp(b.2)
+    } }
+    let deltas: Vec<(i32, i32, i32)> = Vec.new()
+    for k in delta_keys {
+        if deltas.len() >= LOSSY_PALETTE_MAX_DELTAS { break }
+        if (delta_freq.lookup(k) ?? 0) < LOSSY_DELTA_MIN_FREQ { break }
+        deltas.push(k)
+    }
+    let num_deltas: u64 = deltas.len()
+    let num_colors: u64 = explicit.len()
+
+    // Final raster pass: choose between a direct palette entry and a delta on top of the
+    // prediction of the reconstructed pixels, exactly as the decoder reconstructs them.
+    let delta_map: Map<(i32, i32, i32), u32> = Map.new()
+    for i in 0..num_deltas { delta_map.insert(deltas[i], i.to_u32()) }
+    for c in 0..9 {
+        for x in 0..width { rows[c][x] = 0 }
+    }
+    let indices: Vec<i32> = Vec.with_capacity(n)
+    for y in 0..height {
+        for x in 0..width {
+            let i: u64 = y * width + x
+            let pr: [i64; 3] = [average_all_predict(rows.view_of(), 0, x, y), average_all_predict(rows.view_of(), 1, x, y), average_all_predict(rows.view_of(), 2, x, y)]
+            let didx: u64 = direct[i].to_u64()
+            let dcol: (i32, i32, i32) = candidates[didx]
+            let best_direct: i64 = color_distance_sq(p0[i], p1[i], p2[i], dcol)
+            let res: (i32, i32, i32) = ((p0[i].to_i64() - pr[0]).to_i32(), (p1[i].to_i64() - pr[1]).to_i32(), (p2[i].to_i64() - pr[2]).to_i32())
+            let chosen: i32 = num_deltas.to_i32() + didx.to_i32()
+            let rec_r: i32 = dcol.0
+            let rec_g: i32 = dcol.1
+            let rec_b: i32 = dcol.2
+            let chosen_delta: Option<u32> = if num_deltas > 0 { delta_map.lookup(res) } else { .None }
+            if chosen_delta is .Some(di) {
+                let dv: (i32, i32, i32) = deltas[di.to_u64()]
+                let cand: (i32, i32, i32) = ((pr[0] + dv.0.to_i64()).to_i32(), (pr[1] + dv.1.to_i64()).to_i32(), (pr[2] + dv.2.to_i64()).to_i32())
+                let delta_err: i64 = color_distance_sq(p0[i], p1[i], p2[i], cand)
+                if delta_err < best_direct {
+                    indices.push(di.to_i32())
+                    rec_r = cand.0
+                    rec_g = cand.1
+                    rec_b = cand.2
+                } else {
+                    indices.push(chosen)
+                }
+            } else {
+                indices.push(chosen)
+            }
+            let cur_idx: u64 = (3 - (y % 3)) % 3
+            rows[cur_idx][x] = rec_r
+            rows[3 + cur_idx][x] = rec_g
+            rows[6 + cur_idx][x] = rec_b
+        }
+    }
+
+    let palette_width: u64 = num_deltas + num_colors
+    let pal_data: Vec<i32> = Vec.with_capacity(palette_width * 3)
+    for c in 0..3u64 {
+        for d in deltas {
+            if c == 0 { pal_data.push(d.0) } else if c == 1 { pal_data.push(d.1) } else { pal_data.push(d.2) }
+        }
+        for e in explicit {
+            if c == 0 { pal_data.push(e.0) } else if c == 1 { pal_data.push(e.1) } else { pal_data.push(e.2) }
+        }
+    }
+    let pal: ModularChannel = ModularChannel { width: palette_width, height: 3, data: pal_data, hshift: 0, vshift: 0, is_meta: true, bit_depth: 8 }
+    let idx_plane: ModularChannel = ModularChannel { width, height, data: indices, hshift: 0, vshift: 0, is_meta: false, bit_depth: 8 }
+    // Without any delta index in use, the predictor is irrelevant (libjxl resets it to
+    // Predictor::Zero).
+    let predictor_id: u32 = if num_deltas > 0 { LOSSY_PALETTE_PREDICTOR } else { 0 }
+    LossyPaletteResult { palette: pal, indices: idx_plane, num_colors: num_colors.to_u32(), num_deltas: num_deltas.to_u32(), predictor_id }
+}

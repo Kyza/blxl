@@ -1,0 +1,168 @@
+namespace jxl
+
+// Per-channel palette transforms: the global channel palette is `cjxl --pre-compact` and the
+// per-group one is `cjxl --post-compact`. Port of the single-channel case of libjxl
+// `try_palettes` (lib/jxl/enc_modular.cc): a channel is palettized when its number of
+// distinct sample values is at most
+// `min(samples / 16, percent / 100 * (max - min + 1))`, with a palette holding the distinct
+// values in ascending order and predictor Zero.
+
+/// Maximum number of entries in a channel palette (the palette num_colors field of
+/// `read_transforms` spans up to 5376 + 65535; 65536 keeps the palette decodable by
+/// fixed-width decoders).
+pub const MAX_CHANNEL_PALETTE_COLORS: u64 = 65536
+
+/// One accepted channel palette: the replacement index plane and its meta palette channel.
+pub struct ChannelPaletteCandidate {
+    pub index_plane: ModularChannel
+    pub palette_plane: ModularChannel
+}
+
+/// Maximum distinct value count accepted by the channel palette heuristic for `n` samples
+/// spanning `min_v..=max_v` at `percent`; 0 when the heuristic rejects the channel.
+pub fn channel_palette_limit(percent: f64, n: u64, min_v: i32, max_v: i32) -> u64 {
+    if percent <= 0.0 || n == 0 { return 0 }
+    let range: f64 = max_v.to_f64() - min_v.to_f64() + 1.0
+    let by_pixels: f64 = n.to_f64() / 16.0
+    let by_percent: f64 = percent / 100.0 * range
+    let limit_f: f64 = if by_pixels < by_percent { by_pixels } else { by_percent }
+    if limit_f < 2.0 { return 0 }
+    let limit: u64 = limit_f.to_u64()
+    if limit > MAX_CHANNEL_PALETTE_COLORS { MAX_CHANNEL_PALETTE_COLORS } else { limit }
+}
+
+/// Minimum and maximum of a sample plane.
+@overflow(wrap)
+pub fn channel_values_min_max(values: [i32]) -> (i32, i32) {
+    if values.len() == 0 { return (0, 0) }
+    let lo: i32 = values[0]
+    let hi: i32 = values[0]
+    for v in values {
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+    }
+    (lo, hi)
+}
+
+/// Returns the sorted distinct values of `values` when there are between 2 and `limit` of
+/// them, otherwise None (stops early once the limit is exceeded).
+@overflow(wrap)
+pub fn distinct_channel_values(values: [i32], limit: u64) -> Option<Vec<i32>> {
+    if limit < 2 { return .None }
+    let map: Map<i32, u32> = Map.new()
+    for v in values {
+        if map.lookup(v) is .None {
+            if map.len() >= limit { return .None }
+            map.insert(v, 0u32)
+        }
+    }
+    if map.len() < 2 { return .None }
+    let out: Vec<i32> = Vec.with_capacity(map.len())
+    for k in map.keys_view() { out.push(k) }
+    out.sort()
+    .Some(out)
+}
+
+/// Builds the palette index plane and meta palette channel for a whole plane, or None when
+/// the channel palette heuristic rejects it.
+@overflow(wrap)
+pub fn build_channel_palette(plane: ModularChannel, percent: f64) -> Option<ChannelPaletteCandidate> {
+    let n: u64 = plane.width * plane.height
+    let src: [i32] = plane.data.view_of()
+    let (lo, hi) = channel_values_min_max(src)
+    let limit: u64 = channel_palette_limit(percent, n, lo, hi)
+    if limit == 0 { return .None }
+    let distinct: Vec<i32> = distinct_channel_values(src, limit)?
+    let index_data: Vec<i32> = map_values_to_indices(src, distinct.view_of())
+    .Some(ChannelPaletteCandidate {
+        index_plane: ModularChannel { width: plane.width, height: plane.height, data: index_data, hshift: plane.hshift, vshift: plane.vshift, is_meta: false, bit_depth: plane.bit_depth },
+        palette_plane: ModularChannel { width: distinct.len(), height: 1, data: distinct, hshift: 0, vshift: 0, is_meta: true, bit_depth: plane.bit_depth },
+    })
+}
+
+/// Maps every value to its index in the ascending `distinct` list.
+@overflow(wrap)
+pub fn map_values_to_indices(values: [i32], distinct: [i32]) -> Vec<i32> {
+    let map: Map<i32, u32> = Map.new()
+    for i in 0..distinct.len() { map.insert(distinct[i], i.to_u32()) }
+    let out: Vec<i32> = Vec.with_capacity(values.len())
+    for v in values {
+        let idx: u32 = map.lookup(v) ?? 0u32
+        out.push(idx.to_i32())
+    }
+    out
+}
+
+/// True when a plane is a candidate for per-group (local) channel palettes: the whole plane
+/// passes the channel palette heuristic (each group's tile then gets its own palette).
+@overflow(wrap)
+pub fn channel_local_palette_eligible(plane: ModularChannel, percent: f64) -> bool {
+    if plane.is_meta { return false }
+    let n: u64 = plane.width * plane.height
+    let src: [i32] = plane.data.view_of()
+    let (lo, hi) = channel_values_min_max(src)
+    let limit: u64 = channel_palette_limit(percent, n, lo, hi)
+    if limit == 0 { return false }
+    distinct_channel_values(src, limit) is .Some(_)
+}
+
+/// Builds a local palette for the `(ox, oy, tw, th)` tile of `plane`: when the heuristic
+/// accepts the tile, the tile's samples are replaced by palette indices in place and the
+/// meta palette channel is returned; otherwise the plane is unchanged and None is returned.
+@overflow(wrap)
+pub fn build_local_channel_palette(mut plane: ModularChannel, ox: u64, oy: u64, tw: u64, th: u64, percent: f64) -> Option<ModularChannel> {
+    if tw == 0 || th == 0 || percent <= 0.0 { return .None }
+    let pw: u64 = plane.width
+    let first: i32 = plane.data[oy * pw + ox]
+    let lo: i32 = first
+    let hi: i32 = first
+    for y in 0..th {
+        let row: u64 = (oy + y) * pw + ox
+        for x in 0..tw {
+            let v: i32 = plane.data[row + x]
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+    }
+    let limit: u64 = channel_palette_limit(percent, tw * th, lo, hi)
+    if limit == 0 { return .None }
+    let map: Map<i32, u32> = Map.new()
+    for y in 0..th {
+        let row: u64 = (oy + y) * pw + ox
+        for x in 0..tw {
+            let v: i32 = plane.data[row + x]
+            if map.lookup(v) is .None {
+                if map.len() >= limit { return .None }
+                map.insert(v, 0u32)
+            }
+        }
+    }
+    let distinct: Vec<i32> = Vec.with_capacity(map.len())
+    for k in map.keys_view() { distinct.push(k) }
+    distinct.sort()
+    for i in 0..distinct.len() { map.insert(distinct[i], i.to_u32()) }
+    for y in 0..th {
+        let row: u64 = (oy + y) * pw + ox
+        for x in 0..tw {
+            let v: i32 = plane.data[row + x]
+            plane.data[row + x] = (map.lookup(v) ?? 0u32).to_i32()
+        }
+    }
+    .Some(ModularChannel { width: distinct.len(), height: 1, data: distinct, hshift: 0, vshift: 0, is_meta: true, bit_depth: plane.bit_depth })
+}
+
+/// Marks the planes that get per-group palettes: every non-meta plane that appears in an HF
+/// group section and passes the channel palette heuristic for the whole plane.
+@overflow(wrap)
+pub fn local_channel_palette_flags(planes: [ModularChannel], hf_passes: [Vec<u64>], percent: f64) -> Vec<bool> {
+    let flags: Vec<bool> = Vec.filled(planes.len(), false)
+    if percent <= 0.0 { return flags }
+    for hp in hf_passes {
+        for slot in hp {
+            if slot < planes.len() && !planes[slot].is_meta && channel_local_palette_eligible(planes[slot], percent) {
+                flags[slot] = true
+            }
+        }
+    }
+    flags
+}

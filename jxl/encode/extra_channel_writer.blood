@@ -1,0 +1,289 @@
+namespace jxl
+
+// Extra-channel encoder metadata and plane helpers shared by the modular and VarDCT
+// encoders: libjxl `JxlEncoderSetExtraChannelInfo` / `JxlEncoderSetExtraChannelBuffer` /
+// `JxlEncoderSetExtraChannelDistance` (lib/include/jxl/encode.h) and the
+// `ExtraChannelInfo::VisitFields` bitstream layout (lib/jxl/image_metadata.cc, mirrored by
+// `read_extra_channel_info` in jxl/headers/extra_channels.blood).
+//
+// ExtraChannelInfo is: all_default=0, type, bit depth, dim_shift, name, then the
+// type-specific fields: alpha_associated for Alpha, four F16 spot_color values for
+// SpotColor, cfa_channel for CFA.
+
+/// One extra channel to encode: its type, metadata, per-channel lossy distance and, for
+/// channels beyond the implicit alpha of `channels` 2/4, its sample plane.
+pub struct ExtraChannelOptions {
+    /// Extra channel type (Alpha, Depth, SpotColor, SelectionMask, Black, CFA, Thermal).
+    pub ec_type: ExtraChannel = ExtraChannel.Alpha,
+    /// Name bytes written in the extra-channel metadata (max 1071 bytes).
+    pub name: Vec<u8> = Vec.new(),
+    /// The channel is coded at 1/2^dim_shift of the image resolution (0..=3; the effective
+    /// extra-channel upsampling `ec_resampling << dim_shift` must be at most 8).
+    pub dim_shift: u32 = 0,
+    /// Alpha only: marks the channel as associated (premultiplied).
+    pub alpha_associated: bool = false,
+    /// Spot colour (RGBA) written for `SpotColor`.
+    pub spot_color: [f32; 4] = [0.0, 0.0, 0.0, 0.0],
+    /// CFA channel index written for `CFA` (0..=3).
+    pub cfa_channel: u32 = 0,
+    /// Sample bit depth; 0 = the image's bit depth.
+    pub bits_per_sample: u32 = 0,
+    /// Lossy distance for this extra channel: 0 = lossless (default), -1 = follow the frame
+    /// distance, otherwise 0.01..25 quantizes the coded plane.
+    pub distance: f32 = 0.0,
+    /// Full-resolution samples (width * height, raster order). Empty for the implicit alpha
+    /// carried in the interleaved colour samples.
+    pub samples: Vec<u32> = Vec.new(),
+}
+
+/// Builds the extra-channel metadata list in bitstream order: the implicit alpha (when
+/// `has_implicit_alpha`; written as Black when `extra_channel_black`) followed by the
+/// explicit extra channels' metadata (their sample planes are dropped).
+@overflow(wrap)
+priv fn build_extra_channel_list(has_implicit_alpha: bool, extra_channel_name: [u8], extra_channel_black: bool, alpha_associated: bool, extra_channels: [ExtraChannelOptions]) -> Vec<ExtraChannelOptions> {
+    let out: Vec<ExtraChannelOptions> = Vec.with_capacity(extra_channels.len() + 1)
+    if has_implicit_alpha {
+        out.push(ExtraChannelOptions {
+            ec_type: if extra_channel_black { ExtraChannel.Black } else { ExtraChannel.Alpha },
+            name: extra_channel_name.to_vec(),
+            dim_shift: 0,
+            alpha_associated: if extra_channel_black { false } else { alpha_associated },
+            bits_per_sample: 0,
+        })
+    }
+    for ec in extra_channels {
+        out.push(ExtraChannelOptions {
+            ec_type: ec.ec_type,
+            name: ec.name.clone(),
+            dim_shift: ec.dim_shift,
+            alpha_associated: ec.alpha_associated,
+            spot_color: ec.spot_color,
+            cfa_channel: ec.cfa_channel,
+            bits_per_sample: ec.bits_per_sample,
+            distance: ec.distance,
+        })
+    }
+    out
+}
+
+/// Writes the extra-channel count and one `ExtraChannelInfo` per extra channel, matching
+/// `read_image_metadata`/`read_extra_channel_info` in jxl/headers/.
+@overflow(wrap)
+pub fn write_extra_channel_infos(mut w: BitWriter, extra_channels: [ExtraChannelOptions], default_bits_per_sample: u32) {
+    let count: u64 = extra_channels.len()
+    if count == 0 {
+        w.write(0, 2)
+        return
+    }
+    if count == 1 {
+        w.write(1, 2)
+    } else if count < 18 {
+        w.write(2, 2)
+        w.write(count - 2, 4)
+    } else {
+        w.write(3, 2)
+        w.write(count - 1, 12)
+    }
+    for ec in extra_channels {
+        write_extra_channel_info(mut w, ec, default_bits_per_sample)
+    }
+}
+
+@overflow(wrap)
+priv fn write_extra_channel_info(mut w: BitWriter, ec: ExtraChannelOptions, default_bits_per_sample: u32) {
+    w.write(0, 1) // all_default = 0
+    write_enum_value(mut w, extra_channel_to_u32(ec.ec_type))
+    let bits: u32 = if ec.bits_per_sample == 0 { default_bits_per_sample } else { ec.bits_per_sample }
+    if bits == 0 || bits == 32 {
+        write_bit_depth_float32(mut w)
+    } else {
+        write_bit_depth(mut w, bits)
+    }
+    write_dim_shift(mut w, ec.dim_shift)
+    write_bytes(mut w, ec.name)
+    if ec.ec_type is .Alpha {
+        w.write(if ec.alpha_associated { 1u64 } else { 0u64 }, 1)
+    }
+    if ec.ec_type is .SpotColor {
+        for c in ec.spot_color {
+            w.write(f32_to_f16_bits(c).to_u64(), 16)
+        }
+    }
+    if ec.ec_type is .CFA {
+        write_cfa_channel(mut w, ec.cfa_channel)
+    }
+}
+
+/// Writes `dim_shift` with the U32 coder `U32(0, 3, 4, BitsOffset(3, 1))` of
+/// `ExtraChannelInfo::VisitFields`.
+@overflow(wrap)
+priv fn write_dim_shift(mut w: BitWriter, dim_shift: u32) {
+    if dim_shift == 0 {
+        w.write(0, 2)
+    } else if dim_shift == 3 {
+        w.write(1, 2)
+    } else if dim_shift == 4 {
+        w.write(2, 2)
+    } else {
+        w.write(3, 2)
+        w.write((dim_shift - 1).to_u64(), 3)
+    }
+}
+
+/// Writes `cfa_channel` with the U32 coder `U32(1, Bits(2), BitsOffset(4, 3),
+/// BitsOffset(8, 19))` of `ExtraChannelInfo::VisitFields`.
+@overflow(wrap)
+priv fn write_cfa_channel(mut w: BitWriter, cfa_channel: u32) {
+    if cfa_channel == 1 {
+        w.write(0, 2)
+    } else if cfa_channel < 4 {
+        w.write(1, 2)
+        w.write(cfa_channel.to_u64(), 2)
+    } else if cfa_channel < 19 {
+        w.write(2, 2)
+        w.write((cfa_channel - 3).to_u64(), 4)
+    } else {
+        w.write(3, 2)
+        w.write((cfa_channel - 19).to_u64(), 8)
+    }
+}
+
+/// Coded size of an extra channel with `dim_shift`: the image resolution divided by
+/// `(ec_resampling << dim_shift)`.
+@overflow(wrap)
+pub fn extra_channel_dims(display_w: u64, display_h: u64, ec_resampling: u64, dim_shift: u32) -> (u64, u64) {
+    let factor: u64 = ec_resampling << dim_shift
+    ((display_w + factor - 1) / factor, (display_h + factor - 1) / factor)
+}
+
+/// Downsample factor from the caller's full-resolution extra-channel samples to its coded
+/// size: `(ec_resampling << dim_shift)`, or that divided by the frame resampling when the
+/// input is already downsampled.
+@overflow(wrap)
+pub fn extra_channel_downsample(already_downsampled: bool, rs: u64, ec_resampling: u64, dim_shift: u32) -> u64 {
+    let factor: u64 = ec_resampling << dim_shift
+    if already_downsampled { factor / rs } else { factor }
+}
+
+/// Channel shift (`hshift`/`vshift`) of an extra channel relative to the coded colour
+/// channels: `log2(ec_resampling << dim_shift) - log2(rs)`.
+@overflow(wrap)
+pub fn extra_channel_shift(rs: u64, ec_resampling: u64, dim_shift: u32) -> u32 {
+    (ceil_log2_u64(ec_resampling << dim_shift) - ceil_log2_u64(rs)).to_u32()
+}
+
+/// True when an extra channel's effective upsampling (`ec_resampling << dim_shift`) is a
+/// valid power of two in 1..=8 (the FrameHeader field written is `ec_resampling` and the
+/// decoder shifts it left by `dim_shift`).
+pub fn extra_channel_valid(ec_resampling: u64, dim_shift: u32) -> bool {
+    dim_shift <= 3 && (ec_resampling << dim_shift) <= 8
+}
+
+/// Box-downsamples a single-channel sample plane to `dst_w` x `dst_h` by `factor`
+/// (rounded average; nearest sample when `factor <= 1`).
+@overflow(wrap)
+pub fn downsample_extra_channel_plane(samples: [u32], src_w: u64, src_h: u64, dst_w: u64, dst_h: u64, factor: u64) -> Vec<i32> {
+    let out: Vec<i32> = Vec.with_capacity(dst_w * dst_h)
+    for cy in 0..dst_h {
+        for cx in 0..dst_w {
+            if factor <= 1 {
+                let ix: u64 = if cx < src_w { cx } else { src_w - 1 }
+                let iy: u64 = if cy < src_h { cy } else { src_h - 1 }
+                out.push(samples[iy * src_w + ix].to_i32())
+            } else {
+                let x0: u64 = cx * factor
+                let y0: u64 = cy * factor
+                let x1: u64 = if x0 + factor < src_w { x0 + factor } else { src_w }
+                let y1: u64 = if y0 + factor < src_h { y0 + factor } else { src_h }
+                let sum: u64 = 0
+                let cnt: u64 = 0
+                for iy in y0..y1 {
+                    for ix in x0..x1 {
+                        sum += samples[iy * src_w + ix].to_u64()
+                        cnt += 1
+                    }
+                }
+                if cnt == 0 {
+                    out.push(0)
+                } else {
+                    out.push(((sum + cnt / 2) / cnt).to_i32())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Quantizes one coded extra-channel plane for a lossy extra-channel distance: step =
+/// max(2, ceil(0.25 * distance * (maxval / 255)) + 1), rounding to the nearest multiple and
+/// clamping to `0..=maxval` (libjxl modular lossy extra-channel quantization uses a
+/// 0.25 * distance step).
+@overflow(wrap)
+pub fn quantize_extra_channel(move plane: Vec<i32>, distance: f32, bits_per_sample: u32) -> Vec<i32> {
+    if bits_per_sample == 0 || bits_per_sample >= 32 { return plane }
+    let maxval: u64 = (1u64 << bits_per_sample) - 1
+    let scale: f32 = maxval.to_f32() / 255.0
+    let raw_step: i64 = (0.25 * distance * scale).ceil().to_i64() + 1
+    let step: i64 = if raw_step < 2 { 2 } else { raw_step }
+    let half: i64 = step / 2
+    for pixel in mut plane {
+        let v: i64 = pixel.to_i64()
+        let q: i64 = ((v + half) / step) * step
+        pixel = if q > maxval.to_i64() { maxval.to_i32() } else if q < 0 { 0 } else { q.to_i32() }
+    }
+    plane
+}
+
+/// Effective lossy distance of an extra channel: 0 = lossless, -1 = the frame distance,
+/// otherwise the channel's own distance. Values below 0 after resolving are clamped to
+/// 0.01..25.
+pub fn effective_extra_channel_distance(ec_distance: f32, frame_distance: f32) -> f32 {
+    let d: f32 = if ec_distance < 0.0 { frame_distance } else { ec_distance }
+    if d <= 0.0 { return 0.0 }
+    if d < 0.01 { return 0.01 }
+    d
+}
+
+/// Validates an explicit extra channel's samples, downsamples them to
+/// `display_size / (ec_resampling << dim_shift)` and quantizes them with the channel's
+/// resolved lossy distance. Returns `(coded_width, coded_height, samples)`.
+@overflow(wrap)
+pub fn prepare_extra_channel_plane(ec: ExtraChannelOptions, width: u64, height: u64, display_w: u64, display_h: u64, rs: u64, ec_rs: u64, default_bits: u32, already_downsampled: bool, frame_distance: f32) -> (u64, u64, Vec<i32>) fails { Error } {
+    let pixels: u64 = width * height
+    if ec.samples.len() < pixels { fail Error.Unsupported }
+    let bits: u32 = if ec.bits_per_sample == 0 { default_bits } else { ec.bits_per_sample }
+    if bits == 0 || bits > MAX_BITS_PER_SAMPLE { fail Error.InvalidBitsPerSample { value: bits } }
+    let max_value: u64 = (1u64 << bits) - 1
+    for i in 0..pixels {
+        if ec.samples[i].to_u64() > max_value { fail Error.IntegerTooLarge }
+    }
+    let (pw, ph) = extra_channel_dims(display_w, display_h, ec_rs, ec.dim_shift)
+    let factor: u64 = extra_channel_downsample(already_downsampled, rs, ec_rs, ec.dim_shift)
+    let plane: Vec<i32> = downsample_extra_channel_plane(ec.samples.view_of(), width, height, pw, ph, factor)
+    let eff: f32 = effective_extra_channel_distance(ec.distance, frame_distance)
+    let data: Vec<i32> = if eff > 0.0 { quantize_extra_channel(plane, eff, bits) } else { plane }
+    (pw, ph, data)
+}
+
+/// Validates one extra channel's options (type range, name length, dim_shift, bit depth,
+/// distance). `ec_resampling` is the effective extra-channel resampling factor.
+pub fn validate_extra_channel(ec: ExtraChannelOptions, ec_resampling: u64) -> () fails { Error } {
+    if extra_channel_to_u32(ec.ec_type) > 6 {
+        fail Error.Unsupported
+    }
+    if ec.name.len() > MAX_ENCODED_NAME_LEN {
+        fail Error.Unsupported
+    }
+    if !extra_channel_valid(ec_resampling, ec.dim_shift) {
+        fail Error.Unsupported
+    }
+    if ec.bits_per_sample != 0 && (ec.bits_per_sample > MAX_BITS_PER_SAMPLE) {
+        fail Error.InvalidBitsPerSample { value: ec.bits_per_sample }
+    }
+    if ec.ec_type is .CFA && ec.cfa_channel > 3 {
+        fail Error.Unsupported
+    }
+    if !(ec.distance == 0.0 || ec.distance == -1.0 || (ec.distance >= 0.0 && ec.distance <= 25.0)) {
+        fail Error.Unsupported
+    }
+}

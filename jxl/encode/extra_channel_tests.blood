@@ -1,0 +1,484 @@
+namespace jxl
+
+// Tests for multi-type extra-channel encoding (metadata, coded planes, dim_shift and
+// per-extra-channel lossy distance) in the modular and VarDCT encoders.
+
+/// Deterministic 3-channel gradient.
+priv fn ec_test_rgb(width: u64, height: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(width * height * 3)
+    for y in 0..height {
+        for x in 0..width {
+            out.push((x * 17 + y * 3).to_u32() % 256)
+            out.push((y * 23 + x).to_u32() % 256)
+            out.push(((x + y) * 5).to_u32() % 256)
+        }
+    }
+    out
+}
+
+/// Deterministic single-channel plane with a gradient and some structure.
+priv fn ec_test_plane(width: u64, height: u64, seed: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(width * height)
+    for y in 0..height {
+        for x in 0..width {
+            out.push(((x * 7 + y * 11 + seed) % 256).to_u32())
+        }
+    }
+    out
+}
+
+/// Decodes the first frame's colour and extra planes at the coded resolution (before the
+/// frame pipeline upsamples extra channels to the full image size).
+priv fn decode_first_frame_planes(enc: [u8]) -> FramePlanes needs { std.tasks.Tasks, QuantBias } fails { Error } {
+    let br: BitReader = BitReader.new(enc)
+    let file: FileHeader = read_file_header(mut br)?
+    let ctx: FrameHeaderContext = frame_header_context(file, false)
+    let fh: FrameHeader = read_frame_header(mut br, ctx)?
+    postprocess_frame_header(mut fh, ctx)
+    let spans: Vec<SectionSpan> = read_frame_sections(enc, mut br, fh)?
+    decode_frame_planes(enc, file, fh, spans, Vec.new(), Vec.new(), (0u32, 0u32), 0)?
+}
+
+/// Decodes the first frame's modular extra channels at their coded resolution (before the
+/// frame pipeline upsamples them to the full image size).
+priv fn decode_first_frame_modular_extras(enc: [u8]) -> Vec<ImageF32> needs { std.tasks.Tasks } fails { Error } {
+    let br: BitReader = BitReader.new(enc)
+    let file: FileHeader = read_file_header(mut br)?
+    let ctx: FrameHeaderContext = frame_header_context(file, false)
+    let fh: FrameHeader = read_frame_header(mut br, ctx)?
+    postprocess_frame_header(mut fh, ctx)
+    let spans: Vec<SectionSpan> = read_frame_sections(enc, mut br, fh)?
+    let s0: [u8] = enc[spans[0].start..spans[0].start + spans[0].len]
+    let sbr: BitReader = BitReader.new(s0)
+    let additional: u64 = additional_feature_shift(fh, file.image_metadata, 0)
+    let _feat: FrameFeatures = read_frame_features(mut sbr, fh, Vec.new(), additional)?
+    let _lfq: LfQuantFactors = read_lf_quant_factors(mut sbr)?
+    let is_gray: bool = !fh.do_ycbcr && !file.image_metadata.xyb_encoded && file.image_metadata.color_encoding.color_space is .Gray
+    let color_channels: u64 = if is_gray { 1 } else { 3 }
+    let global_tree: Option<Tree> = if sbr.read(1)? == 1 {
+        let channels: u64 = color_channels + file.image_metadata.extra_channel_info.len()
+        let area: u64 = fh.width.to_u64() * fh.height.to_u64()
+        let lim: u64 = 1024 + area * channels / 16
+        let size_limit: u64 = if lim < (1u64 << 22) { lim } else { 1u64 << 22 }
+        let lz77: Vec<u32> = Vec.new()
+        .Some(read_tree(mut sbr, size_limit, true, mut lz77)?)
+    } else {
+        .None
+    }
+    let img: ModularImage = read_modular_image(mut sbr, fh, file.image_metadata, color_channels)?
+    build_modular_image(mut img)?
+    decode_modular_section0(mut img, global_tree, mut sbr)?
+    if !img.section0_only {
+        decode_modular_sections(mut img, enc, fh, spans, global_tree)?
+    }
+    modular_to_extra_planes(mut img, file.image_metadata, fh, 0)
+}
+
+/// Encodes RGB with four extra channels of different types and returns the codestream.
+priv fn encode_four_extra_channels(width: u64, height: u64, dim_shift: u32, ec_distance: f32) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let rgb: Vec<u32> = ec_test_rgb(width, height)
+    let depth: Vec<u32> = ec_test_plane(width, height, 1)
+    let spot: Vec<u32> = ec_test_plane(width, height, 2)
+    let mask: Vec<u32> = ec_test_plane(width, height, 3)
+    let cfa: Vec<u32> = ec_test_plane(width, height, 4)
+    let ecs: Vec<ExtraChannelOptions> = Vec.new()
+    ecs.push(ExtraChannelOptions { ec_type: ExtraChannel.Depth, name: std.bytes.of_str("depth"), bits_per_sample: 8, distance: ec_distance, samples: depth })
+    ecs.push(ExtraChannelOptions { ec_type: ExtraChannel.SpotColor, name: std.bytes.of_str("spot"), spot_color: [0.25, 0.5, 0.75, 1.0], distance: ec_distance, samples: spot })
+    ecs.push(ExtraChannelOptions { ec_type: ExtraChannel.SelectionMask, dim_shift, distance: ec_distance, samples: mask })
+    ecs.push(ExtraChannelOptions { ec_type: ExtraChannel.CFA, cfa_channel: 2, distance: ec_distance, samples: cfa })
+    encode_modular_lossless_with_metadata(width, height, 3, rgb.view_of(), 8, EncodeOptions { container: false, squeeze: false, extra_channels: ecs }, [], Vec.new())?
+}
+
+test "modular encoder writes extra channel types, dim_shift and metadata" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 16
+        let h: u64 = 12
+        let enc: Vec<u8> = encode_four_extra_channels(w, h, 1, 0.0)?
+        let br: BitReader = BitReader.new(enc.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        let infos: Vec<ExtraChannelInfo> = file.image_metadata.extra_channel_info
+        assert infos.len() == 4
+        assert infos[0].ec_type is .Depth
+        assert infos[0].bit_depth.bits_per_sample == 8
+        assert infos[0].dim_shift == 0
+        assert infos[0].name.len() == 5 && infos[0].name[0] == 100 && infos[0].name[4] == 104
+        assert infos[1].ec_type is .SpotColor
+        assert infos[1].has_spot_color
+        assert (infos[1].spot_color[0] - 0.25).abs() < 0.001
+        assert (infos[1].spot_color[1] - 0.5).abs() < 0.001
+        assert (infos[1].spot_color[2] - 0.75).abs() < 0.001
+        assert (infos[1].spot_color[3] - 1.0).abs() < 0.001
+        assert infos[2].ec_type is .SelectionMask
+        assert infos[2].dim_shift == 1
+        assert infos[3].ec_type is .CFA
+        assert infos[3].cfa_channel == 2
+        let extras: Vec<ImageF32> = decode_first_frame_modular_extras(enc.view_of())?
+        assert extras.len() == 4
+        assert extras[0].width == w && extras[0].height == h
+        assert extras[1].width == w && extras[1].height == h
+        assert extras[2].width == w / 2 && extras[2].height == h / 2
+        assert extras[3].width == w && extras[3].height == h
+        let depth: Vec<u32> = ec_test_plane(w, h, 1)
+        for i in 0..(w * h) {
+            assert (extras[0].data[i] - depth[i].to_f32() / 255.0).abs() < 1e-5
+        }
+        let mask: Vec<u32> = ec_test_plane(w, h, 3)
+        for y in 0..(h / 2) {
+            for x in 0..(w / 2) {
+                let sum: u64 = mask[(y * 2) * w + x * 2].to_u64() + mask[(y * 2) * w + x * 2 + 1].to_u64() + mask[(y * 2 + 1) * w + x * 2].to_u64() + mask[(y * 2 + 1) * w + x * 2 + 1].to_u64()
+                let expected: f32 = ((sum + 2) / 4).to_f32() / 255.0
+                assert (extras[2].data[y * (w / 2) + x] - expected).abs() < 1e-5
+            }
+        }
+        let img: DecodedImageF32 = decode_codestream_f32(enc.view_of())?
+        assert img.width == w && img.height == h
+    }
+}
+
+test "modular encoder writes multiple extra channels in channels 4 alpha first" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 16
+        let h: u64 = 12
+        let rgba: Vec<u32> = Vec.with_capacity(w * h * 4)
+        let rgb: Vec<u32> = ec_test_rgb(w, h)
+        for i in 0..(w * h) {
+            rgba.push(rgb[i * 3])
+            rgba.push(rgb[i * 3 + 1])
+            rgba.push(rgb[i * 3 + 2])
+            rgba.push((i % 256).to_u32())
+        }
+        let heat: Vec<u32> = ec_test_plane(w, h, 9)
+        let ecs: Vec<ExtraChannelOptions> = Vec.new()
+        ecs.push(ExtraChannelOptions { ec_type: ExtraChannel.Thermal, name: std.bytes.of_str("thermal"), samples: heat })
+        let enc: Vec<u8> = encode_modular_lossless_with_metadata(w, h, 4, rgba.view_of(), 8, EncodeOptions { container: false, squeeze: false, alpha_associated: true, extra_channels: ecs }, [], Vec.new())?
+        let br: BitReader = BitReader.new(enc.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        let infos: Vec<ExtraChannelInfo> = file.image_metadata.extra_channel_info
+        assert infos.len() == 2
+        assert infos[0].ec_type is .Alpha
+        assert infos[0].alpha_associated
+        assert infos[1].ec_type is .Thermal
+        let extras: Vec<ImageF32> = decode_first_frame_modular_extras(enc.view_of())?
+        assert extras.len() == 2
+        assert extras[1].width == w && extras[1].height == h
+        let heat_in: Vec<u32> = ec_test_plane(w, h, 9)
+        for i in 0..(w * h) {
+            assert (extras[1].data[i] - heat_in[i].to_f32() / 255.0).abs() < 1e-5
+        }
+    }
+}
+
+test "modular encoder quantizes only the extra channels with a lossy distance" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 16
+        let h: u64 = 12
+        let base: Vec<u8> = encode_four_extra_channels(w, h, 0, 0.0)?
+        let lossy_ec: Vec<u8> = encode_four_extra_channels(w, h, 0, 2.0)?
+        assert option_bytes_differ(base.view_of(), lossy_ec.view_of())
+        let base_planes: FramePlanes = decode_first_frame_planes(base.view_of())?
+        let lossy_planes: FramePlanes = decode_first_frame_planes(lossy_ec.view_of())?
+        // Colour planes stay lossless.
+        for c in 0..3 {
+            for i in 0..(w * h) {
+                assert base_planes.color[c].data[i] == lossy_planes.color[c].data[i]
+            }
+        }
+        // Extra channel planes are quantized with step 2 (ceil(0.25 * 2.0) + 1): every
+        // decoded value is the original rounded to an even sample.
+        let depth: Vec<u32> = ec_test_plane(w, h, 1)
+        let extras: Vec<ImageF32> = decode_first_frame_modular_extras(lossy_ec.view_of())?
+        let changed = false
+        for i in 0..(w * h) {
+            let orig: u32 = depth[i]
+            let q: u32 = if ((orig + 1) / 2) * 2 > 255 { 255 } else { ((orig + 1) / 2) * 2 }
+            assert (extras[0].data[i] - q.to_f32() / 255.0).abs() < 1e-5
+            if q != orig { changed = true }
+        }
+        assert changed
+        let img: DecodedImageF32 = decode_codestream_f32(lossy_ec.view_of())?
+        assert img.width == w && img.height == h
+    }
+}
+
+test "modular encoder rejects invalid extra channel options" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 8
+        let h: u64 = 8
+        let rgb: Vec<u32> = ec_test_rgb(w, h)
+        let plane: Vec<u32> = ec_test_plane(w, h, 1)
+        let bad_shift: bool = try {
+            let ecs: Vec<ExtraChannelOptions> = Vec.new()
+            ecs.push(ExtraChannelOptions { ec_type: ExtraChannel.Depth, dim_shift: 4, samples: plane.clone() })
+            let _ = encode_modular_lossless_with_metadata(w, h, 3, rgb.view_of(), 8, EncodeOptions { container: false, squeeze: false, extra_channels: ecs }, [], Vec.new())?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert bad_shift
+        let bad_samples: bool = try {
+            let ecs: Vec<ExtraChannelOptions> = Vec.new()
+            ecs.push(ExtraChannelOptions { ec_type: ExtraChannel.Depth, samples: Vec.new() })
+            let _ = encode_modular_lossless_with_metadata(w, h, 3, rgb.view_of(), 8, EncodeOptions { container: false, squeeze: false, extra_channels: ecs }, [], Vec.new())?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert bad_samples
+    }
+}
+
+/// Decodes the small (section-0) modular extra channels of a VarDCT first frame at their
+/// coded resolution.
+priv fn decode_vardct_section0_extras(enc: [u8]) -> Vec<ImageF32> fails { Error } {
+    let br: BitReader = BitReader.new(enc)
+    let file: FileHeader = read_file_header(mut br)?
+    let ctx: FrameHeaderContext = frame_header_context(file, false)
+    let fh: FrameHeader = read_frame_header(mut br, ctx)?
+    postprocess_frame_header(mut fh, ctx)
+    let spans: Vec<SectionSpan> = read_frame_sections(enc, mut br, fh)?
+    let s0: [u8] = enc[spans[0].start..spans[0].start + spans[0].len]
+    let sbr: BitReader = BitReader.new(s0)
+    let additional: u64 = additional_feature_shift(fh, file.image_metadata, 0)
+    let _feat: FrameFeatures = read_frame_features(mut sbr, fh, Vec.new(), additional)?
+    let _lfq: LfQuantFactors = read_lf_quant_factors(mut sbr)?
+    let _qp: QuantizerParams = read_quantizer_params(mut sbr)?
+    let lz77: Vec<u32> = Vec.new()
+    let _bctx: BlockContextMap = read_block_context_map(mut sbr, mut lz77)?
+    let _cc: ColorCorrelationParams = read_color_correlation_params(mut sbr)?
+    let global_tree: Option<Tree> = if sbr.read(1)? == 1 {
+        let area: u64 = fh.width.to_u64() * fh.height.to_u64()
+        let lim: u64 = 1024 + area * 3 / 16
+        let size_limit: u64 = if lim < (1u64 << 22) { lim } else { 1u64 << 22 }
+        .Some(read_tree(mut sbr, size_limit, true, mut lz77)?)
+    } else {
+        .None
+    }
+    let img: ModularImage = read_modular_image(mut sbr, fh, file.image_metadata, 0)?
+    build_modular_image(mut img)?
+    decode_modular_section0(mut img, global_tree, mut sbr)?
+    modular_to_extra_planes(mut img, file.image_metadata, fh, 0)
+}
+
+/// Encodes an sRGB VarDCT image with four extra channels of different types.
+priv fn encode_vardct_four_extra_channels(width: u64, height: u64, dim_shift: u32, ec_distance: f32) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let rgb: Vec<u32> = ec_test_rgb(width, height)
+    let depth: Vec<u32> = ec_test_plane(width, height, 1)
+    let spot: Vec<u32> = ec_test_plane(width, height, 2)
+    let mask: Vec<u32> = ec_test_plane(width, height, 3)
+    let cfa: Vec<u32> = ec_test_plane(width, height, 4)
+    let ecs: Vec<ExtraChannelOptions> = Vec.new()
+    ecs.push(ExtraChannelOptions { ec_type: ExtraChannel.Depth, name: std.bytes.of_str("depth"), bits_per_sample: 8, distance: ec_distance, samples: depth })
+    ecs.push(ExtraChannelOptions { ec_type: ExtraChannel.SpotColor, name: std.bytes.of_str("spot"), spot_color: [0.25, 0.5, 0.75, 1.0], distance: ec_distance, samples: spot })
+    ecs.push(ExtraChannelOptions { ec_type: ExtraChannel.SelectionMask, dim_shift, distance: ec_distance, samples: mask })
+    ecs.push(ExtraChannelOptions { ec_type: ExtraChannel.CFA, cfa_channel: 1, distance: ec_distance, samples: cfa })
+    encode_vardct_srgb(width, height, rgb.view_of(), 8, 1.0, VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true, extra_channels: ecs })?
+}
+
+test "vardct encoder writes multiple extra channel types and metadata" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 16
+        let h: u64 = 12
+        let enc: Vec<u8> = encode_vardct_four_extra_channels(w, h, 0, 0.0)?
+        let br: BitReader = BitReader.new(enc.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        let infos: Vec<ExtraChannelInfo> = file.image_metadata.extra_channel_info
+        assert infos.len() == 4
+        assert infos[0].ec_type is .Depth
+        assert infos[0].dim_shift == 0
+        assert infos[0].name.len() == 5 && infos[0].name[0] == 100
+        assert infos[1].ec_type is .SpotColor
+        assert infos[1].has_spot_color
+        assert (infos[1].spot_color[0] - 0.25).abs() < 0.001
+        assert (infos[1].spot_color[3] - 1.0).abs() < 0.001
+        assert infos[2].ec_type is .SelectionMask
+        assert infos[3].ec_type is .CFA
+        assert infos[3].cfa_channel == 1
+        let planes: FramePlanes = decode_first_frame_planes(enc.view_of())?
+        assert planes.extra.len() == 4
+        let depth: Vec<u32> = ec_test_plane(w, h, 1)
+        for i in 0..(w * h) {
+            assert (planes.extra[0].data[i] - depth[i].to_f32() / 255.0).abs() < 1e-5
+        }
+        let img: DecodedImageF32 = decode_codestream_f32(enc.view_of())?
+        assert img.width == w && img.height == h
+    }
+}
+
+test "vardct encoder writes extra channel dim_shift and decodes" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 16
+        let h: u64 = 12
+        let enc: Vec<u8> = encode_vardct_four_extra_channels(w, h, 1, 0.0)?
+        let br: BitReader = BitReader.new(enc.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        assert file.image_metadata.extra_channel_info[2].dim_shift == 1
+        let extras: Vec<ImageF32> = decode_vardct_section0_extras(enc.view_of())?
+        assert extras.len() == 4
+        assert extras[0].width == w && extras[0].height == h
+        assert extras[2].width == w / 2 && extras[2].height == h / 2
+        let img: DecodedImageF32 = decode_codestream_f32(enc.view_of())?
+        assert img.width == w && img.height == h
+    }
+}
+
+test "vardct encoder quantizes extra channels with per-channel distance" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 16
+        let h: u64 = 12
+        let base: Vec<u8> = encode_vardct_four_extra_channels(w, h, 0, 0.0)?
+        let lossy_ec: Vec<u8> = encode_vardct_four_extra_channels(w, h, 0, 2.0)?
+        assert option_bytes_differ(base.view_of(), lossy_ec.view_of())
+        let extras: Vec<ImageF32> = decode_first_frame_planes(lossy_ec.view_of())?.extra
+        let depth: Vec<u32> = ec_test_plane(w, h, 1)
+        let changed = false
+        for i in 0..(w * h) {
+            let orig: u32 = depth[i]
+            let q: u32 = if ((orig + 1) / 2) * 2 > 255 { 255 } else { ((orig + 1) / 2) * 2 }
+            assert (extras[0].data[i] - q.to_f32() / 255.0).abs() < 1e-5
+            if q != orig { changed = true }
+        }
+        assert changed
+        let img: DecodedImageF32 = decode_codestream_f32(lossy_ec.view_of())?
+        assert img.width == w && img.height == h
+    }
+}
+
+test "vardct encoder codes large extra channels across groups" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 320
+        let h: u64 = 60
+        let rgb: Vec<u32> = ec_test_rgb(w, h)
+        let depth: Vec<u32> = ec_test_plane(w, h, 1)
+        let mask: Vec<u32> = ec_test_plane(w, h, 3)
+        let ecs: Vec<ExtraChannelOptions> = Vec.new()
+        // A large channel followed by a dim_shift=1 channel that is small: the leading
+        // section-0 run ends at the first large channel, so both are coded per group.
+        ecs.push(ExtraChannelOptions { ec_type: ExtraChannel.Depth, samples: depth.clone() })
+        ecs.push(ExtraChannelOptions { ec_type: ExtraChannel.SelectionMask, dim_shift: 1, samples: mask })
+        let enc: Vec<u8> = encode_vardct_srgb(w, h, rgb.view_of(), 8, 1.0, VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true, extra_channels: ecs })?
+        let br: BitReader = BitReader.new(enc.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        assert file.image_metadata.extra_channel_info.len() == 2
+        assert file.image_metadata.extra_channel_info[1].dim_shift == 1
+        let img: DecodedImageF32 = decode_codestream_f32(enc.view_of())?
+        assert img.width == w && img.height == h
+    }
+}
+
+test "modular encoder codes extra channels with dim_shift across groups" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 384
+        let h: u64 = 64
+        let rgb: Vec<u32> = ec_test_rgb(w, h)
+        let depth: Vec<u32> = ec_test_plane(w, h, 1)
+        let mask: Vec<u32> = ec_test_plane(w, h, 3)
+        let ecs: Vec<ExtraChannelOptions> = Vec.new()
+        ecs.push(ExtraChannelOptions { ec_type: ExtraChannel.Depth, samples: depth.clone() })
+        ecs.push(ExtraChannelOptions { ec_type: ExtraChannel.SelectionMask, dim_shift: 2, samples: mask })
+        let enc: Vec<u8> = encode_modular_lossless_with_metadata(w, h, 3, rgb.view_of(), 8, EncodeOptions { container: false, squeeze: false, modular_group_size: 0, extra_channels: ecs }, [], Vec.new())?
+        let br: BitReader = BitReader.new(enc.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        assert file.image_metadata.extra_channel_info.len() == 2
+        assert file.image_metadata.extra_channel_info[0].dim_shift == 0
+        assert file.image_metadata.extra_channel_info[1].dim_shift == 2
+        let extras: Vec<ImageF32> = decode_first_frame_modular_extras(enc.view_of())?
+        assert extras.len() == 2
+        assert extras[0].width == w && extras[0].height == h
+        assert extras[1].width == w / 4 && extras[1].height == h / 4
+        let img: DecodedImageF32 = decode_codestream_f32(enc.view_of())?
+        assert img.width == w && img.height == h && img.channels == 5
+    }
+}
+
+test "encoder api exposes extra channels and modular options" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let e: Encoder = Encoder.new()
+        let defaults: EncoderFrameSettings = e.frame_settings()
+        assert defaults.extra_channels.len() == 0
+        assert !defaults.modular_lossy_palette
+        assert defaults.pre_compact == -1.0 && defaults.post_compact == -1.0
+        assert !defaults.modular
+
+        let w: u64 = 32
+        let h: u64 = 24
+        let rgb32: Vec<u32> = ec_test_rgb(w, h)
+        let rgb: Vec<u8> = Vec.with_capacity(rgb32.len())
+        for v in rgb32 { rgb.push(v.to_u8()) }
+        let depth32: Vec<u32> = ec_test_plane(w, h, 1)
+        let ecs: Vec<ExtraChannelOptions> = Vec.new()
+        ecs.push(ExtraChannelOptions { ec_type: ExtraChannel.Depth, distance: 0.0, samples: depth32 })
+
+        // Extra channels through the Encoder API (lossless modular path).
+        let e1: Encoder = Encoder.new()
+        e1.set_basic_info(EncoderBasicInfo { width: w, height: h, bits_per_sample: 8, has_alpha: false, color_encoding: ColorEncoding.default(), use_color_encoding: false })
+        e1.add_frame_u8(rgb.view_of(), EncoderFrameSettings { lossless: true, effort: 7, container: false, extra_channels: ecs.clone() })?
+        e1.close_input()
+        let out1: Vec<u8> = e1.process_output()?
+        let br1: BitReader = BitReader.new(out1.view_of())
+        let file1: FileHeader = read_file_header(mut br1)?
+        assert file1.image_metadata.extra_channel_info.len() == 1
+        assert file1.image_metadata.extra_channel_info[0].ec_type is .Depth
+        let img1: DecodedImageF32 = decode_codestream_f32(out1.view_of())?
+        assert img1.width == w && img1.height == h && img1.channels == 4
+
+        // Lossy modular (`modular: true` with `lossless: false`) through the Encoder API.
+        let e2: Encoder = Encoder.new()
+        e2.set_basic_info(EncoderBasicInfo { width: w, height: h, bits_per_sample: 8, has_alpha: false, color_encoding: ColorEncoding.default(), use_color_encoding: false })
+        e2.add_frame_u8(rgb.view_of(), EncoderFrameSettings { lossless: false, modular: true, distance: 1.0, effort: 7, container: false })?
+        e2.close_input()
+        let out2: Vec<u8> = e2.process_output()?
+        let br2: BitReader = BitReader.new(out2.view_of())
+        let file2: FileHeader = read_file_header(mut br2)?
+        assert file2.image_metadata.xyb_encoded
+        let ctx2: FrameHeaderContext = frame_header_context(file2, false)
+        let fh2: FrameHeader = read_frame_header(mut br2, ctx2)?
+        assert fh2.encoding is .Modular
+        let img2: DecodedImageF32 = decode_codestream_f32(out2.view_of())?
+        assert img2.width == w && img2.height == h && img2.channels == 3
+
+        // Channel palette, lossy palette and pre/post-compact settings reach the encoder.
+        let pw: u64 = 384
+        let ph: u64 = 16
+        let few32: Vec<u32> = Vec.with_capacity(pw * ph * 3)
+        let few8: Vec<u8> = Vec.with_capacity(pw * ph * 3)
+        for y in 0..ph {
+            for x in 0..pw {
+                let r: u64 = (x % 4) * 60
+                let g: u64 = (y % 4) * 60
+                let b: u64 = ((x + y) % 3) * 80
+                few32.push(r.to_u32())
+                few32.push(g.to_u32())
+                few32.push(b.to_u32())
+                few8.push(r.to_u8())
+                few8.push(g.to_u8())
+                few8.push(b.to_u8())
+            }
+        }
+        let e3: Encoder = Encoder.new()
+        e3.set_basic_info(EncoderBasicInfo { width: pw, height: ph, bits_per_sample: 8, has_alpha: false, color_encoding: ColorEncoding.default(), use_color_encoding: false })
+        e3.add_frame_u8(few8.view_of(), EncoderFrameSettings { lossless: true, effort: 7, container: false, modular_palette_colors: 0, modular_colorspace: 0 })?
+        e3.close_input()
+        let out3: Vec<u8> = e3.process_output()?
+        // The Encoder API matches the direct modular API for the same settings.
+        let direct_few: Vec<u8> = encode_modular_lossless_options(pw, ph, 3, few32.view_of(), 8, EncodeOptions { container: false, squeeze: false, modular_palette_colors: 0, modular_colorspace: 0 })?
+        assert !option_bytes_differ(out3.view_of(), direct_few.view_of())
+        let e4: Encoder = Encoder.new()
+        e4.set_basic_info(EncoderBasicInfo { width: pw, height: ph, bits_per_sample: 8, has_alpha: false, color_encoding: ColorEncoding.default(), use_color_encoding: false })
+        e4.add_frame_u8(few8.view_of(), EncoderFrameSettings { lossless: true, effort: 7, container: false, modular_colorspace: 0, modular_lossy_palette: true })?
+        e4.close_input()
+        let out4: Vec<u8> = e4.process_output()?
+        assert option_bytes_differ(out3.view_of(), out4.view_of())
+        let desc4: str = describe_modular_header(out4.view_of())?
+        assert desc4.contains("Palette begin=0") && desc4.contains("predictor=13")
+        let e5: Encoder = Encoder.new()
+        e5.set_basic_info(EncoderBasicInfo { width: pw, height: ph, bits_per_sample: 8, has_alpha: false, color_encoding: ColorEncoding.default(), use_color_encoding: false })
+        e5.add_frame_u8(few8.view_of(), EncoderFrameSettings { lossless: true, effort: 7, container: false, modular_palette_colors: 0, modular_colorspace: 0, pre_compact: 50.0 })?
+        e5.close_input()
+        let out5: Vec<u8> = e5.process_output()?
+        assert option_bytes_differ(out3.view_of(), out5.view_of())
+        assert describe_modular_header(out5.view_of())?.contains("transforms=3")
+        let e6: Encoder = Encoder.new()
+        e6.set_basic_info(EncoderBasicInfo { width: pw, height: ph, bits_per_sample: 8, has_alpha: false, color_encoding: ColorEncoding.default(), use_color_encoding: false })
+        e6.add_frame_u8(few8.view_of(), EncoderFrameSettings { lossless: true, effort: 7, container: false, modular_palette_colors: 0, modular_colorspace: 0, modular_group_size: 0, post_compact: 50.0 })?
+        e6.close_input()
+        let out6: Vec<u8> = e6.process_output()?
+        assert option_bytes_differ(out3.view_of(), out6.view_of())
+        assert !describe_modular_header(out6.view_of())?.contains("transforms=3")
+    }
+}
