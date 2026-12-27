@@ -1,0 +1,773 @@
+namespace jxl
+
+// Lossless JPEG transcoding encoder: builds a VarDCT frame carrying the JPEG's own
+// quantized DCT coefficients and the metadata layout expected by the JPEG reconstruction
+// decoder (`jxl/jpeg/reconstruct.blood`). Port of libjxl `ComputeJPEGTranscodingData`
+// (lib/jxl/enc_frame.cc), `ModularFrameEncoder::AddVarDCTDC` / `AddACMetadata` /
+// `AddQuantTable` (lib/jxl/enc_modular.cc) and `MakeFrameHeader`
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+// bandage-ignore-file code-duplication -- JPEG transcode frame layout mirrors vardct.blood section ordering and libjxl enc_frame/enc_modular
+
+pub struct JpegTranscodeOptions {
+    pub color_encoding: ColorEncoding = ColorEncoding.default(),
+    pub orientation: u32 = 1,
+    pub icc: Vec<u8> = Vec.new(),
+    pub jpeg_reconstruction_lfs: i64 = -1,
+    pub jpeg_reconstruction_cfl: i64 = -1,
+}
+
+/// Geometry of a JPEG-derived VarDCT frame.
+pub struct JpegGeometry {
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub blocks_x: u64 = 0,
+    pub blocks_y: u64 = 0,
+    pub groups_x: u64 = 0,
+    pub groups_y: u64 = 0,
+    pub num_groups: u64 = 0,
+    pub lf_groups_x: u64 = 0,
+    pub lf_groups_y: u64 = 0,
+    pub num_lf_groups: u64 = 0,
+    pub is_gray: bool = false,
+    pub do_ycbcr: bool = false,
+    pub jpeg_upsampling: [u32; 3] = [0, 0, 0],
+    pub hshift: [u64; 3] = [0, 0, 0],
+    pub vshift: [u64; 3] = [0, 0, 0],
+    pub jpeg_c_map: [u64; 3] = [0, 0, 0],
+    pub do_cfl: bool = false,
+    pub skip_adaptive_lf_smoothing: bool = false,
+}
+
+pub fn JpegGeometry.default() -> JpegGeometry {
+    JpegGeometry {}
+}
+
+pub const JPEG_TC_MAX_CFL_RATIO: i64 = (256i64 << 11) - 1
+pub const JPEG_TC_CFL_PRECISION: i32 = 11
+
+@overflow(wrap)
+priv fn jpeg_tc_ceil_div(a: u64, b: u64) -> u64 {
+    (a + b - 1) / b
+}
+
+priv fn jpeg_tc_min(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
+}
+
+/// libjxl `SetColorTransformFromJpegData`: true when the JPEG is RGB (Adobe transform 0 or
+/// R/G/B component IDs without JFIF), otherwise YCbCr (always YCbCr for 1 component).
+@overflow(wrap)
+priv fn jpeg_tc_is_rgb(jpg: JPEGData) -> bool {
+    let nbcomp: u64 = jpg.components.len()
+    let has_jfif: bool = for m in jpg.marker_order {
+        if m == 0xe0 { break true }
+    } else { false }
+    if has_jfif { return false }
+    let app_markers: u64 = 0
+    let found_adobe = false
+    let is_rgb = false
+    for i in 0..jpg.marker_order.len() {
+        let m: u8 = jpg.marker_order[i]
+        if (m & 0xf0) != 0xe0 { continue }
+        if app_markers >= jpg.app_data.len() { break }
+        if m == 0xee {
+            let d: [u8] = jpg.app_data[app_markers].view_of()
+            if d.len() == 15 && d[3] == 65 && d[4] == 100 && d[5] == 111 && d[6] == 98 && d[7] == 101 {
+                is_rgb = d[14] == 0
+                found_adobe = true
+                break
+            }
+        }
+        app_markers += 1
+    }
+    if !found_adobe {
+        is_rgb = nbcomp == 3 && jpg.components[0].id == 82 && jpg.components[1].id == 71 && jpg.components[2].id == 66
+    }
+    is_rgb
+}
+
+priv fn jpeg_tc_channel_mode(hs: u64, vs: u64) -> Option<u32> {
+    for i in 0..4u64 {
+        if (1u64 << H_SHIFT[i].to_u32()) == hs && (1u64 << V_SHIFT[i].to_u32()) == vs {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Resolves frame geometry, channel mapping, subsampling shifts and transcode settings.
+@overflow(wrap)
+pub fn jpeg_geometry(jpg: JPEGData, options: JpegTranscodeOptions) -> JpegGeometry fails { Error } {
+    let nbcomp: u64 = jpg.components.len()
+    if nbcomp != 1 && nbcomp != 3 { fail Error.Unsupported }
+    if jpg.width <= 0 || jpg.height <= 0 { fail Error.InvalidBox }
+    let width: u64 = jpg.width.to_u64()
+    let height: u64 = jpg.height.to_u64()
+    let is_gray: bool = nbcomp == 1
+    let is_rgb: bool = jpeg_tc_is_rgb(jpg)
+    let do_ycbcr: bool = !is_rgb || nbcomp == 1
+
+    let hsample: [u32; 3] = [1, 1, 1]
+    let vsample: [u32; 3] = [1, 1, 1]
+    if nbcomp == 1 {
+        for i in 0..3u64 {
+            hsample[i] = jpg.components[0].h_samp_factor.to_u32()
+            vsample[i] = jpg.components[0].v_samp_factor.to_u32()
+        }
+    } else {
+        for i in 0..3u64 {
+            hsample[i] = jpg.components[i].h_samp_factor.to_u32()
+            vsample[i] = jpg.components[i].v_samp_factor.to_u32()
+        }
+    }
+    let upsampling: [u32; 3] = [0, 0, 0]
+    for c in 0..3u64 {
+        let cjpeg: u64 = if c < 2 { c ^ 1 } else { c }
+        let hs: u64 = hsample[cjpeg].to_u64()
+        let vs: u64 = vsample[cjpeg].to_u64()
+        if hs < 1 || hs > 2 || vs < 1 || vs > 2 { fail Error.Unsupported }
+        let .Some(mode) = jpeg_tc_channel_mode(hs, vs) else { fail Error.Unsupported }
+        upsampling[c] = mode
+    }
+    let maxhs: u64 = compute_jpeg_shift(upsampling, H_SHIFT).to_u64()
+    let maxvs: u64 = compute_jpeg_shift(upsampling, V_SHIFT).to_u64()
+    let hshift: [u64; 3] = [
+        maxhs - H_SHIFT[upsampling[0].to_u64()],
+        maxhs - H_SHIFT[upsampling[1].to_u64()],
+        maxhs - H_SHIFT[upsampling[2].to_u64()],
+    ]
+    let vshift: [u64; 3] = [
+        maxvs - V_SHIFT[upsampling[0].to_u64()],
+        maxvs - V_SHIFT[upsampling[1].to_u64()],
+        maxvs - V_SHIFT[upsampling[2].to_u64()],
+    ]
+    if !do_ycbcr && (maxhs != 0 || maxvs != 0) { fail Error.Unsupported }
+    let jpeg_c_map: [u64; 3] = if is_gray {
+        [0, 0, 0]
+    } else if do_ycbcr {
+        [1, 0, 2]
+    } else {
+        [0, 1, 2]
+    }
+    let block_w: u64 = BLOCK_DIM << maxhs.to_u32()
+    let block_h: u64 = BLOCK_DIM << maxvs.to_u32()
+    let blocks_x: u64 = jpeg_tc_ceil_div(width, block_w) << maxhs.to_u32()
+    let blocks_y: u64 = jpeg_tc_ceil_div(height, block_h) << maxvs.to_u32()
+    // Validate component block dimensions against the derived JXL grid.
+    for c in 0..3u64 {
+        let comp: JPEGComponent = jpg.components[jpeg_c_map[c]]
+        if comp.width_in_blocks.to_u64() != (blocks_x >> hshift[c].to_u32())
+            || comp.height_in_blocks.to_u64() != (blocks_y >> vshift[c].to_u32()) {
+            fail Error.Unsupported
+        }
+    }
+    let groups_x: u64 = jpeg_tc_ceil_div(width, TINY_GROUP_DIM)
+    let groups_y: u64 = jpeg_tc_ceil_div(height, TINY_GROUP_DIM)
+    let lf_groups_x: u64 = jpeg_tc_ceil_div(blocks_x, TINY_DC_GROUP_BLOCKS)
+    let lf_groups_y: u64 = jpeg_tc_ceil_div(blocks_y, TINY_DC_GROUP_BLOCKS)
+    let is444: bool = maxhs == 0 && maxvs == 0
+    let do_cfl: bool = is444 && nbcomp == 3 && options.jpeg_reconstruction_cfl != 0
+    let skip_adaptive_lf_smoothing: bool = !((options.jpeg_reconstruction_lfs == -1 && is444)
+        || options.jpeg_reconstruction_lfs == 1)
+    JpegGeometry {
+        width,
+        height,
+        blocks_x,
+        blocks_y,
+        groups_x,
+        groups_y,
+        num_groups: groups_x * groups_y,
+        lf_groups_x,
+        lf_groups_y,
+        num_lf_groups: lf_groups_x * lf_groups_y,
+        is_gray,
+        do_ycbcr,
+        jpeg_upsampling: upsampling,
+        hshift,
+        vshift,
+        jpeg_c_map,
+        do_cfl,
+        skip_adaptive_lf_smoothing,
+    }
+}
+
+/// Natural-order quantization values for each JXL channel (X/Y/B -> JPEG component via
+/// `jpeg_c_map`).
+@overflow(wrap)
+priv fn jpeg_tc_quant_tables(jpg: JPEGData, geom: JpegGeometry) -> Vec<Vec<i32>> fails { Error } {
+    let out: Vec<Vec<i32>> = Vec.with_capacity(3)
+    for c in 0..3u64 {
+        let comp: JPEGComponent = jpg.components[geom.jpeg_c_map[c]]
+        if comp.quant_idx.to_u64() >= jpg.quant.len() { fail Error.InvalidBox }
+        let q: JPEGQuantTable = jpg.quant[comp.quant_idx.to_u64()]
+        let table: Vec<i32> = Vec.with_capacity(64)
+        for i in 0..64u64 {
+            let v: i32 = q.values[i]
+            if v <= 0 || v > 65535 { fail Error.InvalidQuantEncoding }
+            table.push(v)
+        }
+        out.push(table)
+    }
+    out
+}
+
+/// libjxl `scaled_qtable`: `(2048 * quantY[k]) / quant[c][k]`, validating the CfL ratio bound.
+@overflow(wrap)
+priv fn jpeg_tc_scaled_qtable(quant: Vec<Vec<i32>>) -> [i32; 192] fails { Error } {
+    let out: [i32; 192] = [0; 192]
+    for c in 0..3u64 {
+        for k in 0..64u64 {
+            let num: i64 = 2048i64 * quant[1][k].to_i64()
+            let den: i64 = quant[c][k].to_i64()
+            let ratio: i64 = num / den
+            if ratio > JPEG_TC_MAX_CFL_RATIO { fail Error.Unsupported }
+            out[c * 64 + k] = ratio.to_i32()
+        }
+    }
+    out
+}
+
+/// libjxl `ColorCorrelation::RatioJPEG`: integer fixed-point factor.
+@overflow(wrap)
+priv fn jpeg_tc_ratio(factor: i32) -> i32 {
+    factor * (1i32 << JPEG_TC_CFL_PRECISION) / 84i32
+}
+
+/// libjxl `FindAvgIndexOfSumMaximum<256>`.
+@overflow(wrap)
+priv fn jpeg_tc_find_avg_index(d: [i32]) -> (u64, i32) {
+    let maxval: i32 = 0
+    let maxidx_begin: u64 = 0
+    let maxidx_end: u64 = 0
+    let val: i32 = 0
+    for i in 0..256u64 {
+        val += d[i]
+        if val > maxval {
+            maxval = val
+            maxidx_begin = i
+        }
+        if val == maxval {
+            maxidx_end = i
+        }
+    }
+    ((maxidx_begin + maxidx_end + 1) >> 1, maxval)
+}
+
+/// Computes the ytox/ytob color tile maps for CfL-enabled 4:4:4 transcodes.
+@overflow(wrap)
+priv fn jpeg_tc_cfl_maps(jpg: JPEGData, geom: JpegGeometry, scaled_qtable: [i32; 192]) -> (ImageI32, ImageI32) {
+    let ct_w: u64 = (geom.blocks_x + 7) / 8
+    let ct_h: u64 = (geom.blocks_y + 7) / 8
+    let ytox: ImageI32 = ImageI32.new(ct_w, ct_h)
+    let ytob: ImageI32 = ImageI32.new(ct_w, ct_h)
+    if !geom.do_cfl { return (ytox, ytob) }
+    let k_scale: f32 = 84.0f32
+    let k_offset: f32 = 127.0f32
+    let k_base: f32 = 0.0f32
+    let k_zero_thresh: f32 = k_scale * 0.5f32 * 0.9999f32
+    let comp_y: JPEGComponent = jpg.components[geom.jpeg_c_map[1]]
+    let yw: u64 = comp_y.width_in_blocks.to_u64()
+    for ci in 0..2u64 {
+        let c: u64 = if ci == 0 { 0u64 } else { 2u64 }
+        let comp_c: JPEGComponent = jpg.components[geom.jpeg_c_map[c]]
+        let cw: u64 = comp_c.width_in_blocks.to_u64()
+        for ty in 0..ct_h {
+            let y0: u64 = ty * 8
+            let y1: u64 = jpeg_tc_min(geom.blocks_y, y0 + 8)
+            for tx in 0..ct_w {
+                let x0: u64 = tx * 8
+                let x1: u64 = jpeg_tc_min(geom.blocks_x, x0 + 8)
+                let d: [i32; 257] = [0; 257]
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let base_c: u64 = (y * cw + x) * 64
+                        let base_y: u64 = (y * yw + x) * 64
+                        for coeffpos in 1..64u64 {
+                            let scaled_m: f32 = comp_y.coeffs[base_y + coeffpos].to_f32()
+                                * (1.0f32 / 2048.0f32)
+                                * scaled_qtable[c * 64 + coeffpos].to_f32()
+                            let scaled_s: f32 = k_scale * comp_c.coeffs[base_c + coeffpos].to_f32()
+                                + (k_offset - k_base * k_scale) * scaled_m
+                            if scaled_m.abs() > 1e-8f32 {
+                                let from: f32 = if scaled_m > 0.0f32 {
+                                    (scaled_s - k_zero_thresh) / scaled_m
+                                } else {
+                                    (scaled_s + k_zero_thresh) / scaled_m
+                                }
+                                let to: f32 = if scaled_m > 0.0f32 {
+                                    (scaled_s + k_zero_thresh) / scaled_m
+                                } else {
+                                    (scaled_s - k_zero_thresh) / scaled_m
+                                }
+                                let from_c: f32 = if from < 0.0f32 { 0.0f32 } else { from }
+                                let to_c: f32 = if to > 255.0f32 { 255.0f32 } else { to }
+                                if from_c <= to_c {
+                                    let fi: u64 = from_c.ceil().to_i64().to_u64()
+                                    let ti: u64 = (to_c.floor() + 1.0f32).to_i64().to_u64()
+                                    if fi > 256 || ti > 256 { continue }
+                                    d[fi] += 1
+                                    d[ti] -= 1
+                                }
+                            }
+                        }
+                    }
+                }
+                let (best, best_sum) = jpeg_tc_find_avg_index(d)
+                let offset_sum: i32 = 0
+                for i in 0..128u64 { offset_sum += d[i] }
+                let v: i32 = if best_sum > offset_sum + 1 {
+                    // libjxl stores `best - kOffset` (range -127..128) in an int8_t,
+                    // wrapping 128 to -128.
+                    let raw: i32 = best.to_i32() - 127
+                    if raw > 127 { raw - 256 } else if raw < -128 { raw + 256 } else { raw }
+                } else {
+                    0
+                }
+                if c == 0 {
+                    ytox.data[ty * ct_w + tx] = v
+                } else {
+                    ytob.data[ty * ct_w + tx] = v
+                }
+            }
+        }
+    }
+    (ytox, ytob)
+}
+
+/// Quantized DC values (modular LF values) per JXL channel, in component block order.
+@overflow(wrap)
+priv fn jpeg_tc_dc_planes(jpg: JPEGData, geom: JpegGeometry, quant: Vec<Vec<i32>>) -> Vec<Vec<i32>> {
+    let out: Vec<Vec<i32>> = Vec.with_capacity(3)
+    for c in 0..3u64 {
+        let comp: JPEGComponent = jpg.components[geom.jpeg_c_map[c]]
+        let cw: u64 = comp.width_in_blocks.to_u64()
+        let ch: u64 = comp.height_in_blocks.to_u64()
+        let plane: Vec<i32> = Vec.with_capacity(cw * ch)
+        if geom.is_gray && c != 1 {
+            for _ in 0..(cw * ch) { plane.push(0) }
+        } else {
+            let off: i32 = if geom.do_ycbcr { 0 } else { 1024 / quant[c][0] }
+            for i in 0..(cw * ch) {
+                plane.push(comp.coeffs[i * 64].to_i32() + off)
+            }
+        }
+        out.push(plane)
+    }
+    out
+}
+
+/// Builds the LF and AC-metadata modular token streams of one LF group (libjxl
+/// `AddVarDCTDC` + `AddACMetadata` with `jpeg_transcode = true`).
+@overflow(wrap)
+priv fn jpeg_tc_build_dc_stream(g: u64, jpg: JPEGData, geom: JpegGeometry, dc_planes: Vec<Vec<i32>>, ytox_map: ImageI32, ytob_map: ImageI32) -> TinyDcStreams {
+    let dcx: u64 = g % geom.lf_groups_x
+    let dcy: u64 = g / geom.lf_groups_x
+    let num_lf_groups: u64 = geom.num_lf_groups
+    let lf_stream: u64 = 1 + g
+    let meta_stream: u64 = 1 + num_lf_groups * 2 + g
+    let bx0: u64 = dcx * TINY_DC_GROUP_BLOCKS
+    let by0: u64 = dcy * TINY_DC_GROUP_BLOCKS
+    let rw: u64 = jpeg_tc_min(TINY_DC_GROUP_BLOCKS, geom.blocks_x - bx0)
+    let rh: u64 = jpeg_tc_min(TINY_DC_GROUP_BLOCKS, geom.blocks_y - by0)
+    let lf_uu: Vec<u32> = Vec.new()
+    let lf_leaves: Vec<u32> = Vec.new()
+    let order: [u64; 3] = [1, 0, 2]
+    for ci in 0..3u64 {
+        let c: u64 = order[ci]
+        let hs: u64 = geom.hshift[c]
+        let vs: u64 = geom.vshift[c]
+        let cw: u64 = rw >> hs.to_u32()
+        let chh: u64 = rh >> vs.to_u32()
+        let origin_x: u64 = bx0 >> hs.to_u32()
+        let origin_y: u64 = by0 >> vs.to_u32()
+        let stride: u64 = geom.blocks_x >> hs.to_u32()
+        let plane: Vec<i32> = Vec.with_capacity(cw * chh)
+        if geom.is_gray && c != 1 {
+            for _ in 0..(cw * chh) { plane.push(0) }
+        } else {
+            let src: Vec<i32> = dc_planes[c]
+            for y in 0..chh {
+                for x in 0..cw {
+                    plane.push(src[(origin_y + y) * stride + origin_x + x])
+                }
+            }
+        }
+        for y in 0..chh {
+            for x in 0..cw {
+                let (left, top, topleft) = tiny_neighbors(plane.view_of(), cw, x, y)
+                let val: i32 = plane[y * cw + x]
+                tiny_emit_pixel(mut lf_uu, mut lf_leaves, c, lf_stream, num_lf_groups, x, y, left, top, topleft, val)
+            }
+        }
+    }
+    let ct_w: u64 = (rw + 7) / 8
+    let ct_h: u64 = (rh + 7) / 8
+    let tile_x0: u64 = bx0 / 8
+    let tile_y0: u64 = by0 / 8
+    let meta_uu: Vec<u32> = Vec.new()
+    let meta_leaves: Vec<u32> = Vec.new()
+    for c in 0..2u64 {
+        let plane: Vec<i32> = Vec.with_capacity(ct_w * ct_h)
+        for y in 0..ct_h {
+            for x in 0..ct_w {
+                let gx: u64 = tile_x0 + x
+                let gy: u64 = tile_y0 + y
+                let v: i32 = if c == 0 {
+                    if gx < ytox_map.width && gy < ytox_map.height { ytox_map.data[gy * ytox_map.width + gx] } else { 0 }
+                } else {
+                    if gx < ytob_map.width && gy < ytob_map.height { ytob_map.data[gy * ytob_map.width + gx] } else { 0 }
+                }
+                plane.push(v)
+            }
+        }
+        for y in 0..ct_h {
+            for x in 0..ct_w {
+                let (left, top, topleft) = tiny_neighbors(plane.view_of(), ct_w, x, y)
+                let val: i32 = plane[y * ct_w + x]
+                tiny_emit_pixel(mut meta_uu, mut meta_leaves, c, meta_stream, num_lf_groups, x, y, left, top, topleft, val)
+            }
+        }
+    }
+    let count: u64 = rw * rh
+    for i in 0..count {
+        tiny_emit_pixel(mut meta_uu, mut meta_leaves, 2, meta_stream, num_lf_groups, i, 0, 0, 0, 0, 0)
+    }
+    for i in 0..count {
+        tiny_emit_pixel(mut meta_uu, mut meta_leaves, 2, meta_stream, num_lf_groups, i, 1, 0, 0, 0, 0)
+    }
+    for i in 0..count {
+        let yy: u64 = i / rw
+        let xx: u64 = i % rw
+        tiny_emit_pixel(mut meta_uu, mut meta_leaves, 3, meta_stream, num_lf_groups, xx, yy, 0, 0, 0, 0)
+    }
+    TinyDcStreams {
+        lf: AnsTokenStream { uu: lf_uu, leaves: lf_leaves },
+        meta: AnsTokenStream { uu: meta_uu, leaves: meta_leaves },
+        count,
+        count_bits: ceil_log2_u64(count).to_u32(),
+    }
+}
+
+/// Builds the modular token stream of quant table 0 (`QuantTable(0)`), transposing each
+/// JPEG quant table into the JXL modular table layout (`row y, col x = quant[8*x+y]`).
+@overflow(wrap)
+priv fn jpeg_tc_build_quant_tokens(quant: Vec<Vec<i32>>, num_lf_groups: u64) -> AnsTokenStream {
+    let uu: Vec<u32> = Vec.new()
+    let leaves: Vec<u32> = Vec.new()
+    let stream: u64 = 1 + num_lf_groups * 3
+    for c in 0..3u64 {
+        let plane: Vec<i32> = Vec.with_capacity(64)
+        for y in 0..8u64 {
+            for x in 0..8u64 {
+                plane.push(quant[c][x * 8 + y])
+            }
+        }
+        for y in 0..8u64 {
+            for x in 0..8u64 {
+                let (left, top, topleft) = tiny_neighbors(plane.view_of(), 8, x, y)
+                let val: i32 = plane[y * 8 + x]
+                tiny_emit_pixel(mut uu, mut leaves, c, stream, num_lf_groups, x, y, left, top, topleft, val)
+            }
+        }
+    }
+    AnsTokenStream { uu, leaves }
+}
+
+/// Builds the AC coefficient tokens of one group. JPEG coefficients are transposed into
+/// JXL coefficient order (`block[x*8+y] = jpeg[y*8+x]`), optionally chroma-from-luma
+/// adjusted for 4:4:4 color images, and only active blocks of subsampled chroma channels
+/// are tokenized (libjxl `TokenizeCoefficients`).
+@overflow(wrap)
+priv fn jpeg_tc_build_group(g: u64, jpg: JPEGData, geom: JpegGeometry, scaled_qtable: [i32; 192], ytox_map: ImageI32, ytob_map: ImageI32, order: [u32]) -> AnsTokenStream {
+    let gx0: u64 = (g % geom.groups_x) * TINY_GROUP_BLOCKS
+    let gy0: u64 = (g / geom.groups_x) * TINY_GROUP_BLOCKS
+    let gbw: u64 = jpeg_tc_min(TINY_GROUP_BLOCKS, geom.blocks_x - gx0)
+    let gbh: u64 = jpeg_tc_min(TINY_GROUP_BLOCKS, geom.blocks_y - gy0)
+    let uu: Vec<u32> = Vec.new()
+    let leaves: Vec<u32> = Vec.new()
+    let nzeros: Vec<u8> = Vec.filled(3 * 1024, 0u8)
+    let order_c: [u64; 3] = [1, 0, 2]
+    for by in 0..gbh {
+        for bx in 0..gbw {
+            let gx: u64 = gx0 + bx
+            let gy: u64 = gy0 + by
+            for ci in 0..3u64 {
+                let c: u64 = order_c[ci]
+                let hs: u64 = geom.hshift[c]
+                let vs: u64 = geom.vshift[c]
+                if (bx & ((1u64 << hs.to_u32()) - 1)) != 0 { continue }
+                if (by & ((1u64 << vs.to_u32()) - 1)) != 0 { continue }
+                let sbx: u64 = bx >> hs.to_u32()
+                let sby: u64 = by >> vs.to_u32()
+                let block: [i32; 64] = [0; 64]
+                if !(geom.is_gray && c != 1) {
+                    let comp_idx: u64 = geom.jpeg_c_map[c]
+                    let comp: JPEGComponent = jpg.components[comp_idx]
+                    let cw: u64 = comp.width_in_blocks.to_u64()
+                    let jbx: u64 = gx >> hs.to_u32()
+                    let jby: u64 = gy >> vs.to_u32()
+                    let off: u64 = (jby * cw + jbx) * 64
+                    for y in 0..8u64 {
+                        for x in 0..8u64 {
+                            block[x * 8 + y] = comp.coeffs[off + y * 8 + x].to_i32()
+                        }
+                    }
+                    if geom.do_cfl && c != 1 {
+                        let tx: u64 = gx / 8
+                        let ty: u64 = gy / 8
+                        let factor: i32 = if c == 0 {
+                            ytox_map.data[ty * ytox_map.width + tx]
+                        } else {
+                            ytob_map.data[ty * ytob_map.width + tx]
+                        }
+                        if factor != 0 {
+                            let scale: i32 = jpeg_tc_ratio(factor)
+                            let comp_y: JPEGComponent = jpg.components[geom.jpeg_c_map[1]]
+                            let yw: u64 = comp_y.width_in_blocks.to_u64()
+                            let yoff: u64 = (jby * yw + jbx) * 64
+                            for y in 0..8u64 {
+                                for x in 0..8u64 {
+                                    let coeffpos: u64 = y * 8 + x
+                                    let yv: i32 = comp_y.coeffs[yoff + coeffpos].to_i32()
+                                    let qc: i32 = comp.coeffs[off + coeffpos].to_i32()
+                                    let coeff_scale: i32 = (scale * scaled_qtable[c * 64 + coeffpos] + 1024) >> JPEG_TC_CFL_PRECISION
+                                    let cfl_factor: i32 = (yv * coeff_scale + 1024) >> JPEG_TC_CFL_PRECISION
+                                    block[x * 8 + y] = qc - cfl_factor
+                                }
+                            }
+                        }
+                    }
+                }
+                let subw: u64 = gbw >> hs.to_u32()
+                tiny_tokenize_channel(mut uu, mut leaves, block, 64, 1, 0, c, 0, sbx, sby, subw, mut nzeros, c * 1024, order)
+            }
+        }
+    }
+    AnsTokenStream { uu, leaves }
+}
+
+/// Writes the LfGlobal section of a JPEG transcode frame: default LF quant, quantizer params
+/// with InvGlobalScale = 1, compact block context map, JPEG-compatible no-correlation color
+/// correlation, global tree and leaf histograms.
+@overflow(wrap)
+priv fn jpeg_tc_write_lf_global(mut w: BitWriter, dc_code: TinyCode, tree_code: TinyCode, tree_stream: AnsTokenStream, quant: Vec<Vec<i32>>) -> () {
+    // libjxl ComputeJPEGTranscodingData: DequantMatricesSetCustomDC with
+    // dcquantization[c] = 255 * 8 / quant[c][0]; DequantMatricesEncodeDC writes
+    // F16((1 / dcquantization[c]) * 128) for each channel.
+    w.write(0, 1) // custom LF quant factors
+    for c in 0..3u64 {
+        let dcquantization: f32 = 255.0f32 * 8.0f32 / quant[c][0].to_f32()
+        let dc_quant: f32 = 1.0f32 / dcquantization
+        w.write(f32_to_f16_bits(dc_quant * 128.0f32).to_u64(), 16)
+    }
+    tiny_write_quant_scales(mut w, 65536, 1) // Quantizer(matrices, 1, kGlobalScaleDenom)
+    w.write(0, 1) // non-default BlockCtxMap
+    w.write(0, 16) // no dc ctx thresholds, no qf thresholds
+    write_context_map(mut w, COMPACT_BLOCK_CONTEXT_MAP)
+    // Color correlation: non-default, libjxl ColorCorrelationMap::Create(..., false):
+    // color_factor 84, base_x 0, base_b 0, ytox_lf 0, ytob_lf 0.
+    w.write(0, 1)
+    w.write(0, 2)
+    w.write(0, 16)
+    w.write(0, 16)
+    w.write(128, 8)
+    w.write(128, 8)
+    w.write(1, 1) // not an empty tree
+    tiny_write_histogram_header(mut w, 6, tree_code.context_map.view_of(), tree_code.configs.view_of(), tree_code.dists.view_of())
+    let tree_plan: AnsStreamPlan = plan_ans_stream_configs(tree_code.codecs.view_of(), tree_code.configs.view_of(), tree_stream)
+    write_ans_symbols_configs(mut w, tree_plan, tree_code.configs.view_of(), tree_stream)
+    tiny_write_histogram_header(mut w, TINY_NUM_DC_CONTEXTS, dc_code.context_map.view_of(), dc_code.configs.view_of(), dc_code.dists.view_of())
+}
+
+/// Writes the HfGlobal section of a JPEG transcode frame: raw quant table 0 (with its modular
+/// stream), default (library) tables 1..16, and the AC histogram header.
+@overflow(wrap)
+priv fn jpeg_tc_write_hf_global(mut w: BitWriter, num_groups: u64, ac_code: TinyCode, ac_context_map: [u8], dc_code: TinyCode, quant_tokens: AnsTokenStream) -> () {
+    w.write(0, 1) // not all default quant matrices
+    w.write(7, 3) // quant table 0 (DCT8): RAW
+    let den_bits: u16 = f32_to_f16_bits(1.0f32 / (8.0f32 * 255.0f32))
+    w.write(den_bits.to_u64(), 16)
+    // Modular stream QuantTable(0): global tree, default wp, no transforms, then leaf tokens.
+    w.write(3, 4)
+    let qt_plan: AnsStreamPlan = plan_ans_stream_configs(dc_code.codecs.view_of(), dc_code.configs.view_of(), quant_tokens)
+    write_ans_symbols_configs(mut w, qt_plan, dc_code.configs.view_of(), quant_tokens)
+    for _ in 1..17u64 {
+        w.write(0, 3) // Library encoding
+    }
+    let num_histo_bits: u32 = ceil_log2_u64(num_groups).to_u32()
+    if num_histo_bits != 0 {
+        w.write(0, num_histo_bits)
+    }
+    w.write(3, 2) // used_orders selector 3
+    w.write(0, 13) // all default coefficient orders
+    tiny_write_histogram_header(mut w, TINY_NUM_AC_CONTEXTS, ac_context_map, ac_code.configs.view_of(), ac_code.dists.view_of())
+}
+
+/// Writes a JPEG transcode frame header (libjxl `MakeFrameHeader` JPEG branch): VarDCT,
+/// YCbCr/chroma subsampling when appropriate, JPEG LF smoothing flag, no loop filter,
+/// single pass, no crop, no extensions.
+@overflow(wrap)
+priv fn jpeg_tc_write_frame_header(mut w: BitWriter, geom: JpegGeometry) -> () {
+    w.write(0, 1) // not all default
+    w.write(0, 2) // regular frame
+    w.write(0, 1) // VarDCT
+    let flags: u64 = if geom.skip_adaptive_lf_smoothing { FLAG_SKIP_ADAPTIVE_LF_SMOOTHING } else { 0 }
+    if flags == 0 {
+        w.write(0, 2)
+    } else if flags <= 17 {
+        w.write(1, 2)
+        w.write(flags - 1, 4)
+    } else if flags <= 272 {
+        w.write(2, 2)
+        w.write(flags - 17, 8)
+    } else {
+        w.write(3, 2)
+        w.write(flags, 12)
+    }
+    w.write(if geom.do_ycbcr { 1u64 } else { 0u64 }, 1)
+    if geom.do_ycbcr {
+        for c in 0..3u64 {
+            w.write(geom.jpeg_upsampling[c].to_u64(), 2)
+        }
+    }
+    w.write(0, 2) // upsampling = 1
+    // xyb_encoded is false: no x_qm_scale / b_qm_scale fields
+    write_passes(mut w, ProgressiveSpec.default())
+    w.write(0, 1) // no custom size/origin
+    w.write(0, 2) // replace blend mode
+    w.write(1, 1) // is_last
+    write_bytes(mut w, [])
+    // restoration filter: not default, no gaborish, epf_iters = 0
+    w.write(0, 1)
+    w.write(0, 1)
+    w.write(0, 2)
+    w.write(0, 2) // no loop filter extensions
+    w.write(0, 2) // no frame header extensions
+}
+
+/// Encodes a JPEG (parsed into `JPEGData`) as a bare VarDCT JPEG XL codestream carrying the
+/// JPEG's own DCT coefficients (lossless transcode). Container wrapping and the `jbrd` box are
+/// added by the caller (`jxl.encode_jpeg_data`).
+@overflow(wrap)
+pub fn encode_vardct_jpeg(jpg: JPEGData, options: JpegTranscodeOptions) -> Vec<u8> fails { Error } {
+    let geom: JpegGeometry = jpeg_geometry(jpg, options)?
+    let quant: Vec<Vec<i32>> = jpeg_tc_quant_tables(jpg, geom)?
+    let scaled_qtable: [i32; 192] = jpeg_tc_scaled_qtable(quant)?
+    let (ytox_map, ytob_map) = jpeg_tc_cfl_maps(jpg, geom, scaled_qtable)
+    let dc_planes: Vec<Vec<i32>> = jpeg_tc_dc_planes(jpg, geom, quant)
+
+    // LF + AC metadata modular streams, one per LF group.
+    let dc_streams: Vec<TinyDcStreams> = Vec.with_capacity(geom.num_lf_groups)
+    for g in 0..geom.num_lf_groups {
+        dc_streams.push(jpeg_tc_build_dc_stream(g, jpg, geom, dc_planes, ytox_map, ytob_map))
+    }
+    let quant_tokens: AnsTokenStream = jpeg_tc_build_quant_tokens(quant, geom.num_lf_groups)
+
+    // Global DC (tree leaf) code: LF streams, AC metadata streams and the quant table stream.
+    let dc_values: Vec<Vec<u32>> = tiny_empty_values(TINY_NUM_DC_CONTEXTS)
+    for ds in dc_streams {
+        tiny_add_stream_values(mut dc_values, ds.lf)
+        tiny_add_stream_values(mut dc_values, ds.meta)
+    }
+    tiny_add_stream_values(mut dc_values, quant_tokens)
+    let dc_code: TinyCode = tiny_build_code(dc_values)
+
+    // Tree structure code.
+    let tree_tokens: AnsTokenStream = tiny_tree_tokens(geom.num_lf_groups)
+    let tree_values: Vec<Vec<u32>> = tiny_empty_values(6)
+    tiny_add_stream_values(mut tree_values, tree_tokens)
+    let tree_code: TinyCode = tiny_build_code(tree_values)
+
+    // AC group tokens + global AC code.
+    let order: Vec<u32> = natural_coeff_order(HfTransformType.Dct)
+    let group_tokens: Vec<AnsTokenStream> = Vec.with_capacity(geom.num_groups)
+    for g in 0..geom.num_groups {
+        group_tokens.push(jpeg_tc_build_group(g, jpg, geom, scaled_qtable, ytox_map, ytob_map, order.view_of()))
+    }
+    let ac_values: Vec<Vec<u32>> = tiny_empty_values(TINY_AC_PRECLUSTERS)
+    for g in 0..geom.num_groups {
+        tiny_add_stream_values(mut ac_values, group_tokens[g])
+    }
+    let ac_code: TinyCode = tiny_build_code(ac_values)
+    let ac_context_map: Vec<u8> = Vec.with_capacity(TINY_NUM_AC_CONTEXTS)
+    for i in 0..TINY_NUM_AC_CONTEXTS {
+        ac_context_map.push(ac_code.context_map[AC_CONTEXT_MAP[i].to_u64()])
+    }
+
+    // Remap token leaf IDs to histogram clusters.
+    for d in 0..geom.num_lf_groups {
+        for leaf in mut dc_streams[d].lf.leaves {
+            leaf = dc_code.context_map[leaf.to_u64()].to_u32()
+        }
+        for leaf in mut dc_streams[d].meta.leaves {
+            leaf = dc_code.context_map[leaf.to_u64()].to_u32()
+        }
+    }
+    for leaf in mut quant_tokens.leaves {
+        leaf = dc_code.context_map[leaf.to_u64()].to_u32()
+    }
+    for leaf in mut tree_tokens.leaves {
+        leaf = tree_code.context_map[leaf.to_u64()].to_u32()
+    }
+    for g in 0..geom.num_groups {
+        for leaf in mut group_tokens[g].leaves {
+            leaf = ac_code.context_map[leaf.to_u64()].to_u32()
+        }
+    }
+
+    // Assemble sections.
+    let single_section: bool = geom.num_groups == 1
+    let sections: Vec<Vec<u8>> = Vec.new()
+    if single_section {
+        let w: BitWriter = BitWriter.new()
+        jpeg_tc_write_lf_global(mut w, dc_code, tree_code, tree_tokens, quant)
+        tiny_write_dc_group_into(mut w, dc_streams[0], dc_code, true)
+        jpeg_tc_write_hf_global(mut w, geom.num_groups, ac_code, ac_context_map.view_of(), dc_code, quant_tokens)
+        tiny_write_hf_group(mut w, ac_code, group_tokens[0])
+        sections.push(w.bytes())
+    } else {
+        let w0: BitWriter = BitWriter.new()
+        jpeg_tc_write_lf_global(mut w0, dc_code, tree_code, tree_tokens, quant)
+        sections.push(w0.bytes())
+        for dc_stream in dc_streams {
+            let wd: BitWriter = BitWriter.new()
+            tiny_write_dc_group_into(mut wd, dc_stream, dc_code, true)
+            sections.push(wd.bytes())
+        }
+        let wh: BitWriter = BitWriter.new()
+        jpeg_tc_write_hf_global(mut wh, geom.num_groups, ac_code, ac_context_map.view_of(), dc_code, quant_tokens)
+        sections.push(wh.bytes())
+        for g in 0..geom.num_groups {
+            let wg: BitWriter = BitWriter.new()
+            tiny_write_hf_group(mut wg, ac_code, group_tokens[g])
+            sections.push(wg.bytes())
+        }
+    }
+
+    // Codestream header + frame header + TOC + sections.
+    let out_w: BitWriter = BitWriter.new()
+    out_w.write(0xff, 8)
+    out_w.write(0x0a, 8)
+    tiny_write_size_header(mut out_w, geom.width, geom.height)
+    let extra_meta: Vec<ExtraChannelOptions> = Vec.new()
+    vardct_write_image_metadata(mut out_w, 8, true, options.color_encoding, true, extra_meta.view_of(), 255.0, options.orientation, -1, 1, false, 0, 0, 0, false)
+    if options.color_encoding.want_icc {
+        write_icc_profile(mut out_w, options.icc.view_of())
+    }
+    out_w.zero_pad_to_byte()
+    jpeg_tc_write_frame_header(mut out_w, geom)
+    let empty_perm: Vec<u64> = Vec.new()
+    write_toc_permutation(mut out_w, empty_perm.view_of())
+    out_w.zero_pad_to_byte()
+    for section in sections {
+        tiny_write_toc_entry(mut out_w, section.len())
+    }
+    out_w.zero_pad_to_byte()
+    let final: Vec<u8> = out_w.bytes()
+    for section in sections {
+        for b in section {
+            final.push(b)
+        }
+    }
+    final
+}

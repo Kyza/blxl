@@ -1,0 +1,122 @@
+namespace jxl
+
+// End-to-end tests for lossless JPEG transcoding: parse a JPEG into JPEGData, encode a
+// transcode codestream + jbrd box, then reconstruct the original JPEG bytes.
+
+priv fn jpeg_transcode_build(jpg: JPEGData, opts: JpegTranscodeOptions) -> Vec<u8> needs { Brotli } fails { Error } {
+    let codestream: Vec<u8> = encode_vardct_jpeg(jpg, opts)?
+    let jbrd: Vec<u8> = encode_jpeg_data(jpg, 4)?
+    let boxes: Vec<MetadataBox> = Vec.new()
+    boxes.push(MetadataBox { box_type: "jbrd", data: jbrd })
+    wrap_jxl_container_with_boxes(codestream.view_of(), boxes)
+}
+
+priv fn jpeg_transcode_default_options(jpg: JPEGData) -> JpegTranscodeOptions {
+    JpegTranscodeOptions {
+        color_encoding: srgb_color_encoding(jpg.components.len() == 1),
+        orientation: 1,
+        icc: Vec.new(),
+        jpeg_reconstruction_lfs: -1,
+        jpeg_reconstruction_cfl: -1,
+    }
+}
+
+priv fn jpeg_transcode_check(hex: str) -> () needs { Brotli } fails { Error } {
+    let src: Vec<u8> = std.text.from_hex(hex) ?? Vec.new()
+    let jpg: JPEGData = read_jpeg_data(src.view_of())?
+    let file_bytes: Vec<u8> = jpeg_transcode_build(jpg, jpeg_transcode_default_options(jpg))?
+    let file: File = parse_jxl_file(file_bytes.view_of())?
+    assert file.jbrd.len() > 0
+    let out: Vec<u8> = reconstruct_jpeg_file(file)?
+    assert out.len() == src.len()
+    for i in 0..src.len() {
+        assert out[i] == src[i]
+    }
+}
+
+priv fn jpeg_transcode_bytes(hex: str) -> Vec<u8> needs { Brotli } fails { Error } {
+    let src: Vec<u8> = std.text.from_hex(hex) ?? Vec.new()
+    let jpg: JPEGData = read_jpeg_data(src.view_of())?
+    jpeg_transcode_build(jpg, jpeg_transcode_default_options(jpg))?
+}
+
+/// Runs an external djxl binary to reconstruct JPEG bytes; returns false when unavailable.
+priv fn jpeg_transcode_external_djxl(bin: str, tag: str, jxl_bytes: [u8], src: [u8]) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let has_bin: bool = try { std.sys.Fs.exists(bin)? } catch { std.sys.IoError { .. } => false }
+    if !has_bin { return false }
+    let tmp_dir: str = match std.sys.Env.var("TMPDIR") {
+        .Some(v) => v,
+        .None => ".",
+    }
+    let in_path: str = std.path.join(tmp_dir, "blxl_jpeg_tc_${tag}.jxl")
+    let out_path: str = std.path.join(tmp_dir, "blxl_jpeg_tc_${tag}.jpg")
+    let jxl_vec: Vec<u8> = Vec.with_capacity(jxl_bytes.len())
+    for b in jxl_bytes { jxl_vec.push(b) }
+    std.sys.Fs.write(in_path, jxl_vec) ?? ()
+    let cmd: std.sys.Command = std.sys.command(bin)
+    std.sys.arg(mut cmd, in_path)
+    std.sys.arg(mut cmd, out_path)
+    let out: std.sys.Output = std.sys.Process.run(cmd)?
+    assert out.status is .Code { code: 0 }
+    let ref_bytes: Vec<u8> = std.sys.Fs.read(out_path)?
+    std.sys.Fs.remove(in_path)?
+    std.sys.Fs.remove(out_path)?
+    if ref_bytes.len() != src.len() { return false }
+    for i in 0..src.len() {
+        if ref_bytes[i] != src[i] { return false }
+    }
+    true
+}
+
+test "jpeg transcode 4:2:0 round-trips through reconstruction" {
+    provide { BrotliLive, std.tasks.Tasks.Deterministic } {
+        jpeg_transcode_check(JPEG_420_HEX)?
+    }
+}
+
+test "jpeg transcode 4:4:4 round-trips through reconstruction" {
+    provide { BrotliLive, std.tasks.Tasks.Deterministic } {
+        jpeg_transcode_check(JPEG_444_HEX)?
+    }
+}
+
+test "jpeg transcode grayscale round-trips through reconstruction" {
+    provide { BrotliLive, std.tasks.Tasks.Deterministic } {
+        jpeg_transcode_check(JPEG_GRAY_HEX)?
+    }
+}
+
+test "jpeg transcode --jpeg_reconstruction_lfs and --jpeg_reconstruction_cfl still reconstruct" {
+    provide { BrotliLive, std.tasks.Tasks.Deterministic } {
+        for cfl in [0i64, 1i64] {
+            for lfs in [0i64, 1i64] {
+                let src: Vec<u8> = std.text.from_hex(JPEG_444_HEX) ?? Vec.new()
+                let jpg: JPEGData = read_jpeg_data(src.view_of())?
+                let opts: JpegTranscodeOptions = jpeg_transcode_default_options(jpg)
+                opts.jpeg_reconstruction_cfl = cfl
+                opts.jpeg_reconstruction_lfs = lfs
+                let file_bytes: Vec<u8> = jpeg_transcode_build(jpg, opts)?
+                let file: File = parse_jxl_file(file_bytes.view_of())?
+                assert file.jbrd.len() > 0
+                let out: Vec<u8> = reconstruct_jpeg_file(file)?
+                assert out.len() == src.len()
+                for i in 0..src.len() { assert out[i] == src[i] }
+            }
+        }
+    }
+}
+
+test "jpeg transcode reconstructs with reference djxl when available" {
+    provide { BrotliLive, std.tasks.Tasks.Deterministic, std.sys.Host } {
+        let fixtures: [str] = [JPEG_420_HEX, JPEG_444_HEX, JPEG_GRAY_HEX]
+        for i in 0..fixtures.len() {
+            let src: Vec<u8> = std.text.from_hex(fixtures[i]) ?? Vec.new()
+            let jxl_bytes: Vec<u8> = jpeg_transcode_bytes(fixtures[i])?
+            let tag: str = "${std.text.show(std.sys.Process.pid())}_${i}"
+            let ok: bool = jpeg_transcode_external_djxl("/usr/sbin/djxl", tag, jxl_bytes.view_of(), src.view_of())?
+            if std.sys.Fs.exists("/usr/sbin/djxl") ?? false {
+                assert ok
+            }
+        }
+    }
+}

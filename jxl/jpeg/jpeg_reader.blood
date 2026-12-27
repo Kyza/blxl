@@ -1,0 +1,688 @@
+namespace jxl
+
+// Baseline sequential JPEG reader producing a `JPEGData` (with quantized DCT coefficients
+// and every field needed for bit-exact `jbrd` reconstruction), used by `cjxl` lossless JPEG
+// transcoding. Port of libjxl lib/jxl/jpeg/enc_jpeg_data_reader.cc
+// (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors), restricted to baseline
+// sequential 8-bit grayscale and 3-component images. Progressive, arithmetic and other
+// unsupported variants fail with `Error.Unsupported` so cjxl can fall back to pixels.
+
+pub const JPEG_READER_MAX_COMPONENTS: u64 = 4
+pub const JPEG_READER_MAX_QUANT_TABLES: u64 = 4
+pub const JPEG_READER_MAX_DHT_MARKERS: u64 = 512
+pub const JPEG_READER_MAX_DIM_PIXELS: u64 = 65535
+pub const JPEG_READER_MAX_SAMPLING: u64 = 15
+
+/// Bit state of one entropy-coded scan segment (libjxl `BitReaderState`).
+@derive(Copy)
+priv struct JpegBitState {
+    pos: u64 = 0,
+    val: u64 = 0,
+    bits_left: u64 = 0,
+    next_marker_pos: u64 = 0,
+}
+
+/// Canonical Huffman decoding table built from `JPEGHuffmanCode`.
+priv struct JpegHuffDec {
+    counts: [u32; 17] = [0; 17],
+    values: [u32; 257] = [0; 257],
+    first_code: [u32; 17] = [0; 17],
+    first_idx: [u32; 17] = [0; 17],
+}
+
+pub fn JpegHuffDec.new() -> JpegHuffDec {
+    JpegHuffDec {}
+}
+
+pub fn JpegBitState.new() -> JpegBitState {
+    JpegBitState {}
+}
+
+priv fn jpeg_verify_len(data: [u8], pos: u64, need: u64) -> () fails { Error } {
+    if pos + need > data.len() { fail Error.InvalidBox }
+}
+
+@overflow(wrap)
+priv fn jpeg_read_u16(data: [u8], mut pos: u64) -> u64 {
+    let v: u64 = (data[pos].to_u64() << 8) | data[pos + 1].to_u64()
+    pos += 2
+    v
+}
+
+/// Port of libjxl `FindNextMarker` (kIsValidMarker table).
+@overflow(wrap)
+priv fn jpeg_find_next_marker(data: [u8], start: u64) -> u64 {
+    let pos: u64 = start
+    let num_skipped: u64 = 0
+    while pos + 1 < data.len() {
+        let next: u8 = data[pos + 1]
+        let valid: bool = (next >= 0xc0) && jpeg_is_valid_marker(next)
+        if data[pos] == 0xff && valid { break }
+        pos += 1
+        num_skipped += 1
+    }
+    num_skipped
+}
+
+priv fn jpeg_is_valid_marker(m: u8) -> bool {
+    if m == 0xc0 || m == 0xc1 || m == 0xc2 || m == 0xc4 { return true }
+    if m >= 0xd0 && m <= 0xd7 { return true }
+    if m == 0xd9 || m == 0xda || m == 0xdb || m == 0xdd { return true }
+    if m >= 0xe0 && m <= 0xef { return true }
+    m == 0xfe
+}
+
+// ── Marker segment parsers ──────────────────────────────────────────────────────────────────
+
+@overflow(wrap)
+priv fn jpeg_process_sof(data: [u8], mut pos: u64, mut jpg: JPEGData) -> () fails { Error } {
+    if jpg.width != 0 { fail Error.InvalidBox }
+    let start_pos: u64 = pos
+    jpeg_verify_len(data, pos, 8)?
+    let marker_len: u64 = jpeg_read_u16(data, mut pos)
+    let precision: u64 = data[pos].to_u64()
+    pos += 1
+    let height: u64 = jpeg_read_u16(data, mut pos)
+    let width: u64 = jpeg_read_u16(data, mut pos)
+    let num_components: u64 = data[pos].to_u64()
+    pos += 1
+    if precision != 8 { fail Error.Unsupported }
+    if num_components != 1 && num_components != 3 { fail Error.Unsupported }
+    if height < 1 || height > JPEG_READER_MAX_DIM_PIXELS { fail Error.InvalidBox }
+    if width < 1 || width > JPEG_READER_MAX_DIM_PIXELS { fail Error.InvalidBox }
+    if num_components > JPEG_READER_MAX_COMPONENTS { fail Error.InvalidBox }
+    jpeg_verify_len(data, pos, 3 * num_components)?
+    jpg.height = height.to_i32()
+    jpg.width = width.to_i32()
+    let mc_u: u64 = 0
+    let mc_v: u64 = 0
+    for _ in 0..num_components {
+        let id: u64 = data[pos].to_u64()
+        pos += 1
+        for c in jpg.components {
+            if c.id.to_u64() == id { fail Error.InvalidBox }
+        }
+        let factor: u64 = data[pos].to_u64()
+        pos += 1
+        let h_samp: u64 = factor >> 4
+        let v_samp: u64 = factor & 15
+        if h_samp < 1 || h_samp > JPEG_READER_MAX_SAMPLING { fail Error.InvalidBox }
+        if v_samp < 1 || v_samp > JPEG_READER_MAX_SAMPLING { fail Error.InvalidBox }
+        let qidx: u64 = data[pos].to_u64()
+        pos += 1
+        jpg.components.push(JPEGComponent {
+            id: id.to_u32(),
+            h_samp_factor: h_samp.to_i32(),
+            v_samp_factor: v_samp.to_i32(),
+            quant_idx: qidx.to_u32(),
+        })
+        if h_samp > mc_u { mc_u = h_samp }
+        if v_samp > mc_v { mc_v = v_samp }
+    }
+    if mc_u == 0 || mc_v == 0 { fail Error.InvalidBox }
+    let mcu_rows: u64 = (height + mc_v * 8 - 1) / (mc_v * 8)
+    let mcu_cols: u64 = (width + mc_u * 8 - 1) / (mc_u * 8)
+    for i in 0..num_components {
+        let hs: u64 = jpg.components[i].h_samp_factor.to_u64()
+        let vs: u64 = jpg.components[i].v_samp_factor.to_u64()
+        if mc_u % hs != 0 || mc_v % vs != 0 { fail Error.Unsupported }
+        jpg.components[i].width_in_blocks = (mcu_cols * hs).to_u32()
+        jpg.components[i].height_in_blocks = (mcu_rows * vs).to_u32()
+    }
+    if pos != start_pos + marker_len { fail Error.InvalidBox }
+}
+
+@overflow(wrap)
+priv fn jpeg_process_dht(data: [u8], mut pos: u64, mut jpg: JPEGData) -> () fails { Error } {
+    let start_pos: u64 = pos
+    jpeg_verify_len(data, pos, 2)?
+    let marker_len: u64 = jpeg_read_u16(data, mut pos)
+    if marker_len == 2 {
+        // Empty DHT marker: dummy all-zeroes Huffman table (libjxl).
+        jpg.huffman_code.push(JPEGHuffmanCode { is_last: true })
+        return
+    }
+    while pos < start_pos + marker_len {
+        jpeg_verify_len(data, pos, 17)?
+        let slot_id: u64 = data[pos].to_u64()
+        pos += 1
+        let is_ac: bool = (slot_id & 0x10) != 0
+        let table_index: u64 = if is_ac { slot_id - 0x10 } else { slot_id }
+        if table_index > 3 { fail Error.InvalidBox }
+        let hc: JPEGHuffmanCode = JPEGHuffmanCode {
+            counts: [0; 17],
+            values: [0; 257],
+            slot_id: slot_id.to_i32(),
+            is_last: false,
+        }
+        let total_count: u64 = 0
+        let space: i64 = 1i64 << 16
+        let max_depth: u64 = 1
+        for i in 1..17u64 {
+            let count: u64 = data[pos].to_u64()
+            pos += 1
+            if count != 0 { max_depth = i }
+            hc.counts[i] = count.to_u32()
+            total_count += count
+            space -= (count << (16 - i)).to_i64()
+        }
+        if is_ac {
+            if total_count > JPEG_HUFFMAN_ALPHABET_SIZE { fail Error.InvalidBox }
+        } else if total_count > JPEG_DC_ALPHABET_SIZE {
+            fail Error.InvalidBox
+        }
+        jpeg_verify_len(data, pos, total_count)?
+        let values_seen: [bool; 256] = [false; 256]
+        for i in 0..total_count {
+            let value: u64 = data[pos].to_u64()
+            pos += 1
+            if !is_ac && value >= JPEG_DC_ALPHABET_SIZE { fail Error.InvalidBox }
+            if values_seen[value] { fail Error.InvalidBox }
+            values_seen[value] = true
+            hc.values[i] = value.to_u32()
+        }
+        // Add an invalid symbol that will have the all 1 code.
+        hc.counts[max_depth] += 1
+        hc.values[total_count] = 256
+        space -= (1i32 << (16 - max_depth).to_i32()).to_i64()
+        if space < 0 { fail Error.InvalidBox }
+        hc.is_last = pos == start_pos + marker_len
+        jpg.huffman_code.push(hc)
+    }
+    if pos != start_pos + marker_len { fail Error.InvalidBox }
+}
+
+@overflow(wrap)
+priv fn jpeg_process_dqt(data: [u8], mut pos: u64, mut jpg: JPEGData) -> () fails { Error } {
+    let start_pos: u64 = pos
+    jpeg_verify_len(data, pos, 2)?
+    let marker_len: u64 = jpeg_read_u16(data, mut pos)
+    if marker_len == 2 { fail Error.InvalidBox }
+    while pos < start_pos + marker_len && jpg.quant.len() < JPEG_READER_MAX_QUANT_TABLES {
+        jpeg_verify_len(data, pos, 1)?
+        let pq: u64 = data[pos].to_u64()
+        pos += 1
+        let precision: u64 = pq >> 4
+        let index: u64 = pq & 0xf
+        if precision > 1 { fail Error.InvalidBox }
+        if index > 3 { fail Error.InvalidBox }
+        jpeg_verify_len(data, pos, (precision + 1) * 64)?
+        let table: JPEGQuantTable = JPEGQuantTable {
+            values: [0; 64],
+            precision: precision.to_u32(),
+            index: index.to_u32(),
+            is_last: false,
+        }
+        for i in 0..64u64 {
+            let qv: u64 = if precision == 1 {
+                jpeg_read_u16(data, mut pos)
+            } else {
+                let v: u64 = data[pos].to_u64()
+                pos += 1
+                v
+            }
+            if qv < 1 || qv > 65535 { fail Error.InvalidBox }
+            table.values[JPEG_NATURAL_ORDER[i].to_u64()] = qv.to_i32()
+        }
+        table.is_last = pos == start_pos + marker_len
+        jpg.quant.push(table)
+    }
+    if pos != start_pos + marker_len { fail Error.InvalidBox }
+}
+
+@overflow(wrap)
+priv fn jpeg_process_dri(data: [u8], mut pos: u64, mut jpg: JPEGData) -> () fails { Error } {
+    let start_pos: u64 = pos
+    jpeg_verify_len(data, pos, 4)?
+    let marker_len: u64 = jpeg_read_u16(data, mut pos)
+    let restart_interval: u64 = jpeg_read_u16(data, mut pos)
+    jpg.restart_interval = restart_interval.to_u32()
+    if pos != start_pos + marker_len { fail Error.InvalidBox }
+}
+
+@overflow(wrap)
+priv fn jpeg_process_byte_marker(data: [u8], mut pos: u64, mut store: Vec<Vec<u8>>) -> () fails { Error } {
+    jpeg_verify_len(data, pos, 2)?
+    let marker_len: u64 = jpeg_read_u16(data, mut pos)
+    if marker_len < 2 || marker_len > 65535 { fail Error.InvalidBox }
+    jpeg_verify_len(data, pos, marker_len - 2)?
+    // Slot holds the marker byte, the 2-byte length and the payload.
+    let start: u64 = pos - 3
+    let total_len: u64 = marker_len + 1
+    store.push(data[start..start + total_len].to_vec())
+    pos += marker_len - 2
+}
+
+priv fn jpeg_process_app(data: [u8], mut pos: u64, mut jpg: JPEGData) -> () fails { Error } {
+    jpeg_process_byte_marker(data, mut pos, mut jpg.app_data)?
+}
+
+priv fn jpeg_process_com(data: [u8], mut pos: u64, mut jpg: JPEGData) -> () fails { Error } {
+    jpeg_process_byte_marker(data, mut pos, mut jpg.com_data)?
+}
+
+@overflow(wrap)
+priv fn jpeg_process_sos(data: [u8], mut pos: u64, mut jpg: JPEGData) -> () fails { Error } {
+    let start_pos: u64 = pos
+    jpeg_verify_len(data, pos, 3)?
+    let marker_len: u64 = jpeg_read_u16(data, mut pos)
+    let comps_in_scan: u64 = data[pos].to_u64()
+    pos += 1
+    if comps_in_scan < 1 || comps_in_scan > jpg.components.len() { fail Error.InvalidBox }
+    if comps_in_scan > JPEG_READER_MAX_COMPONENTS { fail Error.InvalidBox }
+    jpeg_verify_len(data, pos, 2 * comps_in_scan)?
+    let scan: JPEGScanInfo = JPEGScanInfo { num_components: comps_in_scan.to_u32() }
+    let ids_seen: [bool; 256] = [false; 256]
+    for i in 0..comps_in_scan {
+        let id: u64 = data[pos].to_u64()
+        pos += 1
+        if ids_seen[id] { fail Error.InvalidBox }
+        ids_seen[id] = true
+        let found_index: u64 = 0
+        let found = false
+        for j in 0..jpg.components.len() {
+            if jpg.components[j].id.to_u64() == id {
+                found_index = j
+                found = true
+            }
+        }
+        if !found { fail Error.InvalidBox }
+        let c: u64 = data[pos].to_u64()
+        pos += 1
+        let dc_tbl_idx: u64 = c >> 4
+        let ac_tbl_idx: u64 = c & 0xf
+        if dc_tbl_idx > 3 || ac_tbl_idx > 3 { fail Error.InvalidBox }
+        scan.components[i] = JPEGComponentScanInfo {
+            comp_idx: found_index.to_u32(),
+            dc_tbl_idx: dc_tbl_idx.to_u32(),
+            ac_tbl_idx: ac_tbl_idx.to_u32(),
+        }
+    }
+    jpeg_verify_len(data, pos, 3)?
+    scan.Ss = data[pos].to_u32()
+    scan.Se = data[pos + 1].to_u32()
+    let ah_al: u64 = data[pos + 2].to_u64()
+    pos += 3
+    scan.Ah = (ah_al >> 4).to_u32()
+    scan.Al = (ah_al & 0xf).to_u32()
+    if scan.Ss > 63 || scan.Se < scan.Ss || scan.Se > 63 { fail Error.InvalidBox }
+    if scan.Ah != 0 || scan.Al != 0 || scan.Ss != 0 || scan.Se != 63 { fail Error.Unsupported }
+    // Check that all Huffman tables needed for this scan are defined.
+    for i in 0..comps_in_scan {
+        let found_dc = false
+        let found_ac = false
+        for code in jpg.huffman_code {
+            let slot_id: u64 = code.slot_id.to_u64()
+            if slot_id == scan.components[i].dc_tbl_idx.to_u64() { found_dc = true }
+            if slot_id == scan.components[i].ac_tbl_idx.to_u64() + 16 { found_ac = true }
+        }
+        if !found_dc || !found_ac { fail Error.InvalidBox }
+    }
+    if pos != start_pos + marker_len { fail Error.InvalidBox }
+    jpg.scan_info.push(scan)
+}
+
+// ── Entropy-coded scan decoding ─────────────────────────────────────────────────────────────
+
+@overflow(wrap)
+priv fn jpeg_bit_reset(mut br: JpegBitState, data: [u8], pos: u64) {
+    br.pos = pos
+    br.val = 0
+    br.bits_left = 0
+    br.next_marker_pos = data.len() - 2
+    jpeg_bit_fill(mut br, data)
+}
+
+@overflow(wrap)
+priv fn jpeg_bit_next_byte(mut br: JpegBitState, data: [u8]) -> u64 {
+    if br.pos >= br.next_marker_pos {
+        br.pos += 1
+        return 0
+    }
+    let c: u8 = data[br.pos]
+    br.pos += 1
+    if c == 0xff {
+        let escape: u8 = data[br.pos]
+        if escape == 0 {
+            br.pos += 1
+        } else {
+            // 0xff followed by a non-zero byte: start of the next marker segment.
+            br.next_marker_pos = br.pos - 1
+        }
+    }
+    c.to_u64()
+}
+
+@overflow(wrap)
+priv fn jpeg_bit_fill(mut br: JpegBitState, data: [u8]) {
+    if br.bits_left <= 16 {
+        while br.bits_left <= 56 {
+            br.val = (br.val << 8) | jpeg_bit_next_byte(mut br, data)
+            br.bits_left += 8
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn jpeg_read_bits(mut br: JpegBitState, data: [u8], nbits: u64) -> u64 {
+    if nbits == 0 { return 0 }
+    jpeg_bit_fill(mut br, data)
+    let shift: u64 = br.bits_left - nbits
+    let v: u64 = (br.val >> shift) & ((1u64 << nbits) - 1)
+    br.bits_left -= nbits
+    v
+}
+
+/// libjxl `BitReaderState::FinishStream`: records padding bits and gives back unused bytes.
+@overflow(wrap)
+priv fn jpeg_finish_stream(mut br: JpegBitState, data: [u8], mut jpg: JPEGData, mut pos: u64) -> () fails { Error } {
+    let npadbits: u64 = br.bits_left & 7
+    if npadbits > 0 {
+        let padmask: u64 = (1u64 << npadbits) - 1
+        let padbits: u64 = (br.val >> (br.bits_left - npadbits)) & padmask
+        if padbits != padmask { jpg.has_zero_padding_bit = true }
+        let i: i64 = npadbits.to_i64() - 1
+        while i >= 0 {
+            jpg.padding_bits.push(((padbits >> i.to_u64()) & 1).to_u8())
+            i -= 1
+        }
+    }
+    let unused_bytes_left: u64 = br.bits_left >> 3
+    for _ in 0..unused_bytes_left {
+        br.pos -= 1
+        if br.pos < br.next_marker_pos && br.pos > 0 && data[br.pos] == 0 && data[br.pos - 1] == 0xff {
+            br.pos -= 1
+        }
+    }
+    if br.pos > br.next_marker_pos { fail Error.InvalidBox }
+    pos = br.pos
+}
+
+/// Builds the canonical decode table for one Huffman code slot.
+@overflow(wrap)
+priv fn jpeg_build_huff_dec(hc: JPEGHuffmanCode) -> JpegHuffDec {
+    let h: JpegHuffDec = JpegHuffDec.new()
+    for i in 0..17u64 { h.counts[i] = hc.counts[i] }
+    for i in 0..257u64 { h.values[i] = hc.values[i] }
+    let code: u32 = 0
+    let idx: u32 = 0
+    for len in 1..17u64 {
+        h.first_code[len] = code
+        h.first_idx[len] = idx
+        code = (code + h.counts[len]) << 1
+        idx += h.counts[len]
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn jpeg_read_symbol(mut br: JpegBitState, data: [u8], h: JpegHuffDec) -> u64 fails { Error } {
+    jpeg_bit_fill(mut br, data)
+    // Peek up to 16 bits (FillBitWindow guarantees at least 57 bits available).
+    let peek: u64 = (br.val >> (br.bits_left - 16)) & 0xffff
+    for len in 1..17u64 {
+        let c: u64 = peek >> (16 - len).to_u32()
+        let fc: u64 = h.first_code[len].to_u64()
+        let cnt: u64 = h.counts[len].to_u64()
+        if c >= fc && c < fc + cnt {
+            br.bits_left -= len
+            let idx: u64 = h.first_idx[len].to_u64() + (c - fc)
+            return h.values[idx].to_u64()
+        }
+    }
+    fail Error.InvalidBox
+}
+
+/// Decodes one 8x8 block of DCT coefficients into component `comp_idx` of `jpg`.
+/// Port of libjxl `DecodeDCTBlock` for baseline scans (Ss=0, Se=63, Al=0, Ah=0).
+/// Returns `(reset_state, num_zero_runs)`.
+@overflow(wrap)
+priv fn jpeg_decode_dct_block(mut br: JpegBitState, data: [u8], dc_huff: JpegHuffDec, ac_huff: JpegHuffDec, mut last_dc_coeff: [i32; 4], comp_idx: u64, mut jpg: JPEGData, block_offset: u64) -> (bool, u64) fails { Error } {
+    let reset_state = false
+    let num_zero_runs: u64 = 0
+    // DC coefficient.
+    let s: u64 = jpeg_read_symbol(mut br, data, dc_huff)?
+    if s >= JPEG_DC_ALPHABET_SIZE { fail Error.InvalidBox }
+    let diff: i32 = if s > 0 {
+        let bits: u64 = jpeg_read_bits(mut br, data, s)
+        let x: i32 = bits.to_i32()
+        let half: i32 = 1i32 << (s.to_i32() - 1)
+        if x >= half { x } else { x - (1i32 << s.to_i32()) + 1 }
+    } else {
+        0
+    }
+    let coeff: i32 = diff + last_dc_coeff[comp_idx]
+    last_dc_coeff[comp_idx] = coeff
+    jpg.components[comp_idx].coeffs[block_offset] = coeff.to_i16()
+    // AC coefficients.
+    let k: u64 = 1
+    while k <= 63 {
+        let sr: u64 = jpeg_read_symbol(mut br, data, ac_huff)?
+        if sr >= JPEG_HUFFMAN_ALPHABET_SIZE { fail Error.InvalidBox }
+        let r: u64 = sr >> 4
+        let s: u64 = sr & 15
+        if s > 0 {
+            k += r
+            if k > 63 { fail Error.InvalidBox }
+            if s >= JPEG_DC_ALPHABET_SIZE { fail Error.InvalidBox }
+            let bits: u64 = jpeg_read_bits(mut br, data, s)
+            let x: i32 = bits.to_i32()
+            let half: i32 = 1i32 << (s.to_i32() - 1)
+            let ac: i32 = if x >= half { x } else { x - (1i32 << s.to_i32()) + 1 }
+            jpg.components[comp_idx].coeffs[block_offset + JPEG_NATURAL_ORDER[k].to_u64()] = ac.to_i16()
+            num_zero_runs = 0
+        } else if r == 15 {
+            k += 15
+            num_zero_runs += 1
+        } else {
+            if r > 0 { fail Error.Unsupported }
+            break
+        }
+        k += 1
+    }
+    (reset_state, num_zero_runs)
+}
+
+@overflow(wrap)
+priv fn jpeg_process_restart(data: [u8], mut next_restart_marker: u64, mut br: JpegBitState, mut jpg: JPEGData, mut pos: u64) -> () fails { Error } {
+    jpeg_finish_stream(mut br, data, mut jpg, mut pos)?
+    let expected: u64 = 0xd0 + next_restart_marker
+    if pos + 1 >= data.len() || data[pos] != 0xff { fail Error.InvalidBox }
+    let marker: u64 = data[pos + 1].to_u64()
+    if marker != expected { fail Error.InvalidBox }
+    jpeg_bit_reset(mut br, data, pos + 2)
+    next_restart_marker = (next_restart_marker + 1) & 7
+}
+
+@overflow(wrap)
+priv fn jpeg_process_scan(data: [u8], mut pos: u64, mut jpg: JPEGData) -> () fails { Error } {
+    jpeg_process_sos(data, mut pos, mut jpg)?
+    let scan_index: u64 = jpg.scan_info.len() - 1
+    if jpg.scan_info.len() > 64 { fail Error.InvalidBox }
+    let is_interleaved: bool = jpg.scan_info[scan_index].num_components > 1
+    let max_h: u64 = 1
+    let max_v: u64 = 1
+    for component in jpg.components {
+        if component.h_samp_factor.to_u64() > max_h { max_h = component.h_samp_factor.to_u64() }
+        if component.v_samp_factor.to_u64() > max_v { max_v = component.v_samp_factor.to_u64() }
+    }
+    let jw: u64 = jpg.width.to_u64()
+    let jh: u64 = jpg.height.to_u64()
+    let mcu_rows: u64 = (jh + max_v * 8 - 1) / (max_v * 8)
+    let mcus_per_row: u64 = (jw + max_h * 8 - 1) / (max_h * 8)
+    if !is_interleaved {
+        let ci: u64 = jpg.scan_info[scan_index].components[0].comp_idx.to_u64()
+        let hs: u64 = jpg.components[ci].h_samp_factor.to_u64()
+        let vs: u64 = jpg.components[ci].v_samp_factor.to_u64()
+        let scan_cols: u64 = (jw * hs + 8 * max_h - 1) / (8 * max_h)
+        let scan_rows: u64 = (jh * vs + 8 * max_v - 1) / (8 * max_v)
+        jpeg_process_scan_impl(data, mut pos, mut jpg, scan_index, false, scan_cols, scan_rows)?
+    } else {
+        jpeg_process_scan_impl(data, mut pos, mut jpg, scan_index, true, mcus_per_row, mcu_rows)?
+    }
+}
+
+@overflow(wrap)
+priv fn jpeg_process_scan_impl(data: [u8], mut pos: u64, mut jpg: JPEGData, scan_index: u64, is_interleaved: bool, mcus_per_row: u64, mcu_rows: u64) -> () fails { Error } {
+    // Build Huffman decode tables from the tables defined before this scan.
+    let dc_tables: Vec<JpegHuffDec> = Vec.with_capacity(4)
+    let ac_tables: Vec<JpegHuffDec> = Vec.with_capacity(4)
+    for _ in 0..4u64 {
+        dc_tables.push(JpegHuffDec.new())
+        ac_tables.push(JpegHuffDec.new())
+    }
+    for hc in jpg.huffman_code {
+        let slot: u64 = hc.slot_id.to_u64()
+        if (slot & 0x10) != 0 {
+            let idx: u64 = slot - 0x10
+            if idx < 4 { ac_tables[idx] = jpeg_build_huff_dec(hc) }
+        } else if slot < 4 {
+            dc_tables[slot] = jpeg_build_huff_dec(hc)
+        }
+    }
+    // Allocate coefficient buffers for every component.
+    for i in 0..jpg.components.len() {
+        let nb: u64 = jpg.components[i].width_in_blocks.to_u64() * jpg.components[i].height_in_blocks.to_u64()
+        if jpg.components[i].coeffs.len() == 0 {
+            jpg.components[i].coeffs = Vec.filled(nb * 64, 0i16)
+        } else if jpg.components[i].coeffs.len() != nb * 64 {
+            fail Error.InvalidBox
+        }
+    }
+    let last_dc_coeff: [i32; 4] = [0, 0, 0, 0]
+    let br: JpegBitState = JpegBitState.new()
+    jpeg_bit_reset(mut br, data, pos)
+    let cur_pos: u64 = pos
+    let restarts_to_go: u64 = jpg.restart_interval.to_u64()
+    let next_restart_marker: u64 = 0
+    let eobrun: i64 = -1
+    let block_scan_index: u64 = 0
+    let num_comps: u64 = jpg.scan_info[scan_index].num_components.to_u64()
+    for mcu_y in 0..mcu_rows {
+        for mcu_x in 0..mcus_per_row {
+            if jpg.restart_interval > 0 {
+                if restarts_to_go == 0 {
+                    jpeg_process_restart(data, mut next_restart_marker, mut br, mut jpg, mut cur_pos)?
+                    restarts_to_go = jpg.restart_interval.to_u64()
+                    for i in 0..4u64 { last_dc_coeff[i] = 0 }
+                    if eobrun > 0 { fail Error.InvalidBox }
+                    eobrun = -1
+                }
+                restarts_to_go -= 1
+            }
+            for ci in 0..num_comps {
+                let csi: JPEGComponentScanInfo = jpg.scan_info[scan_index].components[ci]
+                let comp_idx: u64 = csi.comp_idx.to_u64()
+                let nblocks_y: u64 = if is_interleaved { jpg.components[comp_idx].v_samp_factor.to_u64() } else { 1 }
+                let nblocks_x: u64 = if is_interleaved { jpg.components[comp_idx].h_samp_factor.to_u64() } else { 1 }
+                let wib: u64 = jpg.components[comp_idx].width_in_blocks.to_u64()
+                let hib: u64 = jpg.components[comp_idx].height_in_blocks.to_u64()
+                for iy in 0..nblocks_y {
+                    for ix in 0..nblocks_x {
+                        let block_y: u64 = mcu_y * nblocks_y + iy
+                        let block_x: u64 = mcu_x * nblocks_x + ix
+                        if block_y >= hib || block_x >= wib { fail Error.InvalidBox }
+                        let block_offset: u64 = (block_y * wib + block_x) * 64
+                        let dc_tbl: u64 = csi.dc_tbl_idx.to_u64()
+                        let ac_tbl: u64 = csi.ac_tbl_idx.to_u64()
+                        let (reset_state, num_zero_runs) = jpeg_decode_dct_block(mut br, data, dc_tables[dc_tbl], ac_tables[ac_tbl], mut last_dc_coeff, comp_idx, mut jpg, block_offset)?
+                        if reset_state {
+                            jpg.scan_info[scan_index].reset_points.push(block_scan_index.to_u32())
+                        }
+                        if num_zero_runs > 0 {
+                            jpg.scan_info[scan_index].extra_zero_runs.push(ExtraZeroRunInfo {
+                                block_idx: block_scan_index.to_u32(),
+                                num_extra_zero_runs: num_zero_runs.to_u32(),
+                            })
+                        }
+                        block_scan_index += 1
+                    }
+                }
+            }
+        }
+    }
+    if eobrun > 0 { fail Error.InvalidBox }
+    jpeg_finish_stream(mut br, data, mut jpg, mut cur_pos)?
+    if cur_pos > data.len() { fail Error.InvalidBox }
+    pos = cur_pos
+}
+
+// ── Public entry point ─────────────────────────────────────────────────────────────────────
+
+/// Reads a baseline sequential 8-bit JPEG (1 or 3 components) into `JPEGData`.
+@overflow(wrap)
+pub fn read_jpeg_data(data: [u8]) -> JPEGData fails { Error } {
+    if data.len() < 2 || data[0] != 0xff || data[1] != 0xd8 { fail Error.InvalidBox }
+    let jpg: JPEGData = JPEGData.new()
+    let pos: u64 = 2
+    let found_sof = false
+    let found_sos = false
+    let found_dri = false
+    let marker: u64 = 0
+    let first = true
+    while first || marker != 0xd9 {
+        first = false
+        let num_skipped: u64 = jpeg_find_next_marker(data, pos)
+        if num_skipped > 0 {
+            jpg.marker_order.push(0xff)
+            jpg.inter_marker_data.push(data[pos..pos + num_skipped].to_vec())
+            pos += num_skipped
+        }
+        if pos + 1 >= data.len() || data[pos] != 0xff { fail Error.InvalidBox }
+        marker = data[pos + 1].to_u64()
+        pos += 2
+        if marker == 0xc0 || marker == 0xc1 {
+            jpeg_process_sof(data, mut pos, mut jpg)?
+            found_sof = true
+        } else if marker == 0xc2 {
+            fail Error.Unsupported
+        } else if marker == 0xc4 {
+            jpeg_process_dht(data, mut pos, mut jpg)?
+        } else if marker >= 0xd0 && marker <= 0xd7 {
+            // RST markers carry no data.
+        } else if marker == 0xd9 {
+            // End of image.
+        } else if marker == 0xda {
+            jpeg_process_scan(data, mut pos, mut jpg)?
+            found_sos = true
+        } else if marker == 0xdb {
+            jpeg_process_dqt(data, mut pos, mut jpg)?
+        } else if marker == 0xdd {
+            if found_dri { fail Error.InvalidBox }
+            jpeg_process_dri(data, mut pos, mut jpg)?
+            found_dri = true
+        } else if marker >= 0xe0 && marker <= 0xef {
+            jpeg_process_app(data, mut pos, mut jpg)?
+        } else if marker == 0xfe {
+            jpeg_process_com(data, mut pos, mut jpg)?
+        } else {
+            fail Error.Unsupported
+        }
+        jpg.marker_order.push(marker.to_u8())
+        if jpg.marker_order.len() > 16384 { fail Error.InvalidBox }
+    }
+    if !found_sof || !found_sos { fail Error.InvalidBox }
+    if pos < data.len() {
+        jpg.tail_data = data[pos..data.len()].to_vec()
+    }
+    jpeg_fixup_quant_indexes(mut jpg)?
+    if jpg.huffman_code.len() == 0 { fail Error.InvalidBox }
+    if jpg.huffman_code.len() >= JPEG_READER_MAX_DHT_MARKERS { fail Error.InvalidBox }
+    // Fill app_marker_type with Unknown placeholders matching app_data.
+    for _ in 0..jpg.app_data.len() { jpg.app_marker_type.push(AppMarkerType.Unknown) }
+    jpg
+}
+
+/// Changes the components' `quant_idx` to the index of the matching table in `jpg.quant`.
+@overflow(wrap)
+priv fn jpeg_fixup_quant_indexes(mut jpg: JPEGData) -> () fails { Error } {
+    for i in 0..jpg.components.len() {
+        let found: bool = for j in 0..jpg.quant.len() {
+            if jpg.quant[j].index == jpg.components[i].quant_idx {
+                jpg.components[i].quant_idx = j.to_u32()
+                break true
+            }
+        } else { false }
+        if !found { fail Error.InvalidBox }
+    }
+}

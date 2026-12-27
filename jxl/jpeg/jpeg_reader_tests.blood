@@ -1,0 +1,37 @@
+namespace jxl
+
+// Tests for the pure-Blood baseline JPEG reader (encoder side of `jbrd`).
+
+test "jpeg reader round-trips tracked gray fixture through write_jpeg" {
+    provide { std.sys.SystemFs } {
+        let data: Vec<u8> = std.sys.Fs.read(jpeg_reader_testdata_path("jpeg_fallback/gray.jpg"))?
+        let jpg: JPEGData = read_jpeg_data(data.view_of())?
+        assert jpg.width == 4 && jpg.height == 2
+        assert jpg.components.len() == 1
+        let out: Vec<u8> = write_jpeg(jpg)?
+        assert out.len() == data.len()
+        for i in 0..data.len() {
+            assert out[i] == data[i]
+        }
+    }
+}
+
+test "jpeg reader rejects progressive JPEG as unsupported" {
+    // Minimal SOF2 marker after SOI.
+    let data: Vec<u8> = [0xff, 0xd8, 0xff, 0xc2, 0x00, 0x0b, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00]
+    let res: Result<JPEGData, Error> = try read_jpeg_data(data.view_of())
+    assert res is .Err(Error.Unsupported)
+}
+
+priv fn jpeg_reader_testdata_path(rel: str) -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = Vec.new()
+    candidates.push("testdata")
+    candidates.push("../testdata")
+    candidates.push("../../testdata")
+    for candidate in candidates {
+        let path: str = std.path.join(candidate, rel)
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if exists { return path }
+    }
+    rel.clone()
+}
