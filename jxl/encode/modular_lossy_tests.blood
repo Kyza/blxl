@@ -1,0 +1,280 @@
+namespace jxl
+
+// Tests for modular lossy encoding (`EncodeOptions.distance`), the modular lossy palette
+// (`EncodeOptions.modular_lossy_palette`) and Chrome-palette channel compaction
+// (`EncodeOptions.pre_compact` / `post_compact`).
+
+/// Deterministic 3-channel RGB gradient with many distinct colours.
+priv fn ml_gradient_rgb(width: u64, height: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(width * height * 3)
+    for y in 0..height {
+        for x in 0..width {
+            out.push((x * 255 / if width > 1 { width - 1 } else { 1 }).to_u32())
+            out.push((y * 255 / if height > 1 { height - 1 } else { 1 }).to_u32())
+            out.push(((x + y) * 255 / if width + height > 2 { width + height - 2 } else { 1 }).to_u32())
+        }
+    }
+    out
+}
+
+/// RGB image where each channel only uses `6` distinct sample values (of a 256 range).
+priv fn ml_few_values_rgb(width: u64, height: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(width * height * 3)
+    for y in 0..height {
+        for x in 0..width {
+            out.push(((x % 6) * 40).to_u32())
+            out.push(((y % 6) * 40).to_u32())
+            out.push((((x + y) % 5) * 50).to_u32())
+        }
+    }
+    out
+}
+
+/// Mean absolute error of the decoded colour samples against `originals` scaled to [0, 1].
+priv fn ml_mean_error(img: DecodedImageF32, originals: [u32], maxval: f32) -> f64 {
+    let sum: f64 = 0.0
+    let n: u64 = originals.len()
+    for i in 0..n {
+        let expected: f32 = originals[i].to_f32() / maxval
+        sum += (img.data[i] - expected).abs().to_f64()
+    }
+    sum / n.to_f64()
+}
+
+/// Reads the global GroupHeader from the first frame's LfGlobal section.
+priv fn ml_first_group_header(enc: [u8]) -> GroupHeader fails { Error } {
+    let br: BitReader = BitReader.new(enc)
+    let file: FileHeader = read_file_header(mut br)?
+    let ctx: FrameHeaderContext = frame_header_context(file, false)
+    let fh: FrameHeader = read_frame_header(mut br, ctx)?
+    postprocess_frame_header(mut fh, ctx)
+    let spans: Vec<SectionSpan> = read_frame_sections(enc, mut br, fh)?
+    let s0: [u8] = enc[spans[0].start..spans[0].start + spans[0].len]
+    let sbr: BitReader = BitReader.new(s0)
+    let additional: u64 = additional_feature_shift(fh, file.image_metadata, 0)
+    let _feat: FrameFeatures = read_frame_features(mut sbr, fh, Vec.new(), additional)?
+    let _lfq: LfQuantFactors = read_lf_quant_factors(mut sbr)?
+    if sbr.read(1)? == 1 {
+        let is_gray: bool = !fh.do_ycbcr && !file.image_metadata.xyb_encoded && file.image_metadata.color_encoding.color_space is .Gray
+        let color_channels: u64 = if is_gray { 1 } else { 3 }
+        let channels: u64 = color_channels + file.image_metadata.extra_channel_info.len()
+        let area: u64 = fh.width.to_u64() * fh.height.to_u64()
+        let lim: u64 = 1024 + area * channels / 16
+        let size_limit: u64 = if lim < (1u64 << 22) { lim } else { 1u64 << 22 }
+        let lz77: Vec<u32> = Vec.new()
+        let _tree: Tree = read_tree(mut sbr, size_limit, true, mut lz77)?
+    }
+    read_group_header(mut sbr)?
+}
+
+/// Reads one frame's LF quant factors and the GroupHeader of every section of that frame.
+priv fn ml_frame_sections(enc: [u8]) -> (LfQuantFactors, Vec<GroupHeader>) fails { Error } {
+    let br: BitReader = BitReader.new(enc)
+    let file: FileHeader = read_file_header(mut br)?
+    let ctx: FrameHeaderContext = frame_header_context(file, false)
+    let fh: FrameHeader = read_frame_header(mut br, ctx)?
+    postprocess_frame_header(mut fh, ctx)
+    let spans: Vec<SectionSpan> = read_frame_sections(enc, mut br, fh)?
+    let s0: [u8] = enc[spans[0].start..spans[0].start + spans[0].len]
+    let sbr: BitReader = BitReader.new(s0)
+    let additional: u64 = additional_feature_shift(fh, file.image_metadata, 0)
+    let _feat: FrameFeatures = read_frame_features(mut sbr, fh, Vec.new(), additional)?
+    let lfq: LfQuantFactors = read_lf_quant_factors(mut sbr)?
+    let headers: Vec<GroupHeader> = Vec.new()
+    // LfGlobal's GroupHeader follows the global tree.
+    if sbr.read(1)? == 1 {
+        let is_gray: bool = !fh.do_ycbcr && !file.image_metadata.xyb_encoded && file.image_metadata.color_encoding.color_space is .Gray
+        let color_channels: u64 = if is_gray { 1 } else { 3 }
+        let channels: u64 = color_channels + file.image_metadata.extra_channel_info.len()
+        let area: u64 = fh.width.to_u64() * fh.height.to_u64()
+        let lim: u64 = 1024 + area * channels / 16
+        let size_limit: u64 = if lim < (1u64 << 22) { lim } else { 1u64 << 22 }
+        let lz77: Vec<u32> = Vec.new()
+        let _tree: Tree = read_tree(mut sbr, size_limit, true, mut lz77)?
+    }
+    headers.push(read_group_header(mut sbr)?)
+    for si in 1..spans.len() {
+        let sec: [u8] = enc[spans[si].start..spans[si].start + spans[si].len]
+        if sec.len() == 0 {
+            headers.push(GroupHeader { use_global_tree: false, wp_header: WeightedHeader.default(), transforms: Vec.new() })
+        } else {
+            let gbr: BitReader = BitReader.new(sec)
+            headers.push(read_group_header(mut gbr)?)
+        }
+    }
+    (lfq, headers)
+}
+
+test "modular lossy distance writes XYB output and stays close" {
+    provide { QuantBiasLive, std.tasks.PoolTasks } {
+        let w: u64 = 64
+        let h: u64 = 48
+        let samples: Vec<u32> = ml_gradient_rgb(w, h)
+        let base: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: false })?
+        // distance 0 is the default lossless path.
+        let zero: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: false, distance: 0.0 })?
+        assert !option_bytes_differ(base.view_of(), zero.view_of())
+        let lossy: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: false, distance: 1.0 })?
+        assert option_bytes_differ(base.view_of(), lossy.view_of())
+        let br: BitReader = BitReader.new(lossy.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        assert file.image_metadata.xyb_encoded
+        let ctx: FrameHeaderContext = frame_header_context(file, false)
+        let fh: FrameHeader = read_frame_header(mut br, ctx)?
+        assert fh.encoding is .Modular
+        let (lfq, headers) = ml_frame_sections(lossy.view_of())?
+        let expected: [f32; 3] = modular_xyb_quant_factors(1.0)
+        for c in 0..3 {
+            assert (lfq.quant_factors[c] - expected[c]).abs() < 1e-6
+        }
+        assert !(lfq.quant_factors[0] == 1.0 / 4096.0 && lfq.quant_factors[2] == 1.0 / 256.0)
+        let img: DecodedImageF32 = decode_codestream_f32(lossy.view_of())?
+        assert img.width == w && img.height == h && img.channels == 3
+        let err: f64 = ml_mean_error(img, samples.view_of(), 255.0)
+        assert err > 0.0 && err < 0.02
+    }
+}
+
+test "modular lossy distance with alpha and per-channel extra channel distance" {
+    provide { QuantBiasLive, std.tasks.PoolTasks } {
+        let w: u64 = 32
+        let h: u64 = 24
+        let pixels: u64 = w * h
+        let rgba: Vec<u32> = Vec.with_capacity(pixels * 4)
+        let rgb: Vec<u32> = ml_gradient_rgb(w, h)
+        let alpha_samples: Vec<u32> = Vec.with_capacity(pixels)
+        for i in 0..pixels {
+            rgba.push(rgb[i * 3])
+            rgba.push(rgb[i * 3 + 1])
+            rgba.push(rgb[i * 3 + 2])
+            alpha_samples.push(((i * 7) % 256).to_u32())
+            rgba.push(((i * 7) % 256).to_u32())
+        }
+        let ec: Vec<ExtraChannelOptions> = Vec.new()
+        ec.push(ExtraChannelOptions { ec_type: ExtraChannel.Depth, distance: 2.0, samples: alpha_samples.clone() })
+        let lossy: Vec<u8> = encode_modular_lossless_with_metadata(w, h, 4, rgba.view_of(), 8, EncodeOptions { container: false, squeeze: false, distance: 1.0, extra_channels: ec }, [], Vec.new())?
+        let file: FileHeader = read_file_header(mut BitReader.new(lossy.view_of()))?
+        assert file.image_metadata.xyb_encoded
+        assert file.image_metadata.extra_channel_info.len() == 2
+        assert file.image_metadata.extra_channel_info[0].ec_type is .Alpha
+        assert file.image_metadata.extra_channel_info[1].ec_type is .Depth
+        let img: DecodedImageF32 = decode_codestream_f32(lossy.view_of())?
+        assert img.width == w && img.height == h && img.channels == 5
+        // The implicit alpha is lossless; the Depth channel with distance 2.0 is quantized
+        // with step ceil(0.25 * 2.0) + 1 = 2 (8-bit samples).
+        let planes: Vec<ImageF32> = decode_first_frame_modular_extras(lossy.view_of())?
+        assert planes.len() == 2 && planes[1].width == w && planes[1].height == h
+        let step: i64 = 2
+        let changed: bool = false
+        for i in 0..pixels {
+            assert (planes[0].data[i] - alpha_samples[i].to_f32() / 255.0).abs() < 1e-5
+            let orig: i64 = alpha_samples[i].to_i64()
+            let raw: i64 = ((orig + step / 2) / step) * step
+            let q: i64 = if raw > 255 { 255 } else { raw }
+            assert (planes[1].data[i] - q.to_f32() / 255.0).abs() < 1e-5
+            if q != orig { changed = true }
+        }
+        assert changed
+        // Extra channel with distance 0 stays lossless even in a lossy frame.
+        let ec0: Vec<ExtraChannelOptions> = Vec.new()
+        ec0.push(ExtraChannelOptions { ec_type: ExtraChannel.Depth, distance: 0.0, samples: alpha_samples.clone() })
+        let lossless_ec: Vec<u8> = encode_modular_lossless_with_metadata(w, h, 4, rgba.view_of(), 8, EncodeOptions { container: false, squeeze: false, distance: 1.0, extra_channels: ec0 }, [], Vec.new())?
+        let planes0: Vec<ImageF32> = decode_first_frame_modular_extras(lossless_ec.view_of())?
+        for i in 0..pixels {
+            assert (planes0[1].data[i] - alpha_samples[i].to_f32() / 255.0).abs() < 1e-5
+        }
+    }
+}
+
+test "modular lossy palette writes delta palette and decodes" {
+    provide { QuantBiasLive, std.tasks.PoolTasks } {
+        let w: u64 = 64
+        let h: u64 = 48
+        let samples: Vec<u32> = ml_few_values_rgb(w, h)
+        let base: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: false, modular_palette_colors: 0, modular_colorspace: 0 })?
+        let lp: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: false, modular_palette_colors: 0, modular_colorspace: 0, modular_lossy_palette: true })?
+        assert option_bytes_differ(base.view_of(), lp.view_of())
+        let gh: GroupHeader = ml_first_group_header(lp.view_of())?
+        assert gh.transforms.len() == 1
+        let tr: Transform = gh.transforms[0].transform
+        assert tr.id is .Palette
+        assert tr.begin_channel == 0 && tr.num_channels == 3
+        assert tr.num_deltas > 0
+        assert tr.predictor_id == 13
+        let img: DecodedImageF32 = decode_codestream_f32(lp.view_of())?
+        assert img.width == w && img.height == h && img.channels == 3
+        // Default (lossy_palette = false) is unchanged.
+        let plain: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: false, modular_palette_colors: 0, modular_colorspace: 0 })?
+        assert !option_bytes_differ(base.view_of(), plain.view_of())
+        // Explicit 3 colours + deltas: the palette is limited but the decode stays close.
+        let small: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: false, modular_palette_colors: 3, modular_colorspace: 0, modular_lossy_palette: true })?
+        let gh2: GroupHeader = ml_first_group_header(small.view_of())?
+        assert gh2.transforms[0].transform.num_colors == 3
+        let img2: DecodedImageF32 = decode_codestream_f32(small.view_of())?
+        assert img2.width == w && img2.height == h
+        let err: f64 = ml_mean_error(img2, samples.view_of(), 255.0)
+        assert err > 0.0 && err < 0.2
+    }
+}
+
+test "modular pre-compact writes global channel palettes and stays lossless" {
+    provide { QuantBiasLive, std.tasks.PoolTasks } {
+        let w: u64 = 128
+        let h: u64 = 128
+        let samples: Vec<u32> = ml_few_values_rgb(w, h)
+        let params: EncodeOptions = EncodeOptions { container: false, squeeze: false, modular_palette_colors: 0, modular_colorspace: 0 }
+        let base: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, params)?
+        let pre: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: false, modular_palette_colors: 0, modular_colorspace: 0, pre_compact: 50.0 })?
+        assert option_bytes_differ(base.view_of(), pre.view_of())
+        let gh: GroupHeader = ml_first_group_header(pre.view_of())?
+        assert gh.transforms.len() == 3
+        // Channel palettes: 6 values for R/G and 5 for B, applied at increasing positions.
+        assert gh.transforms[0].transform.id is .Palette
+        assert gh.transforms[0].transform.num_channels == 1
+        assert gh.transforms[0].transform.begin_channel == 0
+        assert gh.transforms[0].transform.num_colors == 6
+        assert gh.transforms[1].transform.begin_channel == 2
+        assert gh.transforms[1].transform.num_colors == 6
+        assert gh.transforms[2].transform.begin_channel == 4
+        assert gh.transforms[2].transform.num_colors == 5
+        assert gh.transforms[2].transform.predictor_id == 0
+        // 0 / -1 disable the channel palette, matching the default.
+        let pre0: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: false, modular_palette_colors: 0, modular_colorspace: 0, pre_compact: 0.0 })?
+        assert !option_bytes_differ(base.view_of(), pre0.view_of())
+        let img: DecodedImageF32 = decode_codestream_f32(pre.view_of())?
+        assert img.width == w && img.height == h && img.channels == 3
+        for i in 0..(w * h * 3) {
+            assert (img.data[i] - samples[i].to_f32() / 255.0).abs() < 1e-6
+        }
+    }
+}
+
+test "modular post-compact writes per-group local channel palettes" {
+    provide { QuantBiasLive, std.tasks.PoolTasks } {
+        let w: u64 = 384
+        let h: u64 = 64
+        let samples: Vec<u32> = ml_few_values_rgb(w, h)
+        let base: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: false, modular_palette_colors: 0, modular_colorspace: 0, modular_group_size: 0 })?
+        let post: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: false, modular_palette_colors: 0, modular_colorspace: 0, modular_group_size: 0, post_compact: 50.0 })?
+        assert option_bytes_differ(base.view_of(), post.view_of())
+        let (_, headers) = ml_frame_sections(post.view_of())?
+        // 384x64 with group_dim 128: LfGlobal, 1 LF group, HfGlobal, 3 HF groups.
+        assert headers.len() == 6
+        assert headers[0].transforms.len() == 0
+        assert headers[3].transforms.len() == 3
+        assert headers[3].transforms[0].transform.num_channels == 1
+        assert headers[3].transforms[0].transform.begin_channel == 0
+        assert headers[3].transforms[0].transform.num_colors == 6
+        assert headers[4].transforms.len() == 3
+        assert headers[5].transforms.len() == 3
+        // Every group's local palette is lossless.
+        let img: DecodedImageF32 = decode_codestream_f32(post.view_of())?
+        assert img.width == w && img.height == h && img.channels == 3
+        for i in 0..(w * h * 3) {
+            assert (img.data[i] - samples[i].to_f32() / 255.0).abs() < 1e-6
+        }
+        // Default post_compact is off.
+        let post0: Vec<u8> = encode_modular_lossless_options(w, h, 3, samples.view_of(), 8, EncodeOptions { container: false, squeeze: false, modular_palette_colors: 0, modular_colorspace: 0, modular_group_size: 0, post_compact: 0.0 })?
+        assert !option_bytes_differ(base.view_of(), post0.view_of())
+    }
+}

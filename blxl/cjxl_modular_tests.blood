@@ -1,0 +1,108 @@
+namespace blxl
+
+// CLI tests for the modular encoder options `--modular_lossy_palette`, `--pre-compact`,
+// `--post-compact` and lossy modular mode (`--modular=1 -d >0`).
+
+/// 8-bit P6 PPM where each channel only uses a few distinct sample values.
+priv fn cm_differ(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return true }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return true }
+    }
+    false
+}
+
+/// 8-bit P6 PPM where each channel only uses a few distinct sample values.
+priv fn cm_few_values_ppm(width: u64, height: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("P6\n${width} ${height}\n255\n")
+    for y in 0..height {
+        for x in 0..width {
+            b.push_byte(((x % 6) * 40).to_u8())
+            b.push_byte(((y % 6) * 40).to_u8())
+            b.push_byte((((x + y) % 5) * 50).to_u8())
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "cjxl --modular_lossy_palette and lossy modular distance change the output" {
+    let ppm: Vec<u8> = cm_few_values_ppm(128, 128)
+    provide { jxl.QuantBiasLive, jxl.BrotliLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/in.ppm", ppm) ?? ()
+        let base_args: [str] = ["/in.ppm", "/base.jxl", "-d", "0", "--modular_palette_colors=0", "--modular_colorspace=0"]
+        assert cjxl_run(base_args) == 0
+        let base: Vec<u8> = std.sys.Fs.read("/base.jxl") ?? Vec.new()
+
+        // --modular_lossy_palette: the palette transform exists with the AverageAll predictor
+        // and explicit delta entries.
+        assert cjxl_run(["/in.ppm", "/lp.jxl", "-d", "0", "--modular_colorspace=0", "--modular_lossy_palette"]) == 0
+        let lp: Vec<u8> = std.sys.Fs.read("/lp.jxl") ?? Vec.new()
+        assert cm_differ(base.view_of(), lp.view_of())
+        let lp_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(lp.view_of())?
+        assert lp_img.width == 128 && lp_img.height == 128 && lp_img.channels == 3
+        let lp_desc: str = jxl.describe_modular_header(lp.view_of())?
+        assert lp_desc.contains("Palette begin=0")
+        assert lp_desc.contains("num_channels=3")
+        assert lp_desc.contains("predictor=13")
+        assert !lp_desc.contains("num_deltas=0")
+
+        // --modular_lossy_palette with 0 explicit colours uses only deltas + implicit cube.
+        assert cjxl_run(["/in.ppm", "/lp0.jxl", "-d", "0", "--modular_palette_colors=0", "--modular_colorspace=0", "--modular_lossy_palette"]) == 0
+        let lp0: Vec<u8> = std.sys.Fs.read("/lp0.jxl") ?? Vec.new()
+        let lp0_desc: str = jxl.describe_modular_header(lp0.view_of())?
+        assert lp0_desc.contains("Palette begin=0")
+        assert lp0_desc.contains("num_colors=0")
+        // --modular=1 with a lossy distance writes XYB modular output.
+        assert cjxl_run(["/in.ppm", "/lossy_mod.jxl", "-d", "1", "--modular=1"]) == 0
+        let lm: Vec<u8> = std.sys.Fs.read("/lossy_mod.jxl") ?? Vec.new()
+        assert cm_differ(base.view_of(), lm.view_of())
+        let lm_fh: jxl.FileHeader = cjxl_test_file_header(lm.view_of())?
+        assert lm_fh.image_metadata.xyb_encoded
+        let lm_frame: jxl.FrameHeader = cjxl_frame_header_of(lm.view_of())?
+        assert lm_frame.encoding is .Modular
+        let lm_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(lm.view_of())?
+        assert lm_img.width == 128 && lm_img.height == 128 && lm_img.channels == 3
+        let orig: Vec<u8> = cm_few_values_ppm(128, 128)
+        let err: f64 = cjxl_ppm_mean_err(lm_img, orig.view_of())
+        assert err > 0.0 && err < 0.02
+        // -d 0 --modular=1 stays lossless and matches the lossless default output.
+        assert cjxl_run(["/in.ppm", "/lossless_mod.jxl", "-d", "0", "--modular=1"]) == 0
+        let l0: Vec<u8> = std.sys.Fs.read("/lossless_mod.jxl") ?? Vec.new()
+        let l0_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(l0.view_of())?
+        assert cjxl_ppm_mean_err(l0_img, orig.view_of()) < 1e-4
+    }
+}
+
+test "cjxl --pre-compact and --post-compact write channel palettes" {
+    let ppm: Vec<u8> = cm_few_values_ppm(384, 64)
+    provide { jxl.QuantBiasLive, jxl.BrotliLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("/in.ppm", ppm) ?? ()
+        let base_args: [str] = ["/in.ppm", "/base.jxl", "-d", "0", "--modular_palette_colors=0", "--modular_colorspace=0", "--modular_group_size=0"]
+        assert cjxl_run(base_args) == 0
+        let base: Vec<u8> = std.sys.Fs.read("/base.jxl") ?? Vec.new()
+        let orig: Vec<u8> = cm_few_values_ppm(384, 64)
+
+        // --pre-compact: global channel palettes in the LfGlobal GroupHeader, still lossless.
+        assert cjxl_run(["/in.ppm", "/pre.jxl", "-d", "0", "--modular_palette_colors=0", "--modular_colorspace=0", "--modular_group_size=0", "--pre-compact=50"]) == 0
+        let pre: Vec<u8> = std.sys.Fs.read("/pre.jxl") ?? Vec.new()
+        assert cm_differ(base.view_of(), pre.view_of())
+        let pre_desc: str = jxl.describe_modular_header(pre.view_of())?
+        assert pre_desc.contains("transforms=3")
+        assert pre_desc.contains("Palette begin=0")
+        assert pre_desc.contains("num_channels=1")
+        let pre_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(pre.view_of())?
+        assert cjxl_ppm_mean_err(pre_img, orig.view_of()) < 1e-4
+
+        // --post-compact: per-group local channel palettes in the HF group sections.
+        assert cjxl_run(["/in.ppm", "/post.jxl", "-d", "0", "--modular_palette_colors=0", "--modular_colorspace=0", "--modular_group_size=0", "--post-compact=50"]) == 0
+        let post: Vec<u8> = std.sys.Fs.read("/post.jxl") ?? Vec.new()
+        assert cm_differ(base.view_of(), post.view_of())
+        // The global (LfGlobal) GroupHeader is unchanged; the HF group sections hold the palettes.
+        let post_desc: str = jxl.describe_modular_header(post.view_of())?
+        assert post_desc.contains("transforms=0")
+        let post_img: jxl.DecodedImageF32 = jxl.decode_codestream_f32(post.view_of())?
+        assert post_img.width == 384 && post_img.height == 64
+        assert cjxl_ppm_mean_err(post_img, orig.view_of()) < 1e-4
+    }
+}

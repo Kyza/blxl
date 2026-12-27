@@ -77,8 +77,17 @@ pub struct ModularTuning {
     /// `--photon_noise_iso`: photon noise ISO (0 = disabled); written in the frame header
     /// and LfGlobal for regular frames.
     pub photon_noise_iso: f32 = 0.0,
-    /// Effective extra-channel upsampling written in the frame header (derived).
-    pub ec_upsampling: u64 = 1,
+    /// Per-extra-channel upsampling written in the frame header (the raw field, before the
+    /// `dim_shift` shift the decoder applies; derived).
+    pub ec_upsampling: Vec<u64> = Vec.new(),
+    /// `--pre-compact`: global channel palette percentage (-1 or 0 disables).
+    pub pre_compact: f64 = -1.0,
+    /// `--post-compact`: local (per-group) channel palette percentage (-1 or 0 disables).
+    pub post_compact: f64 = -1.0,
+    /// Modular lossy distance (0 = lossless).
+    pub distance: f32 = 0.0,
+    /// `--modular_lossy_palette`: use a lossy palette transform.
+    pub lossy_palette: bool = false,
     /// Derived: the extra channel is coded at its own resolution.
     pub split_alpha: bool = false,
     pub alpha_w: u64 = 0,
@@ -947,11 +956,11 @@ priv struct FrameEncodingMeta {
 }
 
 /// Writes the ImageMetadata: samples of `bits_per_sample` bits (32 = float32), the given
-/// color encoding, optional extra channel (channels 2 = gray+extra, 4 = RGB+extra; `extra_channel_black`
-/// writes ExtraChannel::Black for CMYK instead of Alpha) with its name and `alpha_associated` flag.
+/// color encoding and the extra channels (each with its type, bit depth, dim_shift, name and
+/// type-specific fields).
 /// A non-default `intensity_target` (not 255.0), a non-Identity `orientation` or animation sets the
 /// extra-fields bit; the tone mapping block is written when needed.
-priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u32, color_encoding: ColorEncoding, extra_channel_name: [u8], alpha_associated: bool, extra_channel_black: bool, intensity_target: f32, orientation: u32, modular_16bit_sufficient: bool, have_animation: bool, num_loops: u32, intrinsic_xsize: u64, intrinsic_ysize: u64) {
+priv fn write_image_metadata(mut w: BitWriter, bits_per_sample: u32, color_encoding: ColorEncoding, extra_channels: [ExtraChannelOptions], xyb_encoded: bool, intensity_target: f32, orientation: u32, modular_16bit_sufficient: bool, have_animation: bool, num_loops: u32, intrinsic_xsize: u64, intrinsic_ysize: u64) {
     let (has_tone_mapping, extra_fields) = write_image_metadata_prefix(mut w, intensity_target, orientation, have_animation, num_loops, intrinsic_xsize, intrinsic_ysize)
     if bits_per_sample == 32 {
         write_bit_depth_float32(mut w)
@@ -963,30 +972,8 @@ priv fn write_image_metadata(mut w: BitWriter, channels: u64, bits_per_sample: u
     // num_colors - 1 > 32767 which overflow i16 decoders (e.g. jxl-rs uses I16 buffers when
     // this bit is set).
     w.write(if modular_16bit_sufficient { 1 } else { 0 }, 1)
-    let has_extra: bool = channels == 2 || channels == 4
-    if has_extra {
-        w.write(1, 2) // extra channel count selector 1 -> 1
-        // ExtraChannelInfo: custom type, same bit depth, dim_shift 0, optional name and associated flag
-        w.write(0, 1) // all_default = 0
-        if extra_channel_black {
-            write_enum_value(mut w, 4) // ExtraChannel::Black
-        } else {
-            w.write(0, 2) // ec_type selector 0 -> Alpha (0)
-        }
-        if bits_per_sample == 32 {
-            write_bit_depth_float32(mut w)
-        } else {
-            write_bit_depth(mut w, bits_per_sample)
-        }
-        w.write(0, 2) // dim_shift selector 0 -> 0
-        write_bytes(mut w, extra_channel_name)
-        if !extra_channel_black {
-            w.write(if alpha_associated { 1 } else { 0 }, 1)
-        }
-    } else {
-        w.write(0, 2) // extra channel count selector 0 -> 0
-    }
-    w.write(0, 1) // xyb_encoded = 0
+    write_extra_channel_infos(mut w, extra_channels, bits_per_sample)
+    w.write(if xyb_encoded { 1u64 } else { 0u64 }, 1) // xyb_encoded
     write_color_encoding(mut w, color_encoding)
     if has_tone_mapping {
         write_tone_mapping(mut w, intensity_target)
@@ -1029,9 +1016,11 @@ priv fn upsampling_selector(v: u64) -> u64 {
 }
 
 /// Writes the FrameHeader for a full-frame modular frame (`lf_level == 0` = regular frame,
-/// `lf_level == 1..4` = LF frame with frame_type = LFFrame).
+/// `lf_level == 1..4` = LF frame with frame_type = LFFrame). `ec_upsamplings` holds the raw
+/// extra-channel upsampling field (before the decoder's `dim_shift` shift) of every extra
+/// channel.
 @overflow(wrap)
-priv fn write_frame_header(mut w: BitWriter, channels: u64, frame_name: [u8], upsampling: u64, ec_upsampling: u64, group_size_shift: u32, spec: ProgressiveSpec, lf_level: u32, has_noise: bool, meta: FrameEncodingMeta) {
+priv fn write_frame_header(mut w: BitWriter, ec_upsamplings: [u64], xyb_encoded: bool, frame_name: [u8], upsampling: u64, group_size_shift: u32, spec: ProgressiveSpec, lf_level: u32, has_noise: bool, meta: FrameEncodingMeta) {
     let is_lf: bool = lf_level > 0
     w.zero_pad_to_byte()
     w.write(0, 1) // all_default = 0
@@ -1043,13 +1032,12 @@ priv fn write_frame_header(mut w: BitWriter, channels: u64, frame_name: [u8], up
     } else {
         w.write(0, 2) // flags varint = 0
     }
-    if !is_lf {
-        w.write(0, 1) // do_ycbcr = 0 (not present for LF frames: file metadata is xyb_encoded)
+    if !is_lf && !xyb_encoded {
+        w.write(0, 1) // do_ycbcr = 0 (not present when file metadata is xyb_encoded)
     }
     w.write(upsampling_selector(upsampling), 2) // upsampling selector (1, 2, 4, 8)
-    let has_alpha: bool = channels == 2 || channels == 4
-    if has_alpha {
-        w.write(upsampling_selector(ec_upsampling), 2) // ec_upsampling[0]
+    for ec_ups in ec_upsamplings {
+        w.write(upsampling_selector(ec_ups), 2) // ec_upsampling[i]
     }
     w.write(group_size_shift.to_u64(), 2) // group_size_shift
     write_passes(mut w, spec)
@@ -1058,8 +1046,8 @@ priv fn write_frame_header(mut w: BitWriter, channels: u64, frame_name: [u8], up
     } else {
         w.write(0, 1) // have_crop = 0
         w.write(0, 2) // blending_info mode selector 0 -> Replace
-        if has_alpha {
-            w.write(0, 2) // ec_blending_info[0] mode selector 0 -> Replace
+        for _ in ec_upsamplings {
+            w.write(0, 2) // ec_blending_info[i] mode selector 0 -> Replace
         }
         if meta.have_animation {
             write_animation_duration(mut w, meta.duration)
@@ -1214,56 +1202,114 @@ pub struct SqueezeOp {
 
 // ── Transforms ────────────────────────────────────────────────────────────────────────────────
 
-/// The chosen channel layout: palette / RCT transform, squeeze ops and the coded planes
-/// after all forward transforms.
+/// The chosen channel layout: palette / RCT transform, channel palettes (pre-compact) and
+/// squeeze ops, plus the coded planes after all forward transforms.
 priv struct Layout {
     pub palette: bool,
     pub use_rct: bool,
     pub rct_type: u32,
     pub primary_channels: u64,
     pub num_colors: u32,
+    pub num_deltas: u32 = 0,
+    pub palette_predictor: u32 = 0,
+    pub channel_palettes: Vec<PaletteTransform> = Vec.new(),
+    /// Custom LF quant factors (0 = write the all_default flag) used by modular lossy XYB.
+    pub dc_quant: [f32; 3] = [0.0, 0.0, 0.0],
     pub squeeze_ops: Vec<SqueezeOp>,
     pub planes: Vec<ModularChannel>,
     pub pal_cost: f64 = 0.0,
     pub rct_cost: f64 = 0.0,
 }
 
+/// One Palette transform written in a GroupHeader. `begin_channel` is the channel position
+/// at the time the transform is applied (previous palette transforms insert their meta
+/// channel at the front of the channel list).
+@derive(Copy, Eq)
+pub struct PaletteTransform {
+    pub begin_channel: u32 = 0,
+    pub num_channels: u32 = 1,
+    pub num_colors: u32 = 0,
+    pub num_deltas: u32 = 0,
+    pub predictor_id: u32 = 0,
+}
+
+/// Writes the transform count with the U32 coder of `read_transforms`:
+/// `U32(0, 1, BitsOffset(4, 2), BitsOffset(8, 18))`.
+@overflow(wrap)
+priv fn write_transform_count(mut w: BitWriter, count: u64) {
+    if count == 0 {
+        w.write(0, 2)
+    } else if count == 1 {
+        w.write(1, 2)
+    } else if count < 18 {
+        w.write(2, 2)
+        w.write(count - 2, 4)
+    } else {
+        w.write(3, 2)
+        w.write(count - 18, 8)
+    }
+}
+
+/// Writes the palette `num_deltas` field (`read_transforms`):
+/// selector 0 = 0, 1 = Bits(8) + 1, 2 = Bits(10) + 257, 3 = Bits(16) + 1281.
+@overflow(wrap)
+priv fn write_palette_num_deltas(mut w: BitWriter, num_deltas: u32) {
+    if num_deltas == 0 {
+        w.write(0, 2)
+    } else if num_deltas < 257 {
+        w.write(1, 2)
+        w.write((num_deltas - 1).to_u64(), 8)
+    } else if num_deltas < 1281 {
+        w.write(2, 2)
+        w.write((num_deltas - 257).to_u64(), 10)
+    } else {
+        w.write(3, 2)
+        w.write((num_deltas - 1281).to_u64(), 16)
+    }
+}
+
+/// Writes the body of one Palette transform (begin_channel, num_channels, num_colors,
+/// num_deltas, predictor_id).
+@overflow(wrap)
+priv fn write_palette_body(mut w: BitWriter, tr: PaletteTransform) {
+    write_squeeze_begin_channel(mut w, tr.begin_channel)
+    if tr.num_channels == 1 {
+        w.write(0, 2)
+    } else if tr.num_channels == 3 {
+        w.write(1, 2)
+    } else if tr.num_channels == 4 {
+        w.write(2, 2)
+    } else {
+        w.write(3, 2)
+        w.write((tr.num_channels - 1).to_u64(), 13)
+    }
+    write_palette_num_colors(mut w, tr.num_colors)
+    write_palette_num_deltas(mut w, tr.num_deltas)
+    w.write(tr.predictor_id.to_u64(), 4)
+}
+
 /// Writes the global GroupHeader: use_global_tree, default weighted predictor, then the
-/// transform list (RCT or palette, then squeeze).
+/// transform list (RCT or palette, channel palettes, then squeeze).
 @overflow(wrap)
 priv fn write_group_header(mut w: BitWriter, layout: Layout) {
     w.write(1, 1) // use_global_tree = 1
     w.write(1, 1) // wp_header all_default = 1
     let has_primary: bool = layout.palette || layout.use_rct
     let has_squeeze: bool = layout.squeeze_ops.len() > 0
-    let count: u64 = (if has_primary { 1 } else { 0 }) + (if has_squeeze { 1 } else { 0 })
-    if count == 0 {
-        w.write(0, 2)
-    } else if count == 1 {
-        w.write(1, 2)
-    } else {
-        w.write(2, 2)
-        w.write(count - 2, 4)
-    }
+    let count: u64 = (if has_primary { 1 } else { 0 }) + layout.channel_palettes.len() + (if has_squeeze { 1 } else { 0 })
+    write_transform_count(mut w, count)
     if layout.palette {
         w.write(1, 2) // transform id 1 -> Palette
-        w.write(0, 2) // begin_channel selector 0 -> Bits(3)
-        w.write(0, 3) // begin_channel = 0
-        if layout.primary_channels == 1 {
-            w.write(0, 2)
-        } else if layout.primary_channels == 3 {
-            w.write(1, 2)
-        } else {
-            w.write(2, 2)
-        }
-        write_palette_num_colors(mut w, layout.num_colors)
-        w.write(0, 2) // num_deltas = 0
-        w.write(0, 4) // predictor_id = 0 (unused without deltas)
+        write_palette_body(mut w, PaletteTransform { begin_channel: 0, num_channels: layout.primary_channels.to_u32(), num_colors: layout.num_colors, num_deltas: layout.num_deltas, predictor_id: layout.palette_predictor })
     } else if layout.use_rct {
         w.write(0, 2) // transform id 0 -> Rct
         w.write(0, 2) // begin_channel selector 0 -> Bits(3)
         w.write(0, 3) // begin_channel = 0
         write_rct_type(mut w, layout.rct_type)
+    }
+    for cp in layout.channel_palettes {
+        w.write(1, 2) // transform id 1 -> Palette
+        write_palette_body(mut w, cp)
     }
     if has_squeeze {
         w.write(2, 2) // transform id 2 -> Squeeze
@@ -1278,12 +1324,17 @@ priv fn write_group_header(mut w: BitWriter, layout: Layout) {
     }
 }
 
-/// GroupHeader of an HF/LF group section: global tree, default weighted predictor, no
-/// local transforms.
-priv fn write_group_header_short(mut w: BitWriter) {
+/// GroupHeader of an HF/LF group section: global tree, default weighted predictor, then the
+/// section's local transforms (local channel palettes).
+@overflow(wrap)
+priv fn write_group_header_local(mut w: BitWriter, transforms: [PaletteTransform]) {
     w.write(1, 1) // use_global_tree = 1
     w.write(1, 1) // wp_header all_default = 1
-    w.write(0, 2) // no local transforms
+    write_transform_count(mut w, transforms.len())
+    for tr in transforms {
+        w.write(1, 2) // transform id 1 -> Palette
+        write_palette_body(mut w, tr)
+    }
 }
 
 /// Precomputed integer `log2` values up to `LOG2_TABLE_SIZE - 1`.
@@ -1891,11 +1942,78 @@ priv fn append_group_jobs(mut jobs: Vec<TileJob>, ids: [u64], slots: [ModularCha
     }
 }
 
-/// Builds the section plans for the whole frame.
+/// Per-group jobs for one HF group: palette meta-channel jobs (in coded order), channel
+/// jobs (in channel order) and the group's local palette transforms (in application order).
+priv struct GroupJobs {
+    pub palette_jobs: Vec<TileJob> = Vec.new()
+    pub jobs: Vec<TileJob> = Vec.new()
+    pub transforms: Vec<PaletteTransform> = Vec.new()
+}
+
+/// Builds one HF group's channel jobs, replacing the tiles of channels marked in
+/// `local_flags` with local palette indices (`--post-compact`). Each group's palette plane
+/// is appended to `extra_planes`; the palette jobs are ordered last-applied-first, matching
+/// the decoder's channel list after the local transforms.
+@overflow(wrap)
+priv fn build_hf_group_jobs(
+    mut planes: [ModularChannel],
+    mut extra_planes: Vec<ModularChannel>,
+    base_slot: u64,
+    ids: [u64],
+    local_flags: [bool],
+    post_compact: f64,
+    tile_dim: u64,
+    group_x: u64,
+    group_y: u64,
+) -> GroupJobs {
+    let res: GroupJobs = GroupJobs {}
+    let palette_slots: Vec<u64> = Vec.new()
+    for slot in ids {
+        if slot >= planes.len() { continue }
+        let hshift: u32 = planes[slot].hshift
+        let vshift: u32 = planes[slot].vshift
+        let tile_w: u64 = tile_dim >> hshift
+        let tile_h: u64 = tile_dim >> vshift
+        if tile_w == 0 || tile_h == 0 { continue }
+        let ox: u64 = group_x * tile_w
+        let oy: u64 = group_y * tile_h
+        if ox >= planes[slot].width || oy >= planes[slot].height { continue }
+        let rem_w: u64 = planes[slot].width - ox
+        let rem_h: u64 = planes[slot].height - oy
+        let tw: u64 = if rem_w < tile_w { rem_w } else { tile_w }
+        let th: u64 = if rem_h < tile_h { rem_h } else { tile_h }
+        if tw == 0 || th == 0 { continue }
+        if post_compact > 0.0 && slot < local_flags.len() && local_flags[slot] {
+            let cand: Option<ModularChannel> = build_local_channel_palette(mut planes[slot], ox, oy, tw, th, post_compact)
+            if cand is .Some(pal) {
+                let pslot: u64 = base_slot + extra_planes.len()
+                let col_count: u32 = pal.width.to_u32()
+                extra_planes.push(pal)
+                res.transforms.push(PaletteTransform { begin_channel: (res.jobs.len() + res.transforms.len()).to_u32(), num_channels: 1, num_colors: col_count, num_deltas: 0, predictor_id: 0 })
+                palette_slots.push(pslot)
+            }
+        }
+        res.jobs.push(TileJob { slot, class_id: 0, ox, oy, tw, th })
+    }
+    let k: i64 = palette_slots.len().to_i64() - 1
+    while k >= 0 {
+        let pslot: u64 = palette_slots[k.to_u64()]
+        let pw: u64 = extra_planes[pslot - base_slot].width
+        res.palette_jobs.push(TileJob { slot: pslot, class_id: 0, ox: 0, oy: 0, tw: pw, th: 1 })
+        k -= 1
+    }
+    res
+}
+
+/// Builds the section plans for the whole frame. With `post_compact > 0`, HF group sections
+/// get local channel palettes: the tiles of the marked planes are replaced by indices in
+/// `planes` and the group's palette planes are appended to it, so job slot ids stay valid.
+/// Returns the sections, the local transforms per section (same order as the sections) and
+/// the channel counts per section kind (the maximum over the groups of each kind).
 @overflow(wrap)
 priv fn build_section_plans(
-    planes: [ModularChannel],
-    counts: [u64],
+    mut planes: Vec<ModularChannel>,
+    move counts: Vec<u64>,
     sec0: [u64],
     lf: [u64],
     hf_passes: [Vec<u64>],
@@ -1904,8 +2022,11 @@ priv fn build_section_plans(
     groups_x: u64,
     num_lf_groups: u64,
     lf_groups_x: u64,
-) -> Vec<SectionPlan> {
+    local_flags: [bool],
+    post_compact: f64,
+) -> (Vec<SectionPlan>, Vec<Vec<PaletteTransform>>, Vec<u64>) {
     let out: Vec<SectionPlan> = Vec.new()
+    let locals: Vec<Vec<PaletteTransform>> = Vec.new()
     if counts.len() == 1 {
         let jobs: Vec<TileJob> = Vec.with_capacity(sec0.len())
         for pos in 0..sec0.len() {
@@ -1915,7 +2036,8 @@ priv fn build_section_plans(
             jobs.push(TileJob { slot, class_id: class_id_of(counts, 0, pos), ox: 0, oy: 0, tw, th })
         }
         out.push(SectionPlan { kind: 0, jobs })
-        return out
+        locals.push(Vec.new())
+        return (out, locals, counts)
     }
     let sec0_jobs: Vec<TileJob> = Vec.with_capacity(sec0.len())
     for pos in 0..sec0.len() {
@@ -1925,21 +2047,44 @@ priv fn build_section_plans(
         sec0_jobs.push(TileJob { slot, class_id: class_id_of(counts, 0, pos), ox: 0, oy: 0, tw, th })
     }
     out.push(SectionPlan { kind: 0, jobs: sec0_jobs })
+    locals.push(Vec.new())
     for g in 0..num_lf_groups {
         let jobs: Vec<TileJob> = Vec.new()
-        append_group_jobs(mut jobs, lf, planes, counts, group_dim * 8, g % lf_groups_x, g / lf_groups_x, 1)
+        append_group_jobs(mut jobs, lf, planes.view_of(), counts, group_dim * 8, g % lf_groups_x, g / lf_groups_x, 1)
         out.push(SectionPlan { kind: 1, jobs })
+        locals.push(Vec.new())
     }
+    let counts_final: Vec<u64> = counts.clone()
+    let base_slot: u64 = planes.len()
+    let extra_planes: Vec<ModularChannel> = Vec.new()
     for p in 0..hf_passes.len() {
         let hf: [u64] = hf_passes[p].view_of()
         let kind: u64 = 2 + p
+        let max_channels: u64 = counts[kind]
         for g in 0..num_groups {
-            let jobs: Vec<TileJob> = Vec.new()
-            append_group_jobs(mut jobs, hf, planes, counts, group_dim, g % groups_x, g / groups_x, kind)
+            let gj: GroupJobs = build_hf_group_jobs(mut planes.view_of_mut(), mut extra_planes, base_slot, hf, local_flags, post_compact, group_dim, g % groups_x, g / groups_x)
+            let jobs: Vec<TileJob> = Vec.with_capacity(gj.palette_jobs.len() + gj.jobs.len())
+            for j in gj.palette_jobs { jobs.push(j) }
+            for j in gj.jobs { jobs.push(j) }
+            if jobs.len() > max_channels { max_channels = jobs.len() }
             out.push(SectionPlan { kind, jobs })
+            locals.push(gj.transforms)
+        }
+        counts_final[kind] = max_channels
+    }
+    while extra_planes.len() > 0 {
+        if extra_planes.try_remove(0) is .Some(ep) { planes.push(ep) }
+    }
+    // Assign class ids now that the maximum channel count per kind is known (edge tiles can
+    // be empty, so a group may have fewer channels than its kind's maximum).
+    for s in 0..out.len() {
+        let kind: u64 = out[s].kind
+        let n: u64 = out[s].jobs.len()
+        for pos in 0..n {
+            out[s].jobs[pos].class_id = class_id_of(counts_final.view_of(), kind, pos)
         }
     }
-    out
+    (out, locals, counts_final)
 }
 
 // ── Residuals, contexts and predictor selection ───────────────────────────────────────────────
@@ -3120,22 +3265,19 @@ priv fn estimated_planes_cost_streaming(samples: [u32], width: u64, height: u64,
     costs
 }
 
-/// Chooses the transform layout: palette (when the image has at most MAX_PALETTE_COLORS
-/// distinct colours and the palette layout has lower estimated cost), otherwise the best
-/// RCT operation for 3+ channels, then optionally applies the squeeze transform.
-/// `palette_policy`: 0 = pick by estimated cost, 1 = force palette when available,
-/// 2 = never use a palette.
-priv fn build_palette_layout(num_colors: u32, move pal_planes: Vec<ModularChannel>, channels: u64, use_squeeze: bool, pal_cost: f64) -> Layout {
-    let ops: Vec<SqueezeOp> = if use_squeeze { plan_squeezes(pal_planes.view_of()) } else { Vec.new() }
-    let squeezed: Vec<ModularChannel> = if ops.len() > 0 { apply_forward_squeezes(move pal_planes, ops.view_of()) } else { pal_planes }
+/// Palette layout for a whole-image palette transform (`num_colors` palette entries,
+/// `num_deltas` explicit delta palette entries, `predictor_id` for the deltas).
+priv fn build_palette_layout(num_colors: u32, num_deltas: u32, predictor_id: u32, move pal_planes: Vec<ModularChannel>, channels: u64, pal_cost: f64) -> Layout {
     Layout {
         palette: true,
         use_rct: false,
         rct_type: 6,
         primary_channels: channels,
         num_colors,
-        squeeze_ops: ops,
-        planes: squeezed,
+        num_deltas,
+        palette_predictor: predictor_id,
+        squeeze_ops: Vec.new(),
+        planes: pal_planes,
         pal_cost,
     }
 }
@@ -3150,14 +3292,17 @@ priv struct LayoutParams {
     pub alpha_w: u64,
     pub alpha_h: u64,
     pub alpha_shift: u32,
+    /// `--pre-compact` channel palette percentage (<= 0 disables).
+    pub pre_compact: f64,
 }
 
+/// `palette_policy`: 0 = pick by estimated cost, 1 = force palette when available,
+/// 2 = never use a palette, 3 = lossy palette.
 @overflow(wrap)
-priv fn build_layout(width: u64, height: u64, channels: u64, samples: [u32], bits: u32, use_squeeze: bool, parallel: bool, params: LayoutParams) -> Layout needs { std.tasks.Tasks } {
+priv fn build_color_layout(width: u64, height: u64, channels: u64, samples: [u32], bits: u32, parallel: bool, params: LayoutParams) -> Layout needs { std.tasks.Tasks } {
     let palette_policy: u32 = params.palette_policy
     let forced_cs: i64 = params.colorspace
     let split: bool = params.split_alpha
-    let actual_squeeze: bool = use_squeeze && !split
     if bits == 32 {
         // Float32 sample bit patterns: no palette, RCT or squeeze (their arithmetic assumes
         // bounded integers), just identity-coded planes.
@@ -3172,6 +3317,26 @@ priv fn build_layout(width: u64, height: u64, channels: u64, samples: [u32], bit
             planes,
         }
     }
+    // Lossy palette (--modular_lossy_palette): a palette of the most frequent colours plus a
+    // delta palette, over the 3 colour channels (alpha stays its own plane).
+    if palette_policy == 3 && !split && channels >= 3 {
+        let color_planes: Vec<ModularChannel> = build_image_planes(samples, width, height, channels, false, 0, split, params.alpha_w, params.alpha_h, params.alpha_shift)
+        // Heuristic palette size (libjxl enc_modular.cc try_palettes):
+        // max_colors = min(cost_before * 0.0005 + nb_pixels / 128 + 128, palette_colors).
+        let cost_before: f64 = estimated_planes_cost(color_planes.view_of(), parallel)
+        let heuristic: f64 = cost_before * 0.0005 + (width * height).to_f64() / 128.0 + 128.0
+        let max_c: u64 = if heuristic < params.palette_max_colors.to_f64() { heuristic.to_u64() } else { params.palette_max_colors }
+        let res: LossyPaletteResult = build_lossy_palette(color_planes.view_of(), max_c, bits)
+        if res.palette.width > 0 {
+            let pal_planes: Vec<ModularChannel> = Vec.with_capacity(3)
+            pal_planes.push(res.palette)
+            pal_planes.push(res.indices)
+            if channels == 4 {
+                pal_planes.push(color_planes[3].clone())
+            }
+            return build_palette_layout(res.num_colors, res.num_deltas, res.predictor_id, move pal_planes, if channels == 4 { 3 } else { channels }, 0.0)
+        }
+    }
     // Palette candidate.
     let allow_palette: bool = !split && channels != 2 && palette_policy != 2 && palette_policy != 3
         && !(forced_cs > 0) && params.palette_max_colors > 0
@@ -3180,7 +3345,7 @@ priv fn build_layout(width: u64, height: u64, channels: u64, samples: [u32], bit
     // palette cost estimate entirely (the palette cost estimate already ranked palette orders).
     if palette_policy == 1 {
         if pal_opt is .Some(pal) {
-            return build_palette_layout(pal.num_colors, move pal.planes, channels, actual_squeeze, pal.estimated_cost)
+            return build_palette_layout(pal.num_colors, 0, 0, move pal.planes, channels, pal.estimated_cost)
         }
     }
     let pal_cost: f64 = 0.0
@@ -3251,22 +3416,89 @@ priv fn build_layout(width: u64, height: u64, channels: u64, samples: [u32], bit
     if pal_opt is .Some(pal) {
         let take_palette: bool = if palette_policy == 1 { true } else { pal_cost < base_cost }
         if take_palette {
-            return build_palette_layout(pal.num_colors, move pal.planes, channels, actual_squeeze, pal_cost)
+            return build_palette_layout(pal.num_colors, 0, 0, move pal.planes, channels, pal_cost)
         }
     }
     let base_planes: Vec<ModularChannel> = build_image_planes(samples, width, height, channels, use_rct_planes, best_rct_type, split, params.alpha_w, params.alpha_h, params.alpha_shift)
-    let ops: Vec<SqueezeOp> = if actual_squeeze { plan_squeezes(base_planes.view_of()) } else { Vec.new() }
-    let squeezed: Vec<ModularChannel> = if ops.len() > 0 { apply_forward_squeezes(move base_planes, ops.view_of()) } else { base_planes }
     Layout {
         palette: false,
         use_rct: use_rct_planes,
         rct_type: best_rct_type,
         primary_channels: if channels >= 3 { 3 } else { channels },
         num_colors: 0,
-        squeeze_ops: ops,
-        planes: squeezed,
+        squeeze_ops: Vec.new(),
+        planes: base_planes,
         rct_cost: base_cost,
     }
+}
+
+/// Applies global channel palettes (`--pre-compact`) to every non-meta plane in order.
+/// Returns the new plane list (palette meta channels first, then the planes with palettized
+/// ones replaced by their index planes) and the transforms to write in application order.
+@overflow(wrap)
+priv fn apply_channel_palettes(move planes: Vec<ModularChannel>, percent: f64, existing_palettes: u64) -> (Vec<ModularChannel>, Vec<PaletteTransform>) {
+    let transforms: Vec<PaletteTransform> = Vec.new()
+    let palettes: Vec<ModularChannel> = Vec.new()
+    let bodies: Vec<ModularChannel> = Vec.with_capacity(planes.len())
+    let non_meta_index: u64 = 0
+    while planes.len() > 0 {
+        if planes.try_remove(0) is .Some(plane) {
+            if plane.is_meta {
+                bodies.push(plane)
+                continue
+            }
+            let cand: Option<ChannelPaletteCandidate> = build_channel_palette(plane, percent)
+            if cand is .Some(c) {
+                let begin: u32 = (non_meta_index + existing_palettes + transforms.len()).to_u32()
+                transforms.push(PaletteTransform { begin_channel: begin, num_channels: 1, num_colors: c.palette_plane.width.to_u32(), num_deltas: 0, predictor_id: 0 })
+                palettes.push(c.palette_plane)
+                bodies.push(c.index_plane)
+            } else {
+                bodies.push(plane)
+            }
+            non_meta_index += 1
+        }
+    }
+    // Each transform inserts its meta channel at the front of the channel list, so the
+    // coded plane order has the palette channels in reverse application order.
+    let out: Vec<ModularChannel> = Vec.with_capacity(palettes.len() + bodies.len())
+    while palettes.len() > 0 {
+        if palettes.try_pop() is .Some(v) {
+            out.push(v)
+        }
+    }
+    while bodies.len() > 0 {
+        if bodies.try_remove(0) is .Some(v) {
+            out.push(v)
+        }
+    }
+    (out, transforms)
+}
+
+/// Chooses the transform layout: palette (when the image has at most MAX_PALETTE_COLORS
+/// distinct colours and the palette layout has lower estimated cost), otherwise the best
+/// RCT operation for 3+ channels, then extra-channel planes, global channel palettes
+/// (`--pre-compact`) and optionally the squeeze transform.
+@overflow(wrap)
+priv fn build_layout(width: u64, height: u64, channels: u64, samples: [u32], bits: u32, use_squeeze: bool, parallel: bool, params: LayoutParams, ec_planes: [ModularChannel]) -> Layout needs { std.tasks.Tasks } {
+    let layout: Layout = build_color_layout(width, height, channels, samples, bits, parallel, params)
+    for ec in ec_planes {
+        layout.planes.push(ec.clone())
+    }
+    if params.pre_compact > 0.0 && bits != 32 {
+        let existing: u64 = if layout.palette { 1 } else { 0 }
+        let (planes, transforms) = apply_channel_palettes(move layout.planes, params.pre_compact, existing)
+        layout.planes = planes
+        layout.channel_palettes = transforms
+    }
+    if use_squeeze && !params.split_alpha && bits != 32 {
+        let ops: Vec<SqueezeOp> = plan_squeezes(layout.planes.view_of())
+        if ops.len() > 0 {
+            layout.planes = apply_forward_squeezes(move layout.planes, ops.view_of())
+        }
+        layout.squeeze_ops = ops
+    }
+    layout
 }
 
 /// Total number of leaves over all classes.
@@ -4297,20 +4529,28 @@ priv fn build_leaf_codecs(leaf_counts: [Vec<u32>], built: [BuiltSection], parall
 /// LfQuantFactors default, global tree and modular GroupHeader shared by the single-section
 /// and LfGlobal sections.
 priv fn write_section_prologue(mut w: BitWriter, channels: u64, layout: Layout, plan: TreePlan, predictors: [u32], cluster_map: [u8], configs: [HybridUintConfig], dists: [AnsDistribution], lz77_enabled: bool) {
-    w.write(1, 1) // LfQuantFactors: all_default
+    if layout.dc_quant[0] == 0.0 && layout.dc_quant[1] == 0.0 && layout.dc_quant[2] == 0.0 {
+        w.write(1, 1) // LfQuantFactors: all_default
+    } else {
+        w.write(0, 1) // LfQuantFactors: custom quant_factors (F16, scaled by 128)
+        for q in layout.dc_quant {
+            w.write(f32_to_f16_bits(q * 128.0).to_u64(), 16)
+        }
+    }
     w.write(1, 1) // global tree present
     write_tree(mut w, plan, predictors, cluster_map, configs, dists, lz77_enabled)
     write_group_header(mut w, layout)
 }
 
 /// Builds one group section's bytes: empty when the group has no channels, otherwise
-/// a local GroupHeader followed by the section's ANS stream.
-priv fn build_group_section_bytes(built: BuiltSection, configs: [HybridUintConfig], codecs: [AnsCodec]) -> Vec<u8> {
+/// a local GroupHeader (with the section's local transforms) followed by the section's ANS
+/// stream.
+priv fn build_group_section_bytes(built: BuiltSection, configs: [HybridUintConfig], codecs: [AnsCodec], local_transforms: [PaletteTransform]) -> Vec<u8> {
     if built.uu.len() == 0 {
         return Vec.new()
     }
     let w: BitWriter = BitWriter.new()
-    write_group_header_short(mut w)
+    write_group_header_local(mut w, local_transforms)
     write_section_symbols(mut w, configs, codecs, built)
     w.bytes()
 }
@@ -4334,6 +4574,7 @@ priv fn build_sections_with_entropy(
     predictors: [u32],
     channels: u64,
     layout: Layout,
+    local_transforms: [Vec<PaletteTransform>],
     lz77_enabled: bool,
     parallel: bool,
     num_lf_groups: u64,
@@ -4361,12 +4602,14 @@ priv fn build_sections_with_entropy(
         for i in 1..built.len() { body_ids.push(i) }
         let bodies: Vec<Vec<u8>> = if parallel && body_ids.len() > 1 {
             std.tasks.par_map_dynamic<u64, Vec<u8>>(body_ids.view_of(), 1u64, |i: u64| -> Vec<u8> {
-                build_group_section_bytes(built[i], configs.view_of(), codecs.view_of())
+                let lt: [PaletteTransform] = if i < local_transforms.len() { local_transforms[i].view_of() } else { [] }
+                build_group_section_bytes(built[i], configs.view_of(), codecs.view_of(), lt)
             })
         } else {
             let tmp: Vec<Vec<u8>> = Vec.with_capacity(body_ids.len())
             for i in 1..built.len() {
-                tmp.push(build_group_section_bytes(built[i], configs.view_of(), codecs.view_of()))
+                let lt: [PaletteTransform] = if i < local_transforms.len() { local_transforms[i].view_of() } else { [] }
+                tmp.push(build_group_section_bytes(built[i], configs.view_of(), codecs.view_of(), lt))
             }
             tmp
         }
@@ -4407,35 +4650,74 @@ priv fn num_lf_groups_for(width: u64, height: u64, group_dim: u64) -> u64 {
 /// comfortably and encoding both layouts wastes the plain trial.
 priv const PALETTE_TRUST_DIVISOR: f64 = 1.25
 
+/// Header metadata carried through the modular codestream writers.
+priv struct CodestreamHeader {
+    pub color_encoding: ColorEncoding = ColorEncoding.default(),
+    pub icc: Vec<u8> = Vec.new(),
+    pub frame_name: Vec<u8> = Vec.new(),
+    /// Extra channels in bitstream order, including the implicit alpha of `channels` 2/4.
+    pub extra_channels: Vec<ExtraChannelOptions> = Vec.new(),
+    pub intensity_target: f32 = 0.0,
+    pub orientation: u32 = 1,
+    /// True for modular lossy XYB output (`xyb_encoded = 1`).
+    pub xyb_encoded: bool = false,
+}
+
 /// Encodes the bare codestream (no container). For lossless images where a palette is
 /// available, encodes both the palette layout and the best non-palette layout and keeps
 /// the smaller actual output (estimated layout costs are not accurate enough).
 @overflow(wrap)
-priv fn encode_codestream(width: u64, height: u64, channels: u64, samples: [u32], bits_per_sample: u32, use_squeeze: bool, color_encoding: ColorEncoding, icc: [u8], frame_name: [u8], extra_channel_name: [u8], alpha_associated: bool, extra_channel_black: bool, intensity_target: f32, orientation: u32, display_w: u64, display_h: u64, upsampling: u64, spec: ProgressiveSpec, group_order: i64, center_x: i64, center_y: i64, tuning: ModularTuning, meta: FrameEncodingMeta) -> Vec<u8> needs { std.tasks.Tasks } {
+priv fn encode_codestream(width: u64, height: u64, channels: u64, samples: [u32], bits_per_sample: u32, use_squeeze: bool, header: CodestreamHeader, ec_planes: [ModularChannel], display_w: u64, display_h: u64, upsampling: u64, spec: ProgressiveSpec, group_order: i64, center_x: i64, center_y: i64, tuning: ModularTuning, meta: FrameEncodingMeta) -> Vec<u8> needs { std.tasks.Tasks } {
     let parallel: bool = width * height >= ENCODE_PARALLEL_MIN_SAMPLES && std.tasks.Tasks.width() > 1
     let num_passes = spec.passes.len()
     let effective_squeeze: bool = use_squeeze || num_passes > 1
     let effective_cs: i64 = if tuning.colorspace < 0 && tuning.responsive == 1 { 6 } else { tuning.colorspace }
-    let palette_max: u64 = if tuning.palette_colors < 0 { MAX_PALETTE_COLORS } else { tuning.palette_colors.to_u64() }
-    let params_force: LayoutParams = LayoutParams { palette_policy: 1, palette_max_colors: palette_max, colorspace: effective_cs, split_alpha: tuning.split_alpha, alpha_w: tuning.alpha_w, alpha_h: tuning.alpha_h, alpha_shift: tuning.alpha_shift }
-    let params_plain: LayoutParams = LayoutParams { palette_policy: 2, palette_max_colors: palette_max, colorspace: effective_cs, split_alpha: tuning.split_alpha, alpha_w: tuning.alpha_w, alpha_h: tuning.alpha_h, alpha_shift: tuning.alpha_shift }
-    if bits_per_sample == 32 {
-        let layout: Layout = build_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, parallel, params_plain)
-        return encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, extra_channel_black, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, layout, 0, tuning, meta)
+    let lossy: bool = bits_per_sample != 32 && tuning.distance > 0.0
+    let palette_max: u64 = if tuning.palette_colors < 0 {
+        if tuning.lossy_palette { LOSSY_PALETTE_MAX_COLOURS } else { MAX_PALETTE_COLORS }
+    } else {
+        tuning.palette_colors.to_u64()
     }
-    if num_passes > 1 || channels == 2 {
-        let layout: Layout = build_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, parallel, params_plain)
-        return encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, extra_channel_black, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, layout, 0, tuning, meta)
+    let palette_policy: u32 = if tuning.lossy_palette {
+        3
+    } else if lossy {
+        2
+    } else {
+        1
     }
-    let first_layout: Layout = build_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, parallel, params_force)
+    // XYB lossy modular: the colour channels are converted to quantized [Y, X, B - Y] and
+    // the custom LF quant factors are written in LfGlobal. RCT and channel palettes are not
+    // used on XYB channels (libjxl forces colorspace = kNone for lossy modular).
+    let color_space: i64 = if lossy { 0 } else { effective_cs }
+    let xyb_qf: [f32; 3] = if lossy { modular_xyb_quant_factors(tuning.distance) } else { [0.0f32, 0.0, 0.0] }
+    let xyb_samples: Vec<u32> = if lossy { modular_xyb_samples(samples, width, height, channels, tuning.split_alpha, tuning.alpha_w, tuning.alpha_h, bits_per_sample, xyb_qf) } else { Vec.new() }
+    let coded_samples: [u32] = if lossy { xyb_samples.view_of() } else { samples }
+    // XYB output always has 3 colour channels (+ alpha when the input has one).
+    let coded_channels: u64 = if lossy && channels < 3 { channels + 2 } else { channels }
+    let pre_compact: f64 = if lossy { -1.0 } else { tuning.pre_compact }
+    let params_force: LayoutParams = LayoutParams { palette_policy, palette_max_colors: palette_max, colorspace: color_space, split_alpha: tuning.split_alpha, alpha_w: tuning.alpha_w, alpha_h: tuning.alpha_h, alpha_shift: tuning.alpha_shift, pre_compact }
+    let params_plain: LayoutParams = LayoutParams { palette_policy: 2, palette_max_colors: palette_max, colorspace: color_space, split_alpha: tuning.split_alpha, alpha_w: tuning.alpha_w, alpha_h: tuning.alpha_h, alpha_shift: tuning.alpha_shift, pre_compact }
+    if bits_per_sample == 32 || num_passes > 1 || channels == 2 {
+        let layout: Layout = build_layout(width, height, coded_channels, coded_samples, bits_per_sample, effective_squeeze, parallel, params_plain, ec_planes)
+        layout.dc_quant = xyb_qf
+        return encode_codestream_with_layout(width, height, coded_channels, coded_samples, bits_per_sample, effective_squeeze, header, display_w, display_h, upsampling, spec, group_order, center_x, center_y, mut layout, 0, tuning, meta)
+    }
+    let first_layout: Layout = build_layout(width, height, coded_channels, coded_samples, bits_per_sample, effective_squeeze, parallel, params_force, ec_planes)
+    first_layout.dc_quant = xyb_qf
     if !first_layout.palette {
-        return encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, extra_channel_black, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, first_layout, 0, tuning, meta)
+        return encode_codestream_with_layout(width, height, coded_channels, coded_samples, bits_per_sample, effective_squeeze, header, display_w, display_h, upsampling, spec, group_order, center_x, center_y, mut first_layout, 0, tuning, meta)
     }
-    let plain: Layout = build_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, parallel, params_plain)
+    // An explicitly requested lossy palette is used as-is (like libjxl, which does not
+    // compare it against a non-palette layout).
+    if palette_policy == 3 {
+        return encode_codestream_with_layout(width, height, coded_channels, coded_samples, bits_per_sample, effective_squeeze, header, display_w, display_h, upsampling, spec, group_order, center_x, center_y, mut first_layout, 0, tuning, meta)
+    }
+    let plain: Layout = build_layout(width, height, coded_channels, coded_samples, bits_per_sample, effective_squeeze, parallel, params_plain, ec_planes)
+    plain.dc_quant = xyb_qf
     // A palette that estimates at least 20% cheaper than the best RCT layout is encoded
     // alone: the exact trial encode of the plain layout would only be discarded.
-    if plain.rct_cost > 0.0 && first_layout.pal_cost * PALETTE_TRUST_DIVISOR <= plain.rct_cost {
-        return encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, extra_channel_black, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, first_layout, 0, tuning, meta)
+    if palette_policy == 1 && plain.rct_cost > 0.0 && first_layout.pal_cost * PALETTE_TRUST_DIVISOR <= plain.rct_cost {
+        return encode_codestream_with_layout(width, height, coded_channels, coded_samples, bits_per_sample, effective_squeeze, header, display_w, display_h, upsampling, spec, group_order, center_x, center_y, mut first_layout, 0, tuning, meta)
     }
     let plain_bytes: Vec<u8> = Vec.new()
     let pal_bytes: Vec<u8> = Vec.new()
@@ -4443,14 +4725,14 @@ priv fn encode_codestream(width: u64, height: u64, channels: u64, samples: [u32]
         // The two trial encodes are independent; run them concurrently so each can use
         // its own share of the pool (most work inside one encode is class/section bound).
         scope {
-            let plain_task = fork { encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, extra_channel_black, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, plain, 0, tuning, meta) }
-            let pal_task = fork { encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, extra_channel_black, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, first_layout, 0, tuning, meta) }
+            let plain_task = fork { encode_codestream_with_layout(width, height, coded_channels, coded_samples, bits_per_sample, effective_squeeze, header, display_w, display_h, upsampling, spec, group_order, center_x, center_y, mut plain.clone(), 0, tuning, meta) }
+            let pal_task = fork { encode_codestream_with_layout(width, height, coded_channels, coded_samples, bits_per_sample, effective_squeeze, header, display_w, display_h, upsampling, spec, group_order, center_x, center_y, mut first_layout.clone(), 0, tuning, meta) }
             plain_bytes = plain_task.join_ok()
             pal_bytes = pal_task.join_ok()
         }
     } else {
-        plain_bytes = encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, extra_channel_black, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, plain, 0, tuning, meta)
-        pal_bytes = encode_codestream_with_layout(width, height, channels, samples, bits_per_sample, effective_squeeze, color_encoding, icc, frame_name, extra_channel_name, alpha_associated, extra_channel_black, intensity_target, orientation, display_w, display_h, upsampling, spec, group_order, center_x, center_y, first_layout, 0, tuning, meta)
+        plain_bytes = encode_codestream_with_layout(width, height, coded_channels, coded_samples, bits_per_sample, effective_squeeze, header, display_w, display_h, upsampling, spec, group_order, center_x, center_y, mut plain, 0, tuning, meta)
+        pal_bytes = encode_codestream_with_layout(width, height, coded_channels, coded_samples, bits_per_sample, effective_squeeze, header, display_w, display_h, upsampling, spec, group_order, center_x, center_y, mut first_layout, 0, tuning, meta)
     }
     if pal_bytes.len() < plain_bytes.len() {
         return pal_bytes
@@ -4460,7 +4742,7 @@ priv fn encode_codestream(width: u64, height: u64, channels: u64, samples: [u32]
 
 /// Encodes a codestream for a chosen transform layout.
 @overflow(wrap)
-priv fn encode_codestream_with_layout(width: u64, height: u64, channels: u64, samples: [u32], bits_per_sample: u32, use_squeeze: bool, color_encoding: ColorEncoding, icc: [u8], frame_name: [u8], extra_channel_name: [u8], alpha_associated: bool, extra_channel_black: bool, intensity_target: f32, orientation: u32, display_w: u64, display_h: u64, upsampling: u64, spec: ProgressiveSpec, group_order: i64, center_x: i64, center_y: i64, layout: Layout, lf_level: u32, tuning: ModularTuning, meta: FrameEncodingMeta) -> Vec<u8> needs { std.tasks.Tasks } {
+priv fn encode_codestream_with_layout(width: u64, height: u64, channels: u64, samples: [u32], bits_per_sample: u32, use_squeeze: bool, header: CodestreamHeader, display_w: u64, display_h: u64, upsampling: u64, spec: ProgressiveSpec, group_order: i64, center_x: i64, center_y: i64, mut layout: Layout, lf_level: u32, tuning: ModularTuning, meta: FrameEncodingMeta) -> Vec<u8> needs { std.tasks.Tasks } {
     let parallel: bool = width * height >= ENCODE_PARALLEL_MIN_SAMPLES && std.tasks.Tasks.width() > 1
     let shift: u32 = if tuning.group_size >= 0 { tuning.group_size.to_u32() } else { group_size_shift_for(width, height) }
     let group_dim: u64 = MIN_GROUP_DIM << shift
@@ -4476,13 +4758,13 @@ priv fn encode_codestream_with_layout(width: u64, height: u64, channels: u64, sa
     let passes: Passes = progressive_passes(spec)
     let multi_section: bool = !(num_groups == 1 && num_passes == 1)
 
-    let slots: [ModularChannel] = layout.planes.view_of()
-    let sec0_ids: Vec<u64> = section_channel_ids(slots, group_dim, 0, passes)
-    let lf_ids: Vec<u64> = if multi_section { section_channel_ids(slots, group_dim, 1, passes) } else { Vec.new() }
+    let planes: Vec<ModularChannel> = std.mem.replace(mut layout.planes, Vec.new())
+    let sec0_ids: Vec<u64> = section_channel_ids(planes.view_of(), group_dim, 0, passes)
+    let lf_ids: Vec<u64> = if multi_section { section_channel_ids(planes.view_of(), group_dim, 1, passes) } else { Vec.new() }
     let hf_passes: Vec<Vec<u64>> = Vec.with_capacity(if multi_section { num_passes } else { 0 })
     if multi_section {
         for p in 0..num_passes {
-            hf_passes.push(section_channel_ids(slots, group_dim, 2 + p, passes))
+            hf_passes.push(section_channel_ids(planes.view_of(), group_dim, 2 + p, passes))
         }
     }
     let counts: Vec<u64> = Vec.with_capacity(if multi_section { 2 + num_passes } else { 1 })
@@ -4493,15 +4775,18 @@ priv fn encode_codestream_with_layout(width: u64, height: u64, channels: u64, sa
             counts.push(hf_pass.len())
         }
     }
+    let post_compact: f64 = if tuning.distance > 0.0 { -1.0 } else { tuning.post_compact }
+    let local_flags: Vec<bool> = local_channel_palette_flags(planes.view_of(), hf_passes.view_of(), post_compact)
+    let (sections, local_transforms, counts_final) = build_section_plans(mut planes, move counts, sec0_ids.view_of(), lf_ids.view_of(), hf_passes, group_dim, num_groups, groups_x, num_lf_groups, lf_groups_x, local_flags.view_of(), post_compact)
     let num_classes: u64 = 0
-    for c in counts { num_classes += c }
-    let sections: Vec<SectionPlan> = build_section_plans(slots, counts.view_of(), sec0_ids.view_of(), lf_ids.view_of(), hf_passes, group_dim, num_groups, groups_x, num_lf_groups, lf_groups_x)
-    let classes: Vec<ClassPlan> = build_classes(sections.view_of(), slots, counts.view_of(), num_classes, parallel, tuning)
-    let plan: TreePlan = build_tree_plan(classes.view_of(), counts.view_of(), num_lf_groups, num_groups)
+    for c in counts_final { num_classes += c }
+    let slots: [ModularChannel] = planes.view_of()
+    let classes: Vec<ClassPlan> = build_classes(sections.view_of(), slots, counts_final.view_of(), num_classes, parallel, tuning)
+    let plan: TreePlan = build_tree_plan(classes.view_of(), counts_final.view_of(), num_lf_groups, num_groups)
     // Map each class's local leaf indices to global leaf ids.
     for leaf in 0..plan.leaf_refs.len() {
         let r: LeafRef = plan.leaf_refs[leaf]
-        let ci: u64 = class_id_of(counts.view_of(), r.kind, r.pos)
+        let ci: u64 = class_id_of(counts_final.view_of(), r.kind, r.pos)
         classes[ci].tree.leaf_ids[r.local] = leaf
     }
     for ci in 0..classes.len() {
@@ -4525,22 +4810,22 @@ priv fn encode_codestream_with_layout(width: u64, height: u64, channels: u64, sa
     // Predictor per global leaf = predictor of its class.
     let predictors: Vec<u32> = Vec.with_capacity(plan.leaf_refs.len())
     for r in plan.leaf_refs {
-        let ci: u64 = class_id_of(counts.view_of(), r.kind, r.pos)
+        let ci: u64 = class_id_of(counts_final.view_of(), r.kind, r.pos)
         predictors.push(classes[ci].leaf_predictors[r.local])
     }
     let num_leaves: u64 = plan.leaf_refs.len()
     let lz_built: Vec<BuiltSection> = lz77_compress_sections(built.view_of(), sections.view_of(), num_leaves)
     let section_bytes: Vec<Vec<u8>> = if lz_built.len() == built.len() {
-        let plain_bytes: Vec<Vec<u8>> = build_sections_with_entropy(mut built, leaf_counts.view_of(), plan, predictors.view_of(), channels, layout, false, parallel, num_lf_groups, multi_section, has_noise, noise_lut)
+        let plain_bytes: Vec<Vec<u8>> = build_sections_with_entropy(mut built, leaf_counts.view_of(), plan, predictors.view_of(), channels, layout, local_transforms.view_of(), false, parallel, num_lf_groups, multi_section, has_noise, noise_lut)
         let lz_counts: Vec<Vec<u32>> = lz77_leaf_counts(lz_built.view_of(), num_leaves)
-        let lz_bytes: Vec<Vec<u8>> = build_sections_with_entropy(mut lz_built, lz_counts.view_of(), plan, predictors.view_of(), channels, layout, true, parallel, num_lf_groups, multi_section, has_noise, noise_lut)
+        let lz_bytes: Vec<Vec<u8>> = build_sections_with_entropy(mut lz_built, lz_counts.view_of(), plan, predictors.view_of(), channels, layout, local_transforms.view_of(), true, parallel, num_lf_groups, multi_section, has_noise, noise_lut)
         if total_coded_section_bytes(lz_bytes.view_of()) < total_coded_section_bytes(plain_bytes.view_of()) {
             lz_bytes
         } else {
             plain_bytes
         }
     } else {
-        build_sections_with_entropy(mut built, leaf_counts.view_of(), plan, predictors.view_of(), channels, layout, false, parallel, num_lf_groups, multi_section, has_noise, noise_lut)
+        build_sections_with_entropy(mut built, leaf_counts.view_of(), plan, predictors.view_of(), channels, layout, local_transforms.view_of(), false, parallel, num_lf_groups, multi_section, has_noise, noise_lut)
     }
 
     // Center-first group order: reorder HF sections in the body and TOC.
@@ -4568,14 +4853,14 @@ priv fn encode_codestream_with_layout(width: u64, height: u64, channels: u64, sa
         w.write(0xff, 8)
         w.write(0x0a, 8)
         write_size_header(mut w, display_w, display_h)
-        let modular_16bit_sufficient: bool = bits_per_sample <= 8 && !(layout.palette && layout.num_colors > 32768)
-        write_image_metadata(mut w, channels, bits_per_sample, color_encoding, extra_channel_name, alpha_associated, extra_channel_black, intensity_target, orientation, modular_16bit_sufficient, meta.have_animation, meta.num_loops, meta.intrinsic_xsize, meta.intrinsic_ysize)
+        let modular_16bit_sufficient: bool = bits_per_sample <= 8 && !(layout.palette && layout.num_colors > 32768) && tuning.distance == 0.0
+        write_image_metadata(mut w, bits_per_sample, header.color_encoding, header.extra_channels.view_of(), header.xyb_encoded, header.intensity_target, header.orientation, modular_16bit_sufficient, meta.have_animation, meta.num_loops, meta.intrinsic_xsize, meta.intrinsic_ysize)
         write_custom_transform_data(mut w, false, tuning.upsampling_factor, tuning.upsampling_mode)
-        if color_encoding.want_icc {
-            write_icc_profile(mut w, icc)
+        if header.color_encoding.want_icc {
+            write_icc_profile(mut w, header.icc.view_of())
         }
     }
-    write_frame_header(mut w, channels, frame_name, upsampling, tuning.ec_upsampling, shift, spec, lf_level, has_noise, meta)
+    write_frame_header(mut w, tuning.ec_upsampling.view_of(), header.xyb_encoded, header.frame_name.view_of(), upsampling, shift, spec, lf_level, has_noise, meta)
     write_toc(mut w, section_lens.view_of(), permutation.view_of())
     for sec in stream_sections {
         for byte in sec {
@@ -4616,8 +4901,14 @@ pub fn encode_modular_xyb_lf_frame(width: u64, height: u64, ch0: [i32], ch1: [i3
         num_colors: 0,
         squeeze_ops: Vec.new(),
         planes,
+    };
+    let header: CodestreamHeader = CodestreamHeader { xyb_encoded: true };
+    let tuning: ModularTuning = ModularTuning.default()
+    for _ in 0..num_extra_channels {
+        header.extra_channels.push(ExtraChannelOptions { ec_type: ExtraChannel.Alpha })
+        tuning.ec_upsampling.push(1)
     }
-    encode_codestream_with_layout(width, height, 3 + num_extra_channels, [], 8, false, ColorEncoding.default(), [], [], [], false, false, 0.0, 1, width, height, 1, ProgressiveSpec.default(), -1, -1, -1, layout, lf_level, ModularTuning.default(), FrameEncodingMeta {})
+    encode_codestream_with_layout(width, height, 3 + num_extra_channels, [], 8, false, header, width, height, 1, ProgressiveSpec.default(), -1, -1, -1, mut layout, lf_level, tuning, FrameEncodingMeta {})
 }
 
 /// A JPEG XL container metadata box: a 4-character box type (e.g. `"Exif"`, `"xml "`)
@@ -4851,6 +5142,21 @@ pub struct EncodeOptions {
     /// `--noise`: -1 default, 0 = disable, 1 = enable adaptive noise generation
     /// (only implemented for VarDCT; modular rejects non-photon noise like libjxl).
     pub noise: i64 = -1,
+    /// Extra channels beyond the alpha implied by `channels` 2/4, in bitstream order.
+    /// Their metadata and sample planes are written to the codestream.
+    pub extra_channels: Vec<ExtraChannelOptions> = Vec.new(),
+    /// Lossy distance for modular encoding: 0 = lossless (default). When > 0 the colour
+    /// channels are converted to XYB and quantized like libjxl's modular lossy mode.
+    pub distance: f32 = 0.0,
+    /// `--modular_lossy_palette`: allow a lossy palette transform (colours quantized to a
+    /// limited palette and delta palette) in modular encoding.
+    pub modular_lossy_palette: bool = false,
+    /// `--pre-compact`: global channel palette percentage (-1 or 0 = disabled). A channel
+    /// gets a global palette when its distinct sample count is at most
+    /// `min(samples / 16, pre_compact / 100 * (max - min + 1))`.
+    pub pre_compact: f64 = -1.0,
+    /// `--post-compact`: local (per-group) channel palette percentage (-1 or 0 = disabled).
+    pub post_compact: f64 = -1.0,
 }
 
 /// Like `encode_modular_lossless_samples`, optionally wrapping the codestream in an
@@ -4955,6 +5261,16 @@ priv fn validate_encode_options(options: EncodeOptions) -> () fails { Error } {
     }
     if options.keep_invisible < -1 || options.keep_invisible > 1 {
         fail Error.Unsupported
+    }
+    if options.pre_compact < -1.0 || options.pre_compact > 100.0 || options.post_compact < -1.0 || options.post_compact > 100.0 {
+        fail Error.Unsupported
+    }
+    if options.distance < 0.0 || options.distance > 25.0 {
+        fail Error.Unsupported
+    }
+    let ec_rs: u64 = effective_ec_resampling(options.ec_resampling, options.resampling)
+    for ec in options.extra_channels {
+        validate_extra_channel(ec, ec_rs)?
     }
     let _ = resolve_intrinsic_size(options.intrinsic_xsize, options.intrinsic_ysize, 0, 0)?
 }
@@ -5103,17 +5419,22 @@ priv fn modular_tuning_from_options(options: EncodeOptions, rs: u64, display_w: 
     t.upsampling_factor = if options.already_downsampled { rs } else { 1 }
     let has_alpha: bool = channels == 2 || channels == 4
     let ec_rs: u64 = effective_ec_resampling(options.ec_resampling, rs)
+    let num_ec: u64 = (if has_alpha { 1 } else { 0 }) + options.extra_channels.len()
+    for _ in 0..num_ec {
+        t.ec_upsampling.push(ec_rs)
+    }
     if has_alpha {
         let alpha_w: u64 = (display_w + ec_rs - 1) / ec_rs
         let alpha_h: u64 = (display_h + ec_rs - 1) / ec_rs
-        t.ec_upsampling = ec_rs
         t.split_alpha = ec_rs != rs
         t.alpha_w = alpha_w
         t.alpha_h = alpha_h
         t.alpha_shift = if t.split_alpha { (ceil_log2_u64(ec_rs) - ceil_log2_u64(rs)).to_u32() } else { 0 }
-    } else {
-        t.ec_upsampling = rs
     }
+    t.pre_compact = options.pre_compact
+    t.post_compact = options.post_compact
+    t.distance = options.distance
+    t.lossy_palette = options.modular_lossy_palette
     t
 }
 
@@ -5129,6 +5450,21 @@ priv fn modular_resolve_color(channels: u64, options: EncodeOptions, icc: [u8]) 
     }
     validate_color_encoding(color)?
     color
+}
+
+/// Builds the coded planes for the explicit `EncodeOptions.extra_channels` (beyond the
+/// implicit alpha of `channels` 2/4): each plane is box-downsampled to
+/// `image / (ec_resampling << dim_shift)`, carries its channel shift relative to the coded
+/// colour channels and is quantized when its lossy distance resolves above zero.
+@overflow(wrap)
+priv fn build_extra_channel_planes(options: EncodeOptions, width: u64, height: u64, display_w: u64, display_h: u64, rs: u64, ec_rs: u64, bits_per_sample: u32) -> Vec<ModularChannel> fails { Error } {
+    let out: Vec<ModularChannel> = Vec.with_capacity(options.extra_channels.len())
+    for ec in options.extra_channels {
+        let (pw, ph, coded_data) = prepare_extra_channel_plane(ec, width, height, display_w, display_h, rs, ec_rs, bits_per_sample, options.already_downsampled, options.distance)?
+        let shift: u32 = extra_channel_shift(rs, ec_rs, ec.dim_shift)
+        out.push(ModularChannel { width: pw, height: ph, data: coded_data, hshift: shift, vshift: shift, is_meta: false, bit_depth: 8 })
+    }
+    out
 }
 
 /// Encodes interleaved integer samples with an explicit color encoding, ICC profile and
@@ -5150,12 +5486,13 @@ pub fn encode_modular_lossless_with_metadata(
     let color: ColorEncoding = modular_resolve_color(channels, options, icc)?
     let (coded_w, coded_h, display_w, display_h, rs) = modular_resampling_dims(width, height, options)
     let tuning: ModularTuning = modular_tuning_from_options(options, rs, display_w, display_h, channels)
+    let ec_rs: u64 = effective_ec_resampling(options.ec_resampling, rs)
+    let ec_planes: Vec<ModularChannel> = build_extra_channel_planes(options, width, height, display_w, display_h, rs, ec_rs, bits_per_sample)?
     let has_alpha: bool = channels == 2 || channels == 4
     let zeroed: Vec<u32> = if has_alpha && !options.extra_channel_black && options.keep_invisible == 0 { zero_invisible_modular(samples, channels) } else { Vec.new() }
     let src: [u32] = if zeroed.len() > 0 { zeroed.view_of() } else { samples }
     let split_or_downsample: bool = tuning.split_alpha || !(rs <= 1 || options.already_downsampled)
     let coded_samples: Vec<u32> = if tuning.split_alpha {
-        let ec_rs: u64 = tuning.ec_upsampling
         build_split_alpha_samples(src, width, height, channels, options.already_downsampled, rs, ec_rs, coded_w, coded_h, tuning.alpha_w, tuning.alpha_h)
     } else if rs <= 1 || options.already_downsampled {
         Vec.new()
@@ -5165,7 +5502,16 @@ pub fn encode_modular_lossless_with_metadata(
     let coded_view: [u32] = if split_or_downsample { coded_samples.view_of() } else { src }
     let spec: ProgressiveSpec = progressive_spec(options.progressive_ac, options.qprogressive_ac)
     let (intrinsic_xsize, intrinsic_ysize) = resolve_intrinsic_size(options.intrinsic_xsize, options.intrinsic_ysize, display_w, display_h)?
-    let codestream: Vec<u8> = encode_codestream(coded_w, coded_h, channels, coded_view, bits_per_sample, options.squeeze, color, icc, options.frame_name.view_of(), options.extra_channel_name.view_of(), options.alpha_associated, options.extra_channel_black, options.intensity_target, options.orientation, display_w, display_h, rs, spec, options.group_order, options.center_x, options.center_y, tuning, FrameEncodingMeta { intrinsic_xsize, intrinsic_ysize })
+    let header: CodestreamHeader = CodestreamHeader {
+        color_encoding: color,
+        icc: icc.to_vec(),
+        frame_name: options.frame_name.clone(),
+        extra_channels: build_extra_channel_list(channels == 2 || channels == 4, options.extra_channel_name.view_of(), options.extra_channel_black, options.alpha_associated, options.extra_channels.view_of()),
+        intensity_target: options.intensity_target,
+        orientation: options.orientation,
+        xyb_encoded: options.distance > 0.0,
+    }
+    let codestream: Vec<u8> = encode_codestream(coded_w, coded_h, channels, coded_view, bits_per_sample, options.squeeze, header, ec_planes.view_of(), display_w, display_h, rs, spec, options.group_order, options.center_x, options.center_y, tuning, FrameEncodingMeta { intrinsic_xsize, intrinsic_ysize })
     if options.container || boxes.len() > 0 || options.codestream_level >= 0 {
         wrap_jxl_container_with_boxes_and_level(codestream.view_of(), boxes, options.codestream_level)
     } else {
@@ -5202,6 +5548,8 @@ pub fn encode_modular_animation(
     validate_modular_shape(width, height, channels)?
     validate_encode_options(options)?
     if frames.len() == 0 { fail Error.Unsupported }
+    if options.extra_channels.len() > 0 { fail Error.Unsupported }
+    if options.distance > 0.0 { fail Error.Unsupported }
     if options.resampling > 1 || options.already_downsampled { fail Error.Unsupported }
     let color: ColorEncoding = modular_resolve_color(channels, options, icc)?
     let rs: u64 = 1
@@ -5232,7 +5580,16 @@ pub fn encode_modular_animation(
             intrinsic_xsize: if fi == 0 { intrinsic_xsize } else { 0 },
             intrinsic_ysize: if fi == 0 { intrinsic_ysize } else { 0 },
         }
-        let frame_bytes: Vec<u8> = encode_codestream(width, height, channels, src, bits_per_sample, options.squeeze, color, icc, frames[fi].name.view_of(), options.extra_channel_name.view_of(), options.alpha_associated, options.extra_channel_black, options.intensity_target, options.orientation, width, height, rs, spec, options.group_order, options.center_x, options.center_y, tuning, meta)
+        let header: CodestreamHeader = CodestreamHeader {
+            color_encoding: color,
+            icc: icc.to_vec(),
+            frame_name: frames[fi].name.clone(),
+            extra_channels: build_extra_channel_list(channels == 2 || channels == 4, options.extra_channel_name.view_of(), options.extra_channel_black, options.alpha_associated, options.extra_channels.view_of()),
+            intensity_target: options.intensity_target,
+            orientation: options.orientation,
+            xyb_encoded: options.distance > 0.0,
+        }
+        let frame_bytes: Vec<u8> = encode_codestream(width, height, channels, src, bits_per_sample, options.squeeze, header, [], width, height, rs, spec, options.group_order, options.center_x, options.center_y, tuning, meta)
         for b in frame_bytes { out.push(b) }
     }
     if options.container || boxes.len() > 0 || options.codestream_level >= 0 {
@@ -5256,6 +5613,8 @@ pub fn encode_modular_lossless_float32(
 ) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
     validate_modular_shape(width, height, channels)?
     validate_encode_options(options)?
+    if options.extra_channels.len() > 0 { fail Error.Unsupported }
+    if options.distance > 0.0 { fail Error.Unsupported }
     let need: u64 = width * height * channels
     if data.len() < need { fail Error.Unsupported }
     let color: ColorEncoding = if options.use_color_encoding {
@@ -5275,7 +5634,16 @@ pub fn encode_modular_lossless_float32(
     }
     let spec: ProgressiveSpec = progressive_spec(options.progressive_ac, options.qprogressive_ac)
     let (intrinsic_xsize, intrinsic_ysize) = resolve_intrinsic_size(options.intrinsic_xsize, options.intrinsic_ysize, display_w, display_h)?
-    let codestream: Vec<u8> = encode_codestream(coded_w, coded_h, channels, samples.view_of(), 32, false, color, [], options.frame_name.view_of(), options.extra_channel_name.view_of(), options.alpha_associated, options.extra_channel_black, options.intensity_target, options.orientation, display_w, display_h, rs, spec, options.group_order, options.center_x, options.center_y, tuning, FrameEncodingMeta { intrinsic_xsize, intrinsic_ysize })
+    let header: CodestreamHeader = CodestreamHeader {
+        color_encoding: color,
+        icc: Vec.new(),
+        frame_name: options.frame_name.clone(),
+        extra_channels: build_extra_channel_list(channels == 2 || channels == 4, options.extra_channel_name.view_of(), options.extra_channel_black, options.alpha_associated, options.extra_channels.view_of()),
+        intensity_target: options.intensity_target,
+        orientation: options.orientation,
+        xyb_encoded: false,
+    }
+    let codestream: Vec<u8> = encode_codestream(coded_w, coded_h, channels, samples.view_of(), 32, false, header, [], display_w, display_h, rs, spec, options.group_order, options.center_x, options.center_y, tuning, FrameEncodingMeta { intrinsic_xsize, intrinsic_ysize })
     if options.container || boxes.len() > 0 || options.codestream_level >= 0 {
         wrap_jxl_container_with_boxes_and_level(codestream.view_of(), boxes, options.codestream_level)
     } else {
