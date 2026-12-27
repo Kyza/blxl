@@ -45,14 +45,14 @@ Numbers stay
 Reference-only failures (for example libjxl rejecting
   `sBIT` RGBA PNGs) are not BlXL failures when BlXL succeeds.
 
-Last measured state (2026-12-26, trunk `02d24c5` (794/794 tests; includes A18 merge `2677687`, commit `280f18f`, B4 merge `32c466d`, commit `dbb35c5`, A14 merge `1d92a92`, commit `697ffc0`, A13 merge `7516bde`, commit `2e8e66c`, A5 merge `dca31fb`, A19 merge `fd1a42c`, A21 merge `76d7ad1`, Immich caps/PNG merge `6a146e9`, LUT merge `fd18a82`, lossless encode hotspot optimization merge `4529bbe`, commit `42adca3` and modular LZ77 encoder merge `02d24c5`, commit `6277504`); G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish + VarDCT per-cluster HybridUint config selection and cluster cap + native cjxl Exif orientation + wasm RGBA VarDCT alpha + modular palette-order race, palette trust, inline helpers, streamed 8-bit decode, single-pass PNG filtering and SIMD npy bytes + jixel research + multi-frame modular animation with per-frame alpha and GIF/APNG input + 16-bit APNG animation input + modular local transforms in non-global GroupHeaders + streaming decoder output-buffer statuses + LUT-based ICC profiles and CMYK Black extra channel + Brotli metadata box compression for cjxl/jxltran + VarDCT AC strategy search + JPEG/GIF metadata passthrough + intrinsic image size encoding and decoded-image exposure + stateful Encoder library API + Blood scanner fixes (LICENSE, SECURITY.md, pinned GitHub Actions, no Libc bypass, process/native docs), all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
+Last measured state (2026-12-26, trunk `26764d0` (828/828 tests; includes A8/A9/A12 merge `26764d0`, commit `092b82b`, A10/A11/A20 merge `47fcd92`, commit `5e96a31`, fix `d17ec5b`, commit `ff9d133`, WebP input + native libjpeg JPEG fallback merge `dc753c5`, commit `32c2991`, A18 merge `2677687`, commit `280f18f`, B4 merge `32c466d`, commit `dbb35c5`, A14 merge `1d92a92`, commit `697ffc0`, A13 merge `7516bde`, commit `2e8e66c`, A5 merge `dca31fb`, A19 merge `fd1a42c`, A21 merge `76d7ad1`, Immich caps/PNG merge `6a146e9`, LUT merge `fd18a82`, lossless encode hotspot optimization merge `4529bbe`, commit `42adca3` and modular LZ77 encoder merge `02d24c5`, commit `6277504`); G2/G3 + encoder options + wasm CMS + G18 + G4/G19 + JPEG pixel and lossless `jbrd` reconstruction + streaming box/progression/JPEG events and decode callback + cjxl option/VarDCT parity (resampling, loop filter, alpha, Gray/Gray+alpha, effort CfL/AQ) + jxl-oxide empty-LfGlobal ANS compatibility + modular compression improvements + two decode performance passes + G12 downsampling + Exif orientation reset + progressive/group-order parity + remaining cjxl options parity + encode speed/LoopTrap cleanup + modular decoder optimizations + full file-by-file idiomatic Blood review + native C kernels (dequant bias, XYB→RGB interleave, Gaborish band/plane, EPF band) + site animations/title case/corpus totals/converter and codec fixes + encoder photon-noise support and adaptive noise model + site converter input/stats/EXIF orientation fix/destruction checker/hero polish + VarDCT per-cluster HybridUint config selection and cluster cap + native cjxl Exif orientation + wasm RGBA VarDCT alpha + modular palette-order race, palette trust, inline helpers, streamed 8-bit decode, single-pass PNG filtering and SIMD npy bytes + jixel research + multi-frame modular animation with per-frame alpha and GIF/APNG input + 16-bit APNG animation input + modular local transforms in non-global GroupHeaders + streaming decoder output-buffer statuses + LUT-based ICC profiles and CMYK Black extra channel + Brotli metadata box compression for cjxl/jxltran + VarDCT AC strategy search + JPEG/GIF metadata passthrough + intrinsic image size encoding and decoded-image exposure + stateful Encoder library API + Blood scanner fixes (LICENSE, SECURITY.md, pinned GitHub Actions, no Libc bypass, process/native docs), all gates green; tracked `site/bench.json` generated on trunk `b6129a8`, `2026-12-26T08:23:34.378852374Z`, 164,875 B):
 
 - `blood check` → `ok: check`
-- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=794 executed=794 passed=794 failed=0 skipped=0 refused=0`
-- `bandage` → `no findings in 192 files` (`2.2% duplicated, 66 suppressed`); `bandage complexity` → `no findings in 192 files` (`8 suppressed`)
+- `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=828 executed=828 passed=828 failed=0 skipped=0 refused=0`
+- `bandage` → `no findings in 202 files` (`2.1% duplicated, 67 suppressed`); `bandage complexity` → `no findings in 202 files` (`8 suppressed`)
 - `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`
 - `blood test site/site_tests.blood` → `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0`
-- Current A/B backlog state: A5 (JPEG/GIF metadata passthrough), A6 (VarDCT AC strategy search), A13 (intrinsic image size encoding and decoded image exposure), A14 (stateful Encoder library API), A15 (streaming decoder output-buffer statuses), A16 (modular local transforms in non-global GroupHeaders), A17 (LUT-based ICC profiles and CMYK Black extra channel), A18 (`jbrd` JPEG reconstruction at post-upsampling frame size), A19 (wasm option forwarding), A21 (VarDCT animation), B2 (Brotli metadata box compression for cjxl/jxltran) and B4 (OpenEXR output) are done; remaining: A7, A8, A9, A10, A11, A12, A20, B1, B3, B5. `BLOOD_NO_VERDICT_CACHE=1 blood test` is 794/794 and `bandage` covers 192 files.
+- Current A/B backlog state: A5 (JPEG/GIF metadata passthrough), A6 (VarDCT AC strategy search), A8 (`--pre-compact`/`--post-compact` channel palettes), A9 (modular lossy mode and `--modular_lossy_palette`), A10 (`--dots`/`--patches`), A11 (`--disable_perceptual_optimizations`/`--override_bitdepth`), A12 (extra-channel encoding beyond alpha), A13 (intrinsic image size encoding and decoded image exposure), A14 (stateful Encoder library API), A15 (streaming decoder output-buffer statuses), A16 (modular local transforms in non-global GroupHeaders), A17 (LUT-based ICC profiles and CMYK Black extra channel), A18 (`jbrd` JPEG reconstruction at post-upsampling frame size), A19 (wasm option forwarding), A20 (tiny encoder alpha/animation), A21 (VarDCT animation), B2 (Brotli metadata box compression for cjxl/jxltran) and B4 (OpenEXR output) are done; remaining: A7, B1, B3, B5. `BLOOD_NO_VERDICT_CACHE=1 blood test` is 828/828 and `bandage` covers 202 files.
 - `jxl_wasm` cached ABI (`blxl_decode_args_cached`, `blxl_encode_args_cached`,
   `blxl_release_ticket`): a status-2 probe stores the computed result in a `std.hot` box keyed
   by op + input FNV-1a hash/length + exact args, and the matching retry copies it out once
@@ -160,8 +160,9 @@ The seven "Next moves, in order" from the private phone-images report. Status no
         transparent)”; `read_png` line 665 and the streaming PNG wrappers: “Reads a PNG (or APNG,
         first frame)”). Multi-frame GIF/APNG animation input (including 16-bit APNG) and consistent
         per-frame alpha were later implemented in A1–A4/A22; VarDCT animation is implemented in A21;
-        6 WebP inputs fail in both encoders because Blood's
-        `pkg/image` does not decode those files, which is tracked under Blood package limits.
+        WebP input is now decoded via Blood `pkg/image` (`is_webp`/`read_webp`, commit
+        `32c2991`, merged `dc753c5`); JPEG inputs that Blood `pkg/image` rejects use the native
+        libjpeg fallback (`blxl/native/jpeg_decode.c`, `blxl/jpeg_native.blood`).
 - [x] 5. Native cjxl EXIF orientation: parse APP1 Exif orientation in `blxl/input.blood`
       `read_jpeg` and plumb into ImageMetadata/frame orientation (Blood `pkg/image` returns pixels
       only, so the raw JPEG bytes are scanned; issue `#6064`).
@@ -317,6 +318,13 @@ paths or UUIDs are recorded.
   correlation, all-default quant matrices and coefficient orders, always
   `FLAG_SKIP_ADAPTIVE_LF_SMOOTHING`, modular palette `num_deltas = 0`, no
   dots/patches/splines generation (A10).
+
+### Modular lossy, channel palettes, extra channels, dots/patches and input fixes (2026-12-26)
+
+- Merges: A8/A9/A12 `26764d0` (commit `092b82b`); A10/A11/A20 `47fcd92` (commit `5e96a31`, Blood 0.0.24 borrow fix `d17ec5b`, commit `ff9d133`); WebP input and native libjpeg JPEG fallback `dc753c5` (commit `32c2991`).
+- Files: new `jxl/encode/channel_palette.blood`, `jxl/encode/lossy_modular.blood`, `jxl/encode/extra_channel_writer.blood`, `jxl/encode/patch_dictionary.blood`, `jxl/encode/patch_dictionary_tests.blood`, `jxl/encode/vardct_options_tests.blood`, `jxl/encode/extra_channel_tests.blood`, `jxl/encode/modular_lossy_tests.blood`, `blxl/cjxl_modular_tests.blood`, `blxl/native/jpeg_decode.c`, `blxl/jpeg_native.blood`; updated `jxl/encode/{modular,vardct,tiny}.blood`, `blxl/{input,cjxl}.blood`, `cli/cjxl.blood`, `jxl/api/encoder.blood`, `jxl_wasm/main.blood`.
+- Tests added: `read_webp decodes content-sniffed WebP through the image package`, `read_jpeg falls back to native libjpeg and repairs metadata for a missing 0xFF APP1 marker`, `jpeg native fallback reports distinct too-large and decode errors`, `jpeg native fallback decodes grayscale and CMYK fixtures`; `blxl_encode_args applies modular lossy palette and channel palette flags`; `tiny encoder round-trips float alpha`, `tiny encoder encodes animated float frames with per-frame alpha`; plus the new encode test files above.
+- Parent gate output on `26764d0`: `blood check` → `ok: check`; `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=828 executed=828 passed=828 failed=0 skipped=0 refused=0`; `bandage` → `no findings in 202 files` (`2.1% duplicated, 67 suppressed`); `bandage complexity` → `no findings in 202 files` (`8 suppressed`); `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`; `blood test site/site_tests.blood` → `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0`.
 
 ## Unimplemented JXL features audit (2026-12-26)
 
@@ -538,35 +546,49 @@ rare.
         orders (1783-1784); always sets `FLAG_SKIP_ADAPTIVE_LF_SMOOTHING` (selector 2 encodes
         `flags_val = 111`, i.e. flags 128; 1639-1641); modular LZ77 encoding is implemented
         (`ans_writer.blood:421-460`, `modular.blood:653,686`), while VarDCT stays ANS-only
-        with no LZ77/backward references (`vardct.blood:7`); no dots/patches/
-        splines generation; the modular palette is written with `num_deltas = 0`
-        (`modular.blood:1120-1121`).
+        with no LZ77/backward references (`vardct.blood:7`); dots/patches generation is
+        implemented (A10, `5e96a31`) and lossy/channel palettes are implemented (A8/A9,
+        `092b82b`); no splines generation; the lossless modular palette is written with
+        `num_deltas = 0` (`modular.blood:1120-1121`).
       - Evidence: `jxl/encode/vardct.blood` comments 5-7 and 41-47; `docs/CHECKLIST.md:1051-1053`;
         `site/site.js:1192-1207`.
       - Blood: implementable in blxl.
       - Size/priority: **M–L** per sub-feature, **P2**.
-      - **Note:** the speed half was improved by `42adca3` (merged `4529bbe`), and modular
+      - **Note:** the speed half was improved by `42adca3` (merged `4529bbe`), modular
         LZ77 encoding was implemented by `6277504` (merged `02d24c5`, see the Modular LZ77
-        encoding section). The remaining compression/entropy items (fixed 89-node DC
-        context tree, fixed `COMPACT_BLOCK_CONTEXT_MAP`, default LF quant factors / DC-QF
-        thresholds / DC color correlation, all-default quant matrices and coefficient
-        orders, always `FLAG_SKIP_ADAPTIVE_LF_SMOOTHING`, modular palette
-        `num_deltas = 0`, no dots/patches/splines generation) remain open.
+        encoding section), modular lossy/palette/channel palettes by `092b82b` (merged
+        `26764d0`) and dots/patches generation by `5e96a31` (merged `47fcd92`). The remaining
+        compression/entropy items are: fixed 89-node DC context tree, fixed
+        `COMPACT_BLOCK_CONTEXT_MAP`, default LF quant factors / DC-QF thresholds / DC color
+        correlation, all-default quant matrices and coefficient orders, always
+        `FLAG_SKIP_ADAPTIVE_LF_SMOOTHING`, and no splines generation.
 
-- [ ] **A8. `cjxl --pre-compact` / `--post-compact` (global / per-group channel palette).**
+- [x] **A8. `cjxl --pre-compact` / `--post-compact` (global / per-group channel palette).**
       - Current behavior: parsed and validated only (`cli/cjxl.blood:99-100`, parsing 382-385,
         validation 523-528); no encoder effect. Help text (`blxl/cjxl_help.blood:611-616`): pre =
         global channel palette when sample count is below a percentage of the nominal range, post
         = local (per-group) channel palette. The encoder writes only whole-image palette/RCT/
         squeeze transforms (`jxl/encode/modular.blood:1108-1138`).
-      - Evidence: `cli/cjxl.blood:19-23` ("Parsed and validated, but not applied by our encoder:
-        ... pre_compact/post_compact ..."), `docs/CHECKLIST.md:433-435`,
-        `site/site.js:763-778` ("parsed and validated; no effect").
+      - Evidence: `cli/cjxl.blood:19-23` (before this change: "Parsed and validated, but not
+        applied by our encoder: ... pre_compact/post_compact ..."), `docs/CHECKLIST.md:433-435`,
+        `site/site.js:760-779` (now `supported`).
       - Blood: implementable in blxl (channel-wise palette transform and per-group local modular
         transforms; the decoder already supports palette).
       - Size/priority: **M**, **P2**.
+      - **Status: done** (commit `092b82b`, merged `26764d0`): new
+        `jxl/encode/channel_palette.blood` builds global (`--pre-compact`, written in the
+        LfGlobal GroupHeader) and per-group local (`--post-compact`, written in the HF group
+        sections) channel palettes. Wired in `EncodeOptions.pre_compact`/`post_compact`
+        (`jxl/encode/modular.blood`), `blxl/cjxl.blood`, `jxl/api/encoder.blood`
+        (`EncoderFrameSettings`) and `jxl_wasm/main.blood` (wasm forwards both). Tests:
+        `jxl/encode/modular_lossy_tests.blood` ("modular pre-compact writes global channel
+        palettes and stays lossless", "modular post-compact writes per-group local channel
+        palettes"), `blxl/cjxl_modular_tests.blood` ("cjxl --pre-compact and --post-compact
+        write channel palettes"), `jxl/encode/extra_channel_tests.blood` ("encoder api exposes
+        extra channels and modular options") and `jxl_wasm/main_tests.blood`
+        ("blxl_encode_args applies modular lossy palette and channel palette flags"). Parent gate output on `26764d0`: `blood check` → `ok: check`; `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=828 executed=828 passed=828 failed=0 skipped=0 refused=0`; `bandage` → `no findings in 202 files` (`2.1% duplicated, 67 suppressed`); `bandage complexity` → `no findings in 202 files` (`8 suppressed`); `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`; `blood test site/site_tests.blood` → `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0`.
 
-- [ ] **A9. `cjxl --modular_lossy_palette` and lossy modular mode.**
+- [x] **A9. `cjxl --modular_lossy_palette` and lossy modular mode.**
       - Current behavior: parsed/validated but ignored (`cli/cjxl.blood:98,275`; help at
         `blxl/cjxl_help.blood:608-610` "Use delta palette in a lossy way"); the only effect is
         the progressive warning `WARNING: --modular_lossy_palette is ignored in progressive mode.`
@@ -577,8 +599,24 @@ rare.
       - Reference: libjxl `lib/jxl/enc_modular.cc:783-788` quantizes XYB for lossy modular.
       - Blood: implementable in blxl.
       - Size/priority: **M**, **P2**.
+      - **Status: done** (commit `092b82b`, merged `26764d0`): new
+        `jxl/encode/lossy_modular.blood`; `EncodeOptions.distance > 0` encodes XYB lossy
+        modular (custom LF quant factors, `xyb_encoded = 1`), so `--modular=1 -d >0` is XYB
+        lossy modular while `-d 0` stays lossless; `--modular_lossy_palette` builds a lossy
+        palette with explicit colours, explicit delta palette entries (AverageAll predictor
+        13) and the implicit cube palette, and keeps the progressive warning. Wired in
+        `blxl/cjxl.blood`, `jxl/api/encoder.blood` (`EncoderFrameSettings.modular`,
+        `modular_lossy_palette`, `distance`) and `jxl_wasm/main.blood` (wasm forwards
+        `--modular_lossy_palette`). Tests: `jxl/encode/modular_lossy_tests.blood` ("modular
+        lossy distance writes XYB output and stays close", "modular lossy distance with alpha
+        and per-channel extra channel distance", "modular lossy palette writes delta palette
+        and decodes"), `blxl/cjxl_modular_tests.blood` ("cjxl --modular_lossy_palette and
+        lossy modular distance change the output"), `blxl/cli_tests.blood` ("cjxl_run keeps -d
+        0 lossless and --modular=1 on the modular path") and `jxl_wasm/main_tests.blood`
+        ("blxl_encode_args VarDCT honors --effort, --container=1 and --modular=1",
+        "blxl_encode_args applies modular lossy palette and channel palette flags"). Parent gate output on `26764d0`: `blood check` → `ok: check`; `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=828 executed=828 passed=828 failed=0 skipped=0 refused=0`; `bandage` → `no findings in 202 files` (`2.1% duplicated, 67 suppressed`); `bandage complexity` → `no findings in 202 files` (`8 suppressed`); `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`; `blood test site/site_tests.blood` → `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0`.
 
-- [ ] **A10. `cjxl --dots` and `--patches` (dot and patch dictionary generation).**
+- [x] **A10. `cjxl --dots` and `--patches` (dot and patch dictionary generation).**
       - Current behavior: parsed and validated only (`cli/cjxl.blood:88-89, 364-367, 429-430`);
         no dot/patch generation in the encoder. The decoder supports both
         (`jxl/features/patches.blood`, `jxl/render/frame_render.blood:25-28`).
@@ -589,8 +627,19 @@ rare.
       - Blood: implementable in blxl (ports of libjxl `enc_dot_dictionary.cc` and
         `enc_patch_dictionary.cc`).
       - Size/priority: **S–M** (dots) / **M–L** (patches), **P3**.
+      - **Status: done** (commit `5e96a31`, merged `47fcd92`): new
+        `jxl/encode/patch_dictionary.blood` builds explicit dot and patch dictionaries
+        (reference-only atlas frame, `has_patches` flag) for VarDCT.
+        `VardctOptions.dots`/`patches` default to `-1` (off, default output byte-identical),
+        `0` disables and `1` generates; wired in `blxl/cjxl.blood` and `cli/cjxl.blood`.
+        Explicit `--dots`/`--patches` with `--disable_perceptual_optimizations` fail with
+        `Error.Unsupported`; invalid values are rejected. Tests:
+        `jxl/encode/patch_dictionary_tests.blood` (7 tests, including "patches=1 carries a
+        reference-only atlas frame and decodes", "dots=1 detects dots and decodes", "patches
+        with alpha extra channel decode", "patches=1 works in animated VarDCT frames",
+        "invalid dots and patches option values fail"). Parent gate output on `26764d0`: `blood check` → `ok: check`; `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=828 executed=828 passed=828 failed=0 skipped=0 refused=0`; `bandage` → `no findings in 202 files` (`2.1% duplicated, 67 suppressed`); `bandage complexity` → `no findings in 202 files` (`8 suppressed`); `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`; `blood test site/site_tests.blood` → `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0`.
 
-- [ ] **A11. `cjxl --disable_perceptual_optimizations` and `--override_bitdepth`.**
+- [x] **A11. `cjxl --disable_perceptual_optimizations` and `--override_bitdepth`.**
       - Current behavior: parsed and validated only (`cli/cjxl.blood:91` and `:81`, comment
         19-23); no effect on encoder output. Reference libjxl maps them to encoder settings
         (`JXL_ENC_FRAME_SETTING_DISABLE_PERCEPTUAL_HEURISTICS`,
@@ -598,8 +647,19 @@ rare.
         585-586.
       - Blood: implementable in blxl.
       - Size/priority: **S–M**, **P3**.
+      - **Status: done** (commit `5e96a31`, merged `47fcd92`):
+        `VardctOptions.disable_perceptual_optimizations` encodes the original profile (not
+        XYB) and disables perceptual heuristics (gaborish/EPF defaults, adaptive quantization,
+        chroma-from-luma, invisible-pixel simplification); `VardctOptions.override_bitdepth`
+        selects `0` input bit depth, `32` float32 or `1..24` explicit integer depth
+        (`InvalidBitsPerSample` otherwise) and rescales alpha/extra channels. Wired in
+        `blxl/cjxl.blood` and `cli/cjxl.blood`. Tests:
+        `jxl/encode/vardct_options_tests.blood` (3 tests: "vardct override_bitdepth changes
+        metadata bit depth and default output is unchanged", "vardct
+        disable_perceptual_optimizations encodes original profile without perceptual
+        heuristics", "vardct override_bitdepth rescales alpha samples"). Parent gate output on `26764d0`: `blood check` → `ok: check`; `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=828 executed=828 passed=828 failed=0 skipped=0 refused=0`; `bandage` → `no findings in 202 files` (`2.1% duplicated, 67 suppressed`); `bandage complexity` → `no findings in 202 files` (`8 suppressed`); `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`; `blood test site/site_tests.blood` → `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0`.
 
-- [ ] **A12. Extra-channel encoding beyond alpha (depth / spot / selection mask / black / CFA /
+- [x] **A12. Extra-channel encoding beyond alpha (depth / spot / selection mask / black / CFA /
       thermal, `dim_shift`, per-extra-channel distance).**
       - Current behavior: the encoder writes only one Alpha extra channel: `jxl/encode/modular.blood:846-862`
         (`ec_type` selector 0 -> Alpha at 851, `dim_shift` selector 0 -> 0 at 857) and
@@ -613,6 +673,23 @@ rare.
         spot colours (`jxl/render/frame_render.blood:209-227`).
       - Blood: implementable in blxl.
       - Size/priority: **M**, **P2**.
+      - **Status: done** (commit `092b82b`, merged `26764d0`): new
+        `jxl/encode/extra_channel_writer.blood`; `ExtraChannelOptions` (ec_type
+        Alpha/Depth/SpotColor/SelectionMask/Black/CFA/Thermal, name, dim_shift, spot_color,
+        cfa_channel, bits_per_sample, distance, samples) is exposed through
+        `EncodeOptions.extra_channels`, `VardctOptions.extra_channels` and
+        `EncoderFrameSettings.extra_channels`; both modular and VarDCT encoders write
+        extra-channel type, name, dim_shift, spot colour, CFA channel, bit depth, per-channel
+        lossy distance and coded planes. Defaults keep alpha-only output byte-identical.
+        Tests: `jxl/encode/extra_channel_tests.blood` (10 tests, including "modular encoder
+        writes extra channel types, dim_shift and metadata", "modular encoder writes multiple
+        extra channels in channels 4 alpha first", "modular encoder quantizes only the extra
+        channels with a lossy distance", "modular encoder rejects invalid extra channel
+        options", "vardct encoder writes multiple extra channel types and metadata", "vardct
+        encoder writes extra channel dim_shift and decodes", "vardct encoder quantizes extra
+        channels with per-channel distance", "vardct encoder codes large extra channels across
+        groups", "modular encoder codes extra channels with dim_shift across groups", "encoder
+        api exposes extra channels and modular options"). Parent gate output on `26764d0`: `blood check` → `ok: check`; `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=828 executed=828 passed=828 failed=0 skipped=0 refused=0`; `bandage` → `no findings in 202 files` (`2.1% duplicated, 67 suppressed`); `bandage complexity` → `no findings in 202 files` (`8 suppressed`); `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`; `blood test site/site_tests.blood` → `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0`.
 
 - [x] **A13. `have_intrinsic_size` encoding and library exposure.**
       - Current behavior: the encoder always writes `have_intrinsic_size = 0`
@@ -770,15 +847,17 @@ rare.
         strip_alpha, modular tuning, iterations, responsive and allow_expert_options validation),
         and `blxl_decode_args` forwards `--num_threads`, `--downsampling` (mapped to
         `downsampling_shift`), `--norender_spotcolors`, `--color_space`, `--display_nits`,
-        `--allow_partial_files` and `--no_coalescing`. Still parsed and ignored: multi-output
-        or metadata djxl flags, JPEG reconstruction/pixel-to-JPEG/use_sjpeg flags, alpha
-        blend/background, and cjxl flags needing multiple outputs or metadata (compress_boxes,
-        brotli_effort, dec-hints, num_reps, streaming_input/output, buffering, output_mode,
-        frame_indexing, lossless_jpeg/reconstruction, disable_perceptual_optimizations,
-        modular_lossy_palette, pre/post-compact). Verified on trunk `fd18a82`:
+        `--allow_partial_files` and `--no_coalescing`. Still parsed and ignored by wasm:
+        multi-output or metadata djxl flags, JPEG reconstruction/pixel-to-JPEG/use_sjpeg
+        flags, alpha blend/background, and cjxl flags needing multiple outputs or metadata
+        (compress_boxes, brotli_effort, dec-hints, num_reps, streaming_input/output,
+        buffering, output_mode, frame_indexing, lossless_jpeg/reconstruction, dots, patches,
+        disable_perceptual_optimizations, override_bitdepth). `modular_lossy_palette`,
+        `pre-compact` and `post-compact` were forwarded later (commit `092b82b`, merged
+        `26764d0`). Verified on trunk `fd18a82`:
         `BLOOD_NO_VERDICT_CACHE=1 blood test` 764/764 and site tests 26/26.
 
-- [ ] **A20. Tiny encoder (`cjxl_tiny` / `jxl.encode_tiny_f32`) feature set.**
+- [x] **A20. Tiny encoder (`cjxl_tiny` / `jxl.encode_tiny_f32`) feature set.**
       - Current behavior: `jxl/encode/tiny.blood:11-13` `encode_tiny_f32` is a thin wrapper over
         `encode_vardct_f32(width, height, rgb, distance, VardctOptions {})`. `VardctOptions`
         defaults `effort` to 7 (`jxl/encode/vardct.blood:84`), so chroma-from-luma
@@ -798,6 +877,15 @@ rare.
       - Blood: implementable in blxl.
       - Size/priority: the remaining tiny gaps are the shared A7 items plus alpha and
         single-frame input, **P2–P3** by themselves.
+      - **Status: done** (commit `5e96a31`, merged `47fcd92`; Blood 0.0.24 borrow fix
+        `ff9d133`, merged `d17ec5b`): `jxl/encode/tiny.blood` adds `encode_tiny_alpha_f32`,
+        `encode_tiny_rgba_f32`, `encode_tiny_animation_f32` and `TinyAnimationFrame { rgb,
+        alpha, duration, name }`; f32 alpha is written as a float32 modular alpha extra
+        channel (`allow_float_alpha`), and animation writes an animated VarDCT codestream
+        with 100 ticks/s and `num_loops`. Tests in `jxl/encode/tiny_tests.blood` ("tiny
+        encoder round-trips float alpha", "tiny encoder encodes animated float frames with
+        per-frame alpha"); the follow-up fix clones borrowed frame fields for Blood 0.0.24.
+        Shared A7 encoder limits remain. Parent gate output on `26764d0`: `blood check` → `ok: check`; `BLOOD_NO_VERDICT_CACHE=1 blood test` → `ok listed=0 picked=828 executed=828 passed=828 failed=0 skipped=0 refused=0`; `bandage` → `no findings in 202 files` (`2.1% duplicated, 67 suppressed`); `bandage complexity` → `no findings in 202 files` (`8 suppressed`); `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` → `ok: 0 lint findings`; `blood test site/site_tests.blood` → `ok listed=0 picked=26 executed=26 passed=26 failed=0 skipped=0 refused=0`.
 
 - [x] **A21. VarDCT (lossy) multi-frame animation.**
       - Feature: encode animated JPEG XL files with `distance > 0` / VarDCT frames (lossy animation),
@@ -988,10 +1076,13 @@ removed when Blood ships the replacement:
   (`docs/reference/jxltran-help.txt:248`) and "a full-canvas frame cannot be moved"
   (`docs/reference/jxltran-help.txt:265-266`). These are tool rewrite limits, not codec gaps.
 
-- **C4. WebP input.** `blxl/input.blood` `read_input_image` (79-89) accepts PNG/PNM/PAM/PFM/PGX/
-  GIF/JPEG/JXL only; reference libjxl `lib/extras/dec/` has no WebP decoder either. Blood
-  `pkg/image` has WebP decoders (`image.WebpFrame`), but WebP input is not a JPEG XL codec
-  feature; the 6 WebP inputs noted in the phone report fail in both native encoders.
+- **C4. WebP input.** Implemented by commit `32c2991` (merged `dc753c5`):
+  `blxl/input.blood` `is_webp` sniffs `RIFF....WEBP` and `read_webp` decodes through Blood
+  `pkg/image`; `read_input_image` dispatches it. Tests: "read_webp decodes content-sniffed
+  WebP through the image package" in `blxl/input_tests.blood`. The native libjpeg JPEG
+  fallback (`blxl/native/jpeg_decode.c`, `blxl/jpeg_native.blood`) in the same commit also
+  decodes JPEGs Blood `pkg/image` rejects (DRI/restart markers, missing-0xFF APP1 XMP) and
+  repairs metadata scanning for a missing-0xFF APP1 marker.
 
 - **C5. jxl-rs has no encoder.** The Rust `jxl_cli` reference is decode-only
   (`docs/CHECKLIST.md:63`); this is not a blxl gap.
@@ -1028,14 +1119,17 @@ removed when Blood ships the replacement:
    coefficients and `pkg/brotli` exposes an encoder.
 4. **A6 + A7** — VarDCT AC strategy search and encoder entropy/compression parity. P1/P2;
    compression quality.
-5. **A12 + A17** — extra-channel encoding types and CMS CMYK/LUT profiles. P2.
+5. **A12 + A17** — extra-channel encoding types and CMS CMYK/LUT profiles. P2. (Both done:
+   A12 `092b82b`, merged `26764d0`; A17 earlier.)
 6. **A8, A9, A14, A15, A16, A19** — pre/post-compact, modular lossy
    palette, encoder library API, streaming output-buffer callbacks, modular local transforms,
-   wasm option wiring (A14 done, `697ffc0`, merged `1d92a92`; A19 done, `85c3eeb`, merged `fd1a42c`). P2.
-7. **B2, A10, A11, A13, B3, B5** — brotli boxes, dots/patches, experimental cjxl
-   flags, intrinsic size, sjpeg, wasm threads. P3/P4. (A13 intrinsic size is done:
-   commit `2e8e66c`, merged `7516bde`; A18 `jbrd` reconstruction limits are done: commit
-   `280f18f`, merged `2677687`; B4 EXR output is done: commit `dbb35c5`, merged `32c466d`.)
+   wasm option wiring. P2. (All done: A8/A9 `092b82b`, merged `26764d0`; A14 `697ffc0`,
+   merged `1d92a92`; A19 `85c3eeb`, merged `fd1a42c`; A15/A16 earlier.)
+7. **B2, A10, A11, A13, A20, B3, B5** — brotli boxes, dots/patches, experimental cjxl
+   flags, intrinsic size, tiny alpha/animation, sjpeg, wasm threads. P3/P4. (A10/A11/A20 done:
+   `5e96a31`, merged `47fcd92`, fix `ff9d133` merged `d17ec5b`; A13 done: commit `2e8e66c`,
+   merged `7516bde`; A18 done: commit `280f18f`, merged `2677687`; B4 EXR output done: commit
+   `dbb35c5`, merged `32c466d`.)
 
 ## Decoder (jxl-rs port, ISO/IEC 18181-1)
 
@@ -1279,13 +1373,11 @@ removed when Blood ships the replacement:
       modular clears non-photon noise like libjxl), `--noise=0` disables and the default stays
       byte-identical.
       Blocked / accepted-without-effect (exact reasons):
-      `--pre-compact`/`--post-compact` (channel-wise palette and per-group local modular
-      transforms are not implemented; flags are parsed/validated only);
-      `--dots` (dot generation not ported); `--patches` (patch dictionary/frame patches not
-      ported); `--modular_lossy_palette` (no lossy modular palette quantization; accepted and
-      the progressive warning is preserved); `--lossless_jpeg=1`,
-      `--allow_jpeg_reconstruction`, `--jpeg_reconstruction_*` (Blood pkg/image decodes pixels
-      only and has no JPEG DCT coefficients for encoder-side transcode).
+      `--lossless_jpeg=1`, `--allow_jpeg_reconstruction`, `--jpeg_reconstruction_*` (Blood
+      pkg/image decodes pixels only and has no JPEG DCT coefficients for encoder-side
+      transcode). `--pre-compact`/`--post-compact`, `--dots`/`--patches` and
+      `--modular_lossy_palette` are implemented (commits `5e96a31` and `092b82b`, merged
+      `47fcd92` and `26764d0`).
       Verified with `blood check`, `BLOOD_NO_VERDICT_CACHE=1 blood test` (683 passed) and the
       35-PNG corpus total 9,358,455 B vs libjxl 9,459,644 B.
       `--num_threads` is honored (merged at `ad65865`, commit `76e454e`): status line prints `jxl.reported_threads` and the
@@ -1636,7 +1728,7 @@ removed when Blood ships the replacement:
       command and `Apply & Convert`; default encode command is `./cjxl photo.png photo.jxl
       -d 0`; parity FAIL shows `Report Issue on GitHub` linking to
       `https://github.com/Kyza/blxl/issues/new` with prefilled title/body. Docs:
-      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (26 site tests among 794 total).
+      `docs/SITE_SPEC.md`; tests: `site/site_tests.blood` (26 site tests among 828 total).
 
 - [x] Blood static site generator (`site/main.blood` → `site/dist/`)
 - [x] Showcase page rebuilt as plain HTML/CSS/JS driven by vendored VanJS 1.5.2
