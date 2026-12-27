@@ -86,17 +86,25 @@ pub fn is_gif(data: [u8]) -> bool {
         && (data[4] == '7' || data[4] == '9') && data[5] == 'a'
 }
 
+/// WebP signature by content (`RIFF....WEBP`), independent of the file extension.
+pub fn is_webp(data: [u8]) -> bool {
+    if data.len() < 12 { return false }
+    data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F'
+        && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P'
+}
+
 pub fn is_jxl_input(data: [u8]) -> bool {
     jxl.is_container(data) || jxl.is_bare_codestream(data)
 }
 
-pub fn read_input_image(data: [u8]) -> InputImage needs { std.sys.Stdio, std.tasks.Tasks, jxl.QuantBias } fails { jxl.Error } {
+pub fn read_input_image(data: [u8]) -> InputImage needs { std.sys.Stdio, std.tasks.Tasks, jxl.QuantBias, JpegFallback } fails { jxl.Error } {
     if is_png(data) { return read_png(data)? }
     if is_pgx(data) { return read_pgx(data)? }
     if is_pam(data) { return read_pam(data)? }
     if is_pnm(data) { return read_pnm(data)? }
     if is_pfm(data) { return read_pfm_input(data)? }
     if is_gif(data) { return read_gif(data)? }
+    if is_webp(data) { return read_webp(data)? }
     if is_jpeg(data) { return read_jpeg(data)? }
     if is_jxl_input(data) { return read_jxl_input(data)? }
     fail jxl.Error.InvalidSignature
@@ -350,7 +358,6 @@ priv fn image_decode_caps() -> image.Caps {
 /// Decodes RGBA8 pixels from the Blood `image` package and converts them to an InputImage.
 /// `check_gray` collapses gray-looking JPEG pixels to one color channel; `relative_intent`
 /// selects libjxl's JPEG (relative) vs GIF (perceptual) default rendering intent.
-@overflow(wrap)
 priv fn read_via_image_package(data: [u8], check_gray: bool, relative_intent: bool) -> InputImage fails { jxl.Error } {
     let img: image.Image = try { image.decode(data, image_decode_caps())? } catch {
         image.Error.Malformed => fail jxl.Error.InvalidBox,
@@ -359,8 +366,15 @@ priv fn read_via_image_package(data: [u8], check_gray: bool, relative_intent: bo
     }
     let width: u64 = img.w.to_u64()
     let height: u64 = img.h.to_u64()
+    rgba_to_input_image(img.pixels.view_of(), width, height, check_gray, relative_intent)?
+}
+
+/// Converts interleaved RGBA8 pixels to an InputImage. `check_gray` collapses gray-looking
+/// pixels to one color channel; `relative_intent` picks relative (1) vs perceptual (0)
+/// rendering intent. Shared by the Blood `pkg/image` path and the native libjpeg fallback.
+@overflow(wrap)
+priv fn rgba_to_input_image(px: [u8], width: u64, height: u64, check_gray: bool, relative_intent: bool) -> InputImage fails { jxl.Error } {
     if width == 0 || height == 0 { fail jxl.Error.InvalidImageSize }
-    let px: [u8] = img.pixels.view_of()
     let npix: u64 = width * height
     if px.len() < npix * 4 { fail jxl.Error.SectionTooShort }
     let has_alpha: bool = for i in 0..npix {
@@ -392,6 +406,14 @@ priv fn read_via_image_package(data: [u8], check_gray: bool, relative_intent: bo
     let intent: jxl.RenderingIntent = jxl.rendering_intent_from_u32(if relative_intent { 1 } else { 0 })?
     let ce: jxl.ColorEncoding = jxl.srgb_color_encoding_with_intent(is_gray, intent)
     InputImage { width, height, channels, samples, samples16: Vec.new(), bits: 8, color_encoding: ce }
+}
+
+/// Reads a WebP image (content-sniffed `RIFF....WEBP`) through Blood `pkg/image`. Like GIF,
+/// WebP keeps RGB/RGBA channels without JPEG-style grayscale collapse and uses the perceptual
+/// default rendering intent.
+pub fn read_webp(data: [u8]) -> InputImage fails { jxl.Error } {
+    if !is_webp(data) { fail jxl.Error.InvalidSignature }
+    read_via_image_package(data, false, false)?
 }
 
 /// Extracts the Exif Orientation tag (0x0112) from a TIFF blob spanning `data[base..end]`.
@@ -454,11 +476,33 @@ priv fn sig_at(data: [u8], at: u64, end: u64, sig: str) -> bool {
     true
 }
 
+/// Finds a plausible JPEG marker whose leading 0xFF is missing (`start` can point at zero
+/// padding before the marker byte). Returns the marker byte offset, or 0 when none fits.
+@overflow(wrap)
+priv fn jpeg_missing_prefix_marker(data: [u8], start: u64) -> u64 {
+    let q: u64 = start
+    while q < data.len() && data[q] == 0x00 { q += 1 }
+    if q >= data.len() { return 0 }
+    let marker: u8 = data[q]
+    let has_length: bool = (marker >= 0xe0 && marker <= 0xef) || marker == 0xfe
+        || marker == 0xdb || marker == 0xc4 || marker == 0xdd || (marker >= 0xc0 && marker <= 0xc3)
+    if !has_length {
+        if marker == 0xda || marker == 0xd9 { return q }
+        return 0
+    }
+    if q + 2 >= data.len() { return 0 }
+    let seg_len: u64 = data[q + 1].to_u64() * 256 + data[q + 2].to_u64()
+    if seg_len < 2 || q + 1 + seg_len > data.len() { return 0 }
+    q
+}
+
 /// Scans JPEG marker segments before and after SOS, skipping entropy-coded scan data, and
 /// collects the first Exif payload (after `Exif\0\0`), the first XMP payload (after
 /// `http://ns.adobe.com/xap/1.0/\0`), the first valid 1..8 Exif orientation and the ICC
 /// profile assembled from the APP2 `ICC_PROFILE\0` chunk set. A malformed or incomplete ICC
 /// chunk set is ignored (the image still decodes), matching libjxl `ReadICCProfile`.
+/// A marker missing its leading 0xFF is treated as a marker at the repaired offset so the
+/// rest of the metadata scan still runs.
 @overflow(wrap)
 priv fn jpeg_scan_metadata(data: [u8]) -> JpegMetadata {
     let meta: JpegMetadata = JpegMetadata {}
@@ -469,18 +513,23 @@ priv fn jpeg_scan_metadata(data: [u8]) -> JpegMetadata {
     let in_scan = false
     let pos: u64 = 2
     while pos + 1 < data.len() {
-        if data[pos] != 0xff {
+        let marker: u8 = 0
+        if data[pos] == 0xff {
+            // Fill bytes: any number of 0xFF before the marker byte.
+            while pos + 1 < data.len() && data[pos + 1] == 0xff { pos += 1 }
+            if pos + 1 >= data.len() { break }
+            marker = data[pos + 1]
+            pos += 2
+        } else {
             if in_scan {
                 pos += 1
                 continue
             }
-            break
+            let repaired: u64 = jpeg_missing_prefix_marker(data, pos)
+            if repaired == 0 { break }
+            marker = data[repaired]
+            pos = repaired + 1
         }
-        // Fill bytes: any number of 0xFF before the marker byte.
-        while pos + 1 < data.len() && data[pos + 1] == 0xff { pos += 1 }
-        if pos + 1 >= data.len() { break }
-        let marker: u8 = data[pos + 1]
-        pos += 2
         if marker == 0x00 {
             // Byte-stuffed 0xFF inside entropy-coded data.
             if in_scan { continue }
@@ -564,12 +613,30 @@ pub fn jpeg_exif_orientation(data: [u8]) -> u32 {
     jpeg_scan_metadata(data).orientation
 }
 
-/// Reads a JPEG image (pixel decode through Blood `pkg/image`; lossless JPEG transcode is not
-/// implemented). Grayscale JPEGs stay grayscale. Exif, XMP and ICC metadata are read from the
-/// raw marker segments because `pkg/image` returns pixels only; the pixels themselves stay as
-/// stored. An ICC profile sets `want_icc` so `cjxl` writes it into the JXL colour encoding.
-pub fn read_jpeg(data: [u8]) -> InputImage fails { jxl.Error } {
-    let img: InputImage = read_via_image_package(data, true, true)?
+/// Decodes a JPEG through the native libjpeg shim when Blood `pkg/image` rejects the stream.
+/// Preserves the 64 MP raster cap before allocating and maps libjpeg statuses to jxl errors.
+priv fn read_jpeg_native(data: [u8]) -> InputImage needs { JpegFallback } fails { jxl.Error } {
+    let res: NativeJpeg = JpegFallback.decode_rgba(data, image.MAX_RASTER_PIXELS)
+    if res.status == JPEG_NATIVE_TOO_LARGE { fail jxl.Error.ImageDimensionTooLarge }
+    if res.status != JPEG_NATIVE_OK { fail jxl.Error.InvalidBox }
+    if res.width == 0 || res.height == 0 { fail jxl.Error.InvalidImageSize }
+    let px: [u8] = res.pixels.view_of()
+    if px.len() < res.width * res.height * 4 { fail jxl.Error.SectionTooShort }
+    rgba_to_input_image(px, res.width, res.height, true, true)?
+}
+
+/// Reads a JPEG image (pixel decode through Blood `pkg/image`, falling back to the native
+/// libjpeg shim when Blood rejects the stream; lossless JPEG transcode is not implemented).
+/// Grayscale JPEGs stay grayscale. Exif, XMP and ICC metadata are read from the raw marker
+/// segments because `pkg/image` returns pixels only; the pixels themselves stay as stored.
+/// An ICC profile sets `want_icc` so `cjxl` writes it into the JXL colour encoding.
+pub fn read_jpeg(data: [u8]) -> InputImage needs { JpegFallback } fails { jxl.Error } {
+    let img: InputImage = try {
+        read_via_image_package(data, true, true)?
+    } catch {
+        jxl.Error.InvalidBox | jxl.Error.Unsupported => read_jpeg_native(data)?,
+        e => fail e,
+    }
     let meta: JpegMetadata = jpeg_scan_metadata(data)
     img.orientation = jpeg_exif_orientation(data)
     img.exif = meta.exif

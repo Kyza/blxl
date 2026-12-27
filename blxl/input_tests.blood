@@ -93,24 +93,26 @@ test "jpeg_exif_orientation scans past malformed and non-Exif APP1 segments" {
 }
 
 test "read_jpeg sets orientation from Exif and other inputs keep 1" {
-    let rgba: Vec<u8> = Vec.new()
-    rgba.push_bytes([255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255])
-    let jpeg: Vec<u8> = try {
-        image.jpeg_encode(image.Image { w: 2u32, h: 2u32, pixels: rgba.clone() }, 90)?
-    } catch { _ => fail jxl.Error.InvalidBox }
-    let plain: InputImage = read_jpeg(jpeg.view_of())?
-    assert plain.orientation == 1
-    let with_exif: Vec<u8> = Vec.with_capacity(jpeg.len() + 40)
-    with_exif.push(0xff)
-    with_exif.push(0xd8)
-    with_exif.push_bytes(exif_test_app1(6, false))
-    for i in 2..jpeg.len() { with_exif.push(jpeg[i]) }
-    let rotated: InputImage = read_jpeg(with_exif.view_of())?
-    assert rotated.orientation == 6
-    assert rotated.width == 2 && rotated.height == 2
-    let png: Vec<u8> = png_bytes(2, 2, rgba.view_of())
-    let pimg: InputImage = read_png(png.view_of())?
-    assert pimg.orientation == 1
+    provide { JpegFallbackLive } {
+        let rgba: Vec<u8> = Vec.new()
+        rgba.push_bytes([255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255])
+        let jpeg: Vec<u8> = try {
+            image.jpeg_encode(image.Image { w: 2u32, h: 2u32, pixels: rgba.clone() }, 90)?
+        } catch { _ => fail jxl.Error.InvalidBox }
+        let plain: InputImage = read_jpeg(jpeg.view_of())?
+        assert plain.orientation == 1
+        let with_exif: Vec<u8> = Vec.with_capacity(jpeg.len() + 40)
+        with_exif.push(0xff)
+        with_exif.push(0xd8)
+        with_exif.push_bytes(exif_test_app1(6, false))
+        for i in 2..jpeg.len() { with_exif.push(jpeg[i]) }
+        let rotated: InputImage = read_jpeg(with_exif.view_of())?
+        assert rotated.orientation == 6
+        assert rotated.width == 2 && rotated.height == 2
+        let png: Vec<u8> = png_bytes(2, 2, rgba.view_of())
+        let pimg: InputImage = read_png(png.view_of())?
+        assert pimg.orientation == 1
+    }
 }
 
 // ── Animated GIF input ────────────────────────────────────────────────────────────────────────
@@ -644,25 +646,27 @@ priv fn metadata_test_jpeg_with_metadata() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8
 }
 
 test "read_jpeg extracts Exif, XMP and multi-chunk ICC" {
-    let (with_meta, exif_seg, xmp_text, icc) = metadata_test_jpeg_with_metadata()?
-    let img: InputImage = read_jpeg(with_meta.view_of())?
-    assert img.width == 2 && img.height == 2
-    assert img.orientation == 6
-    assert img.exif.len() == 26
-    for i in 0..26u64 { assert img.exif[i] == exif_seg[10 + i] }
-    assert img.xmp.len() == xmp_text.len()
-    for i in 0..xmp_text.len() { assert img.xmp[i] == xmp_text[i] }
-    assert img.icc.len() == 140
-    for i in 0..140u64 { assert img.icc[i] == icc[i] }
-    assert img.color_encoding.want_icc
-    assert img.color_from_file
-    let dispatched: InputImage = provide { jxl.QuantBiasLive, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
-        read_input_image(with_meta.view_of())?
+    provide { JpegFallbackLive } {
+        let (with_meta, exif_seg, xmp_text, icc) = metadata_test_jpeg_with_metadata()?
+        let img: InputImage = read_jpeg(with_meta.view_of())?
+        assert img.width == 2 && img.height == 2
+        assert img.orientation == 6
+        assert img.exif.len() == 26
+        for i in 0..26u64 { assert img.exif[i] == exif_seg[10 + i] }
+        assert img.xmp.len() == xmp_text.len()
+        for i in 0..xmp_text.len() { assert img.xmp[i] == xmp_text[i] }
+        assert img.icc.len() == 140
+        for i in 0..140u64 { assert img.icc[i] == icc[i] }
+        assert img.color_encoding.want_icc
+        assert img.color_from_file
+        let dispatched: InputImage = provide { JpegFallbackLive, jxl.QuantBiasLive, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+            read_input_image(with_meta.view_of())?
+        }
+        assert dispatched.orientation == 6
+        assert dispatched.exif.len() == 26
+        assert dispatched.xmp.len() == xmp_text.len()
+        assert dispatched.icc.len() == 140 && dispatched.icc[3] == 140 && dispatched.icc[139] == icc[139]
     }
-    assert dispatched.orientation == 6
-    assert dispatched.exif.len() == 26
-    assert dispatched.xmp.len() == xmp_text.len()
-    assert dispatched.icc.len() == 140 && dispatched.icc[3] == 140 && dispatched.icc[139] == icc[139]
 }
 
 test "jpeg_exif_orientation scans past entropy-coded scan data" {
@@ -678,53 +682,57 @@ test "jpeg_exif_orientation scans past entropy-coded scan data" {
 }
 
 test "read_jpeg extracts metadata placed after the scan data" {
-    let jpeg: Vec<u8> = metadata_test_jpeg()?
-    let xmp_text: Vec<u8> = std.bytes.of_str("<x:xmpmeta>tail</x:xmpmeta>")
-    let xmp_seg: Vec<u8> = metadata_test_app1("http://ns.adobe.com/xap/1.0/", xmp_text.view_of())
-    let icc_seg: Vec<u8> = metadata_test_app2_icc(1, 1, [1u8, 2, 3, 4])
-    let eoi: u64 = jpeg.len() - 2
-    assert jpeg[eoi] == 0xff && jpeg[eoi + 1] == 0xd9
-    let tail: Vec<u8> = Vec.new()
-    for i in 0..eoi { tail.push(jpeg[i]) }
-    tail.push_bytes(xmp_seg.view_of())
-    tail.push_bytes(icc_seg.view_of())
-    tail.push_bytes([0xffu8, 0xd9])
-    let img: InputImage = read_jpeg(tail.view_of())?
-    assert img.width == 2 && img.height == 2
-    assert img.xmp.len() == xmp_text.len()
-    for i in 0..xmp_text.len() { assert img.xmp[i] == xmp_text[i] }
-    assert img.icc.len() == 4 && img.icc[0] == 1 && img.icc[3] == 4
+    provide { JpegFallbackLive } {
+        let jpeg: Vec<u8> = metadata_test_jpeg()?
+        let xmp_text: Vec<u8> = std.bytes.of_str("<x:xmpmeta>tail</x:xmpmeta>")
+        let xmp_seg: Vec<u8> = metadata_test_app1("http://ns.adobe.com/xap/1.0/", xmp_text.view_of())
+        let icc_seg: Vec<u8> = metadata_test_app2_icc(1, 1, [1u8, 2, 3, 4])
+        let eoi: u64 = jpeg.len() - 2
+        assert jpeg[eoi] == 0xff && jpeg[eoi + 1] == 0xd9
+        let tail: Vec<u8> = Vec.new()
+        for i in 0..eoi { tail.push(jpeg[i]) }
+        tail.push_bytes(xmp_seg.view_of())
+        tail.push_bytes(icc_seg.view_of())
+        tail.push_bytes([0xffu8, 0xd9])
+        let img: InputImage = read_jpeg(tail.view_of())?
+        assert img.width == 2 && img.height == 2
+        assert img.xmp.len() == xmp_text.len()
+        for i in 0..xmp_text.len() { assert img.xmp[i] == xmp_text[i] }
+        assert img.icc.len() == 4 && img.icc[0] == 1 && img.icc[3] == 4
+    }
 }
 
 test "read_jpeg ignores malformed or incomplete ICC chunk sets" {
-    let jpeg: Vec<u8> = metadata_test_jpeg()?
-    let payload: [u8] = [1, 2, 3, 4, 5, 6]
-    // Only chunk 1 of 2: incomplete.
-    let partial: Vec<u8> = metadata_test_app2_icc(1, 2, payload)
-    let img_partial: InputImage = read_jpeg(metadata_test_insert(jpeg.view_of(), partial.view_of()).view_of())?
-    assert img_partial.width == 2 && img_partial.height == 2
-    assert img_partial.icc.len() == 0 && !img_partial.color_encoding.want_icc && !img_partial.color_from_file
-    // Duplicate sequence number.
-    let dup: Vec<u8> = Vec.new()
-    dup.push_bytes(partial.view_of())
-    dup.push_bytes(partial.view_of())
-    let img_dup: InputImage = read_jpeg(metadata_test_insert(jpeg.view_of(), dup.view_of()).view_of())?
-    assert img_dup.width == 2 && img_dup.icc.len() == 0
-    // Zero sequence number.
-    let zero: Vec<u8> = metadata_test_app2_icc(0, 1, payload)
-    let img_zero: InputImage = read_jpeg(metadata_test_insert(jpeg.view_of(), zero.view_of()).view_of())?
-    assert img_zero.width == 2 && img_zero.icc.len() == 0
-    // Inconsistent chunk counts.
-    let mismatched: Vec<u8> = Vec.new()
-    mismatched.push_bytes(metadata_test_app2_icc(1, 2, payload).view_of())
-    mismatched.push_bytes(metadata_test_app2_icc(2, 3, payload).view_of())
-    let img_mismatch: InputImage = read_jpeg(metadata_test_insert(jpeg.view_of(), mismatched.view_of()).view_of())?
-    assert img_mismatch.width == 2 && img_mismatch.icc.len() == 0
-    // Empty chunk payload.
-    let empty: Vec<u8> = Vec.new()
-    let empty_seg: Vec<u8> = metadata_test_app2_icc(1, 1, empty.view_of())
-    let img_empty: InputImage = read_jpeg(metadata_test_insert(jpeg.view_of(), empty_seg.view_of()).view_of())?
-    assert img_empty.width == 2 && img_empty.icc.len() == 0
+    provide { JpegFallbackLive } {
+        let jpeg: Vec<u8> = metadata_test_jpeg()?
+        let payload: [u8] = [1, 2, 3, 4, 5, 6]
+        // Only chunk 1 of 2: incomplete.
+        let partial: Vec<u8> = metadata_test_app2_icc(1, 2, payload)
+        let img_partial: InputImage = read_jpeg(metadata_test_insert(jpeg.view_of(), partial.view_of()).view_of())?
+        assert img_partial.width == 2 && img_partial.height == 2
+        assert img_partial.icc.len() == 0 && !img_partial.color_encoding.want_icc && !img_partial.color_from_file
+        // Duplicate sequence number.
+        let dup: Vec<u8> = Vec.new()
+        dup.push_bytes(partial.view_of())
+        dup.push_bytes(partial.view_of())
+        let img_dup: InputImage = read_jpeg(metadata_test_insert(jpeg.view_of(), dup.view_of()).view_of())?
+        assert img_dup.width == 2 && img_dup.icc.len() == 0
+        // Zero sequence number.
+        let zero: Vec<u8> = metadata_test_app2_icc(0, 1, payload)
+        let img_zero: InputImage = read_jpeg(metadata_test_insert(jpeg.view_of(), zero.view_of()).view_of())?
+        assert img_zero.width == 2 && img_zero.icc.len() == 0
+        // Inconsistent chunk counts.
+        let mismatched: Vec<u8> = Vec.new()
+        mismatched.push_bytes(metadata_test_app2_icc(1, 2, payload).view_of())
+        mismatched.push_bytes(metadata_test_app2_icc(2, 3, payload).view_of())
+        let img_mismatch: InputImage = read_jpeg(metadata_test_insert(jpeg.view_of(), mismatched.view_of()).view_of())?
+        assert img_mismatch.width == 2 && img_mismatch.icc.len() == 0
+        // Empty chunk payload.
+        let empty: Vec<u8> = Vec.new()
+        let empty_seg: Vec<u8> = metadata_test_app2_icc(1, 1, empty.view_of())
+        let img_empty: InputImage = read_jpeg(metadata_test_insert(jpeg.view_of(), empty_seg.view_of()).view_of())?
+        assert img_empty.width == 2 && img_empty.icc.len() == 0
+    }
 }
 
 test "read_gif extracts XMP and ICC application extensions" {
@@ -777,7 +785,7 @@ test "read_gif extracts XMP and ICC application extensions" {
 
 test "cjxl_run writes JPEG Exif, XMP and ICC into a JXL container" {
     let (with_meta, exif_seg, xmp_text, icc) = metadata_test_jpeg_with_metadata()?
-    provide { jxl.QuantBiasLive, jxl.BrotliLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+    provide { jxl.QuantBiasLive, jxl.BrotliLive, JpegFallbackLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         std.sys.Fs.write("/in.jpg", with_meta) ?? ()
         assert cjxl_run(["/in.jpg", "/out.jxl", "-d", "0", "--quiet"]) == 0
         let out: Vec<u8> = std.sys.Fs.read("/out.jxl") ?? Vec.new()
@@ -819,7 +827,7 @@ test "cjxl_run writes GIF XMP and ICC into a JXL container" {
     gif.push_bytes(metadata_test_gif_icc(icc_bytes).view_of())
     anim_gif_frame(mut gif, 5, -1, 2, [0, 0, 0, 0, 0, 0, 0, 0])
     gif.push(0x3b)
-    provide { jxl.QuantBiasLive, jxl.BrotliLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+    provide { jxl.QuantBiasLive, jxl.BrotliLive, JpegFallbackLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         std.sys.Fs.write("/in.gif", gif) ?? ()
         assert cjxl_run(["/in.gif", "/out.jxl", "-d", "0", "--quiet"]) == 0
         let out: Vec<u8> = std.sys.Fs.read("/out.jxl") ?? Vec.new()
@@ -921,12 +929,12 @@ test "cjxl metadata extracts through ./bin/djxl and /usr/sbin/djxl when availabl
     gif.push_bytes(metadata_test_gif_icc(icc[0..10]).view_of())
     anim_gif_frame(mut gif, 5, -1, 2, [0, 0, 0, 0, 0, 0, 0, 0])
     gif.push(0x3b)
-    let jxl_bytes: Vec<u8> = provide { jxl.QuantBiasLive, jxl.BrotliLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+    let jxl_bytes: Vec<u8> = provide { jxl.QuantBiasLive, jxl.BrotliLive, JpegFallbackLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         std.sys.Fs.write("/in.jpg", with_meta) ?? ()
         assert cjxl_run(["/in.jpg", "/out.jpg.jxl", "-d", "0", "--quiet"]) == 0
         std.sys.Fs.read("/out.jpg.jxl") ?? Vec.new()
     }
-    let gif_jxl_bytes: Vec<u8> = provide { jxl.QuantBiasLive, jxl.BrotliLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+    let gif_jxl_bytes: Vec<u8> = provide { jxl.QuantBiasLive, jxl.BrotliLive, JpegFallbackLive, std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
         std.sys.Fs.write("/in.gif", gif) ?? ()
         assert cjxl_run(["/in.gif", "/out.gif.jxl", "-d", "0", "--quiet"]) == 0
         std.sys.Fs.read("/out.gif.jxl") ?? Vec.new()
@@ -943,4 +951,174 @@ test "cjxl metadata extracts through ./bin/djxl and /usr/sbin/djxl when availabl
         let _ = metadata_test_external_djxl("/usr/sbin/djxl", tag, gif_jxl_bytes.view_of(), no_exif.view_of(), xmp_text.view_of(), icc[0..10])?
         let _ = metadata_test_external_djxl("bin/djxl", tag, gif_jxl_bytes.view_of(), no_exif.view_of(), xmp_text.view_of(), icc[0..10])?
     }
+}
+
+// ── WebP input and native libjpeg fallback ────────────────────────────────────────────────────
+
+/// Builds an APP1 segment like `metadata_test_app1` but with the leading 0xFF missing, matching
+/// JPEGs with a malformed marker prefix before the XMP segment.
+priv fn metadata_test_app1_missing_prefix(sig: str, payload: [u8]) -> Vec<u8> {
+    let seg: Vec<u8> = metadata_test_app1(sig, payload)
+    let out: Vec<u8> = Vec.with_capacity(seg.len() - 1)
+    for i in 1..seg.len() { out.push(seg[i]) }
+    out
+}
+
+/// Rewrites the SOF dimensions of a JPEG so the native cap check can be tested without a huge
+/// raster.
+priv fn jpeg_test_set_sof_size(jpeg: [u8], width: u32, height: u32) -> Vec<u8> fails { jxl.Error } {
+    let out: Vec<u8> = Vec.with_capacity(jpeg.len())
+    for b in jpeg { out.push(b) }
+    let pos: u64 = 2
+    while pos + 8 < out.len() {
+        if out[pos] != 0xff { fail jxl.Error.InvalidBox }
+        let marker: u8 = out[pos + 1]
+        if marker == 0xda || marker == 0xd9 { break }
+        let seg_len: u64 = out[pos + 2].to_u64() * 256 + out[pos + 3].to_u64()
+        if marker == 0xc0 || marker == 0xc1 || marker == 0xc2 {
+            out[pos + 5] = ((height >> 8) & 0xff).to_u8()
+            out[pos + 6] = (height & 0xff).to_u8()
+            out[pos + 7] = ((width >> 8) & 0xff).to_u8()
+            out[pos + 8] = (width & 0xff).to_u8()
+            return out
+        }
+        pos += 2 + seg_len
+    }
+    fail jxl.Error.InvalidBox
+}
+
+/// Reads a fixture under testdata/, searching the usual test working directories.
+priv fn jpeg_fallback_testdata(rel: str) -> Vec<u8> needs { std.sys.Fs } fails { jxl.Error } {
+    let candidates: Vec<str> = Vec.new()
+    candidates.push("testdata")
+    candidates.push("../testdata")
+    candidates.push("../../testdata")
+    for candidate in candidates {
+        let path: str = std.path.join(candidate, rel)
+        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if exists {
+            return try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail jxl.Error.InvalidBox }
+        }
+    }
+    fail jxl.Error.InvalidBox
+}
+
+test "read_webp decodes content-sniffed WebP through the image package" {
+    let rgba: Vec<u8> = Vec.new()
+    rgba.push_bytes([10u8, 20, 30, 255, 40, 50, 60, 128, 10, 20, 30, 255, 70, 80, 90, 255])
+    let webp: Vec<u8> = try {
+        image.webp_encode(image.Image { w: 2u32, h: 2u32, pixels: rgba })?
+    } catch { _ => fail jxl.Error.Unsupported }
+    assert is_webp(webp.view_of())
+    assert !is_webp([0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    let img: InputImage = read_webp(webp.view_of())?
+    assert img.width == 2 && img.height == 2
+    assert img.channels == 4
+    assert img.bits == 8
+    assert img.samples.len() == 16
+    assert img.samples[0] == 10 && img.samples[1] == 20 && img.samples[2] == 30 && img.samples[3] == 255
+    assert img.samples[7] == 128
+    // WebP uses the GIF-style path: all-gray pixels stay RGB (check_gray=false).
+    let gray_rgba: Vec<u8> = Vec.new()
+    gray_rgba.push_bytes([7u8, 7, 7, 255, 7, 7, 7, 255, 7, 7, 7, 255, 7, 7, 7, 255])
+    let gray_webp: Vec<u8> = try {
+        image.webp_encode(image.Image { w: 2u32, h: 2u32, pixels: gray_rgba })?
+    } catch { _ => fail jxl.Error.Unsupported }
+    let gray_img: InputImage = read_webp(gray_webp.view_of())?
+    assert gray_img.channels == 3
+    // Content sniffing dispatches WebP bytes (extension is irrelevant) from read_input_image.
+    let dispatched: InputImage = provide { JpegFallbackLive, jxl.QuantBiasLive, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        read_input_image(webp.view_of())?
+    }
+    assert dispatched.width == 2 && dispatched.height == 2 && dispatched.channels == 4
+    let bad: Vec<u8> = [0x52u8, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x41, 0x56, 0x45]
+    let bad_rejected: bool = try {
+        let _ = read_webp(bad.view_of())?
+        false
+    } catch { jxl.Error.InvalidSignature => true, e => fail e }
+    assert bad_rejected
+}
+
+test "read_jpeg falls back to native libjpeg and repairs metadata for a missing 0xFF APP1 marker" {
+    provide { JpegFallbackLive } {
+        let jpeg: Vec<u8> = metadata_test_jpeg()?
+        let xmp_text: Vec<u8> = std.bytes.of_str("<x:xmpmeta>fallback</x:xmpmeta>")
+        let xmp_no_prefix: Vec<u8> = metadata_test_app1_missing_prefix("http://ns.adobe.com/xap/1.0/", xmp_text.view_of())
+        let segments: Vec<u8> = Vec.new()
+        segments.push_bytes(exif_test_app1(6, false).view_of())
+        segments.push_bytes(xmp_no_prefix.view_of())
+        let malformed: Vec<u8> = metadata_test_insert(jpeg.view_of(), segments.view_of())
+        let blood_rejects: bool = try {
+            let _ = image.decode(malformed.view_of(), image_decode_caps())?
+            false
+        } catch {
+            image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => true
+        }
+        assert blood_rejects
+        let img: InputImage = read_jpeg(malformed.view_of())?
+        assert img.width == 2 && img.height == 2
+        assert img.channels == 3
+        assert img.samples.len() == 12
+        assert img.orientation == 6
+        assert img.exif.len() == 26
+        assert img.xmp.len() == xmp_text.len()
+        for i in 0..xmp_text.len() { assert img.xmp[i] == xmp_text[i] }
+    }
+}
+
+test "jpeg native fallback reports distinct too-large and decode errors" {
+    provide { JpegFallbackLive } {
+        let jpeg: Vec<u8> = metadata_test_jpeg()?
+        let huge: Vec<u8> = jpeg_test_set_sof_size(jpeg.view_of(), 20000u32, 20000u32)?
+        let res: NativeJpeg = JpegFallback.decode_rgba(huge.view_of(), image.MAX_RASTER_PIXELS)
+        assert res.status == JPEG_NATIVE_TOO_LARGE
+        assert res.pixels.len() == 0
+        let bad: [u8] = [0xffu8, 0xd8, 0xff, 0xd9]
+        let err: NativeJpeg = JpegFallback.decode_rgba(bad, image.MAX_RASTER_PIXELS)
+        assert err.status == JPEG_NATIVE_DECODE_ERROR
+        assert err.pixels.len() == 0
+        let too_large: bool = try {
+            let _ = read_jpeg(huge.view_of())?
+            false
+        } catch {
+            jxl.Error.ImageDimensionTooLarge => true,
+            e => fail e
+        }
+        assert too_large
+        let decode_error: bool = try {
+            let _ = read_jpeg(bad)?
+            false
+        } catch {
+            jxl.Error.InvalidBox => true,
+            e => fail e
+        }
+        assert decode_error
+    }
+}
+
+test "jpeg native fallback decodes grayscale and CMYK fixtures" {
+    let gray: Vec<u8> = provide { std.sys.SystemFs } { jpeg_fallback_testdata("jpeg_fallback/gray.jpg")? }
+    let gray_res: NativeJpeg = provide { JpegFallbackLive } { JpegFallback.decode_rgba(gray.view_of(), image.MAX_RASTER_PIXELS) }
+    assert gray_res.status == JPEG_NATIVE_OK
+    assert gray_res.width == 4 && gray_res.height == 2
+    assert gray_res.pixels.len() == 32
+    for i in 0..8u64 {
+        assert gray_res.pixels[i * 4] == gray_res.pixels[i * 4 + 1]
+        assert gray_res.pixels[i * 4 + 1] == gray_res.pixels[i * 4 + 2]
+        assert gray_res.pixels[i * 4 + 3] == 255
+    }
+    assert gray_res.pixels[0] == 0 && gray_res.pixels[4] == 64 && gray_res.pixels[8] == 128
+    let cmyk: Vec<u8> = provide { std.sys.SystemFs } { jpeg_fallback_testdata("jpeg_fallback/cmyk.jpg")? }
+    let cmyk_res: NativeJpeg = provide { JpegFallbackLive } { JpegFallback.decode_rgba(cmyk.view_of(), image.MAX_RASTER_PIXELS) }
+    assert cmyk_res.status == JPEG_NATIVE_OK
+    assert cmyk_res.width == 2 && cmyk_res.height == 2
+    assert cmyk_res.pixels.len() == 16
+    // Adobe inverted-CMYK -> RGB: white, cyan, black, and the mixed corner.
+    assert cmyk_res.pixels[0] > 250 && cmyk_res.pixels[1] > 250 && cmyk_res.pixels[2] > 250
+    assert cmyk_res.pixels[4] < 5 && cmyk_res.pixels[5] > 250 && cmyk_res.pixels[6] > 250
+    assert cmyk_res.pixels[8] < 5 && cmyk_res.pixels[9] < 5 && cmyk_res.pixels[10] < 5
+    assert cmyk_res.pixels[12] >= 118 && cmyk_res.pixels[12] <= 122
+    assert cmyk_res.pixels[13] >= 178 && cmyk_res.pixels[13] <= 182
+    assert cmyk_res.pixels[14] >= 207 && cmyk_res.pixels[14] <= 211
+    for i in 0..4u64 { assert cmyk_res.pixels[i * 4 + 3] == 255 }
 }
