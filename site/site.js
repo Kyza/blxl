@@ -1224,9 +1224,9 @@ const ROADMAP = [
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=847 executed=847 passed=847 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
-  'bandage → no findings in 208 files · 2.1% duplicated, 69 suppressed',
-  'bandage complexity → no findings in 208 files · 8 suppressed',
+  'blood test → picked=852 executed=852 passed=852 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'bandage → no findings in 210 files · 2.1% duplicated, 69 suppressed',
+  'bandage complexity → no findings in 210 files · 8 suppressed',
   'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',
 ]
 
@@ -2698,7 +2698,7 @@ const HERO_WIN_TOOLS = [
 ]
 
 // Compiled test count recorded by the last full `blood test` run of this branch.
-const VERIFIED_TEST_COUNT = 847
+const VERIFIED_TEST_COUNT = 852
 
 function heroStats() {
   return div({ class: 'hero-stats', id: 'hero-stats', 'aria-label': 'blxl results at a glance' },
@@ -2741,6 +2741,163 @@ function heroWins() {
   )
 }
 
+// Aggregate-only summary of the local private benchmark corpus (bench/local_summary.blood
+// writes `local_corpus` into bench.json). Every number below is read from those fields and
+// every percentage/ratio verdict is derived here; no benchmark value is hardcoded.
+function localCorpus() {
+  if (!ui.benchData.val || !ui.benchData.val.local_corpus) return null
+  const lc = ui.benchData.val.local_corpus
+  return lc.schema === 'blxl-local-corpus-v1' ? lc : null
+}
+
+function localNum(n) {
+  const v = Number(n)
+  if (!Number.isFinite(v)) return '…'
+  return v.toFixed(5).replace(/0+$/, '').replace(/\.$/, '')
+}
+
+function localRatio(ratio) {
+  const v = Number(ratio)
+  return Number.isFinite(v) ? `${localNum(v)}×` : '…'
+}
+
+function localPct(pct) {
+  return `${Number(pct).toFixed(1)}%`
+}
+
+function localSizeNote(ratio) {
+  const v = Number(ratio)
+  if (!Number.isFinite(v)) return 'size vs libjxl'
+  return v <= 1
+    ? `size vs libjxl · BlXL ${localPct((1 - v) * 100)} smaller`
+    : `size vs libjxl · BlXL ${localPct((v - 1) * 100)} larger`
+}
+
+function localTimeNote(ratio, label) {
+  const v = Number(ratio)
+  if (!Number.isFinite(v) || v <= 0) return label
+  return v >= 1
+    ? `${label} · BlXL ${localPct((v - 1) * 100)} faster`
+    : `${label} · BlXL ${localPct((1 / v - 1) * 100)} slower`
+}
+
+// Decode ratios are blxl/ref (unlike encode's ref_over_blxl_time): <1 means BlXL is faster.
+function localDecodeTimeNote(ratio, label) {
+  const v = Number(ratio)
+  if (!Number.isFinite(v) || v <= 0) return label
+  return v <= 1
+    ? `${label} · BlXL ${localPct((1 - v) * 100)} faster`
+    : `${label} · BlXL ${localPct((v - 1) * 100)} slower`
+}
+
+function localMb(kb) {
+  const v = Number(kb)
+  return Number.isFinite(v) ? `${fmtInt(Math.round(v / 1000))} MB` : '…'
+}
+
+function localGb(bytes) {
+  const v = Number(bytes)
+  return Number.isFinite(v) ? `${(v / 1e9).toFixed(2)} GB` : '…'
+}
+
+function localWinsText(cmp) {
+  return `faster ${fmtInt(cmp.blxl_faster)} / ${fmtInt(cmp.libjxl_faster)} · smaller ${fmtInt(cmp.blxl_smaller)} / ${fmtInt(cmp.libjxl_smaller)}`
+}
+
+function localMetric(big, note) {
+  return div({ class: 'local-metric' },
+    span({ class: 'local-big' }, big),
+    span({ class: 'local-note' }, note),
+  )
+}
+
+function localCard(title, subtitle, ...children) {
+  return div({ class: 'local-card' },
+    div({ class: 'local-card-head' },
+      span({ class: 'local-card-title' }, title),
+      subtitle ? span({ class: 'local-card-sub' }, subtitle) : '',
+    ),
+    ...children,
+  )
+}
+
+function localEncodeCard(title, subtitle, cmp) {
+  if (!cmp) return localCard(title, subtitle, div({ class: 'local-note' }, 'encode data unavailable'))
+  return localCard(title, subtitle,
+    localMetric(localRatio(cmp.blxl_over_ref_bytes), localSizeNote(cmp.blxl_over_ref_bytes)),
+    localMetric(localRatio(cmp.ref_over_blxl_time), localTimeNote(cmp.ref_over_blxl_time, 'speed ref/blxl')),
+    div({ class: 'local-wins' }, localWinsText(cmp)),
+  )
+}
+
+function localDecodeCard(d) {
+  const lossy = d ? d.lossy_blxl : null
+  const lossless = d ? d.lossless_blxl : null
+  if (!lossy || !lossless) return localCard('Decode', 'BlXL lossy outputs', div({ class: 'local-note' }, 'decode data unavailable'))
+  return localCard('Decode', 'BlXL lossy outputs',
+    localMetric(localRatio(lossy.blxl_over_djxl_time), localDecodeTimeNote(lossy.blxl_over_djxl_time, 'djxl time')),
+    localMetric(localRatio(lossy.blxl_over_jxl_cli_time), localDecodeTimeNote(lossy.blxl_over_jxl_cli_time, 'jxl_cli time')),
+    localMetric(localMb(lossy.blxl_rss_kb_median), `median RSS · djxl ${localMb(lossy.djxl_rss_kb_median)} · jxl_cli ${localMb(lossy.jxl_cli_rss_kb_median)}`),
+    div({ class: 'local-wins' }, `fastest ${fmtInt(lossy.blxl_fastest)} / ${fmtInt(lossy.djxl_fastest)} / ${fmtInt(lossy.jxl_cli_fastest)}`),
+    div({ class: 'local-lossless' }, `lossless outputs: ${localRatio(lossless.blxl_over_djxl_time)} djxl · ${localRatio(lossless.blxl_over_jxl_cli_time)} jxl_cli · fastest ${fmtInt(lossless.blxl_fastest)} / ${fmtInt(lossless.djxl_fastest)} / ${fmtInt(lossless.jxl_cli_fastest)}`),
+  )
+}
+
+function heroLocalMetaText() {
+  const lc = localCorpus()
+  if (!lc) return ''
+  const c = lc.corpus || {}
+  return `${fmtInt(c.images)} images · ${localGb(c.bytes)} · ${fmtInt(c.phone_images)} phone images · ${fmtInt(c.immich_images)} Immich images`
+}
+
+function heroLocalReliability(lc) {
+  const c = lc.checks || {}
+  const f = lc.failures || {}
+  const images = lc.corpus && lc.corpus.images ? lc.corpus.images : 0
+  return div({ class: 'hero-local-reliability' },
+    div({ class: 'local-rel-row' },
+      span({ class: 'local-rel-item local-rel-strong' }, `${fmtInt(c.decode_ok)} / ${fmtInt(c.decode_ops)} decode ops`),
+      span({ class: 'local-rel-item' }, `${fmtInt(c.decode_fail)} decode failures`),
+      span({ class: 'local-rel-item' }, `${fmtInt(c.shape_mismatches_between_decoders)} shape mismatches`),
+      span({ class: 'local-rel-item local-rel-strong' }, `${fmtInt(f.encode_lossless_blxl_ok)} / ${fmtInt(images)} lossless ok`),
+      span({ class: 'local-rel-item local-rel-strong' }, `${fmtInt(f.encode_lossy_blxl_ok)} / ${fmtInt(images)} lossy ok`),
+      span({ class: 'local-rel-item' }, `libjxl ${fmtInt(f.encode_lossless_libjxl_ok)} / ${fmtInt(images)} lossless ok · ${fmtInt(f.encode_lossy_libjxl_ok)} / ${fmtInt(images)} lossy ok`),
+    ),
+    div({ class: 'local-rel-causes' },
+      `encode failures: ${fmtInt(f.unique_images_any_encode_failure)} images with any failure · BlXL JPEG ${fmtInt(f.blxl_jpeg_fails)} · libjxl JPEG lossless ${fmtInt(f.libjxl_jpeg_lossless_fails)} · libjxl PNG sBIT ${fmtInt(f.libjxl_png_fails_sbit)} / ${fmtInt(f.libjxl_png_fails)} · WebP BlXL ${fmtInt(f.webp_blxl_ok)} / ${fmtInt(f.webp_total)} · libjxl ${fmtInt(f.webp_libjxl_ok)} · unreadable BlXL ${fmtInt(f.unreadable_blxl_ok)} · libjxl lossy ${fmtInt(f.unreadable_libjxl_lossy_ok)} / ${fmtInt(f.unreadable_total)}`,
+    ),
+  )
+}
+
+function heroLocalBody() {
+  if (!ui.benchData.val) {
+    return div({ class: 'hero-local-unavailable' }, ui.benchError.val ? 'local corpus benchmark unavailable' : 'loading local corpus benchmark…')
+  }
+  const lc = localCorpus()
+  if (!lc) return div({ class: 'hero-local-unavailable' }, 'local corpus benchmark unavailable')
+  const encode = lc.encode || {}
+  return div({ class: 'hero-local-body' },
+    div({ class: 'hero-local-grid', id: 'hero-local-grid' },
+      localEncodeCard('Lossless Encode', '-d 0', encode.lossless),
+      localEncodeCard('Lossless Pixels', '-d 0 -j 0', encode.lossless_pixel),
+      localEncodeCard('Lossy Encode', '-d 1 -j 0', encode.lossy),
+      localDecodeCard(lc.decode),
+    ),
+    heroLocalReliability(lc),
+  )
+}
+
+function heroLocalBench() {
+  return div({ class: 'hero-local', id: 'hero-local', 'aria-label': 'local corpus benchmark aggregate results' },
+    div({ class: 'hero-local-head' },
+      span({ class: 'hero-local-title' }, 'Local Corpus Benchmark'),
+      animatedText(() => heroLocalMetaText(), { class: 'hero-local-meta' }),
+    ),
+    div({ class: 'hero-local-privacy' }, 'aggregate only · no private images, names, paths or per-file rows'),
+    () => heroLocalBody(),
+  )
+}
+
 function buildCommandRow(line) {
   const space = line.indexOf(' ')
   const bin = space < 0 ? line : line.slice(0, space)
@@ -2775,6 +2932,7 @@ function hero() {
           ),
           heroStats(),
           heroWins(),
+          heroLocalBench(),
           heroCodec(),
         ),
       ),
