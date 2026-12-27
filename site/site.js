@@ -233,7 +233,7 @@ const CJXL_OPTIONS = [
     name: "--container",
     short: "",
     status: "supported",
-    note: "0/1 ISOBMFF container wrapping",
+    note: "0/1 ISOBMFF container wrapping; JPEG transcode still emits the container when jbrd or metadata must be stored (libjxl behavior)",
     sample: "--container=1",
     example: "./cjxl photo.png photo.jxl --container=1",
     desc: "0 = do not use the container format unless it is needed. 1 = use the container format even if it is not needed.",
@@ -266,7 +266,7 @@ const CJXL_OPTIONS = [
     name: "--modular",
     short: "-m",
     status: "partial",
-    note: "1 = force modular encoding (lossless at -d 0, XYB lossy at -d >0); 0 = encoder chooses",
+    note: "1 = force modular encoding (lossless at -d 0, XYB lossy at -d >0); 0 = encoder chooses; JPEG input with --lossless_jpeg=1 at -d 0 still transcodes (libjxl behavior)",
     sample: "--modular=1",
     example: "./cjxl photo.png photo.jxl --modular=1",
     desc: "0 = use VarDCT mode. 1 = use modular mode. Default = encoder chooses.",
@@ -276,8 +276,8 @@ const CJXL_OPTIONS = [
     syntax: "-j 0|1, --lossless_jpeg=0|1",
     name: "--lossless_jpeg",
     short: "-j",
-    status: "ignored",
-    note: "parsed/validated only: JPEG input decoded/re-encoded as modular pixels; encoder-side lossless JPEG transcode/reconstruction not implemented",
+    status: "supported",
+    note: "native cjxl: lossless transcode for baseline and progressive 8-bit 1/3-component JPEG (4:4:4/4:2:2/4:2:0, restarts, multi-group, Exif/XMP/ICC passthrough) writes a JPEG-transcode codestream and jbrd; arithmetic-coded, 4-component CMYK/YCCK, non-8-bit, missing DHT, invalid sampling and malformed scan layouts fall back to pixel encode without jbrd; oversized tail data (>4,260,096 bytes) fails; wasm converter ignores",
     sample: "--lossless_jpeg=0",
     example: "./cjxl photo.png photo.jxl --lossless_jpeg=0",
     desc: "0 = decode JPEG input to pixels and reencode. 1 = losslessly transcode JPEG data. Default = 1.",
@@ -342,8 +342,8 @@ const CJXL_OPTIONS = [
     syntax: "--jpeg_reconstruction_lfs=-1|0|1",
     name: "--jpeg_reconstruction_lfs",
     short: "",
-    status: "ignored",
-    note: "parsed, ignored",
+    status: "supported",
+    note: "native cjxl JPEG transcode: -1 default (adaptive LF smoothing skipped for 4:4:4), 0 disable, 1 enable; wasm converter ignores",
     sample: "--jpeg_reconstruction_lfs=1",
     example: "./cjxl photo.png photo.jxl --jpeg_reconstruction_lfs=1",
     desc: "Disable/enable LF Smoothing for lossless JPEG reconstruction. -1 = default (let encoder decide), 0 = disable, 1 = enable.",
@@ -364,8 +364,8 @@ const CJXL_OPTIONS = [
     syntax: "--allow_jpeg_reconstruction=0|1",
     name: "--allow_jpeg_reconstruction",
     short: "",
-    status: "ignored",
-    note: "parsed, ignored",
+    status: "supported",
+    note: "native cjxl: default 1 stores the jbrd box for byte-identical reconstruction; 0 keeps the JPEG-transcode codestream but drops jbrd (not byte-reconstructible); wasm converter ignores",
     sample: "--allow_jpeg_reconstruction=0",
     example: "./cjxl photo.png photo.jxl --allow_jpeg_reconstruction=0",
     desc: "Disable/enable storing JPEG reconstruction metadata with lossless JPEG transcoding, default = 1. 0 = disable. 1 = enable.",
@@ -562,8 +562,8 @@ const CJXL_OPTIONS = [
     syntax: "--jpeg_reconstruction_cfl=0|1",
     name: "--jpeg_reconstruction_cfl",
     short: "",
-    status: "ignored",
-    note: "parsed, ignored",
+    status: "supported",
+    note: "native cjxl JPEG transcode: 0 disables chroma-from-luma for 4:4:4 3-component JPEG, 1/default enables; wasm converter ignores",
     sample: "--jpeg_reconstruction_cfl=1",
     example: "./cjxl photo.png photo.jxl --jpeg_reconstruction_cfl=1",
     desc: "Disable/enable chroma-from-luma (CFL) for lossless JPEG reconstruction. 0 = disable. 1 = enable.",
@@ -1125,18 +1125,12 @@ function parityPercent(value, total) {
 // Parity = fully supported / documented reference options. Partial and ignored options are
 // shown as secondary detail but do not count as parity.
 // cjxl and djxl come from CJXL_OPTIONS / DJXL_OPTIONS so they never drift from the option suites.
-// The cjxl ignored options that are blocked on Blood rather than unimplemented.
-const CJXL_BLOCKED_FLAGS = [
-  '--lossless_jpeg', '--allow_jpeg_reconstruction',
-  '--jpeg_reconstruction_lfs', '--jpeg_reconstruction_cfl',
-]
-
 function parityNote(key, e) {
   if (key === 'djxl') {
     return `${e.partial} partial · .npy-only flags not implemented yet · --use_sjpeg blocked on Blood pkg/image`
   }
   if (key === 'cjxl') {
-    return `${e.partial} partial · ${CJXL_BLOCKED_FLAGS.length} blocked on Blood (pkg/image)`
+    return `${e.partial} partial`
   }
   if (key === 'jxltran') return 'all options implemented, including --brob=compress'
   return '100% = 1/1: only -d DISTANCE (0 = lossless, >0 VarDCT tiny)'
@@ -1152,7 +1146,7 @@ function cliParityEntries() {
     {
       key: 'cjxl',
       ...parityCounts(CJXL_OPTIONS),
-      detail: '9 partial (reduced semantics: --distance/--quality tiny-derived VarDCT, --modular, --dec-hints, --buffering, --streaming_input/--streaming_output, --output_mode, --allow_expert_options); 4 ignored: 4 blocked on Blood (pkg/image: --lossless_jpeg, --allow_jpeg_reconstruction, --jpeg_reconstruction_lfs, --jpeg_reconstruction_cfl)',
+      detail: '9 partial (reduced semantics: --distance/--quality tiny-derived VarDCT, --modular, --dec-hints, --buffering, --streaming_input/--streaming_output, --output_mode, --allow_expert_options); lossless JPEG transcode: baseline and progressive 8-bit 1/3-component JPEG, 4:4:4/4:2:2/4:2:0, jbrd + reconstruction options',
     },
     { key: 'jxltran', ...CLI_PARITY_FIXED.jxltran },
     { key: 'cjxl_tiny', ...CLI_PARITY_FIXED.cjxl_tiny },
@@ -1202,6 +1196,7 @@ const ENCODER_FACTS = [
   'VarDCT alpha: modular extra channel · Gray and Gray+alpha stay Gray; --strip_alpha on both paths (native and wasm cjxl; wasm uses the default --alpha_distance=0)',
   'ANS entropy · MA-tree contexts · 14 predictors · RCT · palette · squeeze · modular LZ77 encoding',
   'ISOBMFF container · --container=0|1',
+  'JPEG transcode: baseline/progressive 8-bit 1/3-component JPEG (4:4:4/4:2:2/4:2:0) → VarDCT JPEG-transcode codestream + jbrd; --allow_jpeg_reconstruction=0 drops jbrd; unsupported JPEGs fall back to pixel encode',
   'input formats: PNG 1/2/4/8/16-bit, interlaced, tRNS, metadata · PNM · PAM · PFM · PGX · JPEG (Blood pkg/image with native libjpeg fallback) · GIF · APNG (multi-frame animation, 8-bit and 16-bit) · WebP · JXL',
   'input decoding: WebP through Blood pkg/image (content-sniffed RIFF....WEBP); JPEG from Blood pkg/image with a native libjpeg fallback (blxl/native/jpeg_decode.c, blxl/jpeg_native.blood) for streams it rejects, plus metadata resync when an APP1 marker is missing its leading 0xFF',
   'animation: multi-frame GIF/APNG input (8-bit and 16-bit APNG) with per-frame alpha, durations and loop count on both modular lossless (-d 0/--modular=1) and VarDCT lossy paths',
@@ -1216,23 +1211,22 @@ const ENCODER_FACTS = [
 
 const LIMITATIONS = [
   ['blood', 'Blocked on Blood 0.0.24: target-architecture conditional compilation is unavailable for pure-Blood code (blxl is Blood plus small native C helpers in jxl/native/quant_bias.c, jxl/native/brotli_shim.c and blxl/native/jpeg_decode.c, no unsafe; brotli_shim.c links system libbrotlienc on native targets with a wasm stub, jpeg_decode.c links system libjpeg on native targets with wasm stubs, and the pure-Blood reciprocal fallback in jxl/vardct/approx_rcp.blood cannot be gated per target) and wasm FMA falls back to software fmaf.'],
-  ['encoder', 'VarDCT lossy uses the libjxl-tiny-derived encoder; native cjxl supports VarDCT alpha (modular extra channel), Gray/Gray+alpha, resampling, EPF/gaborish/faster_decoding, intensity_target, CfL/AQ, progressive AC/DC (--progressive, --progressive_ac, --qprogressive_ac, --progressive_dc), center-first group order (--group_order/--center_x/--center_y), ec_resampling, upsampling_mode, keep_invisible, alpha_distance, modular tuning, --modular_lossy_palette, --pre-compact, --post-compact, --dots, --patches, --disable_perceptual_optimizations, --override_bitdepth, output_mode, streaming hints, num_reps, frame_indexing, --compress_boxes/--brotli_effort, --photon_noise_iso and --noise. Modular lossy: --modular=1 -d >0 writes XYB modular (custom LF quant factors), while -d 0 stays lossless modular. Extra channels: ExtraChannelOptions (Alpha/Depth/SpotColor/SelectionMask/Black/CFA/Thermal, name, dim_shift, spot colour, CFA channel, bit depth, per-channel distance) via EncodeOptions.extra_channels, VardctOptions.extra_channels and EncoderFrameSettings.extra_channels. Exif/XMP/ICC read from raw JPEG/GIF segments (no Extended XMP); WebP input is decoded through Blood pkg/image; JPEG input uses Blood pkg/image with a native libjpeg fallback (blxl/native/jpeg_decode.c) for streams it rejects, and metadata scanning resyncs when an APP1 marker is missing its leading 0xFF; multi-frame GIF/APNG animation input (8-bit and 16-bit APNG) with per-frame alpha, durations and loop count on both modular lossless (-d 0/--modular=1) and VarDCT lossy paths; JPEG input is a pixel re-encode, not lossless transcode. G20 remaining: JPEG transcode. The wasm converter encodes RGBA VarDCT alpha as a lossless modular extra channel and forwards the single-output cjxl options supported by jxl_wasm/main.blood (see its header).'],
+  ['encoder', 'VarDCT lossy uses the libjxl-tiny-derived encoder; native cjxl supports VarDCT alpha (modular extra channel), Gray/Gray+alpha, resampling, EPF/gaborish/faster_decoding, intensity_target, CfL/AQ, progressive AC/DC (--progressive, --progressive_ac, --qprogressive_ac, --progressive_dc), center-first group order (--group_order/--center_x/--center_y), ec_resampling, upsampling_mode, keep_invisible, alpha_distance, modular tuning, --modular_lossy_palette, --pre-compact, --post-compact, --dots, --patches, --disable_perceptual_optimizations, --override_bitdepth, output_mode, streaming hints, num_reps, frame_indexing, --compress_boxes/--brotli_effort, --photon_noise_iso and --noise. Modular lossy: --modular=1 -d >0 writes XYB modular (custom LF quant factors), while -d 0 stays lossless modular. Extra channels: ExtraChannelOptions (Alpha/Depth/SpotColor/SelectionMask/Black/CFA/Thermal, name, dim_shift, spot colour, CFA channel, bit depth, per-channel distance) via EncodeOptions.extra_channels, VardctOptions.extra_channels and EncoderFrameSettings.extra_channels. Exif/XMP/ICC read from raw JPEG/GIF segments (no Extended XMP); WebP input is decoded through Blood pkg/image; JPEG input uses Blood pkg/image with a native libjpeg fallback (blxl/native/jpeg_decode.c) for streams it rejects, and metadata scanning resyncs when an APP1 marker is missing its leading 0xFF; multi-frame GIF/APNG animation input (8-bit and 16-bit APNG) with per-frame alpha, durations and loop count on both modular lossless (-d 0/--modular=1) and VarDCT lossy paths; lossless JPEG transcode is pure Blood (jxl/jpeg/jpeg_reader.blood, jxl/encode/jpeg_transcode.blood): baseline and progressive 8-bit 1-component grayscale or 3-component YCbCr JPEG, 4:4:4 / 4:2:2 / 4:2:0, restart intervals, multi-group/multi-LF-group, Exif/XMP/ICC/orientation passthrough and typed APP markers, writing the JPEG-transcode codestream plus jbrd (--allow_jpeg_reconstruction=0 drops jbrd). Unsupported JPEGs fall back to pixel encoding without jbrd: arithmetic-coded, 4-component CMYK/YCCK, non-8-bit precision, missing DHT, invalid sampling factors, malformed scan layouts and progressive scans with Al > 10; oversized tail_data (>4,260,096 bytes) fails transcode like libjxl. --lossless_jpeg=0 uses the pixel path, --container=0 still emits a container in transcode mode when jbrd or metadata is stored, and --modular=1 with --lossless_jpeg=1 at -d 0 still transcodes. The wasm converter encodes RGBA VarDCT alpha as a lossless modular extra channel and forwards the single-output cjxl options supported by jxl_wasm/main.blood (see its header).'],
   ['decoder', '120/120 corpus within 6.1e-5 (max 5.9773e-05). CMS converts matrix/TRC and LUT-based ICC profiles (mft1/mft2/mft3/mAB/mBA in A2B0/B2A0, PCS XYZ/Lab) and CMYK with ExtraChannel.Black; --display_nits applies the Rec.2408 tone map. JPEG output is implemented: lossless reconstruction from jbrd for .jpg/.jpeg/--output_format=jpg|jpeg and -J/--reconstruct_jpeg, plus pixel output (-j/--pixels_to_jpeg, -q/--jpeg_quality; grayscale input writes 3-component RGB). Resampled JPEGs reconstruct at the post-upsampling frame size, byte-identical to libjxl djxl (girl-lossless-resampling2.jxl: 3,823 B from site/fixtures/girl-lossless.jpg via /usr/sbin/cjxl --quiet --resampling=2 → 4,849 B 288x288 JPEG); XYB and Modular codestreams with valid jbrd return Error.Unsupported like libjxl, and non-1/3 component JPEGs stay rejected. The non-quiet djxl stats line reports reconstructed JPEG dimensions (288x288) where libjxl reports codestream dimensions (576x576) — cosmetic only, not a reconstruction failure. Streaming events: BOX, BOX_COMPLETE, FRAME_PROGRESSION and JPEG_RECONSTRUCTION; opt-in output-buffer statuses via Decoder.use_output_buffers(true): NeedPreviewOutBuffer, NeedImageOutBuffer, BoxNeedMoreOutput, JpegNeedMoreOutput, with set_*_buffer/get_*_buffer.'],
-  ['cli', '--num_threads is honored by djxl and cjxl. --color_space, --display_nits, --allow_partial_files and --no_coalescing are wired in djxl (native and wasm); --reconstruct_jpeg/-J is supported in native djxl (wasm converter ignores). cjxl honors --codestream_level, --premultiply, --strip_alpha, --intensity_target, --resampling, --already_downsampled, --epf, --gaborish, --faster_decoding, --effort, --progressive/-p, --progressive_ac, --qprogressive_ac, --progressive_dc, --group_order, --center_x, --center_y, --ec_resampling, --upsampling_mode, --keep_invisible, --alpha_distance, --modular_predictor, --modular_colorspace, --modular_group_size, --modular_nb_prev_channels, --modular_palette_colors, --modular_lossy_palette, --pre-compact, --post-compact, --iterations, --responsive, --dots, --patches, --disable_perceptual_optimizations, --override_bitdepth, --output_mode, --streaming_input, --streaming_output, --buffering, --num_reps, --frame_indexing, --compress_boxes, --brotli_effort, --photon_noise_iso and --noise (the wasm converter forwards the single-output cjxl options: --distance/--quality, --effort, --container, --modular, --num_threads, --progressive/--progressive_ac/--qprogressive_ac/--progressive_dc, --group_order/--center_x/--center_y, --resampling/--already_downsampled, --epf, --gaborish, --faster_decoding, --intensity_target, --alpha_distance, --ec_resampling, --upsampling_mode, --keep_invisible, --photon_noise_iso, --noise, --codestream_level, --premultiply/--alpha_associated, --strip_alpha, --modular_predictor, --modular_colorspace, --modular_group_size, --modular_nb_prev_channels, --modular_palette_colors, --modular_lossy_palette, --pre-compact, --post-compact, --iterations, --responsive and --allow_expert_options validation; it still ignores --compress_boxes, --brotli_effort, -x/--dec-hints, --num_reps, --streaming_input, --streaming_output, --buffering, --output_mode, --frame_indexing, --lossless_jpeg/reconstruction flags, --dots, --patches, --disable_perceptual_optimizations and --override_bitdepth; see jxl_wasm/main.blood). jxltran honors --brob=compress and --brob=decompress via the native libbrotlienc shim. --downsampling is wired in native djxl (libjxl progressive-pass hint, full output dimensions; ds8 DC pause) and mapped to downsampling_shift in the wasm converter. All cjxl flags outside the Blood-blocked JPEG reconstruction group are implemented.'],
+  ['cli', '--num_threads is honored by djxl and cjxl. --color_space, --display_nits, --allow_partial_files and --no_coalescing are wired in djxl (native and wasm); --reconstruct_jpeg/-J is supported in native djxl (wasm converter ignores). cjxl honors --codestream_level, --premultiply, --strip_alpha, --intensity_target, --resampling, --already_downsampled, --epf, --gaborish, --faster_decoding, --effort, --progressive/-p, --progressive_ac, --qprogressive_ac, --progressive_dc, --group_order, --center_x, --center_y, --ec_resampling, --upsampling_mode, --keep_invisible, --alpha_distance, --modular_predictor, --modular_colorspace, --modular_group_size, --modular_nb_prev_channels, --modular_palette_colors, --modular_lossy_palette, --pre-compact, --post-compact, --iterations, --responsive, --dots, --patches, --disable_perceptual_optimizations, --override_bitdepth, --output_mode, --streaming_input, --streaming_output, --buffering, --num_reps, --frame_indexing, --compress_boxes, --brotli_effort, --photon_noise_iso, --noise, --lossless_jpeg, --allow_jpeg_reconstruction, --jpeg_reconstruction_lfs and --jpeg_reconstruction_cfl (the wasm converter forwards the single-output cjxl options: --distance/--quality, --effort, --container, --modular, --num_threads, --progressive/--progressive_ac/--qprogressive_ac/--progressive_dc, --group_order/--center_x/--center_y, --resampling/--already_downsampled, --epf, --gaborish, --faster_decoding, --intensity_target, --alpha_distance, --ec_resampling, --upsampling_mode, --keep_invisible, --photon_noise_iso, --noise, --codestream_level, --premultiply/--alpha_associated, --strip_alpha, --modular_predictor, --modular_colorspace, --modular_group_size, --modular_nb_prev_channels, --modular_palette_colors, --modular_lossy_palette, --pre-compact, --post-compact, --iterations, --responsive and --allow_expert_options validation; it still ignores --compress_boxes, --brotli_effort, -x/--dec-hints, --num_reps, --streaming_input, --streaming_output, --buffering, --output_mode, --frame_indexing, --lossless_jpeg/reconstruction flags, --dots, --patches, --disable_perceptual_optimizations and --override_bitdepth; see jxl_wasm/main.blood). jxltran honors --brob=compress and --brob=decompress via the native libbrotlienc shim. --downsampling is wired in native djxl (libjxl progressive-pass hint, full output dimensions; ds8 DC pause) and mapped to downsampling_shift in the wasm converter. All documented cjxl flags are implemented.'],
   ['performance', 'Two decode passes closed the post-parity gap: scratch reuse, straight-line 8/16/32-point IDCT kernels, f32 approx reciprocal correction and vector dequant fast path, then eight-column f32x8 IDCT for 64/128/256 blocks, vectorized RGB/RGBA interleave, zero-clone patch planes and streamed 8-bit XYB decode. Measured native single-thread has_permutation -16.2%, tirr_photo -20.8%, max-thread tirr_photo -27.2%; 8-bit PPM has_permutation -19.3% time / -18.3% RSS, zoltan -12.0% / -13.9%. Third decode pass (merged at 35bbc5d, branch commits db28c59 and 8c0b8e5): bitset MA-tree matcher, in-place RCT, row-wise staging and fewer plane copies; 184-file corpus 14,534.11 → 13,267.83 ms (-8.7%) threads 1 and 4,837.90 → 4,186.42 ms (-13.5%) max, 4 new outputs (e.g. codec_wiki max 115.45 → 75.14 ms, RSS 214.1 → 168.2 MiB), bit-exact on 188 files. Decoder pass 2 (312fa70, merged e9dbf47): general row-streaming f32 decode/output (StreamRowsInfo, stream_rows_info, decode_codestream_f32_rows, stream_frame_planes, stream_interleave_rows) so CLI .npy writes row chunks without full interleaved materialization; release_non_output_buffers; bitset matcher loops over real property count; WP cached xsize; hybrid_read_config_420 inline; AnsReader.read inlines alias decode body. Verified bit-exact 188/188 files at threads 1 and max. CLI corpus threads=1 (2 reps min, same-run): 16,434.5 → 15,754.1 ms (-4.14%), mean peak RSS 51.96 → 43.73 MiB (-15.8%), wins vs jxl_cli 49/184 → 59/184, RSS wins 0/184 → 7/184; jxl_cli same-run 13,864.8 ms; in-process bench --corpus --runs 3: 13,262.96 → 13,008.40 ms (-1.92%); progressive_5 RSS 267.0 → 142.1 MiB; bitdepth_16 RSS 104.6 → 65.1 MiB; added streaming f32 rows test (+1). Blood still trails jxl_cli overall (15,754.1 vs 13,864.8 ms same-run). Encoder pass 2 (cdbc078, merged a0a642e): weighted SampleCache dedup (FNV-1a open addressing, multiplicity weights, adaptive probe disable), indexed property dispatch/validated CONTEXT_BIN_TABLE, candidate token stream reuse/preallocation, eager release of per-class buffers; 35-PNG encode 20,491.7 ms → 8.718 s ± 0.047 s default threads (5.36x vs original 46,729.1 ms), peak RSS 830.2 → 563.9 MiB; BLOOD_THREADS=1 39,285.9 → 23.692 s; output still byte-identical 9,358,455 B (35/35); 4-sample max ms flowers 199.7 → 180.82, night 363.2 → 169.93, codec_wiki 1601.3 → 642.90, gui 925.7 → 307.26; codec_wiki max RSS 707.8 → 438.70 MiB; context_bin test added (+1). Hot-loop LoopTrap checks removed (static profile total 1332/8670 → 1198/6700); full file-by-file idiomatic review complete (99 files, 863 insertions / 966 deletions). wasm is still somewhat slower than pre-parity because parity-required FMA lowers to software fmaf. Per-row decoder/encoder winners are highlighted in the benchmark tables and blxl is not fastest on every image. Pass 3 (encoder 861e370, decoder b848837, merged aac568d/db698f5) plus the native C 8-lane dequant bias helper (015c8d2, merged 0b85b6a) cut 35-PNG encode to 7.789 s / 499.7 MiB (output still 9,358,455 B) and 184-file CLI t1 decode 16,360.7 → 15,831.7 ms (-3.2%, 184/184 bit-exact; zoltan -6.0%, effort_3 -7.7%).'],
   ['site', 'no size cap; bounded by browser memory.'],
 ]
 
 const ROADMAP = [
   'Target-architecture conditional compilation for pure-Blood code (blocked on Blood issues #270 and #3049); the kernels, Brotli and JPEG fallback use the small native C helpers jxl/native/quant_bias.c, jxl/native/brotli_shim.c and blxl/native/jpeg_decode.c.',
-  'encoder-side JPEG transcode.',
 ]
 
 const GATES_OUTCOMES = [
   'blood check → ok: check',
-  'blood test → picked=828 executed=828 passed=828 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
-  'bandage → no findings in 202 files · 2.1% duplicated, 67 suppressed',
-  'bandage complexity → no findings in 202 files · 8 suppressed',
+  'blood test → picked=847 executed=847 passed=847 failed=0 (fresh run with BLOOD_NO_VERDICT_CACHE=1)',
+  'bandage → no findings in 208 files · 2.1% duplicated, 69 suppressed',
+  'bandage complexity → no findings in 208 files · 8 suppressed',
   'blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench → ok: 0 lint findings',
 ]
 
@@ -2704,7 +2698,7 @@ const HERO_WIN_TOOLS = [
 ]
 
 // Compiled test count recorded by the last full `blood test` run of this branch.
-const VERIFIED_TEST_COUNT = 828
+const VERIFIED_TEST_COUNT = 847
 
 function heroStats() {
   return div({ class: 'hero-stats', id: 'hero-stats', 'aria-label': 'blxl results at a glance' },
@@ -5371,7 +5365,7 @@ function interfacesDetails() {
         ['jxl library', 'namespace jxl'],
         ['blxl CLI', 'info, decode, debug, djxl, cjxl, version, help'],
         ['djxl drop-in', 'png/pnm/pgx/npy/jpg/exif/xmp/jumbf + option suite'],
-        ['cjxl drop-in', 'modular lossless + VarDCT lossy, --container=0/1, resampling/loop filter/alpha/progressive/group-order/modular tuning options'],
+        ['cjxl drop-in', 'modular lossless + VarDCT lossy, --container=0/1, resampling/loop filter/alpha/progressive/group-order/modular tuning options, lossless JPEG transcode (jbrd)'],
         ['jxl_wasm', `wasm32 cdylib exports ${ABI_DECODE_CACHED}, ${ABI_ENCODE_CACHED} (plain ${ABI_DECODE_ARGS}, ${ABI_ENCODE_ARGS}; legacy ${ABI_DECODE}, ${ABI_ENCODE})`],
         ['site', 'HTML + VanJS 1.5.2 + codec wasm worker'],
       ]).map(([name, text]) => div({ class: 'feature-card' },

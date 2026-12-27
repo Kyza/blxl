@@ -46,8 +46,10 @@ VarDCT; RGBA with VarDCT writes alpha as a modular extra channel). Nothing is up
 
 - **Status:** pre-alpha. Decoder covers the JPEG XL feature set tracked in
   `docs/CHECKLIST.md`; encoder covers modular (lossless at `-d 0`, XYB lossy at `--modular=1
-  -d > 0`) and VarDCT lossy (`cjxl -d > 0`, libjxl-tiny-derived; the wasm showcase converter
-  follows the same rule). Inputs: PNG/PNM/PAM/PFM/PGX/JPEG/GIF/APNG/WebP/JXL; WebP is
+  -d > 0`), VarDCT lossy (`cjxl -d > 0`, libjxl-tiny-derived; the wasm showcase converter
+  follows the same rule) and lossless JPEG transcode with `jbrd` generation (B1; baseline and
+  progressive 8-bit 1/3-component JPEG, with pixel fallback for unsupported classes). Inputs:
+  PNG/PNM/PAM/PFM/PGX/JPEG/GIF/APNG/WebP/JXL; WebP is
   decoded through Blood `pkg/image` (`blxl/input.blood` `is_webp`/`read_webp`), and JPEG uses
   Blood `pkg/image` with the native libjpeg fallback (`blxl/native/jpeg_decode.c`,
   `blxl/jpeg_native.blood`) for streams it rejects, with metadata resync for a missing-0xFF
@@ -256,7 +258,7 @@ Page order: hero → blocked → parity → converter → results → benchmarks
 - Hero wins strip (`heroWins()` / `#hero-wins`): `Speed Wins` (`Blood 93 / Rust 91 / C++
   0`), `Memory Wins` (`Blood 48 / Rust 136 / C++ 0`), `Binary Size` (`8.48×` plus
   `{ours B} vs {ref B} = {ours_count} vs {ref_count} binaries / {jxl_cli B} Rust jxl_cli`),
-  and `Tests` (`828/828`, `all suites · 0 failed` from `VERIFIED_TEST_COUNT`). The hero runs
+  and `Tests` (`847/847`, `all suites · 0 failed` from `VERIFIED_TEST_COUNT`). The hero runs
   the Blood `hero-stats` / `hero-wins` grid; cell sizes and spacing were increased for
   legibility.
 - Build commands live in `<details class="hero-build" open>` (`Build And Run`, 6 commands,
@@ -286,8 +288,7 @@ Page order: hero → blocked → parity → converter → results → benchmarks
   `${e.key}: ${e.supported}/${e.total} supported · ${e.note}` (no duplicated counts).
   - `djxl` 89% (`25/28`) note: `3 partial · .npy-only flags not implemented yet ·
     --use_sjpeg blocked on Blood pkg/image`.
-  - `cjxl` 79% (`48/61`) note: `${partial} partial · ${CJXL_BLOCKED_FLAGS.length} blocked on
-    Blood (pkg/image)` → `9 partial · 4 blocked on Blood (pkg/image)`.
+  - `cjxl` 85% (`52/61`) note: `${partial} partial` → `9 partial`.
   - `jxltran` 100% (`68/68`) note: `all options implemented, including --brob=compress`.
   - `cjxl_tiny` 100% (`1/1`) note: `100% = 1/1: only -d DISTANCE (0 = lossless, >0 VarDCT
     tiny)`.
@@ -298,7 +299,8 @@ Page order: hero → blocked → parity → converter → results → benchmarks
     Blood palette (`--blood-djxl #dc1f3a`, `--blood-cjxl #ff5c72`,
     `--blood-jxltran #fab387`, `--blood-cjxl_tiny #f5d9c4`), with cream/peach notes. No
     parity card computes to C++ pink `rgb(243, 75, 125)`.
-  `CJXL_BLOCKED_FLAGS` names the four cjxl ignored options blocked on Blood.
+  The cjxl note no longer has a Blood-blocked suffix: all four JPEG reconstruction options are
+  supported (B1).
   The 650-char cjxl paragraph is not rendered. The band ends with a short note that `blxl` is
   the combined CLI of the four and has no separate parity row.
 ### 4.3 Converter + revealer
@@ -911,7 +913,7 @@ The site should then:
 
 Statuses are rendered as badges in every option row and in the suite header counts.
 
-**cjxl (61):** 48 supported, 9 partial, 4 ignored, 0 rejected.
+**cjxl (61):** 52 supported, 9 partial, 0 ignored, 0 rejected.
 - supported: `-V/--version`, `--quiet`, `-v/--verbose`, `-h/--help`, `--container=0|1`,
   `--disable_output`, `--num_threads` (honored: caps encode workers; `-1` default, `0` = 1
   worker/no multithreading, `N` = min(N, pool width); the encode status line prints the
@@ -997,7 +999,15 @@ Statuses are rendered as badges in every option row and in the suite header coun
   VarDCT: original profile and no perceptual heuristics; explicit dots/patches fail with
   `Error.Unsupported`; wasm converter ignores), `--override_bitdepth` (native cjxl VarDCT:
   `0` input bit depth, `32` float32, `1..24` explicit integer depth; other values fail with
-  `InvalidBitsPerSample`; wasm converter ignores).
+  `InvalidBitsPerSample`; wasm converter ignores), `-j/--lossless_jpeg` (B1; native cjxl:
+  lossless transcode for baseline and progressive 8-bit 1/3-component JPEG, 4:4:4 / 4:2:2 /
+  4:2:0, restarts, multi-group, Exif/XMP/ICC passthrough writes a JPEG-transcode codestream +
+  `jbrd`; unsupported classes fall back to pixel encode without `jbrd`; oversized tail_data
+  >4,260,096 bytes fails; wasm converter ignores), `--allow_jpeg_reconstruction` (native cjxl:
+  1 default stores `jbrd`; 0 keeps the transcode codestream but drops `jbrd`; wasm converter
+  ignores), `--jpeg_reconstruction_lfs` (native cjxl: -1 default, 0 disable, 1 enable adaptive
+  LF smoothing; wasm converter ignores), `--jpeg_reconstruction_cfl` (native cjxl: 0 disables
+  chroma-from-luma for 4:4:4 3-component JPEG, 1/default enables; wasm converter ignores).
 - partial: `-d/--distance` (0 = lossless modular; >0 VarDCT lossy, or XYB lossy modular with
   `--modular=1`; the wasm converter
   follows the same rule: empty args/default distance 1.0 -> VarDCT, while the site's default
@@ -1014,11 +1024,9 @@ Statuses are rendered as badges in every option row and in the suite header coun
   `jxlc` codestream; `2` writes a `jxlp` container with `ftyp` minor 1 and the codestream
   header in the first box; invalid values fail `Setting option id 40 failed.` /
   `EncodeImageJXL() failed.` and exit 1; wasm converter ignores).
-- ignored (parsed and validated, no encoder effect): `-j/--lossless_jpeg`,
-  `--allow_jpeg_reconstruction`, `--jpeg_reconstruction_lfs`, `--jpeg_reconstruction_cfl`
-  (parsed/validated only: Blood `pkg/image` decodes pixels only and has no JPEG DCT
-  coefficients for encoder-side lossless transcode/reconstruction). All seven formerly
-  parsed-only options are implemented: `--dots`, `--patches`,
+- ignored: none. B1 implemented `-j/--lossless_jpeg`, `--allow_jpeg_reconstruction`,
+  `--jpeg_reconstruction_lfs` and `--jpeg_reconstruction_cfl`; all seven formerly parsed-only
+  options are also implemented: `--dots`, `--patches`,
   `--disable_perceptual_optimizations`, `--override_bitdepth`, `--modular_lossy_palette`,
   `-X/--pre-compact` and `-Y/--post-compact` (see supported above). Native cjxl
   additionally supports VarDCT alpha (a modular extra channel) and keeps Gray/Gray+alpha
@@ -1430,7 +1438,7 @@ blood build site.serve -o ./bin/blxl-serve
   redesign helpers (`heroCodec`, `createCanvas`, `drawCodecCanvas`, `syncCodecUi`,
   `toggleCodecAnimation`, `selectCodecStage`, `stepCodecAnimation`, `resetCodecAnimation`,
   `initCodecVisual`, `CODEC_STAGES` with the four source/blocks/bitstream/pixels notes,
-  `parityBand`, `parityGauge`, `parityNote`, `CJXL_BLOCKED_FLAGS`, `resultRing`,
+  `parityBand`, `parityGauge`, `parityNote`, `resultRing`,
   `benchCockpit`, `encodeSizeChart`, `binarySizeChart`, `corpusHeatmap`, `corpusDetail`,
   `codecBand`, `codecMap`, `referenceBand`, counted state
   transitions for bench tabs/mode/heatmap selection/filter/parity/result/codec map/blocked),
@@ -1485,7 +1493,7 @@ blood build site.serve -o ./bin/blxl-serve
   computed from `CJXL_OPTIONS`/`DJXL_OPTIONS`, `parity = e.supported` and
   `parityPercent` rounding, `parityDetailLabel` partial/ignored detail strings, `parityNote`
   trimmed one-line notes (djxl .npy + `--use_sjpeg` blocked on Blood; cjxl
-  `4 blocked on Blood (pkg/image)`; jxltran
+  `${partial} partial`; jxltran
   `all options implemented, including --brob=compress`; cjxl_tiny `100% = 1/1: only -d
   DISTANCE`), absence of the old long
   `Partial 9:` / `Partial: --output_format` paragraphs, `parityBand`/`parityGauge`
@@ -1505,10 +1513,11 @@ blood build site.serve -o ./bin/blxl-serve
   body fields, `encodeURIComponent` URL construction, button id/class/text, `passed`
   gating, gauge update call sites, `ui.issueUrl.val = ''` clears, and `.report-issue` CSS.
 - `site claims are current: provenance, benchmarks, gates and limits`: provenance wording,
-  absence of the old benchmark numbers in `site.js`, current gates (`picked=828`, `no
-  findings in 202 files`, `2.1% duplicated, 67 suppressed`, `bandage complexity → no findings
-  in 202 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
-  cjxl_tiny`), negative assertions for `picked=794`, `executed=794`, `passed=794`,
+  absence of the old benchmark numbers in `site.js`, current gates (`picked=847`, `no
+  findings in 208 files`, `2.1% duplicated, 69 suppressed`, `bandage complexity → no findings
+  in 208 files · 8 suppressed`, `ok: 0 lint findings`, lint list with `cli` and `jxltran
+  cjxl_tiny`), negative assertions for `picked=828`, `no findings in 202 files`,
+  `2.1% duplicated, 67 suppressed`, `picked=794`, `executed=794`, `passed=794`,
   `no findings in 192 files`, `2.2% duplicated, 66 suppressed`,
   `bandage complexity → no findings in 192 files · 8 suppressed`, `picked=791`,
   `executed=791`, `passed=791`,
@@ -1554,14 +1563,14 @@ blood build site.serve -o ./bin/blxl-serve
   `--already_downsampled`/`--epf`/`--gaborish`/`--faster_decoding` supported,
   `--progressive`/`--progressive_ac`/`--qprogressive_ac`/`--progressive_dc`/
   `--group_order`/`--center_x`/`--center_y` supported, `--compress_boxes`/`--brotli_effort`
-  supported, `--lossless_jpeg` ignored
-  (parsed/validated only), `-j`/
+  supported, `--lossless_jpeg`/`--allow_jpeg_reconstruction`/`--jpeg_reconstruction_lfs`/
+  `--jpeg_reconstruction_cfl` supported (B1; no ignored cjxl options), `-j`/
   `--pixels_to_jpeg` and `-q`/`--jpeg_quality` supported, `-J`/`--reconstruct_jpeg`
   supported, `--use_sjpeg` partial, `--output_format` supported with note
   `png/apng, jpg/jpeg (lossless jbrd reconstruction when present), pnm family, pgx, npy,
   exr, exif/xmp/jumbf` and EXR details in the decoder feature copy, no `exr rejected`, no
   `parsed; JPEG output unsupported` / `parsed; JPEG reconstruction not implemented` notes,
-  and status totals 73 supported / 12 partial / 4 ignored). It also asserts `statusEncoded`
+  and status totals 77 supported / 12 partial / 0 ignored). It also asserts `statusEncoded`
   returns `encoded ${width} × ${height}`
   (no `lossless` suffix) and rejects the superseded gate counts (including `picked=661`,
   `picked=630`,
@@ -1658,11 +1667,11 @@ only local static assets are requested.
 ### Build/artifacts
 
 - A1. `blood check` → `ok: check`.
-- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=828
-  executed=828 passed=828 failed=0 skipped=0 refused=0` (includes the
-  site/bench tests and the merged VarDCT/parity/CMS/G18/G4/G19/G20/JPEG-output/JPEG-reconstruction tests).
-- A3. `bandage` → `no findings in 202 files` / `2.1% duplicated, 67 suppressed`;
-  `bandage complexity` → `no findings in 202 files` / `8 suppressed`;
+- A2. `BLOOD_NO_VERDICT_CACHE=1 blood test` → all pass, `ok listed=0 picked=847
+  executed=847 passed=847 failed=0 skipped=0 refused=0` (includes the
+  site/bench tests and the merged VarDCT/parity/CMS/G18/G4/G19/G20/JPEG-output/JPEG-reconstruction/JPEG-transcode tests).
+- A3. `bandage` → `no findings in 208 files` / `2.1% duplicated, 69 suppressed`;
+  `bandage complexity` → `no findings in 208 files` / `8 suppressed`;
   `blood lint cli jxl blxl djxl cjxl jxltran cjxl_tiny tools jxl_wasm site bench` →
   `ok: 0 lint findings`.
 - A4. `blood run site.main -- --codec ./bin/codec.wasm --out site/dist` creates the files
@@ -1750,8 +1759,8 @@ only local static assets are requested.
   dragenter puts `dragging` on the whole card with the accent border and dragleave removes
   it.
 - B15. Colour coding in the DOM: recorded-outcomes tokens `.tok-good` for `ok: check`,
-  `picked=828`, `executed=828`, `passed=828`, `failed=0`, `no findings in 202 files`,
-  `2.1% duplicated, 67 suppressed`, `bandage complexity → no findings in 202 files · 8
+  `picked=847`, `executed=847`, `passed=847`, `failed=0`, `no findings in 208 files`,
+  `2.1% duplicated, 69 suppressed`, `bandage complexity → no findings in 208 files · 8
   suppressed`, `ok: 0 lint findings`;
   `.tok-bad` for `conformance=fail` and `10 failed`; `.tok-warn`
   for `4 skipped`; conformance pills 10 PASS / 10 FAIL / 4 SKIP with 17 `.conf-over` and
@@ -1889,17 +1898,17 @@ only local static assets are requested.
   <https://github.com/anomalyco/blood/issues/3049>.
 - B26. Title and parity gauges: `document.title` is exactly `blxl: JPEG XL in Blood`;
   `#parity-gauges` renders exactly four `.parity-gauge` buttons (`data-tool` `djxl`, `cjxl`,
-  `jxltran`, `cjxl_tiny`, zero `blxl`): `89%` (25/28), `79%` (48/61), `100%` (68/68),
+  `jxltran`, `cjxl_tiny`, zero `blxl`): `89%` (25/28), `85%` (52/61), `100%` (68/68),
   `100%` (1/1), each with a one-line `.gauge-note`: djxl
   `3 partial · .npy-only flags not implemented yet · --use_sjpeg blocked on Blood pkg/image`;
-  cjxl `9 partial · 4 blocked on Blood (pkg/image)`;
+  cjxl `9 partial`;
   jxltran `all options implemented, including --brob=compress`; cjxl_tiny
   `100% = 1/1: only -d DISTANCE (0 = lossless, >0 VarDCT tiny)`. The old long cjxl paragraph
   is absent. Clicking a gauge updates `#parity-live`, which is `.parity-live.sr-only` (1×1 px,
   clipped) and reads `${e.key}: ${e.supported}/${e.total} supported · ${e.note}` (e.g.
   `djxl: 25/28 supported · 3 partial · .npy-only flags not implemented yet ·
   --use_sjpeg blocked on Blood pkg/image` then
-  `cjxl: 48/61 supported · 9 partial · 4 blocked on Blood (pkg/image)`). README has the same four-row table with short Details cells and the
+  `cjxl: 52/61 supported · 9 partial`). README has the same four-row table with short Details cells and the
   note that `blxl` is the combined CLI with no separate row or parity figure. Computed
   colors on all four parity cards, rings, tool names, counts and notes use the Blood
   crimson/plasma/peach/cream palette; none equals the C++ Linguist pink
