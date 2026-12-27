@@ -48,8 +48,9 @@ namespace jxl
 // DCT2x2, DCT4x4, DCT4x8, DCT8x4, AFV and the 64x64+ transforms are not encoded. Adaptive
 // quantization follows libjxl-tiny's idea (per-block quant field from local XYB detail,
 // mean-normalized) and chroma-from-luma follows `ComputeCmapTile` + `FindBestMultiplier`,
-// both gated by effort. Lossy alpha and patches are not encoded (progressive AC passes,
-// progressive DC LF frames, center-first group ordering and photon noise LUTs are).
+// both gated by effort. Progressive AC passes, progressive DC LF frames, center-first group
+// ordering, photon noise LUTs, override bit depth, non-perceptual (original profile) mode,
+// and patch/dot dictionaries (explicit --dots=1 / --patches=1) are encoded.
 // Decoder-side behaviour was verified against jxl-rs (BSD-3-Clause) and this repo's
 // jxl/vardct, jxl/headers and jxl/entropy modules.
 
@@ -153,6 +154,23 @@ pub struct VardctOptions {
     /// AC strategy search: -1 = default (enabled when effort >= 5), 0 = DCT8 only,
     /// 1 = search (DCT8, 16x16, 32x32, 16x8, 8x16, 32x16, 16x32).
     pub ac_strategy: i64 = -1,
+    /// `--disable_perceptual_optimizations`: encode with the original profile (not XYB) and
+    /// disable perceptual heuristics (gaborish/EPF by default, adaptive quantization,
+    /// chroma-from-luma, invisible-pixel simplification). Explicit dots/patches fail with
+    /// Error.Unsupported.
+    pub disable_perceptual_optimizations: bool = false,
+    /// `--override_bitdepth`: 0 = keep the input bit depth, 32 = float32, otherwise an
+    /// integer bit depth (1..24) written in the ImageMetadata.
+    pub override_bitdepth: u32 = 0,
+    /// `--dots`: -1 = default (no dot dictionary; keeps the default output byte-identical),
+    /// 0 = disabled, 1 = generate dots.
+    pub dots: i64 = -1,
+    /// `--patches`: -1 = default (no patch dictionary; keeps the default output
+    /// byte-identical), 0 = disabled, 1 = generate a patch dictionary.
+    pub patches: i64 = -1,
+    /// Allow a floating point alpha extra channel when `bits_per_sample == 0` (used by the
+    /// tiny encoder's f32 alpha entry points; the default rejects float32 alpha).
+    pub allow_float_alpha: bool = false,
 }
 
 /// One frame of an animated VarDCT JPEG XL image: interleaved integer sRGB samples
@@ -160,6 +178,16 @@ pub struct VardctOptions {
 /// animation ticks (1/100 s) and an optional frame name.
 pub struct VardctAnimationFrame {
     pub rgb: Vec<u32> = Vec.new()
+    pub alpha: Vec<u32> = Vec.new()
+    pub duration: u32 = 1
+    pub name: Vec<u8> = Vec.new()
+}
+
+/// One frame of an animated VarDCT JPEG XL image with float32 color samples (already in the
+/// target color space) and raw extra-channel samples (`alpha` = f32 bit patterns for float
+/// output, or integer alpha samples for integer output).
+pub struct VardctAnimationFrameF32 {
+    pub rgb: Vec<f32> = Vec.new()
     pub alpha: Vec<u32> = Vec.new()
     pub duration: u32 = 1
     pub name: Vec<u8> = Vec.new()
@@ -324,14 +352,50 @@ priv fn vardct_resolve_ac_strategy(option: i64, effort: u64) -> bool {
     }
 }
 
+/// Resolves the output sample bit depth (`0` = float32) from the input bit depth and the
+/// `--override_bitdepth` option (libjxl `JXLCompressParams::override_bitdepth`).
+priv fn vardct_output_bits(bits_per_sample: u32, override_bitdepth: u32) -> u32 {
+    if override_bitdepth == 0 {
+        bits_per_sample
+    } else if override_bitdepth == 32 {
+        0
+    } else {
+        override_bitdepth
+    }
+}
+
+/// Resolves the metadata bit depth: validates `options.bits_per_sample` and
+/// `options.override_bitdepth`, returning the effective output bit depth.
+priv fn vardct_resolve_output_bits(options: VardctOptions) -> u32 fails { Error } {
+    if options.bits_per_sample > MAX_BITS_PER_SAMPLE {
+        fail Error.InvalidBitsPerSample { value: options.bits_per_sample }
+    }
+    if options.override_bitdepth != 0 && options.override_bitdepth != 32
+        && (options.override_bitdepth < 1 || options.override_bitdepth > 24) {
+        fail Error.InvalidBitsPerSample { value: options.override_bitdepth }
+    }
+    vardct_output_bits(options.bits_per_sample, options.override_bitdepth)
+}
+
+/// Resolves `(quant_field, use_aq, use_cfl, xyb_encoded)` for the VarDCT encoder.
+/// `disable_perceptual_optimizations` switches to the original (non-XYB) profile and turns
+/// off adaptive quantization and chroma-from-luma (libjxl `LossyFrameHeuristics`).
+priv fn vardct_resolve_quant_field(options: VardctOptions) -> (u8, bool, bool, bool) {
+    let disable: bool = options.disable_perceptual_optimizations
+    let qf: u8 = vardct_effort_quant_field(options.effort)
+    let use_aq: bool = !disable && vardct_effort_use_aq(options.effort)
+    let use_cfl: bool = !disable && vardct_effort_use_cfl(options.effort)
+    (qf, use_aq, use_cfl, !disable)
+}
+
 /// libjxl `LoopFilterFromParams` for a VarDCT frame: returns `(epf_iters, gaborish)`.
 /// EPF thresholds are 0.7/1.5/4.0; gaborish is on when `speed_tier <= kHare` (effort >= 5),
 /// `faster_decoding < 4` and `distance > 0.5`. Explicit `epf`/`gaborish` override the
-/// defaults.
+/// defaults; `disable_perceptual` turns both defaults off like libjxl.
 @overflow(wrap)
-priv fn vardct_loop_filter(distance: f32, effort: u64, epf: i64, gaborish: i64, faster_decoding: u64) -> (u32, bool) {
+priv fn vardct_loop_filter(distance: f32, effort: u64, epf: i64, gaborish: i64, faster_decoding: u64, disable_perceptual: bool) -> (u32, bool) {
     let speed_tier: i64 = vardct_speed_tier(effort)
-    let gab_default: bool = speed_tier <= 5 && faster_decoding < 4 && distance > 0.5
+    let gab_default: bool = speed_tier <= 5 && faster_decoding < 4 && distance > 0.5 && !disable_perceptual
     let gab: bool = if gaborish == 1 {
         true
     } else if gaborish == 0 {
@@ -341,6 +405,8 @@ priv fn vardct_loop_filter(distance: f32, effort: u64, epf: i64, gaborish: i64, 
     }
     let epf_iters: u32 = if epf >= 0 {
         epf.to_u32()
+    } else if disable_perceptual {
+        0
     } else if faster_decoding >= 3 {
         0
     } else {
@@ -911,6 +977,14 @@ priv struct TinyConfig {
     use_ac_strategy: bool,
     qm_tables: Vec<Vec<f32>>,
     dqm_tables: Vec<Vec<f32>>,
+    /// False when encoding the original profile (`--disable_perceptual_optimizations`):
+    /// stripe planes hold RGB instead of XYB.
+    xyb_encoded: bool,
+    /// Per-pixel XYB to subtract before inverse gaborish when the frame carries patches
+    /// (empty otherwise).
+    patch_delta_x: Vec<f32> = Vec.new(),
+    patch_delta_y: Vec<f32> = Vec.new(),
+    patch_delta_b: Vec<f32> = Vec.new(),
 }
 
 priv struct TinyGroupResult {
@@ -1070,12 +1144,15 @@ priv fn vardct_inverse_gaborish_plane(plane: [f32], stride: u64, w: u64, h: u64)
     out
 }
 
-/// Converts one padded stripe of the linear RGB input to XYB, replicating the last pixel of
+/// Converts one padded stripe of the linear RGB input to XYB (or plain RGB when
+/// `xyb_encoded` is false), replicating the last pixel of
 /// rows and columns to fill partial 8x8 blocks (libjxl-tiny CopyAndPadImage). With
-/// `resampling` > 1 the source is box-averaged in XYB; with `inverse_gaborish` the stripe is
-/// filtered with libjxl's 5x5 `GaborishInverse` kernel in XYB space.
+/// `resampling` > 1 the source is box-averaged; with `inverse_gaborish` the stripe is
+/// filtered with libjxl's 5x5 `GaborishInverse` kernel. Subtracts the per-pixel patch delta
+/// planes at the stripe's frame positions before inverse gaborish (matching libjxl's
+/// SubtractFrom before GaborishInverse).
 @overflow(wrap)
-priv fn tiny_make_stripe(rgb: [f32], src_w: u64, src_h: u64, coded_w: u64, coded_h: u64, px0: u64, py0: u64, pw: u64, ph: u64, resampling: u64, inverse_gaborish: bool, intensity_mul: f32) -> TinyStripe {
+priv fn tiny_make_stripe_delta(rgb: [f32], src_w: u64, src_h: u64, coded_w: u64, coded_h: u64, px0: u64, py0: u64, pw: u64, ph: u64, resampling: u64, inverse_gaborish: bool, intensity_mul: f32, xyb_encoded: bool, patch_x: [f32], patch_y: [f32], patch_b: [f32]) -> TinyStripe {
     let halo: u64 = if inverse_gaborish { 2 } else { 0 }
     let hw: u64 = pw + 2 * halo
     let hh: u64 = ph + 2 * halo
@@ -1100,7 +1177,11 @@ priv fn tiny_make_stripe(rgb: [f32], src_w: u64, src_h: u64, coded_w: u64, coded
             } else {
                 gy.to_u64()
             }
-            let (xx, yy, bb) = tiny_xyb_pixel(rgb, src_w, src_h, cx, cy, resampling, intensity_mul)
+            let (px, py, pb) = tiny_stripe_pixel(rgb, src_w, src_h, cx, cy, resampling, intensity_mul, xyb_encoded)
+            let pidx: u64 = cy * coded_w + cx
+            let xx: f32 = if pidx < patch_x.len() { px - patch_x[pidx] } else { px }
+            let yy: f32 = if pidx < patch_y.len() { py - patch_y[pidx] } else { py }
+            let bb: f32 = if pidx < patch_b.len() { pb - patch_b[pidx] } else { pb }
             hx.push(xx)
             hy.push(yy)
             hb.push(bb)
@@ -1116,6 +1197,46 @@ priv fn tiny_make_stripe(rgb: [f32], src_w: u64, src_h: u64, coded_w: u64, coded
         y: vardct_inverse_gaborish_plane(hy.view_of(), hw, pw, ph),
         b: vardct_inverse_gaborish_plane(hb.view_of(), hw, pw, ph),
     }
+}
+
+/// One stripe sample: XYB from `tiny_xyb_pixel`, or plain RGB when `xyb_encoded` is false.
+@overflow(wrap)
+priv fn tiny_stripe_pixel(rgb: [f32], src_w: u64, src_h: u64, cx: u64, cy: u64, resampling: u64, intensity_mul: f32, xyb_encoded: bool) -> (f32, f32, f32) {
+    if xyb_encoded {
+        return tiny_xyb_pixel(rgb, src_w, src_h, cx, cy, resampling, intensity_mul)
+    }
+    if resampling <= 1 {
+        let ix: u64 = if cx < src_w { cx } else { src_w - 1 }
+        let iy: u64 = if cy < src_h { cy } else { src_h - 1 }
+        let o: u64 = (iy * src_w + ix) * 3
+        return (rgb[o], rgb[o + 1], rgb[o + 2])
+    }
+    let x0: u64 = cx.saturating_mul(resampling)
+    let y0: u64 = cy.saturating_mul(resampling)
+    let x1: u64 = tiny_min_u64(x0 + resampling, src_w)
+    let y1: u64 = tiny_min_u64(y0 + resampling, src_h)
+    if x0 >= src_w || y0 >= src_h {
+        let ix: u64 = if x0 < src_w { x0 } else { src_w - 1 }
+        let iy: u64 = if y0 < src_h { y0 } else { src_h - 1 }
+        let o: u64 = (iy * src_w + ix) * 3
+        return (rgb[o], rgb[o + 1], rgb[o + 2])
+    }
+    let sr: f32 = 0.0
+    let sg: f32 = 0.0
+    let sb: f32 = 0.0
+    let cnt: u64 = 0
+    for iy in y0..y1 {
+        let row: u64 = iy * src_w
+        for ix in x0..x1 {
+            let o: u64 = (row + ix) * 3
+            sr += rgb[o]
+            sg += rgb[o + 1]
+            sb += rgb[o + 2]
+            cnt += 1
+        }
+    }
+    let inv: f32 = 1.0 / cnt.to_f32()
+    (sr * inv, sg * inv, sb * inv)
 }
 
 // ===== AC context helpers =====
@@ -1753,7 +1874,7 @@ priv fn tiny_encode_ac_group(cfg: TinyConfig, rgb: [f32], gx: u64, gy: u64, spec
         let py0: u64 = gy * TINY_GROUP_DIM + sby0 * 8
         let pw: u64 = sbw * 8
         let ph: u64 = sbh * 8
-        let stripe: TinyStripe = tiny_make_stripe(rgb, cfg.src_w, cfg.src_h, cfg.width, cfg.height, px0, py0, pw, ph, cfg.resampling, cfg.inverse_gaborish, cfg.intensity_mul)
+        let stripe: TinyStripe = tiny_make_stripe_delta(rgb, cfg.src_w, cfg.src_h, cfg.width, cfg.height, px0, py0, pw, ph, cfg.resampling, cfg.inverse_gaborish, cfg.intensity_mul, cfg.xyb_encoded, cfg.patch_delta_x.view_of(), cfg.patch_delta_y.view_of(), cfg.patch_delta_b.view_of())
         let tile_cols: u64 = tiny_div_ceil(sbw, 8)
         // Forward DCT of every block in the stripe once; CfL and the DCT8 path reuse these.
         let nblocks: u64 = sbw * sbh
@@ -2160,13 +2281,16 @@ priv fn tiny_write_quant_scales(mut w: BitWriter, global_scale: u32, quant_dc: u
 }
 
 @overflow(wrap)
-priv fn tiny_write_frame_header(mut w: BitWriter, x_qm_scale: u32, epf_iters: u32, gab: bool, upsampling: u64, ec_upsampling: u64, ec_count: u64, spec: ProgressiveSpec, has_lf_frame: bool, has_noise: bool, meta: VardctFrameMeta, frame_name: [u8]) {
+priv fn tiny_write_frame_header(mut w: BitWriter, x_qm_scale: u32, epf_iters: u32, gab: bool, upsampling: u64, ec_upsampling: u64, ec_count: u64, spec: ProgressiveSpec, has_lf_frame: bool, has_noise: bool, has_patches: bool, meta: VardctFrameMeta, frame_name: [u8], xyb_encoded: bool) {
     w.write(0, 1) // not all default
     w.write(0, 2) // regular frame
     w.write(0, 1) // VarDCT
     w.write(2, 2) // flags selector: 17 + read(8)
-    let flags_val: u64 = (if has_lf_frame { 143u64 } else { 111u64 }) + (if has_noise { 1u64 } else { 0u64 })
-    w.write(flags_val, 8) // flags = 128 (skip adaptive LF smoothing) | (has_lf_frame ? 32 : 0) | (has_noise ? 1 : 0)
+    let flags_val: u64 = (if has_lf_frame { 143u64 } else { 111u64 }) + (if has_noise { 1u64 } else { 0u64 }) + (if has_patches { 2u64 } else { 0u64 })
+    w.write(flags_val, 8) // flags = 128 (skip adaptive LF smoothing) | (has_lf_frame ? 32 : 0) | (has_patches ? 2 : 0) | (has_noise ? 1 : 0)
+    if !xyb_encoded {
+        w.write(0, 1) // do_ycbcr = 0 (only present when the file is not XYB encoded)
+    }
     if has_lf_frame {
         // With kUseDcFrame the upsampling and ec_upsampling fields are not present.
         // (progressive_dc requires resampling == 1.)
@@ -2195,8 +2319,10 @@ priv fn tiny_write_frame_header(mut w: BitWriter, x_qm_scale: u32, epf_iters: u3
             w.write(ec_sel, 2)
         }
     }
-    w.write(x_qm_scale.to_u64(), 3)
-    w.write(2, 3) // b_qm_scale
+    if xyb_encoded {
+        w.write(x_qm_scale.to_u64(), 3)
+        w.write(2, 3) // b_qm_scale (only present for XYB VarDCT frames)
+    }
     write_passes(mut w, spec)
     w.write(0, 1) // no custom frame size/origin
     w.write(0, 2) // replace blend mode
@@ -2264,7 +2390,11 @@ priv fn tiny_write_lf_global(
     alpha_small: bool,
     has_noise: bool,
     noise_lut: [f32; 8],
+    patch_plan: PatchPlan,
 ) -> () {
+    if patch_plan.refs.len() > 0 {
+        write_patch_dictionary(mut w, patch_plan)
+    }
     if has_noise { write_noise_lut(mut w, noise_lut) }
     w.write(1, 1) // default LF quant factors
     tiny_write_quant_scales(mut w, global_scale, quant_dc)
@@ -2357,7 +2487,7 @@ priv fn vardct_srgb_lut() -> Vec<f32> {
 /// animation or non-zero intrinsic size sets the extra-fields bit; the tone mapping block
 /// is written when needed, the intrinsic SizeHeader when given, and animation writes the
 /// AnimationHeader (`100` ticks/s, `num_loops`).
-priv fn vardct_write_image_metadata(mut w: BitWriter, bits_per_sample: u32, srgb: bool, color_encoding: ColorEncoding, use_color_encoding: bool, has_alpha: bool, alpha_associated: bool, intensity_target: f32, orientation: u32, upsampling_mode: i64, upsampling_factor: u64, have_animation: bool, num_loops: u32, intrinsic_xsize: u64, intrinsic_ysize: u64) {
+priv fn vardct_write_image_metadata(mut w: BitWriter, bits_per_sample: u32, srgb: bool, color_encoding: ColorEncoding, use_color_encoding: bool, has_alpha: bool, alpha_associated: bool, intensity_target: f32, orientation: u32, upsampling_mode: i64, upsampling_factor: u64, have_animation: bool, num_loops: u32, intrinsic_xsize: u64, intrinsic_ysize: u64, xyb_encoded: bool) {
     let (has_tone_mapping, extra_fields) = write_image_metadata_prefix(mut w, intensity_target, orientation, have_animation, num_loops, intrinsic_xsize, intrinsic_ysize)
     if bits_per_sample == 0 {
         w.write(1, 1) // floating point samples
@@ -2372,7 +2502,11 @@ priv fn vardct_write_image_metadata(mut w: BitWriter, bits_per_sample: u32, srgb
         w.write(1, 2) // extra channel count selector 1 -> 1
         w.write(0, 1) // ExtraChannelInfo all_default = 0
         w.write(0, 2) // ec_type selector 0 -> Alpha
-        write_bit_depth(mut w, bits_per_sample)
+        if bits_per_sample == 0 {
+            write_bit_depth_float32(mut w)
+        } else {
+            write_bit_depth(mut w, bits_per_sample)
+        }
         w.write(0, 2) // dim_shift selector 0 -> 0
         let no_name: [u8] = []
         write_bytes(mut w, no_name)
@@ -2380,7 +2514,7 @@ priv fn vardct_write_image_metadata(mut w: BitWriter, bits_per_sample: u32, srgb
     } else {
         w.write(0, 2) // no extra channels
     }
-    w.write(1, 1) // xyb encoded
+    w.write(if xyb_encoded { 1u64 } else { 0u64 }, 1) // xyb encoded
     if use_color_encoding {
         write_color_encoding(mut w, color_encoding)
     } else {
@@ -2404,7 +2538,7 @@ priv fn vardct_write_image_metadata(mut w: BitWriter, bits_per_sample: u32, srgb
         w.write(1, 1) // tone mapping all default
     }
     w.write(0, 2) // no extensions
-    write_custom_transform_data(mut w, true, upsampling_factor, upsampling_mode)
+    write_custom_transform_data(mut w, xyb_encoded, upsampling_factor, upsampling_mode)
 }
 
 /// Quantizes the coded alpha plane for `--alpha_distance`: step = 0.25 * distance *
@@ -2460,16 +2594,55 @@ priv fn vardct_alpha_shift(has_alpha: bool, ec_rs: u64, rs: u64) -> u32 {
     (ceil_log2_u64(ec_rs) - ceil_log2_u64(rs)).to_u32()
 }
 
+/// Rescales raw extra-channel samples from `in_bits` (0 = f32 bit patterns) to `out_bits`
+/// (0 = f32 bit patterns), matching libjxl's input-bit-depth -> codestream-bit-depth
+/// conversion for extra channels when `--override_bitdepth` changes the bit depth.
+@overflow(wrap)
+priv fn vardct_rescale_alpha(alpha: [u32], in_bits: u32, out_bits: u32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(alpha.len())
+    if out_bits == 0 {
+        for v in alpha {
+            let f: f32 = if in_bits == 0 {
+                std.f32.from_bits(v)
+            } else {
+                v.to_f32() / ((1u64 << in_bits) - 1).to_f32()
+            }
+            out.push(std.f32.to_bits(f))
+        }
+        return out
+    }
+    let out_max: f32 = ((1u64 << out_bits) - 1).to_f32()
+    for v in alpha {
+        let f: f32 = if in_bits == 0 {
+            std.f32.from_bits(v)
+        } else {
+            v.to_f32() / ((1u64 << in_bits) - 1).to_f32()
+        }
+        let clamped: f32 = if f < 0.0 { 0.0 } else if f > 1.0 { 1.0 } else { f }
+        out.push((clamped * out_max).round().to_u32())
+    }
+    out
+}
+
 /// Builds the (possibly resampled and quantized) alpha extra-channel plane.
-priv fn build_vardct_alpha_plane(options: VardctOptions, width: u64, height: u64, display_w: u64, display_h: u64, rs: u64, ec_rs: u64, dist: f32) -> Vec<i32> {
+priv fn build_vardct_alpha_plane(options: VardctOptions, width: u64, height: u64, display_w: u64, display_h: u64, rs: u64, ec_rs: u64, dist: f32, out_bits: u32) -> Vec<i32> {
     if options.alpha.len() == 0 { return Vec.new() }
     let (alpha_w, alpha_h) = vardct_alpha_dims(true, display_w, display_h, ec_rs)
     let alpha_downsample: u64 = if options.already_downsampled { ec_rs / rs } else { ec_rs }
-    let plane: Vec<i32> = tiny_downsample_alpha(options.alpha.view_of(), width, height, alpha_w, alpha_h, alpha_downsample)
+    let scaled_alpha: Vec<u32> = if out_bits != options.bits_per_sample {
+        vardct_rescale_alpha(options.alpha.view_of(), options.bits_per_sample, out_bits)
+    } else {
+        Vec.new()
+    }
+    let plane: Vec<i32> = if scaled_alpha.len() > 0 {
+        tiny_downsample_alpha(scaled_alpha.view_of(), width, height, alpha_w, alpha_h, alpha_downsample, out_bits == 0)
+    } else {
+        tiny_downsample_alpha(options.alpha.view_of(), width, height, alpha_w, alpha_h, alpha_downsample, out_bits == 0)
+    }
     let eff_alpha_distance: f32 = if options.alpha_distance == -1.0 { dist } else { options.alpha_distance }
     if eff_alpha_distance > 0.0 {
         let clamped: f32 = if eff_alpha_distance < 0.01 { 0.01 } else { eff_alpha_distance }
-        tiny_quantize_alpha(move plane, clamped, options.bits_per_sample)
+        tiny_quantize_alpha(move plane, clamped, out_bits)
     } else {
         plane
     }
@@ -2492,8 +2665,9 @@ priv fn keep_invisible_rgb(rgb: [f32], alpha: [u32], has_alpha: bool, keep_invis
 
 /// Downsamples raw alpha samples to the coded frame resolution, box-averaging by
 /// `resampling` (rounded) when the encoder downsamples the color channels too.
+/// With `float_samples` the raw samples are f32 bit patterns and are averaged as floats.
 @overflow(wrap)
-priv fn tiny_downsample_alpha(alpha: [u32], src_w: u64, src_h: u64, coded_w: u64, coded_h: u64, resampling: u64) -> Vec<i32> {
+priv fn tiny_downsample_alpha(alpha: [u32], src_w: u64, src_h: u64, coded_w: u64, coded_h: u64, resampling: u64, float_samples: bool) -> Vec<i32> {
     let out: Vec<i32> = Vec.with_capacity(coded_w * coded_h)
     for cy in 0..coded_h {
         for cx in 0..coded_w {
@@ -2506,15 +2680,28 @@ priv fn tiny_downsample_alpha(alpha: [u32], src_w: u64, src_h: u64, coded_w: u64
                 let y0: u64 = cy * resampling
                 let x1: u64 = tiny_min_u64(x0 + resampling, src_w)
                 let y1: u64 = tiny_min_u64(y0 + resampling, src_h)
-                let sum: u64 = 0
-                let cnt: u64 = 0
-                for iy in y0..y1 {
-                    for ix in x0..x1 {
-                        sum += alpha[iy * src_w + ix].to_u64()
-                        cnt += 1
+                if float_samples {
+                    let sum: f64 = 0.0
+                    let cnt: u64 = 0
+                    for iy in y0..y1 {
+                        for ix in x0..x1 {
+                            sum += std.f32.from_bits(alpha[iy * src_w + ix]).to_f64()
+                            cnt += 1
+                        }
                     }
+                    let avg: f32 = (sum / cnt.to_f64()).to_f32()
+                    out.push(std.f32.to_bits(avg).to_i32())
+                } else {
+                    let sum: u64 = 0
+                    let cnt: u64 = 0
+                    for iy in y0..y1 {
+                        for ix in x0..x1 {
+                            sum += alpha[iy * src_w + ix].to_u64()
+                            cnt += 1
+                        }
+                    }
+                    out.push(((sum + cnt / 2) / cnt).to_i32())
                 }
-                out.push(((sum + cnt / 2) / cnt).to_i32())
             }
         }
     }
@@ -2682,18 +2869,55 @@ priv fn tiny_build_lf_frames(coded_w: u64, coded_h: u64, results: [TinyGroupResu
     frames
 }
 
-/// Encodes one linear sRGB RGB frame (interleaved f32 samples, top row first) as a VarDCT
-/// JPEG XL codestream. `meta.write_header` controls whether the codestream header and
-/// ImageMetadata (with animation metadata when `meta.have_animation`) are written before the
-/// frame; container wrapping is left to the caller.
-///
-/// Mirrors libjxl-tiny `EncodeFile`: `distance <= 0` is rejected, distances up to 0.03 are
-/// clamped to 0.03, and `distance` selects global scale, LF/DC quantization and EPF iterations.
-/// `options` selects effort (base quant field + CfL/adaptive quantization), loop filter
-/// overrides, resampling, alpha, and the output metadata (float linear by default, or integer
-/// samples with an sRGB transfer function).
+/// Builds the patch/dot dictionary, its XYB reference frame bytes and the subtraction
+/// planes for the main frame. Explicit `--dots=1` / `--patches=1` only; the default (-1)
+/// keeps the output byte-identical. Returns `(patch_build, patch_frame_bytes, has_patches)`.
 @overflow(wrap)
-priv fn encode_vardct_frame(width: u64, height: u64, rgb: [f32], distance: f32, options: VardctOptions, meta: VardctFrameMeta, frame_name: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+priv fn vardct_prepare_patches(options: VardctOptions, rgb_data: [f32], width: u64, height: u64, intensity_mul: f32, xyb_encoded: bool, rs: u64, ec_count: u64) -> (PatchBuild, Vec<u8>, bool) needs { std.tasks.Tasks } fails { Error } {
+    if options.dots < -1 || options.dots > 1 || options.patches < -1 || options.patches > 1 {
+        fail Error.Unsupported
+    }
+    let want_dots: bool = options.dots == 1
+    let want_patches: bool = options.patches == 1
+    let patch_requested: bool = want_dots || want_patches
+    if patch_requested && !xyb_encoded {
+        fail Error.Unsupported
+    }
+    if patch_requested && rs != 1 {
+        fail Error.Unsupported
+    }
+    let patch_build: PatchBuild = if patch_requested {
+        let sx: Vec<f32> = Vec.with_capacity(width * height)
+        let sy: Vec<f32> = Vec.with_capacity(width * height)
+        let sb: Vec<f32> = Vec.with_capacity(width * height)
+        for py in 0..height {
+            for px in 0..width {
+                let (xx, yy, bb) = tiny_xyb_pixel(rgb_data, width, height, px, py, 1, intensity_mul)
+                sx.push(xx)
+                sy.push(yy)
+                sb.push(bb)
+            }
+        }
+        build_patch_build(sx.view_of(), sy.view_of(), sb.view_of(), width, height, want_dots, want_patches, ec_count)
+    } else {
+        PatchBuild {}
+    }
+    let has_patches: bool = patch_build.plan.refs.len() > 0
+    let patch_frame_bytes: Vec<u8> = if has_patches {
+        let np: u64 = width * height
+        let ch_b: Vec<i32> = Vec.with_capacity(np)
+        for i in 0..np {
+            ch_b.push(patch_build.atlas_b[i] - patch_build.atlas_y[i])
+        }
+        encode_modular_xyb_reference_frame(width, height, patch_build.atlas_y.view_of(), patch_build.atlas_x.view_of(), ch_b.view_of(), ec_count, PATCH_REFERENCE_SLOT)
+    } else {
+        Vec.new()
+    }
+    (patch_build, patch_frame_bytes, has_patches)
+}
+
+/// Validates VarDCT frame arguments and resolves the output bit depth (`0` = float32).
+priv fn vardct_validate_frame_args(width: u64, height: u64, distance: f32, options: VardctOptions) -> u32 fails { Error } {
     if width == 0 || height == 0 {
         fail Error.InvalidImageSize
     }
@@ -2706,8 +2930,9 @@ priv fn encode_vardct_frame(width: u64, height: u64, rgb: [f32], distance: f32, 
     if options.effort < 1 || options.effort > 11 {
         fail Error.Unsupported
     }
-    if options.bits_per_sample > MAX_BITS_PER_SAMPLE {
-        fail Error.InvalidBitsPerSample { value: options.bits_per_sample }
+    let out_bits: u32 = vardct_resolve_output_bits(options)?
+    if out_bits > 24 && out_bits != 0 {
+        fail Error.InvalidBitsPerSample { value: out_bits }
     }
     if options.codestream_level != -1 && options.codestream_level != 5 && options.codestream_level != 10 {
         fail Error.Unsupported
@@ -2725,13 +2950,29 @@ priv fn encode_vardct_frame(width: u64, height: u64, rgb: [f32], distance: f32, 
     if options.ac_strategy < -1 || options.ac_strategy > 1 {
         fail Error.Unsupported
     }
+    out_bits
+}
+
+/// Encodes one linear sRGB RGB frame (interleaved f32 samples, top row first) as a VarDCT
+/// JPEG XL codestream. `meta.write_header` controls whether the codestream header and
+/// ImageMetadata (with animation metadata when `meta.have_animation`) are written before the
+/// frame; container wrapping is left to the caller.
+///
+/// Mirrors libjxl-tiny `EncodeFile`: `distance <= 0` is rejected, distances up to 0.03 are
+/// clamped to 0.03, and `distance` selects global scale, LF/DC quantization and EPF iterations.
+/// `options` selects effort (base quant field + CfL/adaptive quantization), loop filter
+/// overrides, resampling, alpha, and the output metadata (float linear by default, or integer
+/// samples with an sRGB transfer function).
+@overflow(wrap)
+priv fn encode_vardct_frame(width: u64, height: u64, rgb: [f32], distance: f32, options: VardctOptions, meta: VardctFrameMeta, frame_name: [u8]) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let out_bits: u32 = vardct_validate_frame_args(width, height, distance, options)?
     let rs: u64 = if options.resampling <= 1 { 1 } else { options.resampling }
     if rs != 1 && rs != 2 && rs != 4 && rs != 8 {
         fail Error.Unsupported
     }
     let (ec_rs, upsampling_factor, progressive_dc) = resolve_vardct_extra(options, rs)?
     let has_alpha: bool = options.alpha.len() > 0
-    if has_alpha && options.bits_per_sample == 0 {
+    if has_alpha && options.bits_per_sample == 0 && !options.allow_float_alpha {
         fail Error.Unsupported
     }
     let needed: u64 = width.saturating_mul(height).saturating_mul(3)
@@ -2742,7 +2983,7 @@ priv fn encode_vardct_frame(width: u64, height: u64, rgb: [f32], distance: f32, 
     if has_alpha && options.alpha.len() < src_pixels {
         fail Error.Unsupported
     }
-    if has_alpha {
+    if has_alpha && options.bits_per_sample > 0 {
         let maxval: u64 = (1u64 << options.bits_per_sample) - 1
         for i in 0..src_pixels {
             if options.alpha[i].to_u64() > maxval {
@@ -2757,10 +2998,8 @@ priv fn encode_vardct_frame(width: u64, height: u64, rgb: [f32], distance: f32, 
     let spec: ProgressiveSpec = progressive_spec(options.progressive_ac, options.qprogressive_ac)
     let num_passes = spec.passes.len()
     let dp: TinyDistanceParams = tiny_distance_params(dist)
-    let quant_field: u8 = vardct_effort_quant_field(options.effort)
-    let (epf_iters, gab) = vardct_loop_filter(distance, options.effort, options.epf, options.gaborish, options.faster_decoding)
-    let use_aq: bool = vardct_effort_use_aq(options.effort)
-    let use_cfl: bool = vardct_effort_use_cfl(options.effort)
+    let (quant_field, use_aq, use_cfl, xyb_encoded) = vardct_resolve_quant_field(options)
+    let (epf_iters, gab) = vardct_loop_filter(distance, options.effort, options.epf, options.gaborish, options.faster_decoding, !xyb_encoded)
     // libjxl `SetIntensityTarget`: PQ 10000 nits, HLG 1000 nits, SDR 255 nits; the
     // `--intensity_target` flag overrides it. `ToXYB` scales the opsin absorbance matrix by
     // intensity_target / 255.
@@ -2785,13 +3024,18 @@ priv fn encode_vardct_frame(width: u64, height: u64, rgb: [f32], distance: f32, 
         fail Error.InvalidImageSize
     }
     let (intrinsic_xsize, intrinsic_ysize) = resolve_intrinsic_size(options.intrinsic_xsize, options.intrinsic_ysize, display_w, display_h)?
-    let alpha_plane: Vec<i32> = build_vardct_alpha_plane(options, width, height, display_w, display_h, rs, ec_rs, dist)
+    let alpha_plane: Vec<i32> = build_vardct_alpha_plane(options, width, height, display_w, display_h, rs, ec_rs, dist, out_bits)
     let (alpha_w, alpha_h) = vardct_alpha_dims(has_alpha, display_w, display_h, ec_rs)
     let alpha_shift: u32 = vardct_alpha_shift(has_alpha, ec_rs, rs)
     // `--keep_invisible=0`: zero the RGB of fully transparent pixels before the XYB transform.
-    let rgb_mod: Vec<f32> = keep_invisible_rgb(rgb, options.alpha.view_of(), has_alpha, options.keep_invisible, src_pixels, needed)
+    // `--disable_perceptual_optimizations` disables this heuristic (libjxl enc_frame.cc).
+    let keep_invisible: i64 = if options.disable_perceptual_optimizations { 1 } else { options.keep_invisible }
+    let rgb_mod: Vec<f32> = keep_invisible_rgb(rgb, options.alpha.view_of(), has_alpha, keep_invisible, src_pixels, needed)
     let rgb_data: [f32] = if rgb_mod.len() > 0 { rgb_mod.view_of() } else { rgb }
     let ec_count: u64 = if has_alpha { 1 } else { 0 }
+    // Patch and dot dictionary generation: explicit --dots=1 / --patches=1 only, so the
+    // default (-1) output stays byte-identical.
+    let (patch_build, patch_frame_bytes, has_patches) = vardct_prepare_patches(options, rgb_data, width, height, intensity_mul, xyb_encoded, rs, ec_count)?
     let blocks_x: u64 = (coded_w + 7) / 8
     let blocks_y: u64 = (coded_h + 7) / 8
     let groups_x: u64 = tiny_div_ceil(coded_w, TINY_GROUP_DIM)
@@ -2822,6 +3066,10 @@ priv fn encode_vardct_frame(width: u64, height: u64, rgb: [f32], distance: f32, 
         use_ac_strategy: use_ac_strategy,
         qm_tables: qm_tables,
         dqm_tables: dqm_tables,
+        xyb_encoded: xyb_encoded,
+        patch_delta_x: if has_patches { patch_build.delta_x } else { Vec.new() },
+        patch_delta_y: if has_patches { patch_build.delta_y } else { Vec.new() },
+        patch_delta_b: if has_patches { patch_build.delta_b } else { Vec.new() },
     }
     let group_ids: Vec<u64> = Vec.with_capacity(num_groups)
     for g in 0..num_groups { group_ids.push(g) }
@@ -2935,7 +3183,7 @@ priv fn encode_vardct_frame(width: u64, height: u64, rgb: [f32], distance: f32, 
     let sections: Vec<Vec<u8>> = Vec.new()
     if single_section {
         let w: BitWriter = BitWriter.new()
-        tiny_write_lf_global(mut w, dp.global_scale, dp.quant_dc, dc_code, tree_code, tree_tokens, has_alpha, alpha_global, alpha_small, has_noise, noise_lut)
+        tiny_write_lf_global(mut w, dp.global_scale, dp.quant_dc, dc_code, tree_code, tree_tokens, has_alpha, alpha_global, alpha_small, has_noise, noise_lut, patch_build.plan)
         tiny_write_dc_group_into(mut w, dc_streams[0], dc_code, !use_dc_frame)
         tiny_write_hf_global(mut w, num_groups, ac_codes.view_of(), ac_context_maps.view_of())
         tiny_write_hf_group(mut w, ac_codes[0], results[0].pass_tokens[0])
@@ -2947,7 +3195,7 @@ priv fn encode_vardct_frame(width: u64, height: u64, rgb: [f32], distance: f32, 
         sections.push(w.bytes())
     } else {
         let w0: BitWriter = BitWriter.new()
-        tiny_write_lf_global(mut w0, dp.global_scale, dp.quant_dc, dc_code, tree_code, tree_tokens, has_alpha, alpha_global, alpha_small, has_noise, noise_lut)
+        tiny_write_lf_global(mut w0, dp.global_scale, dp.quant_dc, dc_code, tree_code, tree_tokens, has_alpha, alpha_global, alpha_small, has_noise, noise_lut, patch_build.plan)
         sections.push(w0.bytes())
         for dc_stream in dc_streams {
             let wd: BitWriter = BitWriter.new()
@@ -2992,14 +3240,19 @@ priv fn encode_vardct_frame(width: u64, height: u64, rgb: [f32], distance: f32, 
         out_w.write(0xff, 8)
         out_w.write(0x0a, 8)
         tiny_write_size_header(mut out_w, display_w, display_h)
-        vardct_write_image_metadata(mut out_w, options.bits_per_sample, options.srgb, options.color_encoding, options.use_color_encoding, has_alpha, options.alpha_associated, intensity_target, options.orientation, options.upsampling_mode, upsampling_factor, meta.have_animation, meta.num_loops, intrinsic_xsize, intrinsic_ysize)
+        vardct_write_image_metadata(mut out_w, out_bits, options.srgb, options.color_encoding, options.use_color_encoding, has_alpha, options.alpha_associated, intensity_target, options.orientation, options.upsampling_mode, upsampling_factor, meta.have_animation, meta.num_loops, intrinsic_xsize, intrinsic_ysize, xyb_encoded)
         if options.use_color_encoding && options.color_encoding.want_icc {
             write_icc_profile(mut out_w, options.icc.view_of())
         }
         out_w.zero_pad_to_byte()
     }
     tiny_write_frames(mut out_w, lf_frame_bytes)
-    tiny_write_frame_header(mut out_w, dp.x_qm_scale, epf_iters, gab, rs, ec_rs, ec_count, spec, use_dc_frame, has_noise, meta, frame_name)
+    if patch_frame_bytes.len() > 0 {
+        for b in patch_frame_bytes {
+            out_w.write(b.to_u64(), 8)
+        }
+    }
+    tiny_write_frame_header(mut out_w, dp.x_qm_scale, epf_iters, gab, rs, ec_rs, ec_count, spec, use_dc_frame, has_noise, has_patches, meta, frame_name, xyb_encoded)
     write_toc_permutation(mut out_w, permutation.view_of())
     out_w.zero_pad_to_byte()
     for stream_section in stream_sections {
@@ -3027,8 +3280,9 @@ pub fn encode_vardct_f32(width: u64, height: u64, rgb: [f32], distance: f32, opt
     }
 }
 
-/// Validates interleaved integer sRGB samples and converts them to linear f32.
-priv fn vardct_srgb_to_linear_samples(width: u64, height: u64, rgb: [u32], bits_per_sample: u32) -> Vec<f32> fails { Error } {
+/// Validates interleaved integer sRGB samples and converts them to linear f32 (or to
+/// normalized unit samples when `linearize` is false, used by the original-profile path).
+priv fn vardct_srgb_to_linear_samples(width: u64, height: u64, rgb: [u32], bits_per_sample: u32, linearize: bool) -> Vec<f32> fails { Error } {
     if bits_per_sample == 0 || bits_per_sample > MAX_BITS_PER_SAMPLE {
         fail Error.InvalidBitsPerSample { value: bits_per_sample }
     }
@@ -3042,7 +3296,14 @@ priv fn vardct_srgb_to_linear_samples(width: u64, height: u64, rgb: [u32], bits_
     let maxval: u64 = (1u64 << bits_per_sample) - 1
     let maxval_f: f32 = maxval.to_f32()
     let linear: Vec<f32> = Vec.with_capacity(needed)
-    if bits_per_sample == 8 {
+    if !linearize {
+        for i in 0..needed {
+            if rgb[i].to_u64() > maxval {
+                fail Error.IntegerTooLarge
+            }
+            linear.push(rgb[i].to_f32() / maxval_f)
+        }
+    } else if bits_per_sample == 8 {
         let lut: Vec<f32> = vardct_srgb_lut()
         for i in 0..needed {
             let sample: u64 = rgb[i].to_u64()
@@ -3098,6 +3359,11 @@ priv fn vardct_frame_options(options: VardctOptions, bits_per_sample: u32, srgb:
         photon_noise_iso: options.photon_noise_iso,
         noise: options.noise,
         ac_strategy: options.ac_strategy,
+        disable_perceptual_optimizations: options.disable_perceptual_optimizations,
+        override_bitdepth: options.override_bitdepth,
+        dots: options.dots,
+        patches: options.patches,
+        allow_float_alpha: options.allow_float_alpha,
     }
 }
 
@@ -3105,9 +3371,98 @@ priv fn vardct_frame_options(options: VardctOptions, bits_per_sample: u32, srgb:
 /// codestream. Samples are linearized before the XYB transform and the output is tagged with the
 /// sRGB transfer function and the same integer bit depth, so decoding returns sRGB values.
 pub fn encode_vardct_srgb(width: u64, height: u64, rgb: [u32], bits_per_sample: u32, distance: f32, options: VardctOptions) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
-    let linear: Vec<f32> = vardct_srgb_to_linear_samples(width, height, rgb, bits_per_sample)?
+    let linear: Vec<f32> = vardct_srgb_to_linear_samples(width, height, rgb, bits_per_sample, !options.disable_perceptual_optimizations)?
     let alpha: Vec<u32> = options.alpha.clone()
     encode_vardct_f32(width, height, linear.view_of(), distance, vardct_frame_options(options, bits_per_sample, true, alpha))?
+}
+
+/// One frame's sizes for animation validation.
+@derive(Copy)
+priv struct VardctAnimFrameCheck {
+    duration: u32,
+    name_len: u64,
+    rgb_len: u64,
+    alpha_len: u64,
+}
+
+/// Validates animation frames: non-empty, positive durations, name length, RGB length and
+/// consistent alpha presence across all frames.
+@overflow(wrap)
+priv fn validate_vardct_animation(width: u64, height: u64, checks: Vec<VardctAnimFrameCheck>) fails { Error } {
+    if checks.len() == 0 {
+        fail Error.Unsupported
+    }
+    let total: u64 = checks.len()
+    let has_alpha: bool = checks[0].alpha_len > 0
+    let needed_rgb: u64 = width.saturating_mul(height).saturating_mul(3)
+    let needed_alpha: u64 = width.saturating_mul(height)
+    for fi in 0..total {
+        if checks[fi].duration == 0 {
+            fail Error.Unsupported
+        }
+        if checks[fi].name_len > MAX_ENCODED_NAME_LEN {
+            fail Error.Unsupported
+        }
+        if checks[fi].rgb_len < needed_rgb {
+            fail Error.Unsupported
+        }
+        if has_alpha {
+            if checks[fi].alpha_len < needed_alpha {
+                fail Error.Unsupported
+            }
+        } else if checks[fi].alpha_len > 0 {
+            fail Error.Unsupported
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn vardct_anim_checks_f32(frames: Vec<VardctAnimationFrameF32>) -> Vec<VardctAnimFrameCheck> {
+    // bandage-ignore-next-line code-duplication -- f32 and integer animation frames share validation fields
+    let checks: Vec<VardctAnimFrameCheck> = Vec.with_capacity(frames.len())
+    for frame in frames {
+        checks.push(VardctAnimFrameCheck { duration: frame.duration, name_len: frame.name.len(), rgb_len: frame.rgb.len(), alpha_len: frame.alpha.len() })
+    }
+    checks
+}
+
+@overflow(wrap)
+priv fn vardct_anim_checks_srgb(frames: Vec<VardctAnimationFrame>) -> Vec<VardctAnimFrameCheck> {
+    let checks: Vec<VardctAnimFrameCheck> = Vec.with_capacity(frames.len())
+    for frame in frames {
+        checks.push(VardctAnimFrameCheck { duration: frame.duration, name_len: frame.name.len(), rgb_len: frame.rgb.len(), alpha_len: frame.alpha.len() })
+    }
+    checks
+}
+
+/// Encodes an animated VarDCT JPEG XL image from float32 RGB frames already in the target
+/// color space (`bits_per_sample == 0` = float32 output). `alpha` entries are raw samples
+/// in the output bit depth (f32 bit patterns for float32 output). Mirrors
+/// `encode_vardct_animation_srgb` for the tiny encoder's float pipeline.
+@overflow(wrap)
+pub fn encode_vardct_animation_f32(width: u64, height: u64, frames: Vec<VardctAnimationFrameF32>, distance: f32, num_loops: u32, options: VardctOptions) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let total: u64 = frames.len()
+    validate_vardct_animation(width, height, vardct_anim_checks_f32(frames))?
+    let out: Vec<u8> = Vec.new()
+    for fi in 0..total {
+        let frame_options: VardctOptions = vardct_frame_options(options, options.bits_per_sample, options.srgb, frames[fi].alpha.clone())
+        let meta: VardctFrameMeta = VardctFrameMeta {
+            have_animation: true,
+            num_loops: num_loops,
+            duration: frames[fi].duration,
+            is_last: fi + 1 == total,
+            write_header: fi == 0,
+        }
+        let frame_bytes: Vec<u8> = encode_vardct_frame(width, height, frames[fi].rgb.view_of(), distance, frame_options, meta, frames[fi].name.view_of())?
+        for b in frame_bytes {
+            out.push(b)
+        }
+    }
+    if options.container || options.codestream_level >= 0 {
+        wrap_jxl_container_with_boxes_and_level(out.view_of(), Vec.new(), options.codestream_level)
+    } else {
+        out
+    }
 }
 
 /// Encodes an animated VarDCT JPEG XL image from integer sRGB frames (bare codestream, or
@@ -3118,34 +3473,11 @@ pub fn encode_vardct_srgb(width: u64, height: u64, rgb: [u32], bits_per_sample: 
 /// alpha extra channel is declared in the metadata when the frames carry alpha.
 @overflow(wrap)
 pub fn encode_vardct_animation_srgb(width: u64, height: u64, frames: Vec<VardctAnimationFrame>, bits_per_sample: u32, distance: f32, num_loops: u32, options: VardctOptions) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
-    if frames.len() == 0 {
-        fail Error.Unsupported
-    }
     let total: u64 = frames.len()
-    let has_alpha: bool = frames[0].alpha.len() > 0
-    let needed_rgb: u64 = width.saturating_mul(height).saturating_mul(3)
-    let needed_alpha: u64 = width.saturating_mul(height)
-    for fi in 0..total {
-        if frames[fi].duration == 0 {
-            fail Error.Unsupported
-        }
-        if frames[fi].name.len() > MAX_ENCODED_NAME_LEN {
-            fail Error.Unsupported
-        }
-        if frames[fi].rgb.len() < needed_rgb {
-            fail Error.Unsupported
-        }
-        if has_alpha {
-            if frames[fi].alpha.len() < needed_alpha {
-                fail Error.Unsupported
-            }
-        } else if frames[fi].alpha.len() > 0 {
-            fail Error.Unsupported
-        }
-    }
+    validate_vardct_animation(width, height, vardct_anim_checks_srgb(frames))?
     let out: Vec<u8> = Vec.new()
     for fi in 0..total {
-        let linear: Vec<f32> = vardct_srgb_to_linear_samples(width, height, frames[fi].rgb.view_of(), bits_per_sample)?
+        let linear: Vec<f32> = vardct_srgb_to_linear_samples(width, height, frames[fi].rgb.view_of(), bits_per_sample, !options.disable_perceptual_optimizations)?
         let frame_options: VardctOptions = vardct_frame_options(options, bits_per_sample, true, frames[fi].alpha.clone())
         let meta: VardctFrameMeta = VardctFrameMeta {
             have_animation: true,

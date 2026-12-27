@@ -329,3 +329,106 @@ test "tiny encoder encodes a PFM read under filesystem faults" {
         }
     }
 }
+
+// ── Alpha and animation ───────────────────────────────────────────────────────────────────────
+
+priv fn tiny_alpha_plane(w: u64, h: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        for x in 0..w {
+            let v: f32 = (x + y).to_f32() / ((w + h - 2).to_f32().max(1.0))
+            out.push(if x == 0 && y == 0 { 0.0 } else { v.clamp(0.0, 1.0) })
+        }
+    }
+    out
+}
+
+test "tiny encoder round-trips float alpha" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 32
+        let h: u64 = 24
+        let rgb: Vec<f32> = photo_rgb(w, h)
+        let alpha: Vec<f32> = tiny_alpha_plane(w, h)
+        let encoded: Vec<u8> = encode_tiny_alpha_f32(w, h, rgb.view_of(), alpha.view_of(), 1.0)?
+        assert encoded.len() >= 2 && encoded[0] == 0xff && encoded[1] == 0x0a
+        let decoded: DecodedImageF32 = decode_codestream_f32(encoded.view_of())?
+        assert decoded.width == w && decoded.height == h && decoded.channels == 4
+        assert decoded.bit_depth == 32
+        assert !decoded.alpha_premultiplied
+        assert decoded.data.len() == w * h * 4
+        let max_color: f32 = 0.0
+        let max_alpha: f32 = 0.0
+        for i in 0..(w * h) {
+            for c in 0..3u64 {
+                let e: f32 = (decoded.data[i * 4 + c] - rgb[i * 3 + c]).abs()
+                if e > max_color { max_color = e }
+            }
+            let ae: f32 = (decoded.data[i * 4 + 3] - alpha[i]).abs()
+            if ae > max_alpha { max_alpha = ae }
+        }
+        assert max_color <= 0.15
+        assert max_alpha <= 1e-5
+        // Interleaved RGBA entry point produces the same codestream.
+        let rgba: Vec<f32> = Vec.with_capacity(w * h * 4)
+        for i in 0..(w * h) {
+            rgba.push(rgb[i * 3])
+            rgba.push(rgb[i * 3 + 1])
+            rgba.push(rgb[i * 3 + 2])
+            rgba.push(alpha[i])
+        }
+        let encoded_rgba: Vec<u8> = encode_tiny_rgba_f32(w, h, rgba.view_of(), 1.0)?
+        assert encoded_rgba.len() == encoded.len()
+        for i in 0..encoded.len() {
+            assert encoded_rgba[i] == encoded[i]
+        }
+        // Short RGBA input is rejected.
+        let short: Vec<f32> = Vec.filled(10, 0.0)
+        let rejected: bool = try {
+            let _ = encode_tiny_rgba_f32(w, h, short.view_of(), 1.0)?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert rejected
+    }
+}
+
+test "tiny encoder encodes animated float frames with per-frame alpha" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 16
+        let h: u64 = 12
+        let rgb0: Vec<f32> = photo_rgb(w, h)
+        let rgb1: Vec<f32> = gradient_rgb(w, h)
+        let alpha0: Vec<f32> = tiny_alpha_plane(w, h)
+        let alpha1: Vec<f32> = Vec.filled(w * h, 0.5)
+        let frames: Vec<TinyAnimationFrame> = Vec.with_capacity(2)
+        frames.push(TinyAnimationFrame { rgb: rgb0.clone(), alpha: alpha0.clone(), duration: 5, name: Vec.new() })
+        frames.push(TinyAnimationFrame { rgb: rgb1.clone(), alpha: alpha1.clone(), duration: 12, name: Vec.new() })
+        let encoded: Vec<u8> = encode_tiny_animation_f32(w, h, frames, 1.0, 3)?
+        let br: BitReader = BitReader.new(encoded.view_of())
+        let file: FileHeader = read_file_header(mut br)?
+        assert file.image_metadata.have_animation
+        assert file.image_metadata.animation.tps_numerator == 100
+        assert file.image_metadata.animation.num_loops == 3
+        assert file.image_metadata.extra_channel_info.len() == 1
+        assert file.image_metadata.extra_channel_info[0].ec_type is .Alpha
+        let decoded: Vec<DecodedImageF32> = decode_codestream_frames_f32(encoded.view_of(), DecodeOptions.default())?
+        assert decoded.len() == 2
+        assert decoded[0].frames[0].duration == 5
+        assert decoded[1].frames[0].duration == 12
+        for fi in 0..2u64 {
+            let img: DecodedImageF32 = decoded[fi]
+            assert img.width == w && img.height == h && img.channels == 4
+            assert img.bit_depth == 32
+            let alpha: [f32] = if fi == 0 { alpha0.view_of() } else { alpha1.view_of() }
+            let max_alpha: f32 = 0.0
+            for i in 0..(w * h) {
+                let ae: f32 = (img.data[i * 4 + 3] - alpha[i]).abs()
+                if ae > max_alpha { max_alpha = ae }
+            }
+            assert max_alpha <= 1e-5
+        }
+        let all: DecodedImageF32 = decode_codestream_f32(encoded.view_of())?
+        assert all.num_frames == 2
+        assert all.frames[0].duration == 5 && all.frames[1].duration == 12
+        assert all.channels == 4
+    }
+}

@@ -1,0 +1,390 @@
+namespace jxl
+
+// Encoder-side patch and dot dictionary generation (A10).
+// Reference: libjxl lib/jxl/enc_patch_dictionary.cc, lib/jxl/enc_dot_dictionary.cc
+// and lib/jxl/enc_detect_dots.cc (BSD-3-Clause, Copyright (c) the JPEG XL Project Authors).
+//
+// The encoder generates a patch atlas reference frame (frame_type = ReferenceOnly, saved in
+// reference slot 3 before the colour transform), subtracts the atlas content from the main
+// frame before inverse gaborish, and writes the patch dictionary at the start of LfGlobal.
+// Patches are deduplicated fixed-size tiles that occur at least twice; dots are local
+// contrast peaks deduplicated by their residual against a local box blur.
+
+pub const PATCH_REFERENCE_SLOT: u32 = 3
+/// Patch tile side in pixels (aligned to the 8x8 DCT block grid).
+priv const PATCH_TILE: u64 = 8
+/// Cap on distinct patch templates and total patch placements.
+priv const PATCH_MAX_UNIQUE: u64 = 128
+priv const PATCH_MAX_PLACEMENTS: u64 = 1024
+/// Dot patch side in pixels and smoothing radius for the local background estimate.
+priv const DOT_PATCH: u64 = 5
+priv const DOT_SMOOTH_RADIUS: u64 = 2
+priv const DOT_MAX_PLACEMENTS: u64 = 512
+priv const DOT_ENERGY_THRESHOLD: f32 = 0.01
+
+/// One patch template stored in the atlas and every position it is pasted at.
+pub struct PatchReference {
+    pub x0: u64 = 0,
+    pub y0: u64 = 0,
+    pub xsize: u64 = 0,
+    pub ysize: u64 = 0,
+    pub positions: Vec<(u64, u64)> = Vec.new(),
+}
+
+/// The generated patch dictionary: templates in atlas order plus the blending stride
+/// (`num_extra_channels + 1`).
+pub struct PatchPlan {
+    pub refs: Vec<PatchReference> = Vec.new(),
+    pub blendings_stride: u64 = 1,
+}
+
+/// The patch atlas (modular integer XYB values) and the per-pixel XYB to subtract from the
+/// main frame so the decoder's patch stage restores the source.
+pub struct PatchBuild {
+    pub plan: PatchPlan = PatchPlan {},
+    /// X * 4096 at atlas positions.
+    pub atlas_x: Vec<i32> = Vec.new(),
+    /// Y * 512 at atlas positions.
+    pub atlas_y: Vec<i32> = Vec.new(),
+    /// B * 256 at atlas positions.
+    pub atlas_b: Vec<i32> = Vec.new(),
+    pub delta_x: Vec<f32> = Vec.new(),
+    pub delta_y: Vec<f32> = Vec.new(),
+    pub delta_b: Vec<f32> = Vec.new(),
+}
+
+priv fn patch_quant_x(v: f32) -> i32 { (v * 4096.0).round().to_i32() }
+priv fn patch_quant_y(v: f32) -> i32 { (v * 512.0).round().to_i32() }
+priv fn patch_quant_b(v: f32) -> i32 { (v * 256.0).round().to_i32() }
+
+@overflow(wrap)
+priv fn patch_tile_hash(sx: [f32], sy: [f32], sb: [f32], w: u64, x0: u64, y0: u64, size: u64) -> u64 {
+    let h: u64 = 1469598103934665603u64
+    for y in y0..(y0 + size) {
+        for x in x0..(x0 + size) {
+            let o: u64 = y * w + x
+            h = (h ^ patch_quant_x(sx[o]).to_u32().to_u64()) * 1099511628211u64
+            h = (h ^ patch_quant_y(sy[o]).to_u32().to_u64()) * 1099511628211u64
+            h = (h ^ patch_quant_b(sb[o]).to_u32().to_u64()) * 1099511628211u64
+        }
+    }
+    h
+}
+
+@overflow(wrap)
+priv fn patch_tiles_equal(sx: [f32], sy: [f32], sb: [f32], w: u64, ax: u64, ay: u64, bx: u64, by: u64, size: u64) -> bool {
+    for y in 0..size {
+        for x in 0..size {
+            let oa: u64 = (ay + y) * w + ax + x
+            let ob: u64 = (by + y) * w + bx + x
+            if patch_quant_x(sx[oa]) != patch_quant_x(sx[ob]) { return false }
+            if patch_quant_y(sy[oa]) != patch_quant_y(sy[ob]) { return false }
+            if patch_quant_b(sb[oa]) != patch_quant_b(sb[ob]) { return false }
+        }
+    }
+    true
+}
+
+/// Box-blurs one float plane with the given radius, clamping at the borders.
+/// Separable two-pass (horizontal then vertical) implementation.
+@overflow(wrap)
+priv fn patch_box_blur(src: [f32], w: u64, h: u64, radius: u64) -> Vec<f32> {
+    let tmp: Vec<f32> = Vec.filled(w * h, 0.0)
+    let win: u64 = radius * 2 + 1
+    for y in 0..h {
+        for x in 0..w {
+            let sum: f32 = 0.0
+            for k in 0..win {
+                let ix: i64 = x.to_i64() + k.to_i64() - radius.to_i64()
+                let cx: u64 = if ix < 0 { 0 } else if ix.to_u64() >= w { w - 1 } else { ix.to_u64() }
+                sum += src[y * w + cx]
+            }
+            tmp[y * w + x] = sum / win.to_f32()
+        }
+    }
+    let out: Vec<f32> = Vec.filled(w * h, 0.0)
+    for y in 0..h {
+        for x in 0..w {
+            let sum: f32 = 0.0
+            for k in 0..win {
+                let iy: i64 = y.to_i64() + k.to_i64() - radius.to_i64()
+                let cy: u64 = if iy < 0 { 0 } else if iy.to_u64() >= h { h - 1 } else { iy.to_u64() }
+                sum += tmp[cy * w + x]
+            }
+            out[y * w + x] = sum / win.to_f32()
+        }
+    }
+    out
+}
+
+/// Quantized residual of a dot template at atlas position `(ax, ay)`.
+@overflow(wrap)
+priv fn patch_dot_atlas_fill(mut atlas_x: Vec<i32>, mut atlas_y: Vec<i32>, mut atlas_b: Vec<i32>, w: u64, ax: u64, ay: u64,
+    sx: [f32], sy: [f32], sb: [f32], mx: [f32], my: [f32], mb: [f32]) -> () {
+    for y in 0..DOT_PATCH {
+        for x in 0..DOT_PATCH {
+            let o: u64 = (ay + y) * w + ax + x
+            atlas_x[o] = patch_quant_x(sx[o] - mx[o])
+            atlas_y[o] = patch_quant_y(sy[o] - my[o])
+            atlas_b[o] = patch_quant_b(sb[o] - mb[o])
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn patch_dot_atlas_matches(atlas_x: Vec<i32>, atlas_y: Vec<i32>, atlas_b: Vec<i32>, w: u64, ax: u64, ay: u64,
+    sx: [f32], sy: [f32], sb: [f32], mx: [f32], my: [f32], mb: [f32], px: u64, py: u64) -> bool {
+    for y in 0..DOT_PATCH {
+        for x in 0..DOT_PATCH {
+            let oa: u64 = (ay + y) * w + ax + x
+            let op: u64 = (py + y) * w + px + x
+            if atlas_x[oa] != patch_quant_x(sx[op] - mx[op]) { return false }
+            if atlas_y[oa] != patch_quant_y(sy[op] - my[op]) { return false }
+            if atlas_b[oa] != patch_quant_b(sb[op] - mb[op]) { return false }
+        }
+    }
+    true
+}
+
+/// Builds the patch plan for repeated aligned 8x8 tiles (patches) or local contrast peaks
+/// (dots), the atlas planes and the per-pixel XYB subtraction planes.
+/// Reference: libjxl `FindTextLikePatches` / `FindDotDictionary` (simplified); defaults keep
+/// both disabled so the default encoder output is unchanged.
+@overflow(wrap)
+priv fn build_patch_build(sx: [f32], sy: [f32], sb: [f32], w: u64, h: u64, enable_dots: bool, enable_patches: bool, num_ec: u64) -> PatchBuild {
+    let plan: PatchPlan = PatchPlan { blendings_stride: num_ec + 1 }
+    let np: u64 = w * h
+    if enable_patches && w >= PATCH_TILE && h >= PATCH_TILE {
+        let hashes: Vec<u64> = Vec.new()
+        let tiles_w: u64 = w / PATCH_TILE
+        let tiles_h: u64 = h / PATCH_TILE
+        let placements: u64 = 0
+        for ty in 0..tiles_h {
+            for tx in 0..tiles_w {
+                let x0: u64 = tx * PATCH_TILE
+                let y0: u64 = ty * PATCH_TILE
+                let hash: u64 = patch_tile_hash(sx, sy, sb, w, x0, y0, PATCH_TILE)
+                let found: bool = false
+                let rep: u64 = 0
+                for ri in 0..plan.refs.len() {
+                    if hashes[ri] != hash { continue }
+                    let r: PatchReference = plan.refs[ri]
+                    if patch_tiles_equal(sx, sy, sb, w, r.x0, r.y0, x0, y0, PATCH_TILE) {
+                        found = true
+                        rep = ri
+                        break
+                    }
+                }
+                if found {
+                    if placements < PATCH_MAX_PLACEMENTS {
+                        plan.refs[rep].positions.push((x0, y0))
+                        placements += 1
+                    }
+                } else if plan.refs.len() < PATCH_MAX_UNIQUE && placements < PATCH_MAX_PLACEMENTS {
+                    hashes.push(hash)
+                    plan.refs.push(PatchReference { x0: x0, y0: y0, xsize: PATCH_TILE, ysize: PATCH_TILE, positions: [(x0, y0)] })
+                    placements += 1
+                }
+            }
+        }
+        // Keep only templates used more than once.
+        let kept: Vec<PatchReference> = Vec.new()
+        for r in plan.refs {
+            if r.positions.len() >= 2 { kept.push(r.clone()) }
+        }
+        plan.refs = kept
+        if plan.refs.len() > 0 {
+            let atlas_x: Vec<i32> = Vec.filled(np, 0)
+            let atlas_y: Vec<i32> = Vec.filled(np, 0)
+            let atlas_b: Vec<i32> = Vec.filled(np, 0)
+            for r in plan.refs {
+                for y in 0..r.ysize {
+                    for x in 0..r.xsize {
+                        let o: u64 = (r.y0 + y) * w + r.x0 + x
+                        atlas_x[o] = patch_quant_x(sx[o])
+                        atlas_y[o] = patch_quant_y(sy[o])
+                        atlas_b[o] = patch_quant_b(sb[o])
+                    }
+                }
+            }
+            return finish_patch_build(move plan, move atlas_x, move atlas_y, move atlas_b, w, h)
+        }
+    }
+    if enable_dots && w >= DOT_PATCH && h >= DOT_PATCH {
+        let mx: Vec<f32> = patch_box_blur(sx, w, h, DOT_SMOOTH_RADIUS)
+        let my: Vec<f32> = patch_box_blur(sy, w, h, DOT_SMOOTH_RADIUS)
+        let mb: Vec<f32> = patch_box_blur(sb, w, h, DOT_SMOOTH_RADIUS)
+        let used: Vec<u8> = Vec.filled(np, 0)
+        let atlas_x: Vec<i32> = Vec.filled(np, 0)
+        let atlas_y: Vec<i32> = Vec.filled(np, 0)
+        let atlas_b: Vec<i32> = Vec.filled(np, 0)
+        let placements: u64 = 0
+        for y in 0..h {
+            for x in 0..w {
+                if placements >= DOT_MAX_PLACEMENTS || plan.refs.len() >= PATCH_MAX_UNIQUE { break }
+                let o: u64 = y * w + x
+                let e: f32 = (sx[o] - mx[o]).abs() + (sy[o] - my[o]).abs() + (sb[o] - mb[o]).abs()
+                if e < DOT_ENERGY_THRESHOLD { continue }
+                let is_peak: bool = patch_dot_is_peak(sx, sy, sb, mx, my, mb, w, h, x, y, o, e)
+                if !is_peak { continue }
+                let half: u64 = DOT_PATCH / 2
+                let px: u64 = if x < half { 0 } else if x + half >= w { w - DOT_PATCH } else { x - half }
+                let py: u64 = if y < half { 0 } else if y + half >= h { h - DOT_PATCH } else { y - half }
+                if patch_rect_used(used, w, px, py, DOT_PATCH, DOT_PATCH) { continue }
+                mark_patch_rect(mut used, w, px, py, DOT_PATCH, DOT_PATCH)
+                let found: bool = false
+                let rep: u64 = 0
+                for ri in 0..plan.refs.len() {
+                    let r: PatchReference = plan.refs[ri]
+                    if patch_dot_atlas_matches(atlas_x, atlas_y, atlas_b, w, r.x0, r.y0, sx, sy, sb, mx, my, mb, px, py) {
+                        found = true
+                        rep = ri
+                        break
+                    }
+                }
+                if found {
+                    plan.refs[rep].positions.push((px, py))
+                } else {
+                    patch_dot_atlas_fill(mut atlas_x, mut atlas_y, mut atlas_b, w, px, py, sx, sy, sb, mx, my, mb)
+                    plan.refs.push(PatchReference { x0: px, y0: py, xsize: DOT_PATCH, ysize: DOT_PATCH, positions: [(px, py)] })
+                }
+                placements += 1
+            }
+        }
+        if plan.refs.len() == 0 {
+            return PatchBuild {}
+        }
+        return finish_patch_build(move plan, move atlas_x, move atlas_y, move atlas_b, w, h)
+    }
+    PatchBuild {}
+}
+
+@overflow(wrap)
+priv fn patch_dot_is_peak(sx: [f32], sy: [f32], sb: [f32], mx: [f32], my: [f32], mb: [f32], w: u64, h: u64, x: u64, y: u64, o: u64, e: f32) -> bool {
+    for dy in 0..3u64 {
+        for dx in 0..3u64 {
+            let nx: i64 = x.to_i64() + dx.to_i64() - 1
+            let ny: i64 = y.to_i64() + dy.to_i64() - 1
+            if nx < 0 || ny < 0 || nx.to_u64() >= w || ny.to_u64() >= h { continue }
+            let no: u64 = ny.to_u64() * w + nx.to_u64()
+            if no == o { continue }
+            let ne: f32 = (sx[no] - mx[no]).abs() + (sy[no] - my[no]).abs() + (sb[no] - mb[no]).abs()
+            if ne > e { return false }
+            if ne == e && no < o { return false }
+        }
+    }
+    true
+}
+
+@overflow(wrap)
+priv fn patch_rect_used(used: [u8], w: u64, x0: u64, y0: u64, pw: u64, ph: u64) -> bool {
+    for y in y0..(y0 + ph) {
+        for x in x0..(x0 + pw) {
+            if used[y * w + x] != 0 { return true }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn mark_patch_rect(mut used: Vec<u8>, w: u64, x0: u64, y0: u64, pw: u64, ph: u64) {
+    for y in y0..(y0 + ph) {
+        for x in x0..(x0 + pw) {
+            used[y * w + x] = 1
+        }
+    }
+}
+
+/// Builds the per-pixel XYB subtraction planes from the filled atlas: every occurrence of a
+/// template gets the template's quantized atlas values.
+@overflow(wrap)
+priv fn finish_patch_build(move plan: PatchPlan, move atlas_x: Vec<i32>, move atlas_y: Vec<i32>, move atlas_b: Vec<i32>, w: u64, h: u64) -> PatchBuild {
+    let np: u64 = w * h
+    let dx: Vec<f32> = Vec.filled(np, 0.0)
+    let dy: Vec<f32> = Vec.filled(np, 0.0)
+    let db: Vec<f32> = Vec.filled(np, 0.0)
+    for r in plan.refs {
+        for pos in r.positions {
+            for y in 0..r.ysize {
+                for x in 0..r.xsize {
+                    let ao: u64 = (r.y0 + y) * w + r.x0 + x
+                    let po: u64 = (pos.1 + y) * w + pos.0 + x
+                    dx[po] = atlas_x[ao].to_f32() * (1.0 / 4096.0)
+                    dy[po] = atlas_y[ao].to_f32() * (1.0 / 512.0)
+                    db[po] = atlas_b[ao].to_f32() * (1.0 / 256.0)
+                }
+            }
+        }
+    }
+    PatchBuild { plan: plan, atlas_x: atlas_x, atlas_y: atlas_y, atlas_b: atlas_b, delta_x: dx, delta_y: dy, delta_b: db }
+}
+
+/// Writes the patch dictionary section (ISO/IEC 18181-1 C.4.5) at the start of LfGlobal.
+/// Mirrors libjxl `PatchDictionaryEncoder::Encode` token order.
+@overflow(wrap)
+pub fn write_patch_dictionary(mut w: BitWriter, plan: PatchPlan) {
+    // Tokens are emitted in decoder read order; leaves carry the patch dictionary context id
+    // until the histogram code (built from per-context values) remaps them to clusters.
+    let uu: Vec<u32> = Vec.new()
+    let leaves: Vec<u32> = Vec.new()
+    uu.push(plan.refs.len().to_u32())
+    leaves.push(PATCH_CONTEXT_NUM_REF_PATCH.to_u32())
+    let stride: u64 = plan.blendings_stride
+    for ref in plan.refs {
+        uu.push(PATCH_REFERENCE_SLOT)
+        leaves.push(PATCH_CONTEXT_REFERENCE_FRAME.to_u32())
+        uu.push(ref.x0.to_u32())
+        leaves.push(PATCH_CONTEXT_PATCH_REFERENCE_POSITION.to_u32())
+        uu.push(ref.y0.to_u32())
+        leaves.push(PATCH_CONTEXT_PATCH_REFERENCE_POSITION.to_u32())
+        uu.push((ref.xsize - 1).to_u32())
+        leaves.push(PATCH_CONTEXT_PATCH_SIZE.to_u32())
+        uu.push((ref.ysize - 1).to_u32())
+        leaves.push(PATCH_CONTEXT_PATCH_SIZE.to_u32())
+        uu.push((ref.positions.len() - 1).to_u32())
+        leaves.push(PATCH_CONTEXT_PATCH_COUNT.to_u32())
+        let prev_x: u64 = ref.positions[0].0
+        let prev_y: u64 = ref.positions[0].1
+        for j in 0..ref.positions.len() {
+            let pos: (u64, u64) = ref.positions[j]
+            if j == 0 {
+                uu.push(pos.0.to_u32())
+                leaves.push(PATCH_CONTEXT_PATCH_POSITION.to_u32())
+                uu.push(pos.1.to_u32())
+                leaves.push(PATCH_CONTEXT_PATCH_POSITION.to_u32())
+            } else {
+                let ddx: i32 = (pos.0.to_i64() - prev_x.to_i64()).to_i32()
+                let ddy: i32 = (pos.1.to_i64() - prev_y.to_i64()).to_i32()
+                uu.push(residual_u(ddx))
+                leaves.push(PATCH_CONTEXT_PATCH_OFFSET.to_u32())
+                uu.push(residual_u(ddy))
+                leaves.push(PATCH_CONTEXT_PATCH_OFFSET.to_u32())
+                prev_x = pos.0
+                prev_y = pos.1
+            }
+            for k in 0..stride {
+                // Color (first entry): Add the atlas patch to the residual.
+                // Extra channels: None (patch frame has zero extra channels).
+                if k == 0 {
+                    uu.push(2)
+                } else {
+                    uu.push(0)
+                }
+                leaves.push(PATCH_CONTEXT_PATCH_BLEND_MODE.to_u32())
+            }
+        }
+    }
+    let values: Vec<Vec<u32>> = Vec.with_capacity(PATCH_NUM_CONTEXTS)
+    for _ in 0..PATCH_NUM_CONTEXTS { values.push(Vec.new()) }
+    for i in 0..uu.len() {
+        values[leaves[i].to_u64()].push(uu[i])
+    }
+    let code: TinyCode = tiny_build_code(values)
+    for leaf in mut leaves {
+        leaf = code.context_map[leaf.to_u64()].to_u32()
+    }
+    let stream: AnsTokenStream = AnsTokenStream { uu: uu, leaves: leaves }
+    tiny_write_histogram_header(mut w, PATCH_NUM_CONTEXTS, code.context_map.view_of(), code.configs.view_of(), code.dists.view_of())
+    let ans_plan: AnsStreamPlan = plan_ans_stream_configs(code.codecs.view_of(), code.configs.view_of(), stream)
+    write_ans_symbols_configs(mut w, ans_plan, code.configs.view_of(), stream)
+}

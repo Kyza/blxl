@@ -1,0 +1,324 @@
+namespace jxl
+
+// Tests for the encoder patch/dot dictionary generation (A10).
+
+@overflow(wrap)
+priv fn patch_test_reference_frames(w: u64, h: u64) -> Vec<ReferenceFrameInfo> {
+    let refs: Vec<ReferenceFrameInfo> = Vec.with_capacity(4)
+    for i in 0..4u64 {
+        if i == PATCH_REFERENCE_SLOT.to_u64() {
+            refs.push(ReferenceFrameInfo { present: true, width: w, height: h, channels: Vec.new() })
+        } else {
+            refs.push(ReferenceFrameInfo { present: false, width: 0, height: 0, channels: Vec.new() })
+        }
+    }
+    refs
+}
+
+test "patch dictionary encodes and decodes" {
+    let positions: Vec<(u64, u64)> = Vec.new()
+    positions.push((0, 0))
+    positions.push((16, 8))
+    positions.push((32, 32))
+    let refs: Vec<PatchReference> = Vec.new()
+    refs.push(PatchReference { x0: 0, y0: 0, xsize: 8, ysize: 8, positions: positions })
+    let plan: PatchPlan = PatchPlan { refs: refs, blendings_stride: 1 }
+    let w: BitWriter = BitWriter.new()
+    write_patch_dictionary(mut w, plan)
+    w.zero_pad_to_byte()
+    let bytes: Vec<u8> = w.bytes()
+    let br: BitReader = BitReader.new(bytes.view_of())
+    let lz: Vec<u32> = Vec.new()
+    let pd: PatchesDictionary = read_patches(mut br, 64, 48, 0, 0, patch_test_reference_frames(64, 48), true, mut lz)?
+    assert pd.positions.len() == 3
+    assert pd.ref_positions.len() == 1
+    assert pd.ref_positions[0].reference == PATCH_REFERENCE_SLOT.to_u64()
+    assert pd.ref_positions[0].x0 == 0 && pd.ref_positions[0].y0 == 0
+    assert pd.ref_positions[0].xsize == 8 && pd.ref_positions[0].ysize == 8
+    assert pd.positions[0].x == 0 && pd.positions[0].y == 0
+    assert pd.positions[1].x == 16 && pd.positions[1].y == 8
+    assert pd.positions[2].x == 32 && pd.positions[2].y == 32
+    assert pd.blendings.len() == 3
+    assert pd.blendings[0].mode is .Add
+}
+
+test "patch dictionary writes blend mode per extra channel stride" {
+    let positions: Vec<(u64, u64)> = Vec.new()
+    positions.push((4, 4))
+    positions.push((20, 12))
+    let refs: Vec<PatchReference> = Vec.new()
+    refs.push(PatchReference { x0: 0, y0: 0, xsize: 4, ysize: 4, positions: positions })
+    let plan: PatchPlan = PatchPlan { refs: refs, blendings_stride: 2 }
+    let w: BitWriter = BitWriter.new()
+    write_patch_dictionary(mut w, plan)
+    w.zero_pad_to_byte()
+    let bytes: Vec<u8> = w.bytes()
+    let br: BitReader = BitReader.new(bytes.view_of())
+    let lz: Vec<u32> = Vec.new()
+    let pd: PatchesDictionary = read_patches(mut br, 64, 48, 1, 0, patch_test_reference_frames(64, 48), true, mut lz)?
+    assert pd.positions.len() == 2
+    assert pd.blendings.len() == 4
+    assert pd.blendings[0].mode is .Add
+    assert pd.blendings[1].mode is .None
+    assert pd.blendings[2].mode is .Add
+    assert pd.blendings[3].mode is .None
+}
+
+/// Reads the frame headers in order (skipping each frame's TOC/sections).
+@overflow(wrap)
+priv fn patch_test_frame_headers(codestream: [u8]) -> Vec<FrameHeader> fails { Error } {
+    let br: BitReader = BitReader.new(codestream)
+    let file: FileHeader = read_file_header(mut br)?
+    let out: Vec<FrameHeader> = Vec.new()
+    while true {
+        let ctx: FrameHeaderContext = frame_header_context(file, false)
+        let fh: FrameHeader = read_frame_header(mut br, ctx)?
+        postprocess_frame_header(mut fh, ctx)
+        out.push(fh.clone())
+        let spans: Vec<SectionSpan> = read_frame_sections(codestream, mut br, fh)?
+        br.skip_bits(total_section_bytes(spans) * 8)?
+        if fh.is_last { break }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn patch_test_tiled_image(w: u64, h: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(w * h * 3)
+    for y in 0..h {
+        for x in 0..w {
+            out.push(((x * 3 + y * 2) % 200 + 30).to_u32())
+            out.push(((x + y * 3) % 200 + 30).to_u32())
+            out.push(((x * 2 + y * 5) % 200 + 30).to_u32())
+        }
+    }
+    let origins: Vec<(u64, u64)> = [(0u64, 0u64), (16, 8), (32, 32), (48, 8)]
+    for o in origins {
+        for y in 0..8u64 {
+            for x in 0..8u64 {
+                let oi: u64 = ((o.1 + y) * w + o.0 + x) * 3
+                out[oi] = if (x + y) % 2 == 0 { 255 } else { 30 }
+                out[oi + 1] = if x % 3 == 0 { 200 } else { 60 }
+                out[oi + 2] = if y % 2 == 0 { 90 } else { 220 }
+            }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn patch_test_dot_image(w: u64, h: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(w * h * 3)
+    for y in 0..h {
+        for x in 0..w {
+            out.push(215)
+            out.push(215)
+            out.push(215)
+        }
+    }
+    let centers: Vec<(u64, u64)> = [(10u64, 10u64), (30, 14), (50, 36), (22, 40)]
+    for c in centers {
+        for dy in 0..3u64 {
+            for dx in 0..3u64 {
+                if dx == 1 || dy == 1 {
+                    let oi: u64 = ((c.1 + dy - 1) * w + c.0 + dx - 1) * 3
+                    out[oi] = 20
+                    out[oi + 1] = 20
+                    out[oi + 2] = 20
+                }
+            }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn patch_test_mean_err(decoded: [f32], samples: [u32]) -> f32 {
+    let sum: f64 = 0.0
+    for i in 0..samples.len() {
+        sum += (decoded[i] - samples[i].to_f32() / 255.0).abs().to_f64()
+    }
+    (sum / samples.len().to_f64()).to_f32()
+}
+
+test "patches=1 carries a reference-only atlas frame and decodes" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 64
+        let h: u64 = 48
+        let samples: Vec<u32> = patch_test_tiled_image(w, h)
+        let base: VardctOptions = VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true }
+        let default_enc: Vec<u8> = encode_vardct_srgb(w, h, samples.view_of(), 8, 1.0, base)?
+        let patch_enc: Vec<u8> = encode_vardct_srgb(w, h, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7,
+            container: false,
+            bits_per_sample: 8,
+            srgb: true,
+            patches: 1,
+        })?
+        assert patch_enc.len() != default_enc.len()
+        let headers: Vec<FrameHeader> = patch_test_frame_headers(patch_enc.view_of())?
+        assert headers.len() == 2
+        assert headers[0].frame_type is .ReferenceOnly
+        assert headers[0].encoding is .Modular
+        assert headers[0].save_as_reference == PATCH_REFERENCE_SLOT
+        assert headers[0].save_before_ct
+        assert headers[1].has_patches()
+        assert headers[1].frame_type is .RegularFrame
+        let default_dec: DecodedImageF32 = decode_codestream_f32(default_enc.view_of())?
+        let patch_dec: DecodedImageF32 = decode_codestream_f32(patch_enc.view_of())?
+        assert patch_dec.width == w && patch_dec.height == h && patch_dec.channels == 3
+        let default_err: f32 = patch_test_mean_err(default_dec.data.view_of(), samples.view_of())
+        let patch_err: f32 = patch_test_mean_err(patch_dec.data.view_of(), samples.view_of())
+        assert patch_err <= default_err + 1e-4
+        // Deterministic output and no patch dictionary when no tile repeats.
+        let patch_enc2: Vec<u8> = encode_vardct_srgb(w, h, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7,
+            container: false,
+            bits_per_sample: 8,
+            srgb: true,
+            patches: 1,
+        })?
+        assert patch_enc.len() == patch_enc2.len()
+        for i in 0..patch_enc.len() { assert patch_enc[i] == patch_enc2[i] }
+        let unique_w: u64 = 32
+        let unique_h: u64 = 24
+        let unique: Vec<u32> = vardct_options_srgb(unique_w, unique_h)
+        let unique_default: Vec<u8> = encode_vardct_srgb(unique_w, unique_h, unique.view_of(), 8, 1.0, VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true })?
+        let unique_patch: Vec<u8> = encode_vardct_srgb(unique_w, unique_h, unique.view_of(), 8, 1.0, VardctOptions {
+            effort: 7,
+            container: false,
+            bits_per_sample: 8,
+            srgb: true,
+            patches: 1,
+        })?
+        assert unique_default.len() == unique_patch.len()
+        for i in 0..unique_default.len() { assert unique_default[i] == unique_patch[i] }
+    }
+}
+
+test "dots=1 detects dots and decodes" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 64
+        let h: u64 = 48
+        let samples: Vec<u32> = patch_test_dot_image(w, h)
+        let default_enc: Vec<u8> = encode_vardct_srgb(w, h, samples.view_of(), 8, 1.0, VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true })?
+        let dot_enc: Vec<u8> = encode_vardct_srgb(w, h, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7,
+            container: false,
+            bits_per_sample: 8,
+            srgb: true,
+            dots: 1,
+        })?
+        assert dot_enc.len() != default_enc.len()
+        let headers: Vec<FrameHeader> = patch_test_frame_headers(dot_enc.view_of())?
+        assert headers.len() == 2
+        assert headers[0].frame_type is .ReferenceOnly
+        assert headers[0].save_as_reference == PATCH_REFERENCE_SLOT
+        assert headers[1].has_patches()
+        let default_dec: DecodedImageF32 = decode_codestream_f32(default_enc.view_of())?
+        let dot_dec: DecodedImageF32 = decode_codestream_f32(dot_enc.view_of())?
+        assert dot_dec.width == w && dot_dec.height == h && dot_dec.channels == 3
+        let default_err: f32 = patch_test_mean_err(default_dec.data.view_of(), samples.view_of())
+        let dot_err: f32 = patch_test_mean_err(dot_dec.data.view_of(), samples.view_of())
+        assert dot_err <= default_err + 1e-4
+        // A constant image has no dots: the output is unchanged.
+        let flat: Vec<u32> = Vec.filled(w * h * 3, 128)
+        let flat_default: Vec<u8> = encode_vardct_srgb(w, h, flat.view_of(), 8, 1.0, VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true })?
+        let flat_dots: Vec<u8> = encode_vardct_srgb(w, h, flat.view_of(), 8, 1.0, VardctOptions {
+            effort: 7,
+            container: false,
+            bits_per_sample: 8,
+            srgb: true,
+            dots: 1,
+        })?
+        assert flat_default.len() == flat_dots.len()
+        for i in 0..flat_default.len() { assert flat_default[i] == flat_dots[i] }
+    }
+}
+
+test "patches with alpha extra channel decode" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 64
+        let h: u64 = 48
+        let samples: Vec<u32> = patch_test_tiled_image(w, h)
+        let alpha: Vec<u32> = Vec.with_capacity(w * h)
+        for y in 0..h {
+            for x in 0..w {
+                let av: u64 = (x + y) * 4
+                alpha.push((if av > 255 { 255 } else { av }).to_u32())
+            }
+        }
+        let enc: Vec<u8> = encode_vardct_srgb(w, h, samples.view_of(), 8, 1.0, VardctOptions {
+            effort: 7,
+            container: false,
+            bits_per_sample: 8,
+            srgb: true,
+            alpha: alpha.clone(),
+            patches: 1,
+        })?
+        let headers: Vec<FrameHeader> = patch_test_frame_headers(enc.view_of())?
+        assert headers.len() == 2
+        assert headers[1].has_patches()
+        assert headers[1].num_extra_channels == 1
+        let dec: DecodedImageF32 = decode_codestream_f32(enc.view_of())?
+        assert dec.width == w && dec.height == h && dec.channels == 4
+        let max_alpha_err: f32 = 0.0
+        for i in 0..(w * h) {
+            let e: f32 = (dec.data[i * 4 + 3] - alpha[i].to_f32() / 255.0).abs()
+            if e > max_alpha_err { max_alpha_err = e }
+        }
+        assert max_alpha_err <= 1e-5
+    }
+}
+
+test "patches=1 works in animated VarDCT frames" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 64
+        let h: u64 = 48
+        let frame0: Vec<u32> = patch_test_tiled_image(w, h)
+        let frame1: Vec<u32> = patch_test_tiled_image(w, h)
+        let frames: Vec<VardctAnimationFrame> = Vec.with_capacity(2)
+        frames.push(VardctAnimationFrame { rgb: frame0.clone(), duration: 5, name: Vec.new() })
+        frames.push(VardctAnimationFrame { rgb: frame1.clone(), duration: 12, name: Vec.new() })
+        let enc: Vec<u8> = encode_vardct_animation_srgb(w, h, frames, 8, 1.0, 0, VardctOptions {
+            effort: 7,
+            container: false,
+            bits_per_sample: 8,
+            srgb: true,
+            patches: 1,
+        })?
+        let decoded: DecodedImageF32 = decode_codestream_f32(enc.view_of())?
+        assert decoded.width == w && decoded.height == h && decoded.channels == 3
+        assert decoded.num_frames == 2
+        assert decoded.frames[0].duration == 5
+        assert decoded.frames[1].duration == 12
+        let pixels: u64 = w * h * 3
+        assert decoded.data.len() == pixels * 2
+        for fi in 0..2u64 {
+            let sum_err: f64 = 0.0
+            for i in 0..pixels {
+                let src: u32 = if fi == 0 { frame0[i] } else { frame1[i] }
+                sum_err += (decoded.data[fi * pixels + i] - src.to_f32() / 255.0).abs().to_f64()
+            }
+            assert sum_err / pixels.to_f64() <= 0.05
+        }
+    }
+}
+
+test "invalid dots and patches option values fail" {
+    provide { QuantBiasLive, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let w: u64 = 16
+        let h: u64 = 16
+        let samples: Vec<u32> = Vec.filled(w * h * 3, 100)
+        let bad_dots: bool = try {
+            let _ = encode_vardct_srgb(w, h, samples.view_of(), 8, 1.0, VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true, dots: 2 })?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert bad_dots
+        let bad_patches: bool = try {
+            let _ = encode_vardct_srgb(w, h, samples.view_of(), 8, 1.0, VardctOptions { effort: 7, container: false, bits_per_sample: 8, srgb: true, patches: -2 })?
+            false
+        } catch { Error.Unsupported => true, e => fail e }
+        assert bad_patches
+    }
+}

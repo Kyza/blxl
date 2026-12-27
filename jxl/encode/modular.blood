@@ -944,6 +944,10 @@ priv struct FrameEncodingMeta {
     /// Intrinsic size written in the ImageMetadata when `write_header` is true (0 = none).
     pub intrinsic_xsize: u64 = 0
     pub intrinsic_ysize: u64 = 0
+    /// 0 = regular frame, 2 = ReferenceOnly (patch dictionary atlas).
+    pub frame_type: u32 = 0
+    /// True when the file metadata is XYB encoded (reference-only patch atlas).
+    pub xyb_encoded: bool = false
 }
 
 /// Writes the ImageMetadata: samples of `bits_per_sample` bits (32 = float32), the given
@@ -1029,22 +1033,24 @@ priv fn upsampling_selector(v: u64) -> u64 {
 }
 
 /// Writes the FrameHeader for a full-frame modular frame (`lf_level == 0` = regular frame,
-/// `lf_level == 1..4` = LF frame with frame_type = LFFrame).
+/// `lf_level == 1..4` = LF frame with frame_type = LFFrame, `meta.frame_type == 2` =
+/// ReferenceOnly patch atlas).
 @overflow(wrap)
 priv fn write_frame_header(mut w: BitWriter, channels: u64, frame_name: [u8], upsampling: u64, ec_upsampling: u64, group_size_shift: u32, spec: ProgressiveSpec, lf_level: u32, has_noise: bool, meta: FrameEncodingMeta) {
     let is_lf: bool = lf_level > 0
+    let is_ref: bool = !is_lf && meta.frame_type == 2
     w.zero_pad_to_byte()
     w.write(0, 1) // all_default = 0
-    w.write(if is_lf { 1 } else { 0 }, 2) // frame_type: RegularFrame (0) or LFFrame (1)
+    w.write(if is_lf { 1 } else if is_ref { 2 } else { 0 }, 2) // frame_type
     w.write(1, 1) // encoding = Modular (1)
-    if !is_lf && has_noise {
+    if !is_lf && !is_ref && has_noise {
         w.write(1, 2) // flags varint selector 1: 1 + read(4)
         w.write(0, 4) // flags = FLAG_ENABLE_NOISE (1)
     } else {
         w.write(0, 2) // flags varint = 0
     }
-    if !is_lf {
-        w.write(0, 1) // do_ycbcr = 0 (not present for LF frames: file metadata is xyb_encoded)
+    if !is_lf && !meta.xyb_encoded {
+        w.write(0, 1) // do_ycbcr = 0 (not present when the file metadata is XYB encoded)
     }
     w.write(upsampling_selector(upsampling), 2) // upsampling selector (1, 2, 4, 8)
     let has_alpha: bool = channels == 2 || channels == 4
@@ -1052,9 +1058,15 @@ priv fn write_frame_header(mut w: BitWriter, channels: u64, frame_name: [u8], up
         w.write(upsampling_selector(ec_upsampling), 2) // ec_upsampling[0]
     }
     w.write(group_size_shift.to_u64(), 2) // group_size_shift
-    write_passes(mut w, spec)
+    if !is_ref {
+        write_passes(mut w, spec)
+    }
     if is_lf {
         w.write((lf_level - 1).to_u64(), 2) // lf_level selector: 1..4 -> 0..3
+    } else if is_ref {
+        w.write(0, 1) // have_crop = 0
+        w.write(meta.save_as_reference.to_u64() & 3, 2) // save_as_reference
+        w.write(1, 1) // save_before_ct = true
     } else {
         w.write(0, 1) // have_crop = 0
         w.write(0, 2) // blending_info mode selector 0 -> Replace
@@ -4585,13 +4597,11 @@ priv fn encode_codestream_with_layout(width: u64, height: u64, channels: u64, sa
     w.bytes()
 }
 
-/// Encodes a single modular LF frame (`frame_type = LFFrame`, `lf_level` 1..4) for a file
-/// whose image metadata is already written with `xyb_encoded = true`. The three planes are
-/// the modular XYB channel data in coder order: channel 0 = Y * InvDCQuant(1),
-/// channel 1 = X * InvDCQuant(0), channel 2 = B * InvDCQuant(2) - channel 0.
-/// `width`/`height` are the LF frame's coded dimensions (image size >> 3*lf_level, ceiled).
+/// Shared builder for modular XYB frames (LF frames and the ReferenceOnly patch atlas):
+/// builds the three color planes plus zero-filled extra channels and encodes a frame whose
+/// file metadata has `xyb_encoded = true` and is already written.
 @overflow(wrap)
-pub fn encode_modular_xyb_lf_frame(width: u64, height: u64, ch0: [i32], ch1: [i32], ch2: [i32], num_extra_channels: u64, lf_level: u32) -> Vec<u8> needs { std.tasks.Tasks } {
+priv fn encode_modular_xyb_planes(width: u64, height: u64, ch0: [i32], ch1: [i32], ch2: [i32], num_extra_channels: u64, lf_level: u32, meta: FrameEncodingMeta) -> Vec<u8> needs { std.tasks.Tasks } {
     let planes: Vec<ModularChannel> = Vec.with_capacity(3 + num_extra_channels)
     let d0: Vec<i32> = Vec.with_capacity(ch0.len())
     for v in ch0 { d0.push(v) }
@@ -4617,7 +4627,31 @@ pub fn encode_modular_xyb_lf_frame(width: u64, height: u64, ch0: [i32], ch1: [i3
         squeeze_ops: Vec.new(),
         planes,
     }
-    encode_codestream_with_layout(width, height, 3 + num_extra_channels, [], 8, false, ColorEncoding.default(), [], [], [], false, false, 0.0, 1, width, height, 1, ProgressiveSpec.default(), -1, -1, -1, layout, lf_level, ModularTuning.default(), FrameEncodingMeta {})
+    encode_codestream_with_layout(width, height, 3 + num_extra_channels, [], 8, false, ColorEncoding.default(), [], [], [], false, false, 0.0, 1, width, height, 1, ProgressiveSpec.default(), -1, -1, -1, layout, lf_level, ModularTuning.default(), meta)
+}
+
+/// Encodes a single modular LF frame (`frame_type = LFFrame`, `lf_level` 1..4) for a file
+/// whose image metadata is already written with `xyb_encoded = true`. The three planes are
+/// the modular XYB channel data in coder order: channel 0 = Y * InvDCQuant(1),
+/// channel 1 = X * InvDCQuant(0), channel 2 = B * InvDCQuant(2) - channel 0.
+/// `width`/`height` are the LF frame's coded dimensions (image size >> 3*lf_level, ceiled).
+pub fn encode_modular_xyb_lf_frame(width: u64, height: u64, ch0: [i32], ch1: [i32], ch2: [i32], num_extra_channels: u64, lf_level: u32) -> Vec<u8> needs { std.tasks.Tasks } {
+    encode_modular_xyb_planes(width, height, ch0, ch1, ch2, num_extra_channels, lf_level, FrameEncodingMeta {})
+}
+
+/// Encodes a reference-only modular frame carrying an XYB patch dictionary atlas for a file
+/// whose metadata already has `xyb_encoded = true`. `ch_y`, `ch_x` and `ch_b` are modular
+/// integers in decoder channel order `[Y, X, B - Y]` (the decoder multiplies them by the LF
+/// quant factors and restores `[X, Y, B]`). The frame is saved as reference frame
+/// `reference_slot` before the colour transform.
+pub fn encode_modular_xyb_reference_frame(width: u64, height: u64, ch_y: [i32], ch_x: [i32], ch_b: [i32], num_extra_channels: u64, reference_slot: u32) -> Vec<u8> needs { std.tasks.Tasks } {
+    let meta: FrameEncodingMeta = FrameEncodingMeta {
+        write_header: false,
+        frame_type: 2,
+        save_as_reference: reference_slot,
+        xyb_encoded: true,
+    }
+    encode_modular_xyb_planes(width, height, ch_y, ch_x, ch_b, num_extra_channels, 0, meta)
 }
 
 /// A JPEG XL container metadata box: a 4-character box type (e.g. `"Exif"`, `"xml "`)
