@@ -1,7 +1,7 @@
 // Native libjpeg fallback for JPEG inputs that Blood `pkg/image` rejects
 // (for example DRI/restart-marker streams or a missing 0xFF before an APP1 marker).
 //
-// shortcut: links the system libjpeg because Blood `pkg/image` v0.0.23 has no
+// shortcut: links the system libjpeg because Blood `pkg/image` v0.0.25 has no
 // libjpeg-style error recovery and rejects those streams; tracked in
 // docs/CHECKLIST.md `### External-library offsets`. Wasm builds keep the stubs
 // below so they never link a native library.
