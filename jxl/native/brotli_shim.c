@@ -1,7 +1,7 @@
 // Native Brotli compressor bridge for container metadata boxes (`cjxl --compress_boxes` /
 // `--brotli_effort`, `jxltran --brob=compress`).
 //
-// shortcut: links the system libbrotlienc because Blood pkg/brotli v0.0.24 only exposes
+// shortcut: links the system libbrotlienc because Blood pkg/brotli v0.0.25 only exposes
 // decoders (tracked in docs/CHECKLIST.md item B2); remove this shim once Blood pkg/brotli
 // gains an encoder. Wasm builds keep the stub below so they never link a native library.
 
